@@ -10,10 +10,17 @@ from dataclasses import dataclass, field, replace
 from json.encoder import encode_basestring_ascii
 
 from ..diagnostics import (
+    AUTH_SCHEMES,
+    AUTHORIZATION_HEADER_NAME,
     COOKIE_HEADER_NAME,
     COOKIE_HEADER_VALUE,
+    KEY_PREFIXES,
+    MAYBE_SENSITIVE,
+    SENSITIVE_FIELD_PATTERN,
     SENSITIVE_NAMES,
     URL_USERINFO_PATTERN,
+    JsonStringState,
+    json_string_state,
 )
 from .events import (
     EVENT_BUFFER_BYTES,
@@ -23,31 +30,36 @@ from .events import (
 )
 
 _FIELD_WORDS = {word for name in SENSITIVE_NAMES for word in name.split()}
-_FIELD = r"\b(?:" + "|".join(name.replace(" ", "[-_ ]?") for name in SENSITIVE_NAMES) + ")"
+_FIELD = SENSITIVE_FIELD_PATTERN
 _FIELD_END = r"""[ \t"']*"""
+_KEY_START = r"\b(?:" + "|".join(map(re.escape, KEY_PREFIXES)) + ")"
 _MARKERS = (
     rf"(?i:(?P<field>{_FIELD}{_FIELD_END}[:=])|(?P<bearer>\bbearer\s)|"
-    rf"(?P<key>\b(?:sk-|ghp_|github_pat_))|(?P<url>{URL_USERINFO_PATTERN}))"
+    rf"(?P<key>{_KEY_START})|(?P<url>{URL_USERINFO_PATTERN}))"
 )
 _OPEN_MARKER = re.compile(rf"{_FIELD}{_FIELD_END}$|https?://[^\s/@]*$", re.I)
-_LEADS = ("bearer", "http://", "https://", "sk-", "ghp_", "github_pat_", *(
-    name.replace(" ", sep) for name in SENSITIVE_NAMES for sep in ("", "_", "-", " ")
+_LEADS = ("bearer", "http://", "https://", *KEY_PREFIXES, *(
+    name.replace(" ", sep) for name in SENSITIVE_NAMES for sep in ("", "_", "-", " ", "  ", "   ", "    ")
 ))
 _PREFIXES = {lead[:size] for lead in _LEADS for size in range(1, len(lead) + 1)}
 _PREFIX_LENGTH = max(map(len, _PREFIXES))
 _COOKIE_VALUE = re.compile(COOKIE_HEADER_VALUE)
+_EMBEDDED_HEADER = re.compile(r'(?:[^"\\\r\n]|\\[^rn])*')
 _BARE_VALUE = {
     "bearer": re.compile(r"[A-Za-z0-9._~+/=-]*"),
     "key": re.compile(r"[A-Za-z0-9_-]*"),
     "field": re.compile(r"""[^\s"'&,}\]]*"""),
+    "auth_token": re.compile(r"""[^\s\\"'&,}\]]*"""),
     "header": re.compile(r"[^\r\n&,}\]]*"),
     "cookie": _COOKIE_VALUE,
 }
 _QUOTED_VALUE = {
     quote: re.compile(rf"(?:[^{quote}\\]|\\[\s\S])*") for quote in "\"'"
 }
+_QUOTED_VALUE['\\"'] = re.compile(r'(?:[^"\\\r\n]|\\[^"])*')
+_AUTH_SCHEME_RE = re.compile(r"(?i)(?:" + "|".join(AUTH_SCHEMES) + r")[ \t]")
 _BEARER = re.compile(r"(?i)bearer\s")
-_HEADER = re.compile(rf"(?i)(?P<header>(?:proxy[-_ ]?)?authorization\b)|(?P<cookie>{COOKIE_HEADER_NAME})")
+_HEADER = re.compile(rf"(?i)(?P<auth>{AUTHORIZATION_HEADER_NAME})|(?P<cookie>{COOKIE_HEADER_NAME})")
 _SPACES = re.compile(r"[ \t]*")
 _WHITESPACE = re.compile(r"\s*")
 _TEXT_TYPES = {"thinking", "text_delta"}
@@ -80,7 +92,7 @@ class AcpTextFrame:
             input_fields = {**(event.tool_input or {}), "text_truncated": True}
             output.append(replace(event, content=content + "…", tool_input=input_fields))
         elif content:
-            output.append(replace(event, content=content))
+            output.append(event if content == event.content else replace(event, content=content))
 
 
 @dataclass
@@ -101,7 +113,7 @@ class _Fragment:
             if self.final_piece:
                 self.frame.publish(self.event, output)
         elif visible:
-            output.append(replace(self.event, content=visible))
+            output.append(self.event if visible == self.event.content else replace(self.event, content=visible))
         self.visible.clear()
 
 
@@ -123,6 +135,7 @@ class AcpOutputRedactor:
         self._pending = ""
         self._pending_before_seal = 0
         self._previous = " "
+        self._json: JsonStringState = "value"
         self._value_start: str | None = None
         self._value: re.Pattern[str] | None = None
         self._quote = ""
@@ -207,7 +220,9 @@ class AcpOutputRedactor:
 
     def finish(self, *, complete: bool, answer_complete: bool = False) -> list[HarnessEvent]:
         if complete:
-            return self._drain(final=True)
+            events = self._drain(final=True)
+            self._pending = ""
+            return events
         # Match the entire observed tail before resolving text from the
         # completed prefix. Only the remaining late ambiguity is masked.
         events = self._drain(complete_prefix=self._pending_before_seal) if answer_complete else []
@@ -244,26 +259,33 @@ class AcpOutputRedactor:
     def _literal_start(self, text: str, start: int) -> int:
         boundary = len(text)
         for secret in self._secrets:
+            if text.find(secret[0], max(start, len(text) - len(secret) + 1)) < 0:
+                continue
             for size in range(min(len(text) - start, len(secret) - 1), len(text) - boundary, -1):
                 if secret.startswith(text[-size:]):
                     boundary = len(text) - size
                     break
         return boundary
 
-    def _uncertain_start(self, text: str, start: int) -> int:
+    def _uncertain_start(self, text: str, start: int, *, scan_fields: bool = True) -> int:
         boundary = self._literal_start(text, start)
-        if marker := _OPEN_MARKER.search(text, start):
+        if scan_fields and (marker := _OPEN_MARKER.search(text, start)):
             boundary = min(boundary, marker.start())
-        for size in range(min(len(text) - start, _PREFIX_LENGTH), len(text) - boundary, -1):
-            if text[-size:].lower() in _PREFIXES and not (prior := text[-size - 1]).isalnum() and prior != "_":
-                return len(text) - size
+        tail = text[max(start, len(text) - _PREFIX_LENGTH):].lower().replace("\t", " ")
+        for size in range(len(tail), len(text) - boundary, -1):
+            word = tail[-size:]
+            if word in _PREFIXES:
+                prior = text[-size - 1]
+                if not prior.isalnum() or "apikey".startswith(word.replace("-", "").replace("_", "").replace(" ", "")):
+                    return len(text) - size
         return boundary
 
     def _drain(self, *, final: bool = False, complete_prefix: int = 0) -> list[HarnessEvent]:
         output: list[HarnessEvent] = []
         text = self._previous + self._pending
-        cursor = 1
-        safe = len(text) if final else max(1 + complete_prefix, self._uncertain_start(text, cursor))
+        cursor = scanned = 1
+        scan = MAYBE_SENSITIVE.search(text, cursor) is not None or any(s in self._pending for s in self._secrets)
+        safe = len(text) if final else max(1 + complete_prefix, self._uncertain_start(text, cursor, scan_fields=scan))
         self._consume(0, output)
         while cursor < len(text):
             if self._value_start is not None:
@@ -283,24 +305,58 @@ class AcpOutputRedactor:
                         continue
                     if not final and len(text) - cursor <= 6 and "bearer".startswith(text[cursor:].lower()):
                         break
-                self._quote = text[cursor] if text[cursor] in _QUOTED_VALUE else ""
-                self._value = _QUOTED_VALUE[self._quote] if self._quote else _BARE_VALUE[self._value_start]
+                elif self._value_start in ("auth", "auth_quoted"):
+                    scheme = _AUTH_SCHEME_RE.match(text, cursor)
+                    if scheme is not None:
+                        self._consume(scheme.end() - cursor, output, "")
+                        cursor = scheme.end()
+                        self._value_start = "auth_token"
+                        continue
+                    if not final and len(text) - cursor <= 6 and any(s.startswith(text[cursor:].lower()) for s in AUTH_SCHEMES):
+                        break
+                    if self._value_start == "auth" and text[cursor] not in _QUOTED_VALUE:
+                        # Token and Digest can contain spaces. Keep masking to the line or JSON boundary.
+                        self._value = _EMBEDDED_HEADER if self._json == "string" else _COOKIE_VALUE
+                        self._quote = ""
+                        self._value_start = None
+                        continue
+                if self._value_start == "auth_token" and text[cursor] == "\\":
+                    # A JSON-escaped quote may straddle two frames.
+                    if cursor + 1 == len(text) and not final:
+                        break
+                    if not text.startswith('\\"', cursor):
+                        self._value, self._quote = _EMBEDDED_HEADER, ""
+                        self._value_start = None
+                        continue
+                    self._quote = '\\"'
+                else:
+                    self._quote = text[cursor] if text[cursor] in _QUOTED_VALUE else ""
+                mode = "header" if self._value_start in ("auth", "auth_quoted") else self._value_start
+                self._value = _QUOTED_VALUE[self._quote] if self._quote else _BARE_VALUE[mode]
                 self._value_start = None
                 if self._quote:
-                    self._consume(1, output, "")
-                    cursor += 1
+                    self._consume(len(self._quote), output, "")
+                    cursor += len(self._quote)
                     continue
             if self._value is not None:
                 value = self._value.match(text, cursor)
                 assert value is not None
                 end = value.end()
-                if end == len(text) or (self._quote and text[end] == "\\"):
+                if end == len(text) or (end == len(text) - 1 and text[end] == "\\"
+                                        and (self._quote or self._value is _EMBEDDED_HEADER)):
                     # A backslash at the end of this frame may escape the next byte.
                     consumed = len(text) if final else end
                     self._consume(consumed - cursor, output, "")
                     cursor = consumed
                     break
-                end += bool(self._quote)
+                if self._quote and text.startswith(self._quote, end):
+                    end += len(self._quote)
+                if self._value is _BARE_VALUE["key"] and end < len(text) and text[end] in ":=":
+                    self._consume(end + 1 - cursor, output, "")
+                    cursor = end + 1
+                    self._value = None
+                    self._value_start = "field"
+                    continue
                 self._consume(end - cursor, output, "")
                 cursor = end
                 self._value = None
@@ -308,7 +364,7 @@ class AcpOutputRedactor:
 
             if safe < cursor:
                 safe = self._uncertain_start(text, cursor)
-            marker = self._markers.search(text, cursor)
+            marker = self._markers.search(text, cursor) if scan else None
             if marker is not None and marker.start() < safe:
                 self._consume(marker.start() - cursor, output)
                 self._consume(marker.end() - marker.start(), output, "[redacted]")
@@ -319,17 +375,24 @@ class AcpOutputRedactor:
                     self._value_start = "bearer"
                 elif marker.lastgroup == "field":
                     header = _HEADER.match(text, marker.start())
-                    mode = header.lastgroup if header is not None else "field"
-                    if mode == "cookie" and not ('"' in marker[0] or "'" in marker[0]):
+                    mode = (header.lastgroup or "field") if header is not None else "field"
+                    quoted_key = '"' in marker[0] or "'" in marker[0]
+                    self._json = json_string_state(text, self._json, scanned, marker.start())
+                    scanned = marker.start()
+                    if mode == "cookie" and not quoted_key:
                         # A plain Cookie line extends to CR/LF even if a
                         # portion of its value is quoted.
-                        self._value, self._quote = _COOKIE_VALUE, ""
+                        self._value = _EMBEDDED_HEADER if self._json == "string" else _COOKIE_VALUE
+                        self._quote = ""
+                    elif mode == "auth":
+                        self._value_start = "auth_quoted" if quoted_key else "auth"
                     else:
                         self._value_start = mode
             else:
                 self._consume(safe - cursor, output)
                 cursor = safe
                 break
+        self._json = json_string_state(text, self._json, scanned, cursor)
         self._previous = text[cursor - 1]
         self._pending = text[cursor:]
         self._pending_before_seal = max(0, self._pending_before_seal - cursor + 1)

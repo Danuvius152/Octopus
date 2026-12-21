@@ -9,6 +9,14 @@ from .format import heading_slug as heading_slug
 
 
 @dataclass(frozen=True)
+class HTMLAnchors:
+    names: frozenset[str]
+
+    def status(self, anchor: str) -> str:
+        return "resolved" if anchor in self.names else "missing_anchor"
+
+
+@dataclass(frozen=True)
 class AnchorProjection:
     """Operation-local navigation facts without source text or parser tokens."""
 

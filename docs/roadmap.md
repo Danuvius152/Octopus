@@ -16,7 +16,7 @@
 | [账户隔离的未支持性质](plans/multi-tenancy-gaps.md) | OAuth 浏览器绑定、宿主隔离和产品政策的待决范围。 |
 | [执行诊断与告警需求](plans/observability-and-diagnostics.md) | 跨领域诊断入口和可行动告警尚未形成统一产品合同。 |
 | [通用资源 CLI 缺口](plans/octo-cli.md) | 当前 octopus CLI 尚不是通用 octo 资源管理接口。 |
-| [原生运行时的能力边界](plans/runtime-execution-scope.md) | 任意 post-final 递归和额外实机核验未纳入当前承诺。 |
+| [原生运行时的能力边界](plans/runtime-execution-scope.md) | AGY 子活动续时与独立取消等待新证据。任意 post-final 递归和额外实机核验未纳入当前承诺。 |
 | [第二执行环境](plans/runtime-providers.md) | 尚无经过验证的第二 Runtime provider。 |
 | [定时任务管理能力](plans/schedule-management.md) | 完整定义编辑、执行历史与周期补跑政策的缺口。 |
 | [会话分支与文件还原边界](plans/session-history-and-recovery.md) | 同路径文件归因和外部效果恢复的缺口。 |

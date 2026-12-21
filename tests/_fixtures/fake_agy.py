@@ -90,8 +90,8 @@ def release_steering(action):
     wait_for_file("release-steering", action)
 
 
-def wait_for_file(name, action):
-    for _ in range(500):
+def wait_for_file(name, action, *, attempts=500):
+    for _ in range(attempts):
         if (ROOT / name).exists():
             action()
             return
@@ -319,6 +319,8 @@ def serve(*, offline_ui=False):
     ]}
     if (override := ROOT / "fixture-host-effort").exists():
         thought["currentValue"] = override.read_text()
+    if (ROOT / "low-only").exists():
+        thought["options"] = thought["options"][:1]
     if (override := ROOT / "fixture-host-model").exists():
         model["currentValue"] = override.read_text()
     if (options := ROOT / "fixture-model-options.json").exists():
@@ -758,6 +760,10 @@ def serve(*, offline_ui=False):
                 if (ROOT / "drift-before-prompt").exists():
                     threading.Thread(target=drift_before_prompt, args=(config,), daemon=True).start()
         elif method == "session/set_config_option":
+            if (ROOT / "pause-model-switch").exists():
+                trace(waiting_for_switch=True)
+                while (ROOT / "pause-model-switch").exists():
+                    time.sleep(.01)
             if (ROOT / "hold-config-response").exists():
                 continue
             control = "model" if params["configId"] == "model" else "effort"
@@ -774,6 +780,10 @@ def serve(*, offline_ui=False):
                 if choice["id"] == params["configId"]:
                     choice["currentValue"] = params["value"]
             config[:] = [model] if model["currentValue"] == "fixture-alt" else [model, thought]
+            if (ROOT / "withdraw-initial-model").exists():
+                update("config_option_update", configOptions=[{**model, "options": model["options"][1:]}])
+            if (ROOT / "malformed-switch-update").exists():
+                update("config_option_update", configOptions=[{}])
             update("config_option_update", configOptions=config)
             snapshot = [model, {}] if (ROOT / "incomplete-options").exists() else config
             if (ROOT / "invalid-effort-snapshot").exists():
@@ -1034,6 +1044,9 @@ def serve(*, offline_ui=False):
                 if prompt.split("\n", 1)[0] == "fixture hold browser turn":
                     text("Waiting for browser Stop")
                     continue
+                if prompt == "fixture wait for queued return":
+                    text("Waiting for browser correction")
+                    wait_for_file("release-steering", lambda: None, attempts=2000)
                 effort = thought["currentValue"] if thought in config else "no thought control"
                 text(f"Fixture applied {model['currentValue']} / {effort}.")
             elif "\nfixture build an app\n" in prompt:
@@ -1154,6 +1167,13 @@ def serve(*, offline_ui=False):
                             "command": command,
                             "description": "managed background",
                         })
+                        if steering_mode == "managed-pair":
+                            # The test controls return admission independently of task completion.
+                            wait_for_file("background-finished", lambda entries=entries, token=token: tools_http(
+                                next(item for item in entries if item["name"] == "ask_agent"),
+                                [("paired review", token)], tool="ask",
+                                tool_args={"name": "Fixture helper", "request": "Fixture paired review"},
+                            ))
 
                     def finish_queued_root(root=identifier, mode=steering_mode):
                         send(id=root, result={"stopReason": "end_turn"})
@@ -1829,6 +1849,32 @@ def serve(*, offline_ui=False):
                 update("tool_call", toolCallId="ordered", name="inspect", kind="other", status="completed")
                 text("!After")
                 text(" " + prefix)
+            elif prompt == "fixture root projection":
+                text((ROOT / "root-projection").read_text())
+            elif prompt == "fixture degraded root":
+                text("Verified 中🎋")
+                wait_for_file("release-root", lambda: None)
+                text("Checkpoint", thought=True)
+                wait_for_file("finish-root", lambda: None)
+                text("Next.")
+            elif prompt == "fixture many root blocks":
+                for _ in range(48):
+                    text("Repeated. ")
+                    text("Checkpoint. ", thought=True)
+                text("Still open. ")
+                wait_for_file("finish-root", lambda: None)
+            elif prompt == "fixture continuous root":
+                text("First. ")
+                wait_for_file("continue-root", lambda: None)
+                text("中🎋" * 12_000)
+                wait_for_file("finish-root", lambda: None)
+            elif prompt == "fixture pending root commit":
+                text("First block. ")
+                wait_for_file("release-root", lambda: None)
+                text("Checkpoint", thought=True)
+                text("Second block. ")
+                (ROOT / "second-emitted").touch()
+                wait_for_file("finish-root", lambda: None)
             elif prompt == "fixture continuous thinking":
                 text("Planning first step. ", thought=True)
                 wait_for_file("release-thinking", lambda: None)
@@ -2651,6 +2697,8 @@ def serve(*, offline_ui=False):
                 invocation = {"toolCallId": "call_4454990111206473219", "name": "invoke_subagent",
                               "args": args, "rawInput": args, "kind": "other", "title": "Run invoke_subagent"}
                 update("tool_call", **invocation, status="in_progress")
+                for _ in range(100):
+                    update("tool_call_update", **invocation, status="in_progress")
                 update("tool_call_update", **invocation, status="completed")
             elif prompt == "fixture resumed invocation":
                 update("tool_call", toolCallId="call_17359404049298633361", name="invoke_subagent",
@@ -3224,6 +3272,8 @@ def serve(*, offline_ui=False):
             elif "[agent-reply:" in prompt and (ROOT / "ticket-stop-return").exists():
                 text("Waiting for Stop on the returned review", session=params["sessionId"])
                 continue
+            elif "Fixture paired review" in prompt:
+                text("Paired review finished", session=params["sessionId"])
             elif "Fixture managed child details" in prompt:
                 assert subagents
                 child = "vera-native-child"
@@ -3548,6 +3598,21 @@ def serve(*, offline_ui=False):
                     session_update("loaded-leaf", "agent_message_chunk",
                                    content={"type": "text", "text": body})
         elif method == "session/close":
+            if (ROOT / "discovery-close-withdraw").exists():
+                update("config_option_update", configOptions=[{**model, "options": model["options"][1:]}, thought])
+            if (ROOT / "discovery-close-effort").exists():
+                update("config_option_update", configOptions=[model, {**thought, "options": thought["options"][:1]}])
+            if (ROOT / "discovery-close-conflict").exists():
+                update("config_option_update", configOptions=[{**model, "currentValue": "fixture"}, thought])
+            if (exit_mode := ROOT / "discovery-close-exit").exists():
+                if exit_mode.read_text() == "chdir":
+                    os.chdir("..")
+                send(id=identifier, result={})
+                os._exit(0)
+            if (ROOT / "discovery-close-chdir").exists():
+                os.chdir("..")
+                send(id=identifier, result={})
+                continue
             if steering_mode == "tail-rejected" and (retire := ROOT / "force-peer-exit").exists():
                 mode = retire.read_text()
                 if mode == "kill":

@@ -93,6 +93,7 @@ from ..models import (
     AttemptActivity,
     IdleWarning,
     InputAction,
+    InputReason,
     MessageContent,
     MessageRole,
     RuntimeMetadata,
@@ -195,6 +196,7 @@ class Submit:
     handoff: tuple[McpScope, HandoffPointers] | None = None
     return_parent: AdmittedRequest | None = None
     expected_backend: str | None = None
+    expected_wiki_registration: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -300,7 +302,7 @@ class CloseExecution:
     reason: str
     reservation: object | None = None
     only_request_id: str | None = None
-    only_empty_application: str | None = None
+    only_empty_application: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -552,6 +554,7 @@ class Execution:
     operation: asyncio.Task[Any] | None = None
     turn: _Turn | None = None
     attempt: _Attempt | None = None
+    costed_attempt_id: str | None = None
     prepared: _PreparedRun | None = None
     # A commit can race the interval between Agent capture and preparation returning.
     agent_during_prepare: dict[str, Any] | None = field(default=None, repr=False)
@@ -561,6 +564,7 @@ class Execution:
     activity_token: int | None = None
     deadline: RuntimeDeadline | None = None
     interrupted: bool = False
+    stop_admitted: bool = False
     human_message_claimed: bool = False
     conversation_handoff_written: bool = False
     stream_ended: bool = False
@@ -582,6 +586,16 @@ class Execution:
     input_history_dirty: bool = False
     completion_reason: Literal["expired", "handoff_authorization_changed"] | None = None
     schedule_stop_reason: str | None = None
+
+    def record_attempt_cost(self) -> None:
+        # Backoff still points at the previous attempt. A Stop can settle
+        # before or after the retry decision has counted that same result.
+        attempt = self.attempt
+        if not attempt or self.costed_attempt_id == attempt.attempt_id:
+            return
+        if attempt.result is not None and attempt.result.cost is not None:
+            self.settlement.cost = (self.settlement.cost or 0) + attempt.result.cost
+            self.costed_attempt_id = attempt.attempt_id
 
     def note_inline_dispatch(self, request_id: str, state: Literal["pending", "accepted", "rejected", "unknown"]) -> None:
         previous = self.inline_dispatch_states.get(request_id)
@@ -663,13 +677,15 @@ class OwnerRuntime:
     def __init__(self, owner: SessionOwner) -> None:
         self.owner = owner
         self.current: Execution | None = None
+        self._published_stop: tuple[str, str, str | None, object] | None = None
+        self._stopping_host: HarnessRun | None = None
         self._unconfirmed_queue_admission: tuple[PendingInput, bool] | None = None
         self._unconfirmed_steer_admission: str | None = None
         self._steer_requeue: tuple[PendingInput, ...] = ()
         self.steer: _Steer | None = None
         self.dispatch_notice: dict[str, Any] | None = None
         self.status_notice: dict[str, Any] | None = None
-        self._published_input_action: InputAction | None = None
+        self._published_input_decision: tuple[InputAction, InputReason | None] | None = None
         self.context_notice: dict[str, Any] | None = None
         self._idle_action: asyncio.Task[Any] | None = None
         self._auto_archive_operation: asyncio.Task[bool] | None = None
@@ -692,6 +708,51 @@ class OwnerRuntime:
         task.add_done_callback(lambda _done: self.owner.wake())
         return task
 
+    def _stop_identity(self) -> tuple[str, str, str | None, object] | None:
+        run = self.owner.session._run
+        execution = self.current
+        if self.owner.failed or self._stopping_host is not None:
+            return None
+        if execution is not None:
+            if execution.stop_admitted or execution.interrupted or execution.settlement.outcome is not None:
+                return None
+            attempt = execution.attempt
+            # The original request is still cancellable between attempts.
+            # Its new null-attempt interval must not inherit the opening click.
+            if attempt and run.question_attempt_id is None:
+                # The Owner may still be awaiting classification of a failed
+                # or idle-timed-out attempt. Stop can already veto its retry.
+                deciding = execution.phase == "retire" and (
+                    attempt.timeout[0] == "idle" if attempt.timeout else attempt.failed
+                )
+                if deciding or execution.phase in {"retry", "prepare", "resume"}:
+                    return "request", execution.request.request_id, None, attempt.attempt_id
+            if attempt and (run.question_attempt_id != attempt.attempt_id or
+                            attempt.backend.native_attempt_ended_at is not None):
+                return None
+            return "request", execution.request.request_id, run.question_attempt_id, None
+        if (run.backend is None or run.held_since is None
+                or not run.held_settlement or not run.held_settlement.outcome
+                or run.held_settlement.outcome.status != "success"
+                or self.owner.session.backend != run.backend.profile.backend):
+            return None
+        work = run.backend.held_work
+        return ("claude_host", *work) if work else None
+
+    def stop_current(self) -> bool:
+        return self._published_stop == self._stop_identity()
+
+    def project_stop(self, snapshot: dict[str, Any]) -> None:
+        identity = self._stop_identity()
+        previous = (self.owner.session._dispatch_projection or {}).get("stop_target")
+        if identity is not None:
+            kind, request_id, attempt_id, _ = identity
+            snapshot["stop_target"] = previous if previous and identity == self._published_stop else {
+                "kind": kind, "request_id": request_id, "attempt_id": attempt_id, "revision": snapshot["revision"]}
+        self._published_stop = identity
+        if self._stopping_host is not None:
+            snapshot["stop_status"] = "unconfirmed" if self.owner.failed else "stopping"
+
     def admit_stop(self, command: RuntimeCommand) -> AdmittedStop | None:
         """Capture the validated target and revoke its authority at admission."""
         session, execution = self.owner.session, self.current
@@ -702,8 +763,13 @@ class OwnerRuntime:
                 and current_interrupt(self.owner.manager, session, command.data, command.user_id)):
             return None
         # A preparing execution has no claim on the previous held Run yet.
+        if execution is not None:
+            execution.stop_admitted = True
         backend = (session._run.backend if execution is None else
                    execution.attempt.backend if execution.attempt is not None else None)
+        if execution is None and isinstance(command, CorrelatedControl):
+            self._stopping_host = backend
+            self._publish_activity()
         if session._forking:
             session._fork_history_source = None
         if self._history_probe is not None:
@@ -951,7 +1017,8 @@ class OwnerRuntime:
                 if command.only_empty_application is not None:
                     # The original Owner serializes this proof with Submit.
                     # Once closed, no later input can race session deletion.
-                    if (session.origin != "application" or session.app_id != command.only_empty_application
+                    if (session._archive_reservation is not None or session._forking
+                            or (session.origin, session.app_id) != command.only_empty_application
                             or self.current is not None or session._pending_queue or session._steer_queue
                             or await manager.input_database().session_has_inputs(session.id)):
                         return False
@@ -1495,12 +1562,19 @@ class OwnerRuntime:
             request.native_session_id = session.claude_session_id
             payload["native_session_id"] = request.native_session_id
         else:
-            request.knowledge_context = request.knowledge_context or for_entry(
-                session, request.prompt if request.trusted_request is None else request.trusted_request,
-                request_id=request.request_id, selected=request.wiki_mode,
-                interaction_policy="human" if request.source == "human" else
-                    "unattended" if request.source in {"schedule", "wiki"} else None,
-            )
+            if request.knowledge_context is None:
+                from ..wiki.tasks import SplitWikiCommand, confirm_selection
+
+                prompt = request.prompt if request.trusted_request is None else request.trusted_request
+                context = for_entry(
+                    session, prompt, request_id=request.request_id, selected=request.wiki_mode,
+                    interaction_policy="human" if request.source == "human" else
+                        "unattended" if request.source in {"schedule", "wiki"} else None,
+                )
+                if command.expected_wiki_registration is not None and command.expected_wiki_registration != context.registration:
+                    raise SplitWikiCommand()
+                await confirm_selection(prompt, context)
+                request.knowledge_context = context
             if request.source == "schedule":
                 # A fire retains its original unattended policy.
                 request.knowledge_context = replace(request.knowledge_context, interaction_policy="unattended")
@@ -1546,7 +1620,7 @@ class OwnerRuntime:
         action: InputAction = "queued"
         if (eligible and human_message and not supersedes_handoff and isinstance(request, QueuedPrompt)
                 and request.wiki_mode in {None, "auto"}):
-            action = self.input_action(agent)
+            action, _ = self.input_decision(agent)
         elif (eligible and managed_steer and current is not None and current.request.operation == "message"
               and session._steer_open and backend is not None and backend.steering_open
               and self._steer_configuration_matches(session, agent)):
@@ -1802,6 +1876,7 @@ class OwnerRuntime:
             recording_locations=list(settlement.protocol_locations),
             compact=CompactResult(effect="not_applied") if execution.request.operation == "compact" else None,
         )
+        execution.record_attempt_cost()
         settlement.outcome = outcome
         settlement.stored = MessageContent(
             role=MessageRole.system, type="result", content=outcome.model_dump(),
@@ -2752,24 +2827,32 @@ class OwnerRuntime:
 
     def _flush(self) -> bool:
         session = self.owner.session
-        action = self.input_action()
+        decision = self.input_decision()
         snapshot = session._dispatch_projection
-        if snapshot is not None and snapshot["input_action"] != action:
+        if snapshot is not None and (
+            (snapshot["input_action"], snapshot.get("input_reason")) != decision or not self.stop_current()
+        ):
             observation_only = self.dispatch_notice is None
             self.changed()
             if observation_only:
                 assert self.dispatch_notice is not None
                 self.dispatch_notice["_dispatch_observation"] = True
             snapshot = session._dispatch_projection
-        if snapshot is not None and (self.status_notice is not None or self._published_input_action != action):
+        if snapshot is not None and (self.status_notice is not None or self._published_input_decision != decision):
             if self.status_notice is None:
                 self.notify_status(session.status)
                 assert self.status_notice is not None
                 self.status_notice["_dispatch_observation"] = True
             assert self.status_notice is not None
+            # Use the confirmed projection, including any loss detected while publishing it.
+            action, reason = snapshot["input_action"], snapshot.get("input_reason")
             self.status_notice.update(input_action=action, can_steer=action == "steer",
                                       generation=snapshot["generation"], revision=snapshot["revision"])
-            self._published_input_action = action
+            if reason is not None:
+                self.status_notice["input_reason"] = reason
+            else:
+                self.status_notice.pop("input_reason", None)
+            self._published_input_decision = action, reason
         if not self._offer_publications():
             return False
         for request in self.owner.session._pending_queue:
@@ -2828,7 +2911,8 @@ class OwnerRuntime:
             if (proven and resource.legacy_cards_reason is not None
                     and (matching is None or matching.stream_ended or not resource.backend.captures_retirement_output)
                     and not self.owner.has_queued_observations(resource.backend)):
-                frames = manager._interrupt_legacy_subagents(session, resource.legacy_cards_reason)
+                frames = manager._interrupt_legacy_subagents(session, resource.legacy_cards_reason,
+                                                             host=resource.backend.run_lease_id)
                 if matching is not None:
                     self._queue_publications(matching, frames)
                 else:
@@ -2852,6 +2936,9 @@ class OwnerRuntime:
                     # terminal at the existing retirement decision below.
                 elif not resource.notifications and resource.legacy_cards_reason is None:
                     session._run.retirements.pop(key)
+                    if resource.backend is self._stopping_host:
+                        self._stopping_host = None
+                        self.changed()
                     for other in manager._session_owners.values():
                         other.wake()
         if self._idle_action is not None and self._idle_action.done():
@@ -3565,6 +3652,8 @@ class OwnerRuntime:
                             assert user is not None
                             roots = decode_extra_roots(user[0])
                     except ValueError as error:
+                        if steer is not None:
+                            backend.invalidate_steering("authority_revoked", "write")
                         if check_handoff:
                             raise ConversationHandoffAuthorityChanged() from error
                         message = ("The application no longer authorizes this input while deletion is in progress."
@@ -3580,8 +3669,9 @@ class OwnerRuntime:
                         )
                     if steer is not None:
                         tools = prepared.tools
-                        if (not tools.can_steer or tools.db is not database
-                                or await tools.read(tx) != tools.original):
+                        selection = await tools.read(tx) if tools.can_steer and tools.db is database else None
+                        if selection is None or selection != tools.original:
+                            backend.invalidate_steering("authority_revoked" if selection is None else "tools_changed", "write")
                             raise SteerNotAccepted("The original tool selection changed")
                         if not await tx.fetch_one(
                             "SELECT 1 FROM client_submissions i JOIN sessions s ON s.id=i.session_id "
@@ -3621,7 +3711,7 @@ class OwnerRuntime:
                         or session._run.backend is not backend or self.owner.manager.db is not database
                         or execution.interrupted or self.owner.stop_waiting or not session._steer_open
                         or not work_is_open(steer.request.work_id) or not backend.tools_current
-                        or self._has_predecessor(backend, order=steer.request.order)
+                        or self._predecessor_reason(order=steer.request.order) is not None
                         or (steer.request.return_attempt_id is not None and (
                             session._dispatch_paused or steer.request.work_id != execution.request.work_id
                             or session._run.knowledge_context is not steer.previous
@@ -3738,6 +3828,7 @@ class OwnerRuntime:
                 execution.request.work_id, backend.run_lease_id, backend.retirement_observation))
         execution.settlement.attempt_id = attempt.attempt_id
         session._run.backend, session._run.held_since = backend, None
+        session._run.held_settlement = None
         backend.bind_tool_context(execution.request.request_id, attempt.attempt_id)
         if backend.profile.validates_model_on_connection:
             manager = self.owner.manager
@@ -3856,14 +3947,13 @@ class OwnerRuntime:
         })
         start: dict[str, Any] = {"type": "attempt_started", "session_id": session.id,
                                  "request_id": execution.request.request_id, "attempt_id": attempt.attempt_id}
-        if settlement.activity is not None:
-            # Attempt identity must fit even when the queue fills a browser frame.
-            snapshot = self._publish_activity()
-            start["dispatch_order"] = {"generation": snapshot["generation"], "revision": snapshot["revision"]}
-        self._queue_publication(execution, start)
-        execution.start_ended, execution.stream_ended = False, False
         if reused:
             backend.prepare_turn_stream()
+        # Reuse clears the previous native seal before publishing this attempt.
+        snapshot = self._publish_activity()
+        start["dispatch_order"] = {"generation": snapshot["generation"], "revision": snapshot["revision"]}
+        self._queue_publication(execution, start)
+        execution.start_ended, execution.stream_ended = False, False
         # A new Harness stream is readable before spawn/stdin finishes. A
         # reused stream was synchronously reset above before this read begins.
         reader = execution.reader = RuntimeReader(backend, execution.request.request_id, attempt.attempt_id,
@@ -4210,6 +4300,7 @@ class OwnerRuntime:
             await self._requeue_waiting_steers()
             if manager._turn_ended_cleanly(attempt) and session._run.backend is attempt.backend:
                 session._run.held_since = time.monotonic()
+                session._run.held_settlement = execution.settlement
             elif execution.retirement is None:
                 reason = "parent_timeout" if attempt.timeout is not None else (
                     "parent_error" if attempt.failed else "parent_done"
@@ -4268,9 +4359,8 @@ class OwnerRuntime:
                     session, reason=timeout_reason, limit=timeout_limit, backend=turn.harness.backend,
                     retries=settlement.recovery["idle"], idle_policy_source=attempt.clock.policy.source,
                 ))
-        if attempt.result is not None and attempt.result.cost is not None:
-            settlement.cost = (settlement.cost or 0) + attempt.result.cost
         if decision.retry:
+            execution.record_attempt_cost()
             idle_retry_limit = timeout[1] if timeout is not None and timeout[0] == "idle" else None
             if idle_retry_limit is not None:
                 settlement.recovery["idle"] += 1
@@ -4535,6 +4625,7 @@ class OwnerRuntime:
                                 actual_request_id=execution.request.request_id, published=published, execution=execution)
         session._inline_requests.pop(execution.request.request_id, None)
         session._run.thinking_previews.clear()
+        session._run.root_text.retire()
         session._run.request = None
         self.current = None
         self.notify_status(SessionStatus.idle)
@@ -4597,6 +4688,9 @@ class OwnerRuntime:
                 "last_activity_age_ms": (ended - clock.last_progress) * 1000 if clock.last_progress is not None else None,
                 "observations_intact": attempt.backend.protocol_stream_intact, "resource_state": resource_state,
                 "steering_qualification": attempt.backend.steering_qualification,
+                **({"steering_reason": attempt.backend.steering_reason,
+                    "steering_failure_stage": attempt.backend.steering_failure_stage}
+                   if attempt.backend.steering_reason is not None else {}),
                 "owner_failed": owner_failed,
                 "end_reason": end_reason or attempt.backend.native_end_reason,
                 "cancel_requested": clock.cancel_requested,
@@ -4935,56 +5029,56 @@ class OwnerRuntime:
                 item.queued_event = self._queued_event(item, snapshot, reason_code=reason_code)
         return True
 
-    def _has_predecessor(self, backend: HarnessRun, *, order: int | None = None) -> bool:
+    def _predecessor_reason(self, *, order: int | None = None) -> InputReason | None:
         session = self.owner.session
-        if not session._pending_queue:
-            return False
-        # Even when only a human can steer this target, an earlier queued
-        # result keeps its place until Stop explicitly pauses the backlog.
-        ordered_target = backend.active_input_target is not None
-        return any(
-            (order is None or item.order < order) and (
-                item.operation == "compact" or (
-                    (not session._dispatch_paused or item.priority) and (
-                        item.source == "human" or ordered_target and is_managed_terminal_return(item.source, item.delivery_id)
-                    )
-                )
-            ) for item in session._pending_queue
-        )
+        first: InputReason | None = None
+        # Losing the target does not change admission order. Only Stop
+        # pauses the backlog, and compaction runs before queued messages.
+        for item in session._pending_queue:
+            if (order is not None and item.order >= order) or (session._dispatch_paused and not item.priority):
+                continue
+            if item.operation == "compact":
+                return "earlier_compact"
+            if first is None:
+                if item.source == "human":
+                    first = "earlier_message"
+                elif is_managed_terminal_return(item.source, item.delivery_id):
+                    first = "earlier_background" if item.source == "bg" else "earlier_delegation"
+        return first
 
-    def input_action(self, agent: dict[str, Any] | None = None) -> InputAction:
+    def input_decision(self, agent: dict[str, Any] | None = None) -> tuple[InputAction, InputReason | None]:
         """Decide for a new plain human message. Admission supplies fresh agent settings."""
         session, current = self.owner.session, self.current
         if self.owner.failed:
-            return "paused"
+            return "paused", None
         if current is None:
             if session._archive_reservation is not None and self._auto_archive_operation is not None:
-                return "paused" if session._dispatch_paused else "retiring"
+                return ("paused" if session._dispatch_paused else "retiring"), None
             if session._run.retirements:
-                return "retiring"
+                return "retiring", None
             if self.owner.manager._eligible_request(session) is not None:
-                return "queued"
-            return "paused" if session._dispatch_paused else "send"
+                return "queued", self._predecessor_reason()
+            return ("paused" if session._dispatch_paused else "send"), None
         if current.interrupted or self.owner.stop_waiting or current.phase in {"retire", "terminal"}:
-            return "paused" if session._dispatch_paused else "retiring"
+            return ("paused" if session._dispatch_paused else "retiring"), None
         if current.request.operation == "compact":
-            return "compact"
+            return "compact", None
         if session._dispatch_paused and not current.request.priority:
-            return "paused"
+            return "paused", None
         if current.attempt is None or current.phase != "stream":
-            return "preparing"
+            return "preparing", None
         backend = current.attempt.backend
-        if self._has_predecessor(backend):
-            return "queued"
+        if reason := self._predecessor_reason():
+            return "queued", reason
         if session._run.wiki_mode not in {None, "auto"}:
-            return "wiki"
+            return "wiki", None
         if block := backend.steering_block:
-            return block
+            return block, backend.steering_reason
         if not session._steer_open or not backend.steering_open:
-            return backend.steering_block or "no_target"
+            return backend.steering_block or "no_target", backend.steering_reason
         if agent is not None and not self._steer_configuration_matches(session, agent):
-            return "configuration_changed"
-        return self._steer_limit(backend) or "steer"
+            return "configuration_changed", "configuration_changed"
+        return self._steer_limit(backend) or "steer", None
 
     def _steer_limit(self, backend: HarnessRun) -> Literal["steer_pending_limit", "steer_retention_limit"] | None:
         reservations = {item.request_id for item in self.owner.session._steer_queue}
@@ -5100,7 +5194,7 @@ class OwnerRuntime:
             await manager._remember_resume_id(session, event.session_id)
             return True
         if event.type == "subagent" and event.subagent is not None:
-            manager._record_subagent(session, event.subagent)
+            manager._record_subagent(session, event.subagent, host=backend.run_lease_id)
         if (event.type == "text" and event.answer_source is not None
                 and command.request_id and command.attempt_id):
             event.runtime_metadata = RuntimeMetadata(request_id=command.request_id, attempt_id=command.attempt_id,

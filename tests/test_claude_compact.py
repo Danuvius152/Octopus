@@ -100,6 +100,28 @@ async def test_native_local_failure_is_not_hidden_by_success_wrapper(claude_runt
         await restored_db.close()
 
 
+async def test_compact_reason_is_safe_before_broadcast_and_persistence(claude_runtime, tmp_path):
+    manager, db, session, _, events = claude_runtime
+    await (await manager.start_message(session.id, "Keep history")).wait()
+    await wait_dispatch_idle(manager, session.id)
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"compact_mode": "hold"}))
+    accepted = await submit_input(manager, session.id, compact_request(), user_id=session.user_id)
+    current = (await inputs(tmp_path, 2))[-1]["input"]["uuid"]
+    inject(tmp_path, {"type": "result", "session_id": SID, "user_message_uuid": current,
+                      "subtype": "error_during_execution", "is_error": True, "local_command": "compact",
+                      "result": "Compact refused\nCookie: session=" + "compact-18353" * 80 + "\nvisible-east"})
+    await wait_dispatch_idle(manager, session.id)
+    status = await get_submission_status(manager, session.id, "compact-original", user_id=session.user_id)
+    broadcast = next(e for e in events if e.get("terminal") and e.get("request_id") == accepted["request_id"])
+    saved = (await db.load_messages(session.id))[-1]
+    for outcome in (broadcast["content"], saved["content"], status["outcome"]):
+        assert outcome["request_id"] == accepted["request_id"] and outcome["status"] == "failed"
+        assert outcome["compact"]["effect"] == "unknown"
+        assert outcome["compact"]["native_command"]["input_uuid"] == current
+        assert "compact-18353" not in str(outcome)
+        assert outcome["compact"]["reason"] == "Compact refused\nCookie: [redacted]\nvisible-east"
+
+
 async def test_confirmed_native_noop_preserves_last_valid_sample(claude_runtime, tmp_path):
     manager, _, session, _, _ = claude_runtime
     await (await manager.start_message(session.id, "Native history exists")).wait()

@@ -1,9 +1,10 @@
-import { useCallback, useMemo, useState, useSyncExternalStore, type ClipboardEventHandler, type KeyboardEvent, type ReactNode, type RefObject } from "react";
-import { IconArrowUp, IconPaperclip, IconPlayerStop } from "@tabler/icons-react";
+import { useCallback, useEffect, useId, useMemo, useState, useSyncExternalStore, type ClipboardEventHandler, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { IconArrowUp, IconClock, IconCornerUpRight, IconInfoCircle, IconPaperclip, IconPlayerStop } from "@tabler/icons-react";
 import type { useComposerHistory } from "../hooks/useComposerHistory";
 import { caretWantsHistory } from "../lib/composerHistory";
 import { composerCommand, isImeComposing } from "../lib/composerKeys";
-import { inputHints } from "../lib/sessionDispatch";
+import { inputHints, reasonHints, type DispatchState } from "../lib/sessionDispatch";
+import { wikiMaintenanceIntent, wikiRewriteHint } from "../lib/wikiComposer";
 import type { TextDraft } from "../lib/textDrafts";
 import { useSessionStore } from "../stores/sessionStore";
 import { filterSlashCommands, SlashCommandMenu, type SlashCommand } from "./SlashCommandMenu";
@@ -15,7 +16,7 @@ export interface ComposerEditor {
   history: ReturnType<typeof useComposerHistory>;
   edit: (text: string) => void;
   send: () => void;
-  stop: () => void;
+  stop: (sessionId: string, displayed: DispatchState, accountGeneration: number) => void;
   attach: () => void;
   paste: ClipboardEventHandler<HTMLTextAreaElement>;
   canAttach: boolean;
@@ -37,14 +38,51 @@ export function ChatComposer({ sessionId, editor, contextMeter, running, childre
   children?: ReactNode;
 }) {
   const dispatch = useSessionStore((state) => state.dispatchStates[sessionId]);
+  const account = useSessionStore((state) => state.accountGeneration);
+  const target = editor && dispatch?.stop_target;
+  const interrupt = editor?.stop;
+  const stop = useCallback(() => {
+    const state = useSessionStore.getState();
+    if (target && state.mainView === "chat" && state.activeSessionId === sessionId && account === state.accountGeneration) {
+      interrupt?.(sessionId, dispatch, account);
+    }
+  }, [account, dispatch, interrupt, sessionId, target]);
+  useEffect(() => {
+    if (!target) return;
+    const onEsc = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape" || event.repeat || event.defaultPrevented || isImeComposing(event)) return;
+      const field = event.target;
+      if (field instanceof HTMLElement && (field.isContentEditable || field.closest("input, select, [role=dialog]") ||
+          field.tagName === "TEXTAREA" && !field.closest(".chat-input-bar"))) return;
+      if (useSessionStore.getState().mainView !== "chat") return;
+      event.preventDefault();
+      stop();
+    };
+    window.addEventListener("keydown", onEsc);
+    return () => window.removeEventListener("keydown", onEsc);
+  }, [stop, target]);
   const dispatchPaused = dispatch?.paused;
   const draft = editor?.draft;
   const readText = useCallback(() => draft?.store.getState().text ?? "", [draft]);
   const input = useSyncExternalStore(draft?.store.subscribe ?? noDraftSubscription, readText);
   const [slashIndex, setSlashIndex] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
+  const hintId = useId();
+  const [showHint, setShowHint] = useState(false);
   const slashCommands = useMemo(() => filterSlashCommands(input), [input]);
   const showSlashMenu = slashCommands.length > 0 && !slashDismissed;
+
+  // Hover leaves focus elsewhere. Dismiss before ChatView's window Escape interrupts the turn.
+  useEffect(() => {
+    if (!showHint) return;
+    const dismiss = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || isImeComposing(event)) return;
+      event.preventDefault();
+      setShowHint(false);
+    };
+    document.addEventListener("keydown", dismiss);
+    return () => document.removeEventListener("keydown", dismiss);
+  }, [showHint]);
 
   const edit = (text: string) => {
     editor?.edit(text);
@@ -100,29 +138,47 @@ export function ChatComposer({ sessionId, editor, contextMeter, running, childre
     "/reset": "Reset session", "/archive": "Archive session", "/fork": "Fork session",
     "/schedule": "Manage schedules",
   }[local];
-  const action = dispatch?.input_action ?? (running ? "queued" : "send");
-  // eslint-disable-next-line no-control-regex -- Python str.split includes the four information separators.
-  const [command, verb] = input.split(/[\p{White_Space}\u001c-\u001f]+/u, 3).filter(Boolean);
-  const maintenance = command === "/wiki维护" || (command === "/wiki" && (verb === "维护" || verb === "maintain"));
+  // Legacy snapshots identify active compaction but not general steering eligibility.
+  const action = dispatch?.input_action ??
+    (dispatch?.active_operation === "compact" ? "compact" : running ? undefined : "send");
+  const maintenance = wikiMaintenanceIntent(input);
   const compact = /^\/compact(?:\s|$)/.test(trimmed);
   const draftHint = compact ? (trimmed === "/compact" ? "Queue compaction." : "Usage: /compact (no arguments).")
     : editor?.hasAttachments || editor?.uploadPending ? "Queue attachments for a separate turn."
     : maintenance ? inputHints.wiki : undefined;
   const canSteer = action === "steer" && !draftHint;
   const queue = !canSteer && action !== "send" && action !== "paused";
-  const hint = localLabel ?? (action === "steer" && draftHint ? draftHint : inputHints[action]);
+  const dispatchHint = queue && dispatch?.input_reason ? reasonHints[dispatch.input_reason]
+    : action ? inputHints[action] : "Queue message";
+  const hint = maintenance === "rewrite" ? wikiRewriteHint
+    : localLabel ?? ((action === "steer" || !action) && draftHint ? draftHint : dispatchHint);
+  const SendIcon = localLabel ? IconArrowUp : canSteer ? IconCornerUpRight : queue ? IconClock : IconArrowUp;
   const priority = action === "paused" || (!dispatch?.input_action && !dispatch?.items.some(item => item.priority));
-  const placeholder = canSteer ? "Send to the running turn…" : queue ? (running
+  const placeholder = canSteer ? "Send to the running turn…" : queue ? (target
     ? "Send to queue, or press Esc to interrupt…" : "Send to queue…") : "Send a message…";
   return (
     <div className="chat-input-bar mt-auto shrink-0 bg-background px-6 pb-5 pt-2">
+      {target?.kind === "claude_host" && <p className="mb-2 text-sm">
+        Stop (Esc) ends remaining Claude work on this host, pauses the queue, cancels pending compaction
+        and ends batch continuation and related questions. Saved results, background jobs and delegations stay intact.
+      </p>}
+      {dispatch?.stop_status === "stopping" && <p role="status">Stopping remaining Claude work…</p>}
+      {dispatch?.stop_status === "unconfirmed" && <p role="alert">Claude host exit is unconfirmed. Work may still be running.</p>}
       {dispatchPaused && <p className="dispatch-pause-hint mb-2 text-xs text-muted-foreground">
         {priority && !local && "Your next message takes priority. "}Pending results stay paused until you resume processing.
       </p>}
-      {!local && (canSteer || queue) && <p role="status" className="mb-2 text-xs text-muted-foreground">{hint}</p>}
       <div className="relative">
-        {showSlashMenu && <SlashCommandMenu commands={slashCommands} activeIndex={slashIndex}
-          onSelect={completeSlash} onHoverIndex={setSlashIndex} className="absolute inset-x-0 bottom-full mb-2" />}
+        {(showHint || showSlashMenu) && <div
+          className="pointer-events-none absolute inset-x-0 bottom-full z-30 mb-2 flex flex-col gap-2"
+          // Reserve the editor height (100%), bottom padding and safe areas.
+          style={{ maxHeight: "calc(var(--app-h, 100dvh) - 100% - max(var(--bottom-bar-pad), env(safe-area-inset-bottom)) - env(safe-area-inset-top) - 1rem)" }}>
+          {showHint && <div id={hintId} role="tooltip"
+            className="pointer-events-auto max-w-full shrink-0 self-end rounded-lg border bg-card px-3 py-2 text-sm shadow-md">
+            {hint}
+          </div>}
+          {showSlashMenu && <SlashCommandMenu commands={slashCommands} activeIndex={slashIndex}
+            onSelect={completeSlash} onHoverIndex={setSlashIndex} className="pointer-events-auto overflow-y-auto" />}
+        </div>}
         <div className="zero-composer overflow-hidden rounded-[14px] border border-gray-400 bg-card transition-colors focus-within:border-primary focus-within:ring-[3px] focus-within:ring-primary/10">
           {children}
           {editor?.history.waiting && <p role="status" className="px-3 text-xs text-muted-foreground">Loading full history message…</p>}
@@ -142,18 +198,29 @@ export function ChatComposer({ sessionId, editor, contextMeter, running, childre
               {contextMeter}
             </div>
             <div className="flex items-center gap-1">
-              {running && <Button type="button" variant="destructive" size="sm"
-                className="btn btn-stop rounded-lg h-8 w-8 p-0 shrink-0" onClick={editor?.stop} aria-label="Stop" title="Stop (Esc)">
+              {target && <Button key={JSON.stringify([sessionId, dispatch.generation, target.revision])} type="button" variant="destructive" size="sm"
+                className="btn btn-stop rounded-lg h-8 w-8 p-0 shrink-0" onClick={stop} aria-label="Stop" title="Stop (Esc)">
                 <IconPlayerStop size={14} />
               </Button>}
-              <Button type="button" size="sm" className="btn btn-send size-9 shrink-0 rounded-full p-0" onClick={editor?.send}
-                disabled={!editor || editor.history.waiting || editor.recoveryBlocked
-                  || (editor.uploadPending && !compact)
-                  || (!trimmed && !editor.hasAttachments)}
-                aria-label={localLabel ?? (canSteer ? "Send to running turn" : queue ? "Queue message" : "Send message")}
-                title={hint}>
-                <IconArrowUp size={16} />
-              </Button>
+              <div className="flex items-center gap-1"
+                onPointerEnter={event => { if (event.pointerType === "mouse") setShowHint(true); }}
+                onPointerLeave={event => { if (!event.currentTarget.contains(document.activeElement)) setShowHint(false); }}
+                onFocus={() => setShowHint(true)} onBlur={() => setShowHint(false)}>
+                <Button type="button" variant="ghost" size="icon" className="size-8 text-muted-foreground"
+                  aria-label="Send action details" aria-describedby={showHint ? hintId : undefined}
+                  onClick={event => { event.currentTarget.focus(); setShowHint(true); }}>
+                  <IconInfoCircle />
+                </Button>
+                <Button type="button" size="sm" className="btn btn-send size-9 shrink-0 rounded-full p-0"
+                  onClick={() => { setShowHint(false); editor?.send(); }}
+                  disabled={!editor || editor.history.waiting || editor.recoveryBlocked
+                    || (editor.uploadPending && !compact)
+                    || (!trimmed && !editor.hasAttachments)}
+                  aria-label={localLabel ?? (canSteer ? "Send to running turn" : queue ? "Queue message" : "Send message")}
+                  aria-describedby={showHint ? hintId : undefined} title={hint}>
+                  <SendIcon size={16} />
+                </Button>
+              </div>
             </div>
           </div>
         </div>

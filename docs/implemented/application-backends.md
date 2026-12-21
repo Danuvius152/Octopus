@@ -112,6 +112,12 @@ Install has network access.
 <a id="6-lifecycle"></a>
 ## Lifecycle
 
+A missing entry point yields 404 only after the prior process and its requests
+have retired. A cleanup failure retains the slot and cause and yields 503.
+The idle reaper logs each failed retirement and continues with other apps,
+counting only confirmed retirements. Cancellation and storage health failures
+propagate out of the loop.
+
 **Start is lazy.** The backend starts on the first request that needs it, not
 when the app row is created and not at server boot. A workspace with a dozen
 applications should not be a workspace with a dozen idle servers.

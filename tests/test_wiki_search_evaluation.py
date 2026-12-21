@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from server.wiki.store import WikiStore
+from tests.wiki_cost_probe import work_counts
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/evaluate-wiki-search.py"
 
@@ -20,6 +21,31 @@ def evaluation():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def test_hot_read_counts_original_bytes_once_and_navigation_reads_none(tmp_path):
+    root = tmp_path / "vault"
+    root.mkdir()
+    path = root / "note.md"
+    raw = "# 标题\n\nNeedle 甲😀".encode()
+    path.write_bytes(raw)
+    store = WikiStore(root, tmp_path / "state", str(uuid.uuid4()), create=True)
+    try:
+        store.refresh()
+        with work_counts([root]) as navigation:
+            assert store.search("Needle")["items"]
+            assert store.documents()["items"]
+        assert (navigation["file_reads"], navigation["file_bytes"]) == (0, 0)
+        with work_counts([root]) as hot:
+            assert store.read("note.md", length=1)["content"] == "#"
+        assert (hot["file_reads"], hot["file_bytes"]) == (1, len(raw))
+        with work_counts([root]) as direct:
+            assert path.read_bytes() == raw
+            with path.open("rb") as stream:
+                assert stream.read(3) == raw[:3]
+        assert (direct["file_reads"], direct["file_bytes"]) == (2, len(raw) + 3)
+    finally:
+        store.close()
 
 
 def test_evaluation_build_covers_initialization_and_initial_index(evaluation, tmp_path, monkeypatch):
@@ -69,6 +95,23 @@ def test_evaluation_default_corpus_and_query_matrix(evaluation, tmp_path, monkey
     assert stat.S_IMODE(report_path.stat().st_mode) == 0o600
 
 
+def test_over_limit_query_and_section_do_not_hide_later_samples(evaluation, tmp_path, monkeypatch):
+    report = tmp_path / "report.json"
+    cases = tmp_path / "cases.json"
+    target = "Library/note.md"
+    root = tmp_path / "vault"
+    (root / "Library").mkdir(parents=True)
+    (root / target).write_text("# Note\n\n## Long\nNeedle " + "plain " * 5000 + "\n\n## Short\nCompass.\n")
+    cases.write_text(json.dumps([["x" * 1001, None], [target, target], ["Compass", target]]))
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--vault", str(root), "--cases", str(cases),
+                                      "--private-output", str(report)])
+    evaluation.main()
+    invalid, long, short = json.loads(report.read_text())["queries"]
+    assert invalid["failure"]["status"] == 422
+    assert long["evidence"][0]["failure"]["status"] == 422
+    assert short["evidence"][0]["characters"] > 0
+
+
 def test_failed_evaluation_releases_its_observer(evaluation, tmp_path, monkeypatch):
     stores = []
 
@@ -86,6 +129,21 @@ def test_failed_evaluation_releases_its_observer(evaluation, tmp_path, monkeypat
     with pytest.raises(RuntimeError, match="diagnostic ranking failed"):
         evaluation.main()
     assert stores[0].events._closed
+
+
+def test_evaluation_rejects_interrupted_withdrawal(evaluation, tmp_path, monkeypatch):
+    root, state = tmp_path / "vault", tmp_path / "state"
+    root.mkdir()
+    source = WikiStore(root, state, str(uuid.uuid4()), create=True)
+    source.close()
+    guard = state / "external-withdrawal.json"
+    guard.write_bytes(b"pending")
+    report = tmp_path / "private.json"
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--vault", str(root), "--metadata-state", str(state),
+                                      "--private-output", str(report)])
+    with pytest.raises(RuntimeError, match="quiescent journal"):
+        evaluation.main()
+    assert not report.exists() and guard.read_bytes() == b"pending"
 
 
 def test_private_evaluation_imports_metadata_before_indexing_and_counts_all_evidence(
@@ -118,6 +176,9 @@ def test_private_evaluation_imports_metadata_before_indexing_and_counts_all_evid
     alias, evidence = report["queries"]
     assert alias["chapter_top3"] == [document["path"]]
     assert len(evidence["evidence"]) >= 2
+    for part in evidence["evidence"]:
+        assert part["file_reads"] == ["Library/note.md"]
+        assert part["file_bytes"] == len(text.encode())
     assert evidence["read_characters"] == sum(part["characters"] for part in evidence["evidence"])
     for query in report["queries"]:
         assert len(query["samples"]) == 5

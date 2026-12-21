@@ -14,19 +14,32 @@ import os
 import sqlite3
 import threading
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ..config import settings
+from ..service_health import ServiceHealth
 from ..service_installation import InstallationError, guard_vault
 from . import catalog, source_bindings, storage
 from . import format as document_format
 from . import recovery_state as ledger
-from .event_inbox import EventInbox, read_inbox, read_state
+from .event_inbox import EventInbox, PendingBatch, read_inbox, read_state
 from .events import VaultEvents
-from .extract import SUPPORTED, extract
+from .extract import SUPPORTED, transient_failure
 from .history import WikiHistory, atomic
-from .store import DocumentTooLarge, WikiError, WikiStore, read_document_bytes, revision
+from .store import (
+    DocumentTooLarge,
+    WikiError,
+    WikiStore,
+    extract_for_index,
+    read_document_bytes,
+    revision,
+)
+
+if TYPE_CHECKING:
+    from .registry import WikiRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +68,7 @@ def basis(db):
 class Metadata:
     """Read a registered owner's durable state without constructing a Store."""
 
-    def __init__(self, registry, user_id, *, health=None):
+    def __init__(self, registry: WikiRegistry, user_id: str | None, *, health: ServiceHealth | None = None) -> None:
         self.registry, self.user_id = registry, user_id
         self.health = health if health is not None else registry.health
         self.state = registry.state(user_id).resolve()
@@ -66,12 +79,12 @@ class Metadata:
             raise WikiError("Filesystem recovery requires the retained registered database", 503)
 
     @contextlib.contextmanager
-    def connect(self, *, write=False):
+    def connect(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
         with self.with_inbox(write=write) as (db, _, _):
             yield db
 
     @contextlib.contextmanager
-    def with_inbox(self, *, write=False):
+    def with_inbox(self, *, write: bool = False) -> Iterator[tuple[sqlite3.Connection, sqlite3.Row, list[PendingBatch]]]:
         from . import protocols
         from .schema import require_current_format, validate_filesystem_ledger
 
@@ -80,11 +93,11 @@ class Metadata:
                 with storage.connect(self.db_path, self.health, write=False) as retained:
                     retained.execute("BEGIN")
                     require_current_format(retained)
-                    protocols.require(retained, "registration_config")
+                    protocols.require_registration(retained)
             with storage.connect(self.db_path, self.health, write=write) as db:
                 db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 require_current_format(db)
-                protocols.require(db, "registration_config")
+                protocols.require_registration(db)
                 validate_filesystem_ledger(db)
                 ledger.require(db)
                 source_bindings.validate(db)
@@ -93,7 +106,7 @@ class Metadata:
         except sqlite3.DatabaseError as exc:
             raise WikiError("Filesystem recovery metadata is unavailable; database retained: " + str(exc), 503) from exc
 
-    def check_binding(self, *, require_root=True):
+    def check_binding(self, *, require_root: bool = True) -> None:
         if (self.registry.state(self.user_id).resolve() != self.state
                 or self.registry.config(self.user_id, require_root=False) != self.config):
             raise WikiError("Filesystem recovery registration changed; create a new reviewed plan", 409)
@@ -106,7 +119,7 @@ class Metadata:
             if not available:
                 raise RecoveryRootUnavailable(unavailable, 503)
 
-    def record(self, db, recovery_id=None):
+    def record(self, db: sqlite3.Connection, recovery_id: str | None = None) -> sqlite3.Row | None:
         if recovery_id is not None:
             try:
                 if uuid.UUID(recovery_id).hex != recovery_id:
@@ -179,26 +192,26 @@ class Permit:
     active: bool = True
 
     @property
-    def manager(self):
+    def manager(self) -> RecoveryManager:
         return self.handle.manager
 
     @property
-    def observer(self):
+    def observer(self) -> VaultEvents:
         return self.handle.observer
 
     @property
-    def recovery_id(self):
+    def recovery_id(self) -> str:
         return self.handle.recovery_id
 
     @property
     def config(self):
         return self.handle.metadata.config
 
-    def check(self, db, *, require_root=True):
+    def check(self, db: sqlite3.Connection, *, require_root: bool = True) -> sqlite3.Row:
         h = self.handle
         h.metadata.check_binding(require_root=require_root)
         row = h.metadata.record(db, h.recovery_id)
-        if (not self.active or not self.manager.owns(h) or self not in (h.permit, h.handoff_permit)
+        if (row is None or not self.active or not self.manager.owns(h) or self not in (h.permit, h.handoff_permit)
                 or self.generation != row["generation"] or self.observer._closed
                 or (row["observer_epoch"], row["root_generation"], row["registration"])
                 != (self.observer.epoch, self.observer.root_generation, self.config["registration_generation"])
@@ -221,7 +234,7 @@ class Permit:
         self.observer.check_recovery_tail(pending)
         return receiver
 
-    def uncertain(self, db, reason, *, require_root=True):
+    def uncertain(self, db: sqlite3.Connection, reason: str, *, require_root: bool = True) -> None:
         row = self.check(db, require_root=require_root)
         state = read_state(db, self.handle.metadata.root, self.config["vault_id"])
         ledger.audit(db, row["id"], row["generation"], "uncertain", {"reason": reason, "received_seq": state["received_seq"]})
@@ -231,16 +244,16 @@ class Permit:
 
 
 class Handle:
-    def __init__(self, manager, metadata):
+    def __init__(self, manager: RecoveryManager, metadata: Metadata) -> None:
         self.manager, self.metadata = manager, metadata
         self.observer = VaultEvents.acquire(metadata.root, metadata.state, health=metadata.health)
         self.recovery_id = ""
         self.permit: Permit | None = None
         self.handoff_permit: Permit | None = None
-        self.store = None
+        self.store: WikiStore | None = None
         self.stop = threading.Event()
-        self.thread = None
-        self.error = None
+        self.thread: threading.Thread | None = None
+        self.error: BaseException | None = None
         self.published = False
 
     @property
@@ -253,12 +266,12 @@ class Handle:
     def retain_handoff_loss(self, error: WikiError) -> None:
         """Record reception failure using the locked receiver's retained binding."""
         receiver = self.handoff_receiver
-        if receiver is not None:
+        if receiver is not None and receiver.recovery is not None:
             with receiver.connect() as db:
                 if not receiver.state(db)["uncertain"]:
                     receiver.recovery.uncertain(db, str(error), require_root=False)
 
-    def drain(self):
+    def drain(self) -> None:
         with self.observer._lock:
             try:
                 self.observer.collect_recovery()
@@ -355,7 +368,7 @@ class RecoveryManager:
         with self._lock:
             return self._closing and self._drained and not self._handles
 
-    def owns(self, handle):
+    def owns(self, handle: Handle) -> bool:
         with self._lock:
             return self._handles.get(self.key(handle.metadata.user_id)) is handle
 
@@ -733,16 +746,18 @@ class RecoveryManager:
             raise WikiError("Recovery output changed after mapping", 409)
         if raw is None:
             return None, {"resource_error": DocumentTooLarge(entry["path"])}
-        try:
-            extracted = extract(raw, Path(entry["path"]).suffix.lower())
-        except Exception as exc:
-            extracted = {"text": "", "pages": [], "quality": "error", "metadata": {"error": f"{type(exc).__name__}: {exc}"}}
+        extracted = extract_for_index(raw, Path(entry["path"]).suffix.lower())
+        if transient_failure(extracted["quality"], extracted["metadata"]):
+            # Keep the approved source policy and cursor until a retry can
+            # establish the declarations. This is not a changed file.
+            return raw, {"extraction_interrupted": True}
         parsed = document_format.parse(extracted["text"])
         # Extraction and source-plan calculation happen on a read snapshot,
         # outside the short index writer transaction needed by intake.
         with h.metadata.connect() as db:
             managed = db.execute("SELECT * FROM managed_notes WHERE path=?", (entry["path"],)).fetchone()
-            supplied = source_bindings.metadata(db, entry["document_id"], entry["path"], raw, dict(managed) if managed else None)
+            supplied = source_bindings.projected_metadata(db, entry["document_id"], extracted, parsed,
+                                                          dict(managed) if managed else None)
             prior = source_bindings.observation(db, entry["prior_observation_id"]) if entry["prior_observation_id"] else None
             policy = {"context": f"recovery:{h.recovery_id}:{h.permit.generation}:{entry['document_id']}",
                       "mode": "continuation" if prior else "unknown", "prior": prior}
@@ -766,6 +781,9 @@ class RecoveryManager:
                         h.permit.uncertain(db, "A mapped file changed outside the approved reception prefix")
                     raise WikiError("A mapped file needs a new owner observation; no model or body write was attempted", 409) from None
                 skipped = True
+            else:
+                if "extraction_interrupted" in prepared:
+                    raise WikiError("Document extraction interrupted. Retry the approved recovery plan.", 503)
             with WikiHistory(store).locked(), self.registry.registration_lock(h.metadata.user_id), store.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
                 current = h.permit.check(db)

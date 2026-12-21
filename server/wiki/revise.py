@@ -3,9 +3,8 @@
 import json
 import unicodedata
 
-from . import format, material_proof, operations, raw_blocks, source_bindings
+from . import format, material_proof, operations, raw_blocks, source_confirmations
 from .formats import require_markdown_maintenance
-from .references import source_reference
 from .store import WikiError
 
 
@@ -26,7 +25,7 @@ def _require_local_corrections(text, parts, corrected_ranges):
             raise WikiError("Correct the actual words within their block; whole-block rewriting is not a targeted revision", 422)
 
 
-def revise(curation, body, actor, task):
+def revise(curation, body, actor, task, *, owner=False):
     from .tasks import tasks
 
     store = curation.store
@@ -50,37 +49,16 @@ def revise(curation, body, actor, task):
         trace = material_proof.Trace(text)
         if body.operation == "confirm_sources":
             tasks.require_read(task, store, path, body.expected_revision)
-            refs = [dict(ref) for ref in document["metadata"].get("sources", [])]
-            dependencies = document["metadata"].get("source_refs", [])
-            with store.connect() as db:
-                observation = source_bindings.current(db, document["id"])
-            if observation is None or observation["revision"] != document["revision"]:
-                raise source_bindings.unavailable("current source observation is not settled")
-            seen, checks = set(), []
-            for check in body.checks:
-                matched = [index for index, ref in enumerate(refs) if (ref.get("resource") or ref.get("doc") or ref.get("path")) == check.resource]
-                if len(matched) > 1:
-                    matched = [index for index in matched if source_reference(refs[index]).fragment == check.location]
-                if len(matched) != 1 or matched[0] in seen:
-                    raise WikiError("Identify one existing dependency by resource and, when repeated, its original location", 422)
-                original_location = source_reference(refs[matched[0]]).fragment
-                dependency = next((ref for ref in dependencies if ref["resource"] == check.resource
-                                   and ref.get("location") == original_location), None)
-                current = store.read(check.doc, length=1, expected_revision=check.revision)
-                if not dependency or current["id"] != dependency["doc"]:
-                    raise WikiError("Confirm one existing direct dependency at a time; it cannot be rebound", 422)
-                seen.add(matched[0])
-                tasks.require_source_read(task, store, check.model_dump())
-                entry = observation["entries"][matched[0]]
-                checks.append({"ordinal": matched[0], "occurrence": entry["occurrence_id"],
-                               "binding": entry["binding_id"], "doc": current["id"],
-                               "revision": check.revision, "location": check.location})
+            confirmation, versions = source_confirmations.prepare(store, document, body.checks, task, owner)
             curation.history.blob(text.encode())
+            store.synchronize()
             with store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
                 receipt = operations.record(db, doc_id=document["id"], path=path,
                     before=document["revision"], after=document["revision"],
                     operation=body.operation, reason=body.reason, publication=context,
-                    details={"source_confirmation": {"observation": observation["id"], "checks": checks}}, store=store)
+                    details={"source_confirmation": confirmation}, store=store)
+                source_confirmations.validate(db, store, document, confirmation, versions)
             from .readback import response
 
             return response(store, {"id": document["id"], "path": path, "revision": document["revision"],

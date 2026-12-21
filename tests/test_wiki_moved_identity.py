@@ -65,9 +65,9 @@ async def test_historical_separate_output_settles_both_original_identities_after
     source_moved, output_moved = "Library/moved-source.md", "Library/moved-explanation.md"
     root, _, jobs = await prepare(client, tmp_path, {source_path: "# Source\nOriginal conditions.\n"})
     job = jobs.maintain("separate-output-move", "", "Review the source", [source_path], None, [], "human")
-    jobs.update(job["id"], status="running")
+    job = jobs.update(job["id"], status="running")
     item = dict(job["items"][0])
-    jobs.reread(job["id"], item, "Reread the input before its historical publication")
+    jobs.reread(job["id"], item, "Reread the input before its historical publication", attempt=job["attempt"])
     assert item["retry_count"] == 1
     source = jobs.store.read(source_path)
     history = WikiHistory(jobs.store)
@@ -126,7 +126,7 @@ async def test_reread_candidate_and_restore_belong_to_the_moved_document(client,
         client, tmp_path, {old: "# A\nOriginal A.\n", other: "# B\nUnrelated B.\n"}
     )
     job = jobs.maintain("move-reread", "", "Review A", [old], None, [], "human")
-    jobs.update(job["id"], status="running")
+    job = jobs.update(job["id"], status="running")
     item = dict(job["items"][0])
     (root / old).rename(root / moved)
     (root / other).rename(root / old)
@@ -135,7 +135,7 @@ async def test_reread_candidate_and_restore_belong_to_the_moved_document(client,
     before_b = (root / old).read_bytes()
     current_a = jobs.store.read(item["doc"])
 
-    jobs.reread(job["id"], item, "A changed after submission")
+    jobs.reread(job["id"], item, "A changed after submission", attempt=job["attempt"])
     history = WikiHistory(jobs.store)
     candidates = history.history(moved)["items"]
     candidate = next(row for row in candidates if row["id"] == item["candidate_changes"][-1])
@@ -192,7 +192,7 @@ async def test_reread_retains_the_bytes_of_its_recorded_revision(client, tmp_pat
     relative = "Library/a.md"
     root, _, jobs = await prepare(client, tmp_path, {relative: "# A\nOriginal A.\n"})
     job = jobs.maintain("racing-reread", "", "Review A", [relative], None, [], "human")
-    jobs.update(job["id"], status="running")
+    job = jobs.update(job["id"], status="running")
     item = dict(job["items"][0])
     file = root / relative
     external_edits = 0
@@ -207,7 +207,7 @@ async def test_reread_retains_the_bytes_of_its_recorded_revision(client, tmp_pat
         from tests.byte_reads import observe_byte_reads
 
         observe_byte_reads(changes, after=read_then_external_edit)
-        jobs.reread(job["id"], item, "The human editor is active")
+        jobs.reread(job["id"], item, "The human editor is active", attempt=job["attempt"])
 
     candidate = next(
         row for row in WikiHistory(jobs.store).history(relative)["items"]
@@ -264,13 +264,13 @@ async def test_candidate_retention_boundary_preserves_identity_after_readmission
     old, moved, other = "Library/a.md", "Library/moved-a.md", "Library/b.md"
     root, _, jobs = await prepare(client, tmp_path, {old: "# A\nOriginal A.\n", other: "# B\nUnrelated B.\n"})
     job = jobs.maintain("retention-readmission", "", "Review these notes", [old, other], None, [], "human")
-    jobs.update(job["id"], status="running")
+    job = jobs.update(job["id"], status="running")
     item = dict(job["items"][0])
-    jobs.reread(job["id"], item, "Retain A's original revision for review")
+    jobs.reread(job["id"], item, "Retain A's original revision for review", attempt=job["attempt"])
     assert item["retry_count"] == 1
     candidate_id = item["candidate_changes"][-1]
     other_item = dict(job["items"][1])
-    jobs.reread(job["id"], other_item, "Use one reread attempt for B before re-admission")
+    jobs.reread(job["id"], other_item, "Use one reread attempt for B before re-admission", attempt=job["attempt"])
     assert other_item["retry_count"] == 1
     history = WikiHistory(jobs.store)
     if legacy:
@@ -332,14 +332,14 @@ async def test_settlement_resolves_the_selected_documents_candidates_at_both_pat
     old, moved = "Library/a.md", "Library/moved-a.md"
     root, config, jobs = await prepare(client, tmp_path, {old: "# A\nOriginal A.\n"})
     job = jobs.maintain("move-conflicts", "", "Review A", [old], None, [], "human")
-    jobs.update(job["id"], status="running")
+    job = jobs.update(job["id"], status="running")
     item = dict(job["items"][0])
     (root / old).write_text("# A\nFirst human update.\n")
-    jobs.reread(job["id"], item, "First update")
+    jobs.reread(job["id"], item, "First update", attempt=job["attempt"])
     (root / old).rename(root / moved)
     (root / moved).write_text("# A\nSecond human update.\n")
     jobs.store.refresh()
-    jobs.reread(job["id"], item, "Second update after moving")
+    jobs.reread(job["id"], item, "Second update after moving", attempt=job["attempt"])
     async with assigned(jobs.get(job["id"]), config, client=client) as (headers, _):
         read = await client.get("/api/wiki/read", headers=headers, params={"doc": item["doc"]})
         assert read.status_code == 200, read.text
@@ -369,9 +369,9 @@ async def test_reread_restore_follows_its_identity_after_a_later_path_reuse(clie
         client, tmp_path, {old: "# A\nOriginal A.\n", other: "# B\nUnrelated B.\n"}
     )
     job = jobs.maintain("restore-moved", "", "Review A", [old], None, [], "human")
-    jobs.update(job["id"], status="running")
+    job = jobs.update(job["id"], status="running")
     item = dict(job["items"][0])
-    jobs.reread(job["id"], item, "Review the selected A")
+    jobs.reread(job["id"], item, "Review the selected A", attempt=job["attempt"])
     candidate_id = item["candidate_changes"][-1]
     history = WikiHistory(jobs.store)
     if legacy:
@@ -422,9 +422,9 @@ async def test_restoring_a_moved_managed_candidate_keeps_the_other_notes_metadat
         curation.organize(path, document["revision"], "Preserve this note.", [tag], [], None,
                           "human", "Prepare two independently managed notes")
     job = jobs.maintain("managed-move", "", "Review A", [old], None, [], "human")
-    jobs.update(job["id"], status="running")
+    job = jobs.update(job["id"], status="running")
     item = dict(job["items"][0])
-    jobs.reread(job["id"], item, "Review A's managed state")
+    jobs.reread(job["id"], item, "Review A's managed state", attempt=job["attempt"])
     candidate = item["candidate_changes"][-1]
     (root / old).rename(root / moved)
     (root / other).rename(root / old)

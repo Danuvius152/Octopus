@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { WikiJobCard, WikiJobDetail, WikiJobOutput } from "../api";
-import { loadWikiJobDetail, loadWikiJobOutput, useWikiGeneration, useWikiJobControl, useWikiReadObservation, wikiReadGuard } from "../lib/wikiJobs";
+import { loadWikiJobDetail, loadWikiJobOutput, pendingWikiVersion, useWikiGeneration, useWikiJobControl, useWikiReadObservation, wikiReadGuard } from "../lib/wikiJobs";
 import { useSessionStore } from "../stores/sessionStore";
 
 export function WikiJobDetails({ card, sessionId, close, setUnavailable, check }: {
@@ -14,7 +14,6 @@ export function WikiJobDetails({ card, sessionId, close, setUnavailable, check }
   const [output, setOutput] = useState<WikiJobOutput | null>(null);
   // Reading saved output cannot confirm the actions on an older detail snapshot.
   const [detailError, setDetailError] = useState("");
-  const [error, setError] = useState("");
   const { busy: submitting, receipt, error: controlError, submit, awaitingCard, unconfirmed } =
     useWikiJobControl(sessionId, { ...card, attempt, state_version: Math.max(card.state_version, detail?.state_version ?? 0) });
   const [loadingDetails, setLoading] = useState(false);
@@ -23,11 +22,14 @@ export function WikiJobDetails({ card, sessionId, close, setUnavailable, check }
   const loading = loadingDetails || loadingOutput;
   const busy = loading || submitting;
   const generation = useWikiGeneration(sessionId);
-  const controlsDisabled = !generation || busy || awaitingCard || !!detailError;
+  const controlsDisabled = !generation || busy || awaitingCard || !!detailError ||
+    !detail || detail.state_version < card.state_version;
   const [paths, setPaths] = useState("");
   const [newPaths, setNewPaths] = useState("");
   const [refresh, setRefresh] = useState(0);
   const reading = useRef(0);
+  // A discarded continuation can still prove that older actions have expired.
+  const highestVersion = useRef(0);
   const controller = useRef<AbortController | null>(null);
   const outputController = useRef<AbortController | null>(null);
   const previousIdentity = useRef("");
@@ -36,6 +38,10 @@ export function WikiJobDetails({ card, sessionId, close, setUnavailable, check }
   const observation = useWikiReadObservation();
   const mainView = useSessionStore((state) => state.mainView);
   const { job_id, vault_id, state_version } = card;
+  // Versions cover the job, including when selecting a different attempt.
+  useEffect(() => {
+    highestVersion.current = 0;
+  }, [sessionId, job_id, vault_id, token, account, generation]);
   // Confirmation refreshes actions and evidence, but the selected output
   // still belongs to the same attempt. Retire it only with its observation.
   useEffect(() => {
@@ -44,7 +50,7 @@ export function WikiJobDetails({ card, sessionId, close, setUnavailable, check }
     setLoadingOutput(false);
     const key = JSON.stringify([sessionId, job_id, vault_id, attempt, token, account, generation]);
     if (previousIdentity.current !== key) {
-      setOutput(null); setOutputError(""); setDetail(null); setDetailError(""); setError("");
+      setOutput(null); setOutputError(""); setDetail(null); setDetailError("");
       previousIdentity.current = key;
     }
     return () => request.abort();
@@ -61,11 +67,20 @@ export function WikiJobDetails({ card, sessionId, close, setUnavailable, check }
       return () => { request.abort(); reads.current++; };
     }
     const current = wikiReadGuard();
+    highestVersion.current = Math.max(highestVersion.current, state_version);
     setLoading(true);
     void loadWikiJobDetail({ job_id, vault_id }, attempt, 0, request.signal).then((value) => {
       if (active && current() && reading.current === identity) {
+        // Read the store again before committing, even if React has not yet
+        // retired this request in response to a newer socket notification.
+        if (pendingWikiVersion(sessionId, { job_id, vault_id }) > (value?.state_version ?? state_version)) return;
         if (value === null) setUnavailable();
-        else { setDetail(value); setDetailError(""); setError(""); }
+        else if (value.state_version < highestVersion.current) {
+          setDetailError("Task details are older than the last observed version. Refresh to check again.");
+        } else {
+          highestVersion.current = value.state_version;
+          setDetail(value); setDetailError("");
+        }
       }
     }).catch((failure) => { if (active && current() && reading.current === identity) setDetailError(String(failure.message)); })
       .finally(() => { if (active && current() && reading.current === identity) setLoading(false); });
@@ -73,7 +88,7 @@ export function WikiJobDetails({ card, sessionId, close, setUnavailable, check }
   }, [sessionId, job_id, vault_id, state_version, attempt, token, account, generation, observation, mainView, refresh, setUnavailable, awaitingCard]);
 
   const more = async () => {
-    if (!detail || detail.next_offset === null) return;
+    if (!detail || detail.next_offset === null || detailError || awaitingCard || busy) return;
     const identity = ++reading.current;
     const current = wikiReadGuard();
     const signal = controller.current?.signal;
@@ -81,9 +96,25 @@ export function WikiJobDetails({ card, sessionId, close, setUnavailable, check }
     try {
       const page = await loadWikiJobDetail(card, attempt, detail.next_offset, signal);
       if (reading.current !== identity || !current() || signal?.aborted) return;
-      if (page === null) setUnavailable();
-      else setDetail({ ...page, items: [...detail.items, ...page.items], outputs: [...detail.outputs, ...page.outputs] });
-    } catch (failure) { if (reading.current === identity && current() && !signal?.aborted) setError(failure instanceof Error ? failure.message : "Could not load task details."); }
+      if (pendingWikiVersion(sessionId, card) > (page?.state_version ?? detail.state_version)) return;
+      if (page === null) { setUnavailable(); return; }
+      if (page.state_version === detail.state_version) {
+        setDetail({ ...page, items: [...detail.items, ...page.items], outputs: [...detail.outputs, ...page.outputs] });
+        return;
+      }
+      setDetail(null);
+      highestVersion.current = Math.max(highestVersion.current, page.state_version);
+      const first = await loadWikiJobDetail(card, attempt, 0, signal);
+      if (reading.current !== identity || !current() || signal?.aborted) return;
+      if (pendingWikiVersion(sessionId, card) > (first?.state_version ?? detail.state_version)) return;
+      if (first === null) { setUnavailable(); return; }
+      if (first.state_version !== highestVersion.current) {
+        highestVersion.current = Math.max(highestVersion.current, first.state_version);
+        setDetailError("Task details changed again. Refresh to read the latest version.");
+        return;
+      }
+      setDetail(first);
+    } catch (failure) { if (reading.current === identity && current() && !signal?.aborted) setDetailError(failure instanceof Error ? failure.message : "Could not load task details."); }
     finally { if (reading.current === identity && current() && !signal?.aborted) setLoading(false); }
   };
   const read = async (receipt: string, view: "history" | "current", more = false) => {
@@ -121,6 +152,8 @@ export function WikiJobDetails({ card, sessionId, close, setUnavailable, check }
       </div>)}
       {detail.outputs.map((saved) => <div key={saved.receipt_id} className="space-y-1 border-t border-border pt-2">
         <p>{saved.path} · {saved.operation} · {saved.status}{saved.attempt === null ? " · original attempt unknown" : ""}</p>
+        {saved.readback_status === "unverified" && <p>Output readback unverified</p>}
+        {saved.readback_status === "unknown" && <p>Output readback requirements unknown</p>}
         <p className="whitespace-pre-wrap">{saved.reason}</p>
         {saved.current_path && <p>Current location: {saved.current_path}</p>}
         <div className="flex gap-3">
@@ -128,7 +161,7 @@ export function WikiJobDetails({ card, sessionId, close, setUnavailable, check }
           {saved.current_path && <button disabled={loading} onClick={() => void read(saved.receipt_id, "current")} className="text-primary">Open current text</button>}
         </div>
       </div>)}
-      {detail.next_offset !== null && <button disabled={busy} onClick={() => void more()} className="text-primary">More task evidence</button>}
+      {detail.next_offset !== null && <button disabled={busy || !!detailError || awaitingCard} onClick={() => void more()} className="text-primary">More task evidence</button>}
       {detail.actions.blocked_reason && <p>{detail.actions.blocked_reason}</p>}
       {attempt === detail.current_attempt && <div className="space-y-2 border-t border-border pt-2">
         {detail.actions.verify && <div><button disabled={controlsDisabled} onClick={() => void act("verify")} className="text-primary">Verify saved result and index</button><p>Check the original evidence and rebuild indexing without running the model.</p></div>}
@@ -152,7 +185,7 @@ export function WikiJobDetails({ card, sessionId, close, setUnavailable, check }
     {controlError && <p role="alert" className="whitespace-pre-wrap break-words text-destructive">{controlError}</p>}
     {(unconfirmed || (awaitingCard && !submitting)) &&
       <button type="button" onClick={check} className="text-primary">Check task state</button>}
-    {(detailError || error) && <><p role="alert" className="whitespace-pre-wrap break-words text-destructive">{detailError || error}</p>
+    {detailError && <><p role="alert" className="whitespace-pre-wrap break-words text-destructive">{detailError}</p>
       <button type="button" onClick={() => setRefresh((value) => value + 1)} className="text-primary">Refresh task details</button>
     </>}
   </section>;

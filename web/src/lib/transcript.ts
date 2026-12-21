@@ -2,6 +2,7 @@ import { accountFetch as fetch } from "./accountFetch";
 import { useSessionStore, type MessagePageResult, type StreamingReadBasis } from "../stores/sessionStore";
 import type { MessageInput } from "./turnOutcome";
 import { sessions } from "./sessionList";
+import { isRootCommit } from "./rootText";
 
 const API = window.location.origin;
 
@@ -28,6 +29,8 @@ export function applyTranscript(
     ? data.next_message_seq - 1 : Math.max(-1, ...messages.map((m) => m.seq ?? -1));
   const oldest = typeof data.oldest_loaded_seq === "number" ? data.oldest_loaded_seq : null;
   return store.installTranscript(sessionId, { messages, high: snapshotHigh, oldestSeq: oldest,
+    pendingRoot: data.root_text_recheck === true && isRootCommit(data.root_text_commit) ?
+      data.root_text_commit : undefined,
     hasMore: Boolean(data.has_more_messages) }, streamingBasis);
 }
 

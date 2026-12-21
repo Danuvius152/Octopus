@@ -7,7 +7,6 @@ import pytest
 
 from server.config import settings
 from tests import native_app_server as native_tests
-from tests.harness_profiles import PrivateModel
 from tests.native_app_server import (
     ROOT,
     child_end,
@@ -273,23 +272,14 @@ async def test_native_idle_continuation_uses_the_configured_logical_budget(nativ
     assert await receipt.execution.wait_resources() == ("proven",) * (1 + budget)
 
 
-@pytest.fixture
-async def interrupt_peer(tmp_path, monkeypatch, octopus_write_consumers, interrupt_reply):
-    peer = PrivateModel(native_tests.PEER, monkeypatch, octopus_write_consumers, workspace=tmp_path)
-    mode = f"control_interrupt_{interrupt_reply}"
-    peer.argv(str(tmp_path), mode)
-    yield mode
-    await peer.retire()
-
-
 @pytest.mark.parametrize("interrupt_reply", ["rejected", "unacknowledged"])
 async def test_root_interrupt_without_cancel_ack_does_not_prove_cancellation(
-    interrupt_peer, native_runtime, monkeypatch,
+    interrupt_reply, native_runtime, monkeypatch,
 ):
     manager, database, session, mode, starts, _ = native_runtime
     monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 10)
     monkeypatch.setattr(settings, "turn_idle_max_retries", 0)
-    mode[0] = interrupt_peer
+    mode[0] = f"control_interrupt_{interrupt_reply}"
     receipt = await manager.start_message(session.id, "Run until the original idle limit")
     # Expire the idle budget only once the peer has a root to interrupt.
     owner = manager._session_owners[id(session)]

@@ -125,8 +125,11 @@ async def test_prepared_commit_without_terminal_never_readmits_or_resets_budget(
     assert item.get("retry_count", 0) == 0
     assert disk_manager.turns == disk_manager.sessions == 0
     assert jobs.store.path(item["path"]).read_bytes() == before
-    retried = jobs.retry(job["id"])
-    assert retried["status"] == "interrupted" and retried["attempt"] == attention["attempt"]
+    assert item["status"] == "unknown"
+    with pytest.raises(WikiError, match="unknown"):
+        jobs.retry(job["id"])
+    verified = await jobs.verify(job["id"], disk_manager)
+    assert verified["items"][0]["status"] == "unknown" and verified["attempt"] == attention["attempt"]
 
 
 async def test_committed_original_terminal_and_publication_resume_without_new_request(jobs, disk_manager):

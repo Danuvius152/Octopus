@@ -13,7 +13,9 @@ from pydantic import TypeAdapter, ValidationError
 
 from .mcp_identity import McpScope, require_live_scope, work_is_open
 from .wiki.limits import MaintenanceLimit
-from .wiki.tasks import explicit_mode, wiki_command
+from .wiki.tasks import SplitWikiCommand, explicit_mode, wiki_command
+
+_BODY_EDIT = "\n\n人类更新任务正文（保留已有控制与限制）：\n"
 
 
 @dataclass(frozen=True)
@@ -46,6 +48,12 @@ class KnowledgeContext:
     @property
     def model_request(self) -> str:
         return self.trusted_request if self.presented_request is None else self.presented_request
+
+    def visible_maintenance_selection(self) -> str:
+        """A body edit retains the original selection, subject to presentation limits."""
+        visible = self.model_request
+        return next((original for original in self.maintenance.required_selections
+                     if visible == original or visible.startswith(original + _BODY_EDIT)), "")
 
 
 @dataclass(frozen=True)
@@ -83,6 +91,8 @@ def admit(*, session_id: str, request_id: str, user_id: str | None,
     """Interpret controls once, before an entry adapter wraps the request."""
     mode = _requested_mode(prompt, selected) or "auto"
     command, _ = wiki_command(prompt)
+    if command == "rewrite" and mode != "read":
+        raise SplitWikiCommand()
     return KnowledgeContext(
         RequestRef(session_id, request_id, user_id), prompt, mode,
         ("wiki", "web") if command is not None else (),
@@ -153,13 +163,21 @@ def capture(session, scope: McpScope | None, *, prompt: str, selected: str | Non
                            scope.work_id, session._next_message_seq - 1, settlement.attempt_id)
 
 
+def _selects_targets(prompt: str, selected: str | None, may_submit: bool) -> bool:
+    # Read-only runs retain target restrictions for future edits without
+    # interpreting malformed commands as requests to start maintenance.
+    command, _ = wiki_command(prompt)
+    if command == "rewrite" and may_submit:
+        raise SplitWikiCommand()
+    return selected == "maintain" or command == "maintain"
+
+
 def derive(parent: AdmittedRequest, prompt: str, *, selected: str | None = None,
            sources: tuple[str, ...] | None = None) -> OwnedTaskContext:
     """Narrow child execution while keeping the immediate caller's return."""
-    requested = _requested_mode(prompt, selected)
-    restriction = MaintenanceLimit(
-        requested != "read", (prompt,) if requested == "maintain" or explicit_mode(prompt) == "maintain" else (),
-    )
+    requested = _requested_mode(prompt, selected if parent.context.maintenance.may_submit else "read")
+    selection = _selects_targets(prompt, selected, requested != "read")
+    restriction = MaintenanceLimit(requested != "read", (prompt,) if selection else ())
     limits = parent.context.maintenance.restrict(restriction)
     execution = replace(
         parent.context, maintenance=limits,
@@ -208,7 +226,12 @@ def revise(existing: KnowledgeContext | None, edit: AdmittedRequest, changes: di
         limits = limits.restrict(edit.context.maintenance)
         # A model-authored body can further select targets, but cannot make a
         # new grant. Keep this selection even if a separate control says auto.
-        if explicit_mode(prompt) == "maintain" or selected == "maintain":
+        may_submit = limits.may_submit and selected != "read"
+        # A metadata-only edit inherits the stored targets. It never submits
+        # the stored prompt as a new selection by this caller.
+        if ("prompt" in changes or control_given) and _selects_targets(prompt, selected, may_submit):
+            if may_submit and existing.registration != edit.context.registration:
+                raise ValueError("The requesting run and schedule have different Wiki registrations")
             limits = limits.restrict(MaintenanceLimit(True, (prompt,)))
     mode = existing.mode
     if control_given:
@@ -218,13 +241,12 @@ def revise(existing: KnowledgeContext | None, edit: AdmittedRequest, changes: di
     presentation = existing.presented_request
     requirements = existing.task_requirements
     if human and "prompt" in changes:
-        heading = "\n\n人类更新任务正文（保留已有控制与限制）：\n"
-        original += heading + changes["prompt"]
+        original += _BODY_EDIT + changes["prompt"]
         if presentation is not None or presented_prompt is not None:
             visible_edit = changes["prompt"] if presented_prompt is None else presented_prompt
             presentation = existing.model_request
             if visible_edit.strip():
-                presentation += heading + visible_edit
+                presentation += _BODY_EDIT + visible_edit
     if not human:
         requirements = tuple(dict.fromkeys((*requirements, edit.context.trusted_request,
                                             *edit.context.task_requirements)))

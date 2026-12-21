@@ -4,8 +4,8 @@ import { ArchiveDeadline, postArchive } from "../lib/sessionArchive";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useStore } from "zustand";
-import { chatDraft, chatDraftOccupied, prefillChatDraft, rememberChatOpening } from "../lib/chatDraft";
-import { openingId, type OpeningReceipt } from "../lib/textDrafts";
+import { chatDraft, chatDraftOccupied, prefillChatDraft, rememberChatSubmission } from "../lib/chatDraft";
+import { canCloseHandoff, draftReceiptKey, type DraftReceipt } from "../lib/chatSnapshot";
 import { loadIdentity } from "../lib/loadIdentity";
 import { readConversationHandoff, type ConversationHandoffDraft, type ConversationHandoffSelection,
   type ConversationHandoffSource } from "../lib/conversationHandoff";
@@ -34,7 +34,8 @@ import { ContextMeter } from "./ContextMeter";
 import { CommandNotices } from "./CommandNotices";
 import { SessionAuxiliaryNotice } from "./SessionAuxiliaryNotice";
 import { ModelPickerDialog } from "./ModelPickerDialog";
-import { composerCommand, isImeComposing } from "../lib/composerKeys";
+import { composerCommand } from "../lib/composerKeys";
+import type { DispatchState } from "../lib/sessionDispatch";
 import { useComposerHistory } from "../hooks/useComposerHistory";
 import { OctopusLogo } from "./OctopusLogo";
 import { ChatSessionHeading } from "./ChatSessionHeading";
@@ -47,7 +48,7 @@ import { Button } from "./ui/button";
 import { useSessionFork } from "../hooks/useSessionFork";
 import { selectSession, showSession } from "../lib/selectSession";
 import { loadSessionSnapshots, observeSession } from "../lib/hydrateSession";
-import type { WikiMessageMode } from "../lib/wikiComposer";
+import { wikiMaintenanceIntent, wikiRewriteHint, type WikiMessageMode } from "../lib/wikiComposer";
 import { classifySubmission, newSubmissionId, readSubmission, SubmissionReceiptUnavailable, submissionUrl,
   type QuestionCommandTarget, type SubmissionReply } from "../lib/submission";
 import { MAX_ATTACHMENTS_PER_MESSAGE, useDraftAttachments, type PendingAttachment } from "../hooks/useDraftAttachments";
@@ -74,6 +75,8 @@ interface ArchiveLayout extends ArchiveIntent {
   controlsHeight: number;
   viewportHeight: number;
 }
+
+type SubmittedInput = { sessionId: string; text: string; attachments: PendingAttachment[] };
 
 function retainsRejectedDraft(message: Message): boolean {
   return message.outcome?.code === "attachment_unavailable" || Boolean(message.tool_input?.rejected_input)
@@ -142,7 +145,7 @@ interface Props {
     expectedBackend?: BackendKind,
     handoffSource?: ConversationHandoffSource,
   ) => void | Promise<SubmissionReply>;
-  interrupt: (sessionId: string) => void | Promise<SubmissionReply>;
+  interrupt: (sessionId: string, displayed: DispatchState, accountGeneration: number) => void | Promise<SubmissionReply>;
   cancelCompact?: CancelCompact;
   answerQuestion: (
     sessionId: string,
@@ -158,9 +161,13 @@ interface Props {
   onOpenSchedules: () => void;
 }
 
-function OpeningConfirmation({ receipt, check }: {
-  receipt: OpeningReceipt;
-  check: (receipt: OpeningReceipt, close: boolean) => Promise<"missing" | void>;
+function sameUploads(receipt: DraftReceipt, ids: string[]) {
+  return ids.length === receipt.fileIds.length && ids.every((id, index) => id === receipt.fileIds[index]);
+}
+
+function DraftConfirmation({ receipt, check }: {
+  receipt: DraftReceipt;
+  check: (receipt: DraftReceipt, close: boolean) => Promise<"missing" | void>;
 }) {
   const [phase, setPhase] = useState<"idle" | "checking" | "missing">("idle");
   const confirm = async (close = false) => {
@@ -168,12 +175,17 @@ function OpeningConfirmation({ receipt, check }: {
     const result = await check(receipt, close);
     setPhase(result === "missing" ? "missing" : "idle");
   };
+  const canClose = canCloseHandoff(receipt);
   return <div className="mb-2 text-sm">
-    <p>Check the first handoff submission before sending this draft again.</p>
+    <p>{receipt.kind === "message" ? "Check the original submission before sending this draft again."
+      : "Check the first handoff submission before sending this draft again."}</p>
     <code className="break-all">{receipt.clientId}</code>
+    {receipt.kind === "message" && !receipt.originalDraft && receipt.text &&
+      <details><summary>Submitted message</summary><pre className="max-h-24 overflow-auto whitespace-pre-wrap break-words text-xs">{receipt.text}</pre></details>}
     <Button size="sm" variant="outline" disabled={phase === "checking"}
       onClick={() => void confirm()}>{phase === "checking" ? "Confirming…" : "Retry admission confirmation"}</Button>
-    {phase === "missing" && <div className="mt-2 space-y-1">
+    {phase === "missing" && !canClose && <p>No receipt found. Check the original submission again later.</p>}
+    {phase === "missing" && canClose && <div className="mt-2 space-y-1">
       <p>No receipt was found. Closing this submission prevents a late copy from being accepted.</p>
       {receipt.text && <pre className="max-h-24 overflow-auto whitespace-pre-wrap break-words text-xs">{receipt.text}</pre>}
       {receipt.fileIds.length > 0 && <p>Original attachments: {receipt.fileIds.length}</p>}
@@ -193,32 +205,42 @@ export function ChatView({
   onOpenSchedules,
 }: Props) {
   const accountGeneration = useSessionStore((s) => s.accountGeneration);
+  const checkToken = useSessionStore((s) => s.token);
   const draftOwner = useSessionStore((s) => s.identity?.user_id);
   const textDraft = chatDraft();
   const restorePending = useStore(textDraft.store, (draft) => draft.restorePending);
+  const damage = useStore(textDraft.store, (draft) => draft.damage);
   const inputOccupied = useStore(textDraft.store, chatDraftOccupied);
   const restoredInput = useStore(textDraft.store, (draft) => draft.recovery);
   const storedRecovery = useStore(textDraft.store, (draft) => draft.storedRecovery);
-  const [check, setCheck] = useState<{ source: typeof restoredInput; result: "allowed" | "readonly" | "error" }>();
+  const [check, setCheck] = useState<{
+    source: typeof restoredInput; accountGeneration: number; token: string; result: "allowed" | "readonly" | "error";
+  }>();
   const [checkRevision, retryCheck] = useState(0);
   const checkSource = restoredInput === storedRecovery && !restoredInput?.retryId ? restoredInput : null;
-  const checkResult = !checkSource?.clientId ? "allowed" : check?.source === checkSource ? check.result : "pending";
+  const checkResult = !checkSource?.clientId ? "allowed"
+    : check?.source === checkSource && check.accountGeneration === accountGeneration && check.token === checkToken
+      ? check.result : "pending";
   useEffect(() => {
-    if (!checkSource?.clientId || !connected) return;
+    if (!checkSource?.clientId || !connected || !checkToken) return;
     const { sessionId, clientId } = checkSource;
     const controller = new AbortController();
-    const token = useSessionStore.getState().token;
+    const finish = (result: "allowed" | "readonly" | "error") => {
+      const current = useSessionStore.getState();
+      if (!controller.signal.aborted && current.accountGeneration === accountGeneration && current.token === checkToken) {
+        setCheck({ source: checkSource, accountGeneration, token: checkToken, result });
+      }
+    };
     void readSubmission(submissionUrl(sessionId, clientId), {
-      method: "GET", headers: { Authorization: `Bearer ${token}` }, signal: controller.signal,
-    }, { sessionId, clientId, operation: "message" }).then(reply => {
-      if (!controller.signal.aborted) setCheck({ source: checkSource,
-        result: reply.execution?.recoverable_input === true ? "allowed" : "readonly" });
-    }, () => {
-      if (!controller.signal.aborted) setCheck({ source: checkSource, result: "error" });
-    });
+      method: "GET", headers: { Authorization: `Bearer ${checkToken}` }, signal: controller.signal,
+    }, { sessionId, clientId, operation: "message" }).then(
+      reply => finish(reply.execution?.recoverable_input === true ? "allowed" : "readonly"),
+      () => finish("error"),
+    );
     return () => controller.abort();
-  }, [checkSource, connected, checkRevision]);
+  }, [checkSource, connected, checkRevision, accountGeneration, checkToken]);
   const saveError = useStore(textDraft.store, (draft) => draft.saveError);
+  const readError = useStore(textDraft.store, (draft) => draft.readError);
   const pendingFileRestore = useRef<{
     account: number; sessionId: string; requestId: string; version: number;
   } | null>(null);
@@ -232,7 +254,7 @@ export function ChatView({
   const attachmentRevision = useRef(0);
   const attachmentEdited = useCallback(() => {
     attachmentRevision.current += 1;
-    textDraft.openingAttachmentsEdited();
+    textDraft.attachmentsEdited();
     archiveObserver.current?.revokeHandoff();
   }, [textDraft]);
   const [preparingSuccessor, setPreparingSuccessor] = useState<SuccessorPresentation | null>(null);
@@ -271,7 +293,10 @@ export function ChatView({
     };
   }, []);
   const [restoredQuestion, setRestoredQuestion] = useState<{ sessionId: string; key: string } | null>(null);
-  const submittedDrafts = useRef(new Map<string, { sessionId: string; text: string; attachments: PendingAttachment[] }>());
+  // Direct replies and GET share one admission keyed by session and client ID.
+  // Once accepted, the original Files belong to the server request instead.
+  const awaitingAdmission = useRef(new Map<string, SubmittedInput>());
+  const submittedDrafts = useRef(new Map<string, SubmittedInput>());
   const submissionCommand = useRef<{ account: number; sessionId: string | null } | null>(null);
   const [submissionError, setCommandError] = useState<{
     command: NonNullable<typeof submissionCommand.current>; message: string;
@@ -359,7 +384,9 @@ export function ChatView({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
   const requiredAttachmentCount = restoredInput?.requiredFiles ?? 0;
-  const openingReceipts = useStore(textDraft.store, (draft) => draft.openingReceipts);
+  const draftReceipts = useStore(textDraft.store, (draft) => draft.draftReceipts);
+  const submittedMessage = Object.values(draftReceipts).find(r => r.kind === "message" && r.originalDraft);
+  const pendingLookup = Object.values(draftReceipts).some(r => r.lookupOnly && r.sessionId === activeSessionId);
   const mainView = useSessionStore((s) => s.mainView);
   const composerRevision = useRef(0);
   const archiveIntent = useRef<{ account: number; sessionId: string } | null>(null);
@@ -397,9 +424,15 @@ export function ChatView({
     compactSending.current = null;
   }, [activeSessionId, accountGeneration]);
   const { owner: attachmentOwner, attachments: pendingAttachments, addFiles: addAttachmentFiles, removeAttachment, retryAttachment,
-    restoreAttachments, clearAttachments, rejectedFiles, dismissRejectedFiles, unready,
-    readyIds: readyAttachmentIds } = useDraftAttachments(activeSessionId, attachmentEdited, restoredInput?.sessionId, restorePending);
+    restoreAttachments, pauseUploads, clearAttachments, rejectedFiles, dismissRejectedFiles, unready,
+    readyIds: readyAttachmentIds } = useDraftAttachments(activeSessionId, attachmentEdited,
+      restoredInput?.sessionId ?? submittedMessage?.sessionId, restorePending || pendingLookup);
   const otherConversation = attachmentOwner !== activeSessionId;
+  const filesOccupied = Boolean(pendingAttachments.length || rejectedFiles.length);
+  const composerOccupied = inputOccupied || filesOccupied || pendingLookup;
+  const canRestore = useCallback((target: string) =>
+    textDraft.current() && useSessionStore.getState().activeSessionId === target &&
+    !chatDraftOccupied(textDraft.store.getState()) && !filesOccupied && !pendingLookup, [filesOccupied, pendingLookup, textDraft]);
   useLayoutEffect(() => textDraft.store.subscribe((draft, before) => {
     if (draft.text !== before.text) composerRevision.current += 1;
     if (draft.version !== before.version || draft.text !== before.text) pendingFileRestore.current = null;
@@ -411,25 +444,28 @@ export function ChatView({
     pendingFileRestore.current = null;
     addAttachmentFiles(files);
   }, [addAttachmentFiles]);
-  const retainSubmittedInput = useCallback((requestId: string, draft: { sessionId: string; text: string; attachments: PendingAttachment[] }) => {
-    if (!mounted.current || !draft.attachments.length) return;
+  const retainSubmittedInput = useCallback((requestId: string, draft: SubmittedInput) => {
+    if (!mounted.current || !textDraft.current() || !draft.attachments.length) return;
     const state = useSessionStore.getState();
     const result = state.messages[draft.sessionId]?.find((message) => message.outcome?.request_id === requestId);
     if (!result || retainsRejectedDraft(result)) submittedDrafts.current.set(requestId, draft);
     const recovery = pendingFileRestore.current;
     if (!recovery || recovery.requestId !== requestId || recovery.sessionId !== draft.sessionId) return;
     pendingFileRestore.current = null;
+    const current = textDraft.store.getState();
     if (state.accountGeneration !== recovery.account || state.activeSessionId !== recovery.sessionId ||
-        textDraft.store.getState().version !== recovery.version) return;
+        current.version !== recovery.version || current.recovery?.sessionId !== recovery.sessionId || current.restorePending) return;
     // The user already restored this exact failure. Its late receipt may add
     // Files only while that composer remains unchanged and owns no new files.
-    restoreAttachments(draft.attachments);
+    restoreAttachments(recovery.sessionId, draft.attachments.map(item => item.file));
     submittedDrafts.current.delete(requestId);
   }, [restoreAttachments, textDraft]);
   useEffect(() => {
     const discard = (sessionId?: string) => {
-      for (const [id, draft] of submittedDrafts.current) {
-        if (!sessionId || draft.sessionId === sessionId) submittedDrafts.current.delete(id);
+      for (const drafts of [awaitingAdmission.current, submittedDrafts.current]) {
+        for (const [id, draft] of drafts) {
+          if (!sessionId || draft.sessionId === sessionId) drafts.delete(id);
+        }
       }
       setRejectedDrafts((drafts) => drafts.filter((draft) => sessionId && draft.sessionId !== sessionId));
       setRestoredQuestion((draft) => draft && sessionId && draft.sessionId !== sessionId ? draft : null);
@@ -481,15 +517,14 @@ export function ChatView({
   }, [accountGeneration, activeSessionId, archiveInFlight, archiveLayout, isArchived, mainView, preserveArchiveLayout]);
   const opening = Boolean(activeSession?.handoff_source);
   const restoreSavedInput = useCallback((saved: ClientSubmissionStatus, files: File[]) => {
-    const current = textDraft.store.getState();
-    if (!activeSessionId || saved.session_id !== activeSessionId || chatDraftOccupied(current) ||
-        pendingAttachments.length || isArchived || transcriptDamaged || !saved.input || saved.input.kind !== "message") return;
+    if (!activeSessionId || saved.session_id !== activeSessionId || !canRestore(activeSessionId) ||
+        isArchived || transcriptDamaged || !saved.input || saved.input.kind !== "message") return;
     textDraft.edit(saved.input.content, { sessionId: activeSessionId, clientId: saved.client_request_id,
       requiredFiles: saved.input.attachment_ids.length, opening });
-    addFiles(files);
+    if (files.length) restoreAttachments(activeSessionId, files);
     resetHistory();
     textareaRef.current?.focus();
-  }, [activeSessionId, pendingAttachments, isArchived, transcriptDamaged, addFiles, resetHistory, textDraft, opening]);
+  }, [activeSessionId, canRestore, isArchived, transcriptDamaged, restoreAttachments, resetHistory, textDraft, opening]);
   const { queueFork, cancelFork, reset } = useSessionFork();
 
   // Prefilled chat input on fork open (session-rewind.md §6.1). When the
@@ -502,8 +537,7 @@ export function ChatView({
   }, [activeSessionId, activeSession?.fork_prefilled_prompt, draftOwner, textDraft, restorePending]);
 
   const restoreRejectedInput = useCallback((message: Message) => {
-    const current = textDraft.store.getState();
-    if (!activeSessionId || chatDraftOccupied(current) || pendingAttachments.length > 0) return;
+    if (!activeSessionId || !canRestore(activeSessionId)) return;
     const recovery = message.tool_input?.rejected_input as { content?: unknown; attachment_ids?: unknown;
       client_request_id?: unknown } | undefined;
     if (typeof recovery?.content !== "string" || !Array.isArray(recovery.attachment_ids)) return;
@@ -512,8 +546,8 @@ export function ChatView({
     textDraft.edit(recovery.content, { sessionId: activeSessionId, requiredFiles: recovery.attachment_ids.length, opening,
       clientId: typeof recovery.client_request_id === "string" ? recovery.client_request_id : undefined });
     resetHistory();
-    if (draft) {
-      restoreAttachments(draft.attachments);
+    if (draft?.sessionId === activeSessionId) {
+      restoreAttachments(activeSessionId, draft.attachments.map(item => item.file));
       submittedDrafts.current.delete(requestId!);
     } else {
       // After a reload the browser no longer has File objects. Keep the
@@ -524,7 +558,7 @@ export function ChatView({
       };
     }
     textareaRef.current?.focus();
-  }, [activeSessionId, pendingAttachments.length, restoreAttachments, resetHistory, textDraft, opening]);
+  }, [activeSessionId, canRestore, restoreAttachments, resetHistory, textDraft, opening]);
 
   const openMessageFork = useCallback((seq: number) => {
     if (!activeSessionId) return;
@@ -582,7 +616,7 @@ export function ChatView({
     e.dataTransfer.dropEffect = "copy";
   }, []);
 
-  const recoveryBlocked = (recovery: typeof restoredInput) => restorePending || otherConversation || checkResult !== "allowed" || Boolean(recovery &&
+  const recoveryBlocked = (recovery: typeof restoredInput) => restorePending || pendingLookup || otherConversation || checkResult !== "allowed" || Boolean(recovery &&
     (recovery.sessionId !== activeSessionId || recovery.retryId || readyAttachmentIds.length < recovery.requiredFiles));
   const clearSubmittedComposerState = () => {
     pendingFileRestore.current = null;
@@ -590,12 +624,30 @@ export function ChatView({
     clearAttachments();
   };
 
+  // A later edit can own the composer before either admission path observes
+  // withdrawal. Keep the submitted Files with the user's explicit restore.
+  const keepWithdrawnMessage = (receipt: DraftReceipt, reply: SubmissionReply, original?: SubmittedInput) => {
+    const { sessionId, clientId, text, fileIds } = receipt;
+    const recovery = textDraft.store.getState().recovery;
+    if (recovery?.sessionId === sessionId && recovery.clientId === clientId) return;
+    if (!original && fileIds.length) return;
+    setRejectedDrafts(drafts => [...drafts, {
+      id: clientId, sessionId, text, attachments: original?.attachments ?? [], receipt: reply,
+      recoveryOfClientId: clientId,
+      reason: reply.message || "This input was withdrawn before execution. You can restore it and send it again.",
+    }]);
+  };
+
   const submitTurn = (content: string, input: string) => {
     if (!activeSessionId || unready) return;
-    const { recovery: activeRecovery, openingReceipts } = textDraft.store.getState();
+    const { recovery: activeRecovery, draftReceipts } = textDraft.store.getState();
+    const filesVersion = attachmentRevision.current;
     const bound = activeSession?.handoff_source;
-    if (Object.values(openingReceipts).some(receipt =>
-      receipt.sessionId === activeSessionId && (bound || receipt.editedHere || receipt.text === input))) {
+    const pending = Object.values(draftReceipts).find(receipt => receipt.kind === "message"
+      ? receipt.originalDraft || (receipt.sessionId === activeSessionId && receipt.text === input && sameUploads(receipt, readyAttachmentIds))
+      : receipt.sessionId === activeSessionId && (receipt.text === input || bound || receipt.editedHere));
+    if (pending?.kind === "message") return;
+    if (pending) {
       setSubmissionError("Check the first handoff submission before sending this draft again.");
       return;
     }
@@ -635,35 +687,45 @@ export function ChatView({
     const command = setSubmissionError("");
     // Only a handoff destination can close an unused submission ID. Preserve
     // that fact on withdrawal even if a subsequent list read loses the binding.
-    const tracked = Boolean(handoffSource || activeRecovery?.opening);
+    const handoff = Boolean(handoffSource || activeRecovery?.opening);
+    const tracked = handoff || activeSession?.backend === "antigravity-cli" || wikiMaintenanceIntent(input) === "verifyPath";
     const draft = {
       id: draftId, sessionId: activeSessionId, text: input,
-      opening: tracked,
+      opening: handoff,
       attachments: pendingAttachments.filter((attachment) => attachment.status === "ready"),
       recoveryOfClientId: activeRecovery?.clientId,
     };
     const argumentsForSend = [activeSessionId, content, readyAttachmentIds.length > 0 ? readyAttachmentIds : undefined,
       undefined, draft.id, draft.recoveryOfClientId, activeSession?.backend] as const;
-    const filesVersion = attachmentRevision.current;
     if (tracked) {
-      rememberChatOpening(textDraft, { sessionId: activeSessionId, clientId: draft.id, text: input,
-        fileIds: readyAttachmentIds, originalDraft: true });
+      rememberChatSubmission(textDraft, { sessionId: activeSessionId, clientId: draft.id, text: input,
+        kind: handoff ? undefined : "message", fileIds: readyAttachmentIds, originalDraft: true });
     }
     const submission = handoffSource ? Promise.resolve().then<void | SubmissionReply>(() => sendMessage(...argumentsForSend, handoffSource))
       : sendMessage(...argumentsForSend);
     if (!tracked) { textDraft.edit("", null); clearSubmittedComposerState(); }
+    const key = draftReceiptKey({ sessionId: draft.sessionId, clientId: draft.id });
+    const keepForLookup = tracked && !handoff && draft.attachments.length > 0;
+    if (submission || keepForLookup) awaitingAdmission.current.set(key, draft);
     if (submission) {
-      submittedDrafts.current.set(draft.id, draft);
       void submission.then((reply) => {
-        if (submittedDrafts.current.get(draft.id) !== draft) return;
-        submittedDrafts.current.delete(draft.id);
+        if (awaitingAdmission.current.get(key) !== draft) return;
         const outcome = classifySubmission(reply, "message");
+        if (outcome !== "unknown" || !keepForLookup) awaitingAdmission.current.delete(key);
+        if (reply?.code === "engine_changed" && useSessionStore.getState().accountGeneration === accountGeneration) {
+          void loadSessionSnapshots(draft.sessionId, { fresh: true }).catch(() => {});
+        }
         if (tracked) {
           if (outcome === "unknown") return;
-          const current = textDraft.store.getState().openingReceipts[openingId({ sessionId: draft.sessionId, clientId: draft.id })];
+          const current = textDraft.store.getState().draftReceipts[key];
           if (!textDraft.current() || !current) return;
-          const consumed = textDraft.settleOpening(current, outcome);
+          const consumed = textDraft.settleSubmission(current, outcome);
           if (consumed && mounted.current && attachmentRevision.current === filesVersion) clearSubmittedComposerState();
+          if (outcome === "readonly" && current.kind === "message") return;
+          if (outcome === "recoverable" && current.kind === "message" && reply) {
+            keepWithdrawnMessage(current, reply, draft);
+            return;
+          }
           if (outcome === "recoverable" && textDraft.store.getState().recovery?.clientId === draft.id) return;
           if (outcome === "rejected" && (activeRecovery || current.originalDraft)) {
             setSubmissionError(reply?.message || "The submission was not accepted. Your edits were kept.", command);
@@ -674,9 +736,6 @@ export function ChatView({
           }
         }
         if (!reply) return;
-        if (reply.code === "engine_changed" && useSessionStore.getState().accountGeneration === accountGeneration) {
-          void loadSessionSnapshots(draft.sessionId, { fresh: true }).catch(() => {});
-        }
         if (outcome !== "settled") setRejectedDrafts((drafts) => [...drafts, {
           ...draft, receipt: reply, reason: reply.message || (outcome === "readonly" ? "This input was withdrawn and cannot be restored."
             : outcome === "recoverable" ? "This input was withdrawn before execution. You can restore it and send it again."
@@ -688,8 +747,8 @@ export function ChatView({
         }]);
         else if (reply.requestId) retainSubmittedInput(reply.requestId, draft);
       }).catch(() => {
-        if (submittedDrafts.current.get(draft.id) !== draft) return;
-        submittedDrafts.current.delete(draft.id);
+        if (awaitingAdmission.current.get(key) !== draft) return;
+        if (!keepForLookup) awaitingAdmission.current.delete(key);
         if (tracked) return;
         setRejectedDrafts((drafts) => [...drafts, { ...draft, uncertain: { id: draft.id },
           reason: "Delivery was not confirmed. Check the original receipt before sending again." }]);
@@ -697,10 +756,13 @@ export function ChatView({
     }
   };
 
-  const confirmOpening = async (openingReceipt: OpeningReceipt, closeIfMissing: boolean): Promise<"missing" | void> => {
-    const { sessionId, clientId } = openingReceipt;
-    const currentReceipt = () => textDraft.current() && textDraft.store.getState().openingReceipts[openingId(openingReceipt)];
-    if (!currentReceipt() || submittedDrafts.current.get(clientId)?.sessionId === sessionId) return;
+  const confirmDraft = async (draftReceipt: DraftReceipt, closeIfMissing: boolean): Promise<"missing" | void> => {
+    const { sessionId, clientId } = draftReceipt;
+    const key = draftReceiptKey(draftReceipt);
+    const currentReceipt = () => textDraft.current() && textDraft.store.getState().draftReceipts[key];
+    const currentDraft = currentReceipt();
+    if (!currentDraft || currentDraft.readOnly || closeIfMissing && !canCloseHandoff(currentDraft)) return;
+    if (currentDraft.kind !== "message" && awaitingAdmission.current.has(key)) return;
     const filesVersion = attachmentRevision.current;
     const command = setSubmissionError("");
     try {
@@ -710,22 +772,27 @@ export function ChatView({
         method: closeIfMissing ? "POST" : "GET", headers: { Authorization: `Bearer ${token}` },
       }, { sessionId, clientId, operation: "message" });
       const current = currentReceipt();
-      if (!current) return;
+      if (!current || current.readOnly) return;
       const closed = reply.code === "handoff_admission_closed";
       const outcome = closed
-        ? !reply.accepted && reply.requestId && !reply.state && reply.execution?.state === "withdrawn" &&
+        ? current.kind !== "message" && !reply.accepted && reply.requestId && !reply.state && reply.execution?.state === "withdrawn" &&
           reply.execution.delivery_state === "none" && !reply.execution.recoverable_input ? "rejected" : "unknown"
         : classifySubmission(reply, "message");
       if (!reply.execution || outcome === "unknown") {
-        setSubmissionError("Delivery is still unconfirmed. Check the first handoff submission again before resending.", command);
+        setSubmissionError(current.kind === "message" ? "Delivery is still unconfirmed. Check the original submission again before resending."
+          : "Delivery is still unconfirmed. Check the first handoff submission again before resending.", command);
         return;
       }
       const now = useSessionStore.getState();
-      const originalFiles = pendingAttachments.length === readyAttachmentIds.length &&
-        readyAttachmentIds.length === current.fileIds.length && readyAttachmentIds.every((id, index) => id === current.fileIds[index]);
-      const consumed = textDraft.settleOpening(current, outcome);
+      const original = awaitingAdmission.current.get(key);
+      awaitingAdmission.current.delete(key);
+      if (outcome === "settled" && reply.requestId && original) retainSubmittedInput(reply.requestId, original);
+      const consumed = textDraft.settleSubmission(current, outcome);
+      if (outcome === "recoverable" && current.kind === "message") keepWithdrawnMessage(current, reply, original);
       if (consumed && mounted.current && now.accountGeneration === accountGeneration && filesVersion === attachmentRevision.current) {
-        if (reply.requestId && originalFiles) retainSubmittedInput(reply.requestId, { sessionId, text: current.text, attachments: pendingAttachments });
+        if (!original && reply.requestId && pendingAttachments.length === readyAttachmentIds.length && sameUploads(current, readyAttachmentIds)) {
+          retainSubmittedInput(reply.requestId, { sessionId, text: current.text, attachments: pendingAttachments });
+        }
         clearSubmittedComposerState();
       }
       if (outcome === "rejected") setSubmissionError(reply.message || "The original submission was refused. Your edits were kept.", command);
@@ -836,6 +903,10 @@ export function ChatView({
     const { text: input, recovery } = textDraft.store.getState();
     if (recoveryBlocked(recovery)) return;
     const trimmed = input.trim();
+    if (wikiMaintenanceIntent(input) === "rewrite") {
+      setSubmissionError(wikiRewriteHint);
+      return;
+    }
     if (/^\/compact(?:\s|$)/.test(trimmed)) {
       if (recovery) { setSubmissionError("Discard the recovered draft before submitting a compaction command."); return; }
       if (trimmed !== "/compact") { setSubmissionError("Usage: /compact (no arguments)."); return; }
@@ -1248,29 +1319,6 @@ export function ChatView({
     submitTurn(trimmed, input);
   };
 
-  // Global Esc handler — interrupt the current turn whether or not the
-  // textarea is focused. Skip when typing in another input (e.g. Schedules
-  // form) so we don't hijack their native Esc behavior.
-  useEffect(() => {
-    const onEsc = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented || isImeComposing(e)) return;
-      const state = useSessionStore.getState();
-      const target = state.sessions.find((session) => session.id === state.activeSessionId) ??
-        state.archivedSessions.find((session) => session.id === state.activeSessionId);
-      if (state.mainView !== "chat" || !target || target.status !== "running") return;
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      const inChatInput =
-        tag === "TEXTAREA" &&
-        (e.target as HTMLElement).closest(".chat-input-bar") !== null;
-      const inOtherField =
-        (tag === "INPUT" || tag === "TEXTAREA") && !inChatInput;
-      if (inOtherField) return;
-      e.preventDefault();
-      interrupt(target.id);
-    };
-    window.addEventListener("keydown", onEsc);
-    return () => window.removeEventListener("keydown", onEsc);
-  }, [interrupt]);
 
   // The dialog confirmed the fork in SessionList; switch to it and load its
   // copied history. The composer adopts fork_prefilled_prompt (§6.1).
@@ -1287,11 +1335,23 @@ export function ChatView({
               <code className="break-all">{unverifiedHistory.join(", ")}</code>
             </div>}
           {saveError && <p role="alert" className="mb-2 text-sm text-destructive">{saveError}</p>}
+          {readError && <p role="alert" className="mb-2 text-sm text-destructive">{readError}
+            {!restorePending && <button type="button" className="ml-2 underline"
+              onClick={() => textDraft.restore()}>Retry draft check</button>}
+          </p>}
           {submissionError && submissionError.command === submissionCommand.current &&
             submissionError.command.account === accountGeneration && submissionError.command.sessionId === sessionId &&
             <p role="alert" className="mb-2 text-sm text-destructive">{submissionError.message}</p>}
-          {Object.values(openingReceipts).map(receipt => receipt.sessionId === sessionId &&
-            <OpeningConfirmation key={accountGeneration + openingId(receipt)} receipt={receipt} check={confirmOpening} />)}
+          {Object.values(draftReceipts).map(receipt => (receipt.sessionId === sessionId || receipt === submittedMessage) && (
+            receipt.readOnly ? <div key={draftReceiptKey(receipt)} role="status" className="mb-2 text-sm">
+              <p>This withdrawn input is read-only. You can copy it or write a new message.</p>
+              <pre className="max-h-24 overflow-auto whitespace-pre-wrap break-words text-xs">{receipt.text}</pre>
+              {receipt.fileIds.length > 0 && <p>Original attachments: {receipt.fileIds.length}</p>}
+              <Button size="sm" variant="ghost" onClick={() => {
+                if (textDraft.discardReadOnly(receipt)) clearSubmittedComposerState();
+              }}>Discard saved draft</Button>
+            </div> : <DraftConfirmation key={accountGeneration + draftReceiptKey(receipt)} receipt={receipt} check={confirmDraft} />
+          ))}
           {!archived && activeSession?.handoff_source && <div className="mb-2 text-sm">
             <Button type="button" size="sm" variant="outline" onClick={() => void reviewHandoff()}>Review handoff source</Button>
             {handoffPrompt && <Button type="button" size="sm" variant="ghost" onClick={() => {
@@ -1324,15 +1384,18 @@ export function ChatView({
               </div>}
             </>}
           {sessionId && <QuestionDraftRecovery sessionId={sessionId}
-            composerOccupied={inputOccupied || pendingAttachments.length > 0 || archived}
+            composerOccupied={composerOccupied || archived}
             onAcceptedInput={retainSubmittedInput}
             onContinue={(key, content, attachments) => {
+              if (archived || !canRestore(sessionId)) return;
               setInput(content); setRestoredQuestion({ key, sessionId: sessionId });
-              restoreAttachments(attachments);
+              restoreAttachments(sessionId, attachments.map(item => item.file));
               resetHistory(); textareaRef.current?.focus();
             }} />}
-          {rejectedDrafts.map((draft) => (
-            <div key={draft.id} role="alert" className="mb-2 rounded-md border border-destructive/40 p-3 text-sm">
+          {rejectedDrafts.map((draft) => {
+            const target = draft.recoveryOfClientId ? draft.sessionId : sessionId;
+            if (target !== sessionId) return null;
+            return <div key={draft.id} role="alert" className="mb-2 rounded-md border border-destructive/40 p-3 text-sm">
               <p>{draft.reason}</p>
               {(!sessionId || archived) && <p>Open an active conversation to restore this draft.</p>}
               <details><summary>Saved draft</summary>
@@ -1349,23 +1412,22 @@ export function ChatView({
                 disabled={draft.confirming}
                 onClick={() => void confirmSubmission(draft)}>{draft.confirming ? "Confirming…" : "Retry admission confirmation"}</Button>}
               <Button size="sm" variant="outline" className="mt-2"
-                disabled={draft.readOnly || Boolean(draft.uncertain) || !sessionId || archived || inputOccupied || pendingAttachments.length > 0}
+                disabled={draft.readOnly || Boolean(draft.uncertain) || !target || archived || composerOccupied}
                 onClick={() => {
-                  const current = textDraft.store.getState();
-                  if (draft.readOnly || draft.uncertain || !sessionId || archived || chatDraftOccupied(current) || pendingAttachments.length > 0) return;
-                  textDraft.edit(draft.text, draft.recoveryOfClientId && draft.sessionId === sessionId
-                    ? { sessionId, clientId: draft.recoveryOfClientId, requiredFiles: draft.attachments.length,
+                  if (draft.readOnly || draft.uncertain || !target || archived || !canRestore(target)) return;
+                  textDraft.edit(draft.text, draft.recoveryOfClientId
+                    ? { sessionId: target, clientId: draft.recoveryOfClientId, requiredFiles: draft.attachments.length,
                       opening: Boolean(draft.opening || opening) } : null);
-                  restoreAttachments(draft.attachments);
+                  restoreAttachments(target, draft.attachments.map(item => item.file));
                   resetHistory();
                   setRejectedDrafts((drafts) => drafts.filter((item) => item.id !== draft.id));
                   textareaRef.current?.focus();
                 }}>Restore draft</Button>
               <Button size="sm" variant="ghost" className="ml-2 mt-2"
                 onClick={() => setRejectedDrafts((drafts) => drafts.filter((item) => item.id !== draft.id))}>Discard saved draft</Button>
-              {(inputOccupied || pendingAttachments.length > 0) && <p className="mt-1 text-xs text-muted-foreground">Clear the current draft to restore this one.</p>}
-            </div>
-          ))}
+              {composerOccupied && <p className="mt-1 text-xs text-muted-foreground">Clear the current draft to restore this one.</p>}
+            </div>;
+          })}
   </div>;
 
   if (!activeSessionId) {
@@ -1405,7 +1467,7 @@ export function ChatView({
     const contextMeter = session?.can_observe_context
       ? <SessionContextMeter key={sessionId} sessionId={sessionId} archived={archived} /> : undefined;
     const editing = !preparation && !archived && !damaged;
-    const occupied = !preparation && (inputOccupied || pendingAttachments.length > 0);
+    const occupied = !preparation && composerOccupied;
     const keptLayout = !preparation && archiveLayout?.account === accountGeneration && archiveLayout.sessionId === sessionId
       ? archiveLayout : null;
     // Let the footer yield on resize without enlarging an already short reading viewport on archive.
@@ -1448,7 +1510,7 @@ export function ChatView({
             </div>
           ) : (
             <ChatComposer sessionId={sessionId} editor={editing ? { draft: textDraft, textarea: textareaRef,
-              history: composerHistory, edit: setInput, send: handleSend, stop: () => void interrupt(sessionId),
+              history: composerHistory, edit: setInput, send: handleSend, stop: interrupt,
               attach: () => fileInputRef.current?.click(), paste: handlePaste,
               canAttach: pendingAttachments.length < MAX_ATTACHMENTS_PER_MESSAGE,
               recoveryBlocked: recoveryBlocked(restoredInput),
@@ -1475,7 +1537,17 @@ export function ChatView({
                 <ul>{rejectedFiles.map((file, index) => <li key={index}>{file.name}: {file.reason}</li>)}</ul>
                 <button type="button" className="underline" onClick={dismissRejectedFiles}>Continue with attached files</button>
               </div>}
-              {restorePending ? <div role="status" className="px-3 pt-2 text-sm">
+              {damage && draftOwner === damage.owner ? <div role="alert" className="px-3 pt-2 text-sm">
+                Saved draft data in this tab is damaged. Copy any text you need before discarding it.
+                <div className="max-h-32 overflow-auto space-y-2">
+                  {damage.fragments.map(text => <pre key={text} className="whitespace-pre-wrap break-words">{text}</pre>)}
+                </div>
+                <button type="button" className="underline" onClick={() => {
+                  if (textDraft.discardDamage(() => window.confirm(
+                    "Permanently discard damaged data for this account in this tab? Unreadable text may be lost. Current edits and recognizable receipts will be kept. This does not cancel any submission.",
+                  ))) pauseUploads();
+                }}>Discard damaged data</button>
+              </div> : restorePending ? <div role="status" className="px-3 pt-2 text-sm">
                 Checking the saved draft before uploading or sending. You can keep editing.
                 <button type="button" className="ml-2 underline" onClick={() => {
                   if (draftOwner) textDraft.restore();
@@ -1524,6 +1596,9 @@ export function ChatView({
                       {p.status === "uploading" && (
                         <span className="text-muted-foreground">uploading…</span>
                       )}
+                      {p.status === "paused" && <button type="button" className="underline"
+                        aria-label={`Upload ${p.file.name}`} disabled={pendingLookup || restorePending}
+                        onClick={() => retryAttachment(p.uid)}>Upload</button>}
                       {p.status === "error" && (
                         <button type="button" className="text-destructive underline"
                           aria-label={`Retry ${p.file.name}`} onClick={() => retryAttachment(p.uid)}>failed · retry</button>

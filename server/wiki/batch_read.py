@@ -1,6 +1,6 @@
 """Current evidence batches with shared content ranges and truthful receipts."""
 
-from .store import WikiError, is_maintainable_text
+from .store import WikiError, check_read_version, read_status
 
 
 def _end(start, end, covered, budget):
@@ -43,23 +43,24 @@ def read_many(store, requests, budget_chars, task=None, view="full", *, reuse_de
     cache, documents, intervals, items = {}, {}, {}, []
     remaining = budget_chars
     with WikiHistory(store).locked():
+        store.synchronize()
         for request in requests:
             item = {"doc": request.doc, "requested_start": request.start, "requested_length": request.length}
             try:
                 identity = store.resolve_identity(request.doc)
-                cache_key = identity[0] if identity else request.doc
-                if cache_key not in cache:
+                snapshot = cache.get(identity["id"]) if identity and identity["path"] is not None else None
+                if snapshot is None:
                     snapshot = store.read_snapshot(request.doc, length=1, index_error_limit=0 if view == "compact" else None)
-                    cache[cache_key] = snapshot
+                    # Synchronization can retire the identity resolved before the read.
                     cache[snapshot.document["id"]] = snapshot
-                snapshot = cache[cache_key]
                 document, text = snapshot.document, snapshot.text
-                item |= {"id": document["id"], "revision": document["revision"]}
-                if request.expected_revision and request.expected_revision != document["revision"]:
-                    items.append(item | {"status": "changed", "error": "Read the current revision"})
-                    continue
-                if not is_maintainable_text(document["path"]):
-                    items.append(item | {"status": "excluded", "error": document["metadata"].get("asset_reason", "Excluded asset")})
+                item |= {key: document[key] for key in ("id", "revision", "text_revision") if key in document}
+                check_read_version(document, request.expected_revision, request.expected_text_revision,
+                                   start=request.start, location=request.location, reuse=reuse_delivered)
+                status = read_status(document)
+                if status != "ok":
+                    metadata = document["metadata"]
+                    items.append(item | {"status": status, "error": metadata.get("error") or metadata.get("asset_reason") or status})
                     continue
                 start, requested_end, boundary = window(text, request.start, request.length, request.location)
                 delivered = tasks.delivered(task, document) if reuse_delivered else []
@@ -90,7 +91,8 @@ def read_many(store, requests, budget_chars, task=None, view="full", *, reuse_de
             except WikiError as exc:
                 if exc.status in {400, 401, 403, 422}:
                     raise
-                items.append(item | {"status": "not_found" if exc.status == 404 else "unavailable", "error": str(exc)})
+                status = {404: "not_found", 409: "changed"}.get(exc.status, "unavailable")
+                items.append(item | {"status": status, "error": str(exc)})
         ranges = []
         for identifier, selected in intervals.items():
             snapshot = cache[identifier]

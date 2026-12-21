@@ -73,6 +73,13 @@ Use `./scripts/check.sh --gate pytest --plan` to preview the first dispatch as J
 - `status=waiting` means another backend check holds the lock. With `status=planned`, `targets` lists the files to run. `["tests/"]` requests full collection and `[]` indicates a coverage hit. `nodes` counts the entire known selection or is null pending collection.
 - `reason`, `gaps`, `reused_files` and `sources` explain the decision. `changed_paths` separates checkout changes, commit differences and changes against recorded file versions. Unknown comparisons are null. `pending_checks` lists work still needed for a verdict.
 
+Compare the active version, shared inputs, reusable files and the most recent
+matching failure before dispatch. Missing or inconsistent timing, failure
+or worker shutdown records leave the explanation unknown. The preview checks
+worker collection skips and compares attachment fingerprints when the receipt
+includes a delivery manifest. A plan alone grants no
+coverage. For a release, follow [same-batch verification](#verifying-same-batch-backend-supplements).
+
 Run `./scripts/check.sh --gate pytest` for formal coverage. Both this command and the staged backend check recompute the selection under the execution lock. A full hit starts zero pytest processes. Use `--fresh` for a cold run or `--pytest-target` for diagnostics separate from formal coverage.
 
 **Release and CI cold runs.** Both execute the full selected gates. CI leaves local ledgers untouched. A local release revokes matching backend and Vitest passes before dispatch. Interruption or incomplete evidence leaves those gaps open. A completed release can publish verified coverage for independent gates even when another test fails. Publication requires matching final inputs, valid evidence and a committed receipt. An optional cache write failure produces a `cache_warning`.
@@ -90,6 +97,12 @@ their own inputs.
 - The next matching check repeats whole failed files. Closing a parallel failure requires the original worker count and passing the original failing nodes. A successful retest on unchanged inputs reports `⚠ FLAKY` and links the original failures.
 - Collection snapshots guard against missing or duplicate cases in unchanged files. Failures for the same file version and shared inputs retain the same expected nodes across worker counts, even if the run cannot publish coverage. When collections conflict, the active ledger takes precedence among matching records. Only verified passes count toward coverage. A capability gap fails the gate unless a declared platform restriction accounts for the skip.
 
+PrivateModel isolation requires a registration for each actual launch.
+Check the prepared environment, command, real working directory, launch count
+and process group retirement. Rendering a command cannot establish isolation.
+An untracked descendant, shared destination or missing exit evidence cannot
+justify keeping a consumer's pass.
+
 To check the gate itself, run the [opt-in gate self-tests](#test-coverage). For a focused run, use `.venv/bin/pytest --run-gate-selftests tests/test_check_selection.py -q` with the relevant file or node. This tier covers [staged hooks and plans](../tests/test_check_hooks.py), [collection and recovery](../tests/test_check_selection.py), [file reuse](../tests/test_check_reuse.py), [release settlement](../tests/test_check_release.py) and [focused diagnostics and Vitest evidence](../tests/test_check_evidence.py).
 
 Production sources, shared fixtures, config, dependencies, cross-directory backend inputs, historical case-import baseline modules (`scripts/test-case-imports-baseline.json`) and non-offline test files invalidate the full selection. `check_test_imports.py` inspects changed independent test files before caching. Additions, deletions, renames, a file dropping to 0 selected cases, or switching to a revision with different backend inputs rebuild the selection. Formal pytest rejects nonempty `PYTEST_ADDOPTS`, `PYTEST_PLUGINS` or `PYTEST_DISABLE_PLUGIN_AUTOLOAD` and binds an empty dotenv before import (tests may still supply their own dotenv).
@@ -100,7 +113,60 @@ Formal pytest fingerprints the environment it launches. It sets a fixed UTF-8 lo
 
 Vite's optimizer, ESLint (`lint` vs `lint:cold`) and TypeScript (`typecheck` vs `typecheck:cold`) write incremental caches under `web/.cache/` (accounts browser keeps its own optimizer cache there) so `web/node_modules` stays immutable during combined gates. Release and CI run `lint:cold` and `typecheck:cold`.
 
+### Verifying same-batch backend supplements
+
+Start each release batch with the cold [release matrix](#release-and-documentation-checks). Keep the first complete release report and its backend digest with the delivery record. A local release with reusable offline files can anchor supplements even if isolated test bodies failed. CI and every `--release` invocation run cold. Focused diagnostics, including `--release --pytest-target`, cannot supply coverage. If only another gate failed, retain applicable backend evidence and rerun the affected gate.
+
+Use this procedure only in the same worktree and environment for changes confined to independent offline tests. Keep all receipts, native reports and original test content. Use separate output paths outside the checkout. Wait for an active writer. A full selection, missing `delivery_parent`, lost source, changed production or shared inputs, changed file set, unknown failure scope or unprovable correspondence requires a new release cold run.
+
+```sh
+. scripts/toolchain-env.sh
+./scripts/check.sh --gate pytest --plan > "$plan"
+# Inspect the read-only plan before dispatch.
+./scripts/check.sh --gate pytest --output "$supplement"
+.venv/bin/python -B -X pycache_prefix=/dev/null -m scripts.backend_delivery \
+  "$release/results.json" "$plan" "$supplement/results.json" > "$context"
+```
+
+Supply the latest applicable release and append one plan and result pair per supplement, including failed attempts without new passes. If a new cold run covers everything after recovery, pass only its `results.json` for both context generation and verification with `--review`. Earlier failures still require scenario review.
+
+The preview reports the actual release worker count as `delivery_workers`. Preserve the requested distribution and worker environment. The locked dispatch rechecks sources and decides actual targets. Another dispatch from a hook, combined check, implicit output or fresh run breaks the coverage chain. A zero-process hit leaves it intact.
+
+A later cold release replaces coverage. In the same worktree at the same HEAD, the ledger retains ordered references to earlier failures for scenario review. The runner saves a failure reference with the confirmed failure before it attempts to publish coverage. This reference binds the backend inputs, worker configuration and native evidence. Only a committed receipt and successful ledger publication can establish reusable delivery coverage. The backend receipt digest excludes other gates' late cache warnings and the derived `live_receipt_sha256`. The live gate verifies its own digest.
+
+Keep the failure evidence even after a selection rebuild, a cache warning or a release that leaves another environment's passes active. If the timing or failure notification stream is incomplete, or the run stops after the runner saves the failure, run a new cold release. The ledger preserves the verified failure independently of the enclosing run's final status. The verifier checks this `review_only` record against the native execution detail, JUnit and worker event files, including teardown errors masked by xfail. Only committed runs can provide coverage. After fixing the error, reproduce the original conditions and obtain a real pass for the node.
+
+Keep the run directory, the worktree's `octopus-check/backend.lock` and `octopus-check/backend.json`, and the `octopus-backend-history` checkpoint in its Git directory. The checkpoint fingerprints the ordered receipt paths through the latest failure at this HEAD. It grants no coverage. Missing or rolled-back history blocks a new dispatch. Restore the intact ledger and evidence for this worktree and batch before retrying.
+
+If a stop, input change or write error interrupts settlement, the lock retains the pending attempt. A read-only preview requests a full selection. The next writer replays verified failures under the lock. Failures observed before input confirmation require scenario review. Only confirmed inputs can establish normal retest keys and expected collections.
+
+Before dispatch, the lock records the requested selection, worker limit, environment, test versions, original report paths and history link. A soft stop after pytest retires can leave only this dispatch record in the lock. Keep the interrupted receipt with its `interrupted_execution` fingerprint, native exit status and retirement result. The next local writer matches these facts to the request, checks the original controller report, JUnit and worker events, and restores verified failures for scenario review only. This recovery grants no coverage or content-based retest keys.
+
+Shutdown sets a missing file's display link to `null`. Restore the original file at the path recorded before dispatch. Recovery reads the recorded paths and rejects conflicting links. A null link alone can neither prevent recovery after restoration nor establish that the evidence is valid.
+
+If an attachment is incomplete or observations disagree, restore the original evidence before retrying. A staged check can run independently while validation is pending. It cannot clear the outstanding failure or publish delivery coverage. A collection error before any test ran grants no coverage and can be corrected with a new cold run. After recovery, run a new cold release.
+
+If xdist names the test running when a worker crashed, retain that node even when its phase is `???`. Keep the controller detail, worker events, failure notifications and JUnit. Recovery checks the crashed worker, the test identity and all failures reported alongside the crash. This run supplies only review obligations. Run a cold release after fixing the cause. If only a dispatch marker remains, a test failure in any of the controller detail, notifications or JUnit blocks settlement until the evidence is reconciled.
+
+Only workers reported lost by xdist may lack shutdown events. Recovery and final verification check every supplied event against the controller's worker ID, PID, exit status and selected tests, and require successful shutdown for a worker reporting completion. For each node, match every failed phase and worker to the failure records, including cleanup errors masked by xfail. If setup or the test body failed and the worker crashed during teardown, JUnit can omit the raw node ID. Match the earlier error or failure to the same test case using its address and the exact xdist crash message. The review context lists the phase and worker for each occurrence.
+
+The verifier checks native reports, JUnit and current per-file sources. Every original or later failure must pass in its final applicable file source with the original worker count and requested and actual distribution, including failures beyond the 20 shown in summaries. If historical evidence is lost, restore it before claiming supplements. A fresh cold run alone cannot certify preservation of the earlier scenarios.
+
+Without `--review`, successful execution verification prints the review context and exits nonzero with `Scenario review required`. Have the delivery reviewer compare the original failures, test changes, trigger conditions, key assertions and evidence distinguishing the old behavior. Record a JSON object containing the exact emitted object under `context`, a named `reviewer`, a `verdict` and `scenarios` keyed by each failed node ID.
+
+- For each node describe the `trigger`, `assertion` and `observation`. Set `regression` to the corresponding object from `context.regression`. This binds the node, source receipt, test version, timing stream and candidate.
+- Use `ordering` of `serial` only for non-concurrency scenarios. For `controlled` or `overlap`, also bind `evidence` to that node's reference and describe the barrier or comparable observed timing intervals under `sequence`. Worker count alone cannot show overlap. The reviewer judges scenario strength. A weakened test requires restoration, verification and fresh review even after a green cold run.
+
+Repeat the verifier with the same ordered paths and `--review "$review"`. Only a matching review with verdict `preserved` and exit zero establishes this backend gate. Keep the result and review with the candidate, check the actual staged inputs through the enabled hooks and bind the matching commit to the delivery record. Zero dispatch alone cannot establish release acceptance. Verify the rest of the matrix separately.
+
 ### Completing the Vitest project gates
+
+Inspect changes per project. The report exposes dimensions and permitted
+variable names while keeping values private. Missing historical dimensions
+are unknown. PATH, locale, nondefault Git directories, package script search
+paths and interpreter chains can change the executed tool. Unverified tool
+selection forces a cold run and prevents publishing a pass or clearing a
+prior failure. Keep its native reports for diagnosis.
 
 `frontend` and `tooling` projects (`web/vite.config.ts`) reuse complete project passes from the worktree's Git directory based on project source, shared config, installed dependencies, effective runtime settings and command selection. `--fresh` replaces local passes. The local cold-release rules above apply to each project ledger (`vitest-frontend.json`, `vitest-tooling.json`).
 
@@ -147,8 +213,7 @@ If a parallel check fails during review, preserve candidate and evidence and wai
 
 ### Test evidence and remaining coverage
 
-For live Codex pytest, run `.venv/bin/python scripts/codex_live_evidence.py
-<original-results.json> [<follow-up-results.json> ...]` on the original
+For live Codex pytest, run `.venv/bin/python -m scripts.codex_live_evidence <original-results.json> [<follow-up-results.json> ...]` from the repository root on the original
 selection and its targeted follow-ups. Keep the native reports, node results,
 network audits and wrapper receipts together. Verify selection, CLI identities,
 login, source and environment stability and process retirement. Only proven
@@ -156,18 +221,14 @@ nodes from a fully recorded run can count. Missing, failed or unexecuted nodes
 require matching evidence. Browser results remain separate. Release and CI
 run their selected scopes cold.
 
-The regular offline files `tests/test_main_format_19.py` and
-`tests/test_publication_19.py` check settled returns, preserved rows,
-report archives, writer evidence and allowed publication order.
-Select [the handoff rehearsal](../tests/rehearse_publication_19.py) explicitly
-for real source and candidate processes, first start, interrupted publication,
-boot changes and final receipt retirement. Set `OCTOPUS_TEST_FORMAT_18_SOURCE`
-to an isolated format 18 source checkout and `OCTOPUS_TEST_STANDALONE_18_SOURCE`
-to a separate copy prepared with [the standalone patch](../scripts/standalone-18-quiesce.patch).
-Use matching dependencies for both, then run
-`.venv/bin/python -m pytest -q tests/rehearse_publication_19.py`.
-Record the local publisher exercise separately from this rehearsal and
-[managed-service validation](#release-and-documentation-checks).
+For storage admission, use [service ownership and startup](../tests/test_service_runtime.py)
+for unfinished publication refusal and committed WAL preservation,
+[main format](../tests/test_database_format.py) and [Wiki format](../tests/test_wiki_format_admission.py)
+for refusal before writes, and [publication](../tests/test_storage_publication.py)
+for full retained-data inspection. [Account transfer](../tests/test_storage_publication_account_transfer.py)
+covers export before and during the source pause. [Submission recovery](../tests/test_submission_recovery.py)
+checks that archived report receipts remain readable without dispatch.
+Record local publisher results separately from [managed-service validation](#release-and-documentation-checks).
 
 Evidence mode emits JUnit for pytest and native JSON for Vitest in the same run. Release pytest records workers started, failed nodes and worker IDs; worker crashes, empty selection, or missing/invalid reports fail the gate even if pytest exits 0.
 

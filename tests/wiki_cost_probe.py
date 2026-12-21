@@ -29,7 +29,7 @@ def source_fingerprint():
     paths = sorted((root / "server").rglob("*.py"))
     paths += sorted((root / "server/wiki/prompts").glob("*.md"))
     paths += [root / name for name in (
-        "tests/wiki_cost_probe.py", "tests/test_wiki_efficiency_matrix.py",
+        "tests/wiki_cost_probe.py", "tests/byte_reads.py", "tests/test_wiki_efficiency_matrix.py",
         "tests/conftest.py", "tests/wiki_baseline.py", "tests/test_wiki_phase1_baseline.py",
         "tests/fixtures/wiki-baseline-questions.json", "pyproject.toml",
     )]
@@ -51,10 +51,10 @@ def cost_report(pytestconfig, tmp_path_factory):
                         "platform": platform.platform(), "cpu_count": os.cpu_count(),
                         "load_average": os.getloadavg(), "test_root": str(tmp_path_factory.getbasetemp()),
                         "source_root": str(measured_root), "machine": platform.machine(),
-                        "parsers": {name: version(name) for name in ("markdown-it-py", "PyYAML", "jieba")}},
+                        "parsers": {name: version(name) for name in ("markdown-it-py", "PyYAML", "jieba", "JustHTML")}},
         "method": {
             "timings": "Uninstrumented serial samples; preparation, correctness assertions and JSON encoding excluded. p50/p95 use empirical nearest rank, descriptive samples, not production percentiles.",
-            "diagnostics": "One separate operation after timing samples; SQLite VM steps in multiples of 100, excluding connection initialization and commit. UTF-8 text and blob bytes count cells actually returned to Python, not SQLite internal I/O or Python object overhead. Query plans are collected after disabling counters. Path.read_bytes/stat under fixture roots; Markdown parses and os.walk inventories. Optional traced peak includes diagnostic instrumentation and is Python allocations, not RSS.",
+            "diagnostics": "One separate operation after timing samples; SQLite VM steps in multiples of 100, excluding connection initialization and commit. UTF-8 text and blob bytes count cells actually returned to Python, not SQLite internal I/O or Python object overhead. Query plans are collected after disabling counters. Binary Path.open reads (actual returned bytes) and stat under fixture roots; Markdown parses and os.walk inventories. Optional traced peak includes diagnostic instrumentation and is Python allocations, not RSS.",
             "cold": "Fresh application index or explicitly cleared coordinate cache; OS page cache is not evicted. Tokenizer first-use may affect the first build sample.",
         },
         "source_sha256": source_fingerprint(), "cases": [],
@@ -72,6 +72,37 @@ def cost_report(pytestconfig, tmp_path_factory):
     save()
     assert report["source_unchanged"], "Measured source changed during the run"
     print(f"Wiki efficiency report: {path}", flush=True)
+    assert all(row["status"] == "passed" for row in report["cases"]), "Incomplete Wiki cost samples"
+
+
+@contextmanager
+def capture_limit(row):
+    """Keep the rejected sample and continue the matrix. Other failures propagate."""
+    from server.wiki.store import WikiError
+
+    started = time.monotonic()
+    try:
+        yield
+    except WikiError as error:
+        if error.status not in (413, 422):
+            raise
+        row.update(status="failed", elapsed_seconds=time.monotonic() - started,
+                   failure={"status": error.status, "message": str(error),
+                                            "response": error.response})
+
+
+@contextmanager
+def observe_file_reads(tracked, record):
+    """Observe the binary handle shared by bounded reads and Path.read_bytes."""
+    from tests.byte_reads import observe_byte_reads
+
+    def observe(path, raw):
+        if tracked(path):
+            record(path, len(raw))
+
+    with pytest.MonkeyPatch.context() as patch:
+        observe_byte_reads(patch, after=observe)
+        yield
 
 
 @contextmanager
@@ -83,7 +114,7 @@ def work_counts(roots, *, memory=False):
                      sqlite_rows=0, sqlite_text_bytes=0, sqlite_blob_bytes=0)
     plans = {}
     roots = tuple(Path(root) for root in roots)
-    connect, read_bytes, stat, walk, parse = storage.connect, Path.read_bytes, Path.stat, os.walk, format._markdown.parse
+    connect, stat, walk, parse = storage.connect, Path.stat, os.walk, format._markdown.parse
 
     def tracked(path):
         return any(path.is_relative_to(root) for root in roots)
@@ -122,11 +153,8 @@ def work_counts(roots, *, memory=False):
                 for sql in sorted(queries - plans.keys()):
                     plans[sql] = [item[3] for item in db.execute('EXPLAIN QUERY PLAN ' + sql)]
 
-    def read(path, *args, **kwargs):
-        raw = read_bytes(path, *args, **kwargs)
-        if tracked(path):
-            counts.update(file_reads=1, file_bytes=len(raw))
-        return raw
+    def read(path, size):
+        counts.update(file_reads=1, file_bytes=size)
 
     def metadata(path, *args, **kwargs):
         if tracked(path):
@@ -142,9 +170,8 @@ def work_counts(roots, *, memory=False):
         counts.update(markdown_parses=1, parsed_characters=len(text))
         return parse(text, *args, **kwargs)
 
-    with pytest.MonkeyPatch.context() as patch:
+    with pytest.MonkeyPatch.context() as patch, observe_file_reads(tracked, read):
         patch.setattr(storage, "connect", connection)
-        patch.setattr(Path, "read_bytes", read)
         patch.setattr(Path, "stat", metadata)
         patch.setattr(os, "walk", inventory)
         patch.setattr(format._markdown, "parse", markdown)
@@ -157,6 +184,18 @@ def work_counts(roots, *, memory=False):
                 _, counts["peak_python_bytes"] = tracemalloc.get_traced_memory()
                 tracemalloc.stop()
             counts['query_plans'] = [{'sql': sql, 'plan': plan} for sql, plan in plans.items()]
+
+
+def check_http_limit(result):
+    """REST translates WikiError before the matrix can observe the exception."""
+    if getattr(result, "status_code", None) in (413, 422):
+        from server.wiki.store import WikiError
+
+        try:
+            detail = result.json()
+        except ValueError:
+            detail = {"text": result.text}
+        raise WikiError(f"HTTP {result.status_code}", result.status_code, response=detail)
 
 
 def response_size(result):
@@ -218,45 +257,61 @@ class CostProbe:
     def measure(self, name, operation, check, *, roots=(), dimensions=None, prepare=None, repeat=5, memory=False, diagnose=True,
                 baseline=False, reference=None):
         row = self.start(name, dimensions or {})
+        with capture_limit(row):
+            self._measure(row, operation, check, roots, prepare, repeat, memory, diagnose, baseline, reference)
+        if row["status"] == "failed":
+            self.save()
+        return row
+
+    def _measure(self, row, operation, check, roots, prepare, repeat, memory, diagnose, baseline, reference):
         for number in range(repeat):
             if prepare:
                 prepare(number)
             cpu, began = time.process_time(), time.perf_counter()
             result = operation()
             sample = {"wall_ms": (time.perf_counter() - began) * 1000, "cpu_ms": (time.process_time() - cpu) * 1000}
-            check(result)
             sample["response_bytes"] = response_size(result)
             row["samples"].append(sample)
+            check_http_limit(result)
+            check(result)
             self.save()
         if diagnose:
             if prepare:
                 prepare(repeat)
             with work_counts(roots, memory=memory) as counts:
+                row["diagnostics"] = counts
                 result = operation()
+            check_http_limit(result)
             check(result)
-            row["diagnostics"] = dict(counts)
         self.finish(row)
         if baseline:
             self.settle_timing(row, reference)
-        return row
 
     async def measure_async(self, name, operation, check, *, roots=(), dimensions=None, repeat=5, diagnose=True):
         row = self.start(name, dimensions or {})
+        with capture_limit(row):
+            await self._measure_async(row, operation, check, roots, repeat, diagnose)
+        if row["status"] == "failed":
+            self.save()
+        return row
+
+    async def _measure_async(self, row, operation, check, roots, repeat, diagnose):
         for _ in range(repeat):
             cpu, began = time.process_time(), time.perf_counter()
             result = await operation()
             sample = {"wall_ms": (time.perf_counter() - began) * 1000, "cpu_ms": (time.process_time() - cpu) * 1000}
-            check(result)
             sample["response_bytes"] = response_size(result)
             row["samples"].append(sample)
+            check_http_limit(result)
+            check(result)
             self.save()
         if diagnose:
             with work_counts(roots) as counts:
+                row["diagnostics"] = counts
                 result = await operation()
+            check_http_limit(result)
             check(result)
-            row["diagnostics"] = dict(counts)
         self.finish(row)
-        return row
 
 
 @pytest.fixture

@@ -5,20 +5,44 @@ own connection, before the index transaction. Applied markers use the index
 connection, so rollback cannot lose receipt or commit replay a deletion twice.
 """
 
+from __future__ import annotations
+
 import contextlib
 import hashlib
 import json
+import sqlite3
 import uuid
+from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 from ..service_health import ServiceHealth
 from . import storage
 from .store import WikiError
 
+if TYPE_CHECKING:
+    from .recovery import Permit
+
+
+class InboxReceipt(TypedDict):
+    seq: int
+    batch_id: str
+    observer_epoch: str
+    root_generation: str
+    payload: str
+    payload_hash: str
+    status: str
+    created_at: str
+
+
+# The envelope is checked here. Individual records are validated on replay.
+type PendingBatch = tuple[InboxReceipt, list[object]]
+
 PROTOCOL = 1
 
 
-def read_state(db, root, vault_id):
+def read_state(db: sqlite3.Connection, root: Path | str, vault_id: str) -> sqlite3.Row:
     """Validate receipt continuity on the caller's existing transaction."""
     state = db.execute("SELECT * FROM filesystem_state WHERE singleton=1").fetchone()
     if state is None or (state["protocol"], state["root"], state["vault_id"]) != (PROTOCOL, str(root), vault_id):
@@ -32,13 +56,13 @@ def read_state(db, root, vault_id):
     return state
 
 
-def read_inbox(db, root, vault_id):
+def read_inbox(db: sqlite3.Connection, root: Path | str, vault_id: str) -> tuple[sqlite3.Row, list[PendingBatch]]:
     """Inspect even an armed or uncertain inbox on the caller's snapshot."""
     state = read_state(db, root, vault_id)
     return state, _pending_rows(db, state)
 
 
-def _pending_rows(db, state):
+def _pending_rows(db: sqlite3.Connection, state: sqlite3.Row) -> list[PendingBatch]:
     rows = db.execute("SELECT * FROM filesystem_inbox WHERE status='pending' ORDER BY seq").fetchall()
     result = []
     for row in rows:
@@ -53,12 +77,13 @@ def _pending_rows(db, state):
                 raise ValueError("binding/protocol")
         except (ValueError, KeyError, TypeError) as exc:
             raise WikiError("Invalid filesystem receipt; durable evidence retained", 503) from exc
-        result.append((dict(row), payload["records"]))
+        result.append((cast(InboxReceipt, dict(row)), payload["records"]))
     return result
 
 
 class EventInbox:
-    def __init__(self, db_path, root, vault_id, *, recovery=None, health=None):
+    def __init__(self, db_path: Path, root: Path | str, vault_id: str, *,
+                 recovery: Permit | None = None, health: ServiceHealth | None = None) -> None:
         self.health = health if health is not None else ServiceHealth()
         self.db_path = db_path
         self.root = str(root)
@@ -68,16 +93,16 @@ class EventInbox:
             self.check(db, allow_armed=recovery is not None)
 
     @contextlib.contextmanager
-    def connect(self):
+    def connect(self) -> Iterator[sqlite3.Connection]:
         with storage.connect(self.db_path, self.health) as db:
             db.execute("BEGIN IMMEDIATE")
             yield db
 
-    def state(self, db):
+    def state(self, db: sqlite3.Connection) -> sqlite3.Row:
         """Validate receipt continuity without discarding uncertain evidence."""
         return read_state(db, self.root, self.vault_id)
 
-    def check(self, db, *, allow_armed=False):
+    def check(self, db: sqlite3.Connection, *, allow_armed: bool = False) -> sqlite3.Row:
         from . import recovery_state
 
         state = self.state(db)
@@ -88,12 +113,13 @@ class EventInbox:
             raise WikiError("Filesystem reception was interrupted before durable receipt; history is uncertain", 503)
         return state
 
-    def arm(self, epoch):
+    def arm(self, epoch: str) -> None:
         with self.connect() as db:
             self.check(db)
             db.execute("UPDATE filesystem_state SET armed_epoch=? WHERE singleton=1", (epoch,))
 
-    def receive(self, records, epoch, root_generation, *, armed=True, batch_id=None):
+    def receive(self, records: list[dict[str, Any]], epoch: str, root_generation: str, *,
+                armed: bool = True, batch_id: str | None = None) -> int | None:
         payload = json.dumps({"protocol": PROTOCOL, "root": self.root, "vault_id": self.vault_id, "root_generation": root_generation, "records": records}, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
         digest = hashlib.sha256(payload.encode()).hexdigest()
         batch_id = batch_id or uuid.uuid4().hex
@@ -116,11 +142,11 @@ class EventInbox:
                 db.execute("UPDATE filesystem_state SET armed_epoch=NULL WHERE singleton=1")
         return seq
 
-    def pending(self):
+    def pending(self) -> list[PendingBatch]:
         with self.connect() as db:
             return _pending_rows(db, self.check(db))
 
-    def applied(self, sequences):
+    def applied(self, sequences: Sequence[int]) -> bool:
         with self.connect() as db:
             self.check(db)
             if not sequences:
@@ -135,7 +161,7 @@ class EventInbox:
             raise WikiError("Partially applied filesystem batch group; evidence retained", 503)
         return False
 
-    def mark_applied(self, db, sequences):
+    def mark_applied(self, db: sqlite3.Connection, sequences: Sequence[int]) -> None:
         if not sequences:
             return
         state = self.check(db)
@@ -147,7 +173,7 @@ class EventInbox:
         db.execute(f"UPDATE filesystem_inbox SET status='applied' WHERE seq IN ({placeholders})", selected)
         db.execute("UPDATE filesystem_state SET applied_seq=? WHERE singleton=1", (selected[-1],))
 
-    def acknowledge(self, sequences):
+    def acknowledge(self, sequences: Sequence[int]) -> None:
         if not sequences:
             return
         # Keep receipt identities/hashes so a resent ID cannot carry new data.
@@ -158,7 +184,7 @@ class EventInbox:
                 raise WikiError("Cannot acknowledge unapplied filesystem events", 503)
             db.execute(f"UPDATE filesystem_inbox SET payload='' WHERE seq IN ({placeholders}) AND status='applied'", sequences)
 
-    def uncertain(self, reason):
+    def uncertain(self, reason: str) -> None:
         with self.connect() as db:
             if self.recovery is not None and self.recovery.intake:
                 self.recovery.uncertain(db, reason)

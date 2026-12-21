@@ -72,6 +72,26 @@ it("removes settled success from the activity area and keeps its saved outputs i
   expect(useSessionStore.getState().wikiJobs.original[0].outcome_count).toBe(1);
 });
 
+it("groups a completed retry after a verified successor while retaining its historical index count", async () => {
+  const cancelled = wikiJob({ status: "cancelled", settlement_phase: "confirmed",
+    effects: { recorded: 2, applied: 2, index_pending: 1 }, current_index_pending: 0 });
+  const merge = (card: typeof cancelled) => useSessionStore.getState().mergeWikiJobs("original", [card]);
+  merge(cancelled);
+  render(<WikiJobCards sessionId="original" />);
+  expect(screen.getByText(/Wiki maintenance · Cancelled/)).toBeTruthy();
+  const retried = { ...cancelled, state_version: 2, attempt: 2, settlement_phase: "none" as const, status: "running" };
+  await act(async () => merge(retried));
+  expect(screen.getByText(/Wiki maintenance · Reviewing/)).toBeTruthy();
+  const done = { ...retried, state_version: 3, status: "completed" };
+  await act(async () => merge(done));
+  expect(screen.queryByText(/Wiki maintenance · Completed/)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Completed maintenance (1 loaded)" }));
+  expect(screen.getByText(/Earlier versions without confirmed indexing \(1\) are covered/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Completed maintenance (1 loaded)" }));
+  await act(async () => merge({ ...done, state_version: 4, current_index_pending: 1 }));
+  expect(screen.getByText(/Wiki maintenance · Completed/)).toBeTruthy();
+});
+
 it.each([
   { settlement_phase: "pending" as const },
   { settlement_phase: "attention" as const },

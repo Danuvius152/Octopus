@@ -15,6 +15,289 @@ from tests import test_wiki_maintenance_state as maintenance
 client = maintenance.client
 
 
+@pytest.mark.parametrize("worker", [False, True])
+async def test_html_confirmation_binds_original_occurrence_and_current_passage(client, tmp_path, monkeypatch, worker):
+    from contextlib import nullcontext
+
+    from server.wiki import extract, store
+    from tests.wiki_job_runtime import active_worker
+
+    note = "Library/note.md"
+    source = "Library/source.html"
+    raw = "<p>Start<p>New context<p>Original claim<p>Other condition"
+    article = ("---\nsources:\n  - {resource: source.html, revision: old, location: L2}\n"
+               "  - {resource: source.html, revision: old, location: L3}\n---\n# Note\nExisting explanation.\n")
+    vault, config, jobs = await maintenance.prepare(client, tmp_path, {note: article, source: raw})
+    async with (active_worker(config, [note], client=client) if worker else nullcontext()) as session:
+        headers = session.headers if worker else client.headers
+
+        async def read(doc, **params):
+            response = await client.get("/api/wiki/read", headers=headers, params={"doc": doc, **params})
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        document = await read(note)
+        body = {"doc": document["id"], "expected_revision": document["revision"],
+                "operation": "confirm_sources", "reason": "Review only the selected passage"}
+
+        async def submit(check, status=200, auth=None):
+            response = await client.post("/api/wiki/revise", headers=auth or headers, json=body | {"checks": [check]})
+            assert response.status_code == status, response.text
+            return response.json()
+
+        with monkeypatch.context() as old:
+            original_extract = extract.extract
+
+            def old_extract(data, suffix):
+                result = original_extract(data, suffix)
+                if suffix == ".html":
+                    result["text"] = "Start\nOriginal claim\nOther condition"
+                return result
+
+            old.setattr(store, "extract", old_extract)
+            old.setattr(extract, "HTML_BODY_VERSION", "earlier")
+            earlier = await read(source)
+            check = {"doc": earlier["id"], "resource": "source.html", "location": "L2",
+                     "revision": earlier["revision"], "text_revision": earlier["text_revision"], "original_location": "L2"}
+            first = await submit(check)
+            old_refs = (await read(note))["metadata"]["source_refs"]
+            assert [ref["status"] for ref in old_refs] == ["indexed", "changed"]
+        current = await read(source, length=1)
+        assert current["revision"] == earlier["revision"] and current["text_revision"] != earlier["text_revision"]
+        refs = (await read(note))["metadata"]["source_refs"]
+        assert [ref["status"] for ref in refs] == ["changed", "changed"]
+        assert refs[0]["confirmation_receipt_id"] == first["receipt_id"]
+        assert (await maintenance.state(client, note))["items"][0]["source_warnings"] == {"changed": 2}
+        await submit(check, 409)
+        await submit({k: v for k, v in check.items() if k != "text_revision"}, 409)
+        moved = check | {"text_revision": current["text_revision"], "location": "L3"}
+        await submit({k: v for k, v in moved.items() if k != "original_location"}, 422)
+        await submit(moved | {"occurrence": refs[1]["occurrence"]}, 422)
+        moved.pop("original_location")
+        moved["occurrence"] = refs[0]["occurrence"]
+        params = {"expected_revision": current["revision"], "expected_text_revision": current["text_revision"], "location": "L3"}
+        if worker:
+            await submit(moved, 422)
+            await read(source, length=5, **params)
+            await submit(moved, 422)
+            await submit(moved, auth=client.headers)
+            await submit(moved, 422)
+        assert (await read(source, **params))["content"] == "Original claim\n"
+        second = await submit(moved)
+        assert second["receipt_id"] != first["receipt_id"]
+    registry.block(jobs.user_id)
+    registry.unblock(jobs.user_id)
+    registry.store(jobs.user_id).refresh()
+    reopened = await maintenance.state(client, note)
+    assert reopened["items"] and reopened["items"][0]["source_warnings"] == {"changed": 1}, reopened
+    current_refs = (await maintenance.current_read(client, note)).json()["metadata"]["source_refs"]
+    assert current_refs[0]["location"] == "L2" and current_refs[0]["confirmed_location"] == "L3"
+    assert current_refs[0]["confirmation_receipt_id"] == second["receipt_id"]
+    assert current_refs[0]["status"] == "indexed" and current_refs[1] == refs[1]
+    assert (vault / note).read_text() == article and (vault / source).read_text() == raw
+
+
+@pytest.mark.parametrize("legacy_fields,status", [
+    ({}, "changed"), ({"revision": ""}, "version_unknown"), ({"location": ""}, "version_unknown"),
+])
+async def test_published_html_reference_and_unversioned_receipt_need_one_explicit_recheck(
+    client, tmp_path, legacy_fields, status,
+):
+    from server.wiki import operations
+
+    _, config, jobs = await maintenance.prepare(client, tmp_path, {"Library/source.htm": "<p>Evidence"})
+    source = jobs.store.read("Library/source.htm")
+    note = "Library/consumer.md"
+    ref = {"doc": source["id"], "revision": source["revision"], "location": "L1"}
+    result = await client.post("/api/wiki/publish", json={
+        "path": note, "expected_revision": None, "kind": "concept", "sources": [ref],
+        "reason": "New interpretation", "content": "# Consumer\nAn interpretation.\n"})
+    assert result.status_code == 200, result.text
+    article = jobs.store.read(note)
+    assert article["stale"]
+    with jobs.store.connect() as db:
+        observation = source_bindings.current(db, article["id"])
+        entry = observation["entries"][0]
+        prior = ref | legacy_fields
+        legacy = operations.record(db, doc_id=article["id"], path=note, before=article["revision"],
+                                   after=article["revision"], operation="confirm_sources", reason="Legacy",
+                                   details={"source_confirmation": {"observation": observation["id"], "checks": [
+                                       prior | {"ordinal": 0, "occurrence": entry["occurrence_id"], "binding": entry["binding_id"]}]}})
+        original = db.execute("SELECT details FROM operation_receipts WHERE id=?", (legacy,)).fetchone()[0]
+    recorded = jobs.store.read(note)["metadata"]["source_refs"][0]
+    assert recorded["confirmation_receipt_id"] == legacy and recorded["status"] == status
+    assert (recorded["confirmed_revision"], recorded["confirmed_location"]) == (prior["revision"], prior["location"])
+    assert (await maintenance.state(client, note))["items"][0]["source_warnings"] == {status: 1}
+    await confirm(client, config, jobs, note, "recheck-published-html")
+    assert not jobs.store.read(note)["stale"]
+    assert not any(item["current"]["path"] == note for item in (await maintenance.state(client))["items"])
+    with jobs.store.connect() as db:
+        assert db.execute("SELECT details FROM operation_receipts WHERE id=?", (legacy,)).fetchone()[0] == original
+
+
+async def test_confirming_requires_explicit_version_and_location_even_with_empty_heading_slug(client, tmp_path):
+    note = "Library/note.md"
+    _, _, jobs = await maintenance.prepare(client, tmp_path, {
+        note: "---\nsources: [{resource: source.md, location: L1}]\n---\n# Note",
+        "Library/source.md": "# !!!\nCondition"})
+    document, source = jobs.store.read(note), jobs.store.read("Library/source.md")
+    check = {"doc": source["id"], "resource": "source.md", "revision": source["revision"], "location": "L1"}
+    for override, expected in [({"revision": ""}, 409), ({"location": ""}, 422), ({"location": " "}, 422)]:
+        response = await client.post("/api/wiki/revise", json={
+            "doc": document["id"], "expected_revision": document["revision"],
+            "operation": "confirm_sources", "reason": "Review", "checks": [check | override]})
+        assert response.status_code == expected, response.text
+    with jobs.store.connect() as db:
+        assert not db.execute("SELECT id FROM operation_receipts WHERE operation='confirm_sources'").fetchall()
+
+
+@pytest.mark.parametrize("rule", ["server.wiki.extract.HTML_BODY_VERSION", "server.wiki.format.VERSION"])
+async def test_extraction_change_at_receipt_write_rolls_back_confirmation(client, tmp_path, monkeypatch, rule):
+    from server.wiki import operations
+
+    files = {"Library/note.md": "---\nsources: [{resource: source.html, revision: old, location: L1}]\n---\n# Note",
+             "Library/source.html": "<p>Condition"}
+    _, _, jobs = await maintenance.prepare(client, tmp_path, files)
+    document = jobs.store.read("Library/note.md")
+    source = jobs.store.read("Library/source.html")
+    record = operations.record
+
+    def change_rules(*args, **kwargs):
+        receipt = record(*args, **kwargs)
+        monkeypatch.setattr(rule, "next")
+        return receipt
+
+    monkeypatch.setattr(operations, "record", change_rules)
+    response = await client.post("/api/wiki/revise", json={
+        "doc": document["id"], "expected_revision": document["revision"],
+        "operation": "confirm_sources", "reason": "Review the current passage", "checks": [{
+            "resource": "source.html", "doc": source["id"], "revision": source["revision"],
+            "text_revision": source["text_revision"], "location": "L1"}]})
+    assert response.status_code == 409, response.text
+    with jobs.store.connect() as db:
+        assert not db.execute("SELECT id FROM operation_receipts WHERE operation='confirm_sources'").fetchall()
+
+
+@pytest.mark.parametrize("change,warning", [("format", "changed"), ("encoding", "version_unknown")])
+async def test_html_recheck_expires_in_detail_and_first_maintenance_page(client, tmp_path, monkeypatch, change, warning):
+    note, source = "Library/note.md", "Library/source.html"
+    vault, config, jobs = await maintenance.prepare(client, tmp_path, {
+        note: "---\nsources: [{resource: source.html, revision: old, location: L1}]\n---\n# Note",
+        source: "<p>Condition"})
+    _, receipt = await confirm(client, config, jobs, note, "recheck-html")
+    before = jobs.store.read(source)
+    assert not jobs.store.read(note)["stale"]
+    await maintenance.state(client, note)
+    registry.block(jobs.user_id)
+    if change == "format":
+        monkeypatch.setattr("server.wiki.format.VERSION", "next")
+    else:
+        (vault / source).write_bytes(b"\xff")
+    registry.unblock(jobs.user_id)
+    store = registry.store(jobs.user_id)
+    store.refresh()
+    assert (await maintenance.state(client, note))["items"][0]["source_warnings"] == {warning: 1}
+    article = store.read(note)
+    ref = article["metadata"]["source_refs"][0]
+    assert article["stale"] and ref["status"] == warning
+    assert ref["confirmation_receipt_id"] == receipt["receipt_id"]
+    if change == "format":
+        after = store.read(source)
+        assert before["revision"] == after["revision"] and before["text_revision"] != after["text_revision"]
+
+
+async def test_upgrade_discards_cached_approval_of_excluded_source(client, tmp_path):
+    note, source = "Library/note.md", "Library/asset.pdf"
+    vault, _, jobs = await maintenance.prepare(client, tmp_path, {source: "%PDF"})
+    revision = jobs.store.read(source)["revision"]
+    (vault / note).write_text(f"---\nsources: [{{resource: asset.pdf, revision: {revision}, location: L1}}]\n---\n# Note")
+    jobs.store.refresh()
+    await maintenance.state(client, note)
+    with jobs.store.connect() as db:
+        db.execute("UPDATE maintenance_input_state SET version='maintenance-inputs-v11'")
+        assert db.execute("""UPDATE maintenance_projection SET summary_json=json_set(
+            summary_json,'$.source_warnings',json('{}')) WHERE path=?""", (note,)).rowcount == 1
+    registry.block(jobs.user_id)
+    registry.unblock(jobs.user_id)
+    store = registry.store(jobs.user_id)
+    store.refresh()
+    assert (await maintenance.state(client, note))["items"][0]["source_warnings"] == {"version_unknown": 1}
+    assert store.read(note)["stale"]
+
+
+async def test_confirmed_html_move_rechecks_path_eligibility(client, tmp_path):
+    note, source = "Library/note.md", "Library/source.html"
+    vault, config, jobs = await maintenance.prepare(client, tmp_path, {
+        note: "---\nsources: [{resource: source.html, revision: old, location: L1}]\n---\n# Note",
+        "Library/static/other.txt": "Other"})
+    # The observation predates resolution of its target.
+    (vault / source).write_text("<p>Condition")
+    jobs.store.refresh()
+    _, receipt = await confirm(client, config, jobs, note, "confirm-before-move")
+    store = jobs.store
+    original = store.read(source)
+    assert not (await maintenance.state(client, note))["items"][0]["source_warnings"]
+    for destination, excluded in [("Library/moved.html", False), ("Library/static/moved.html", True),
+                                  ("Library/source.html", False)]:
+        (vault / source).rename(vault / destination)
+        source = destination
+        store.refresh()
+        moved = (await maintenance.current_read(client, original["id"])).json()
+        assert moved["path"] == destination and moved["revision"] == original["revision"]
+        assert moved.get("status", "ok") == ("excluded" if excluded else "ok")
+        article = (await maintenance.current_read(client, note)).json()
+        ref = article["metadata"]["source_refs"][0]
+        assert ref["doc"] == original["id"] and ref["confirmation_receipt_id"] == receipt["receipt_id"]
+        assert ref["status"] == ("version_unknown" if excluded else "indexed")
+        assert article["stale"] is excluded
+        warnings = {"version_unknown": 1} if excluded else {}
+        item = (await maintenance.state(client, note))["items"][0]
+        assert item["source_warnings"] == warnings and item["actionable"] is excluded
+        compact = await client.get("/api/wiki/read", params={"doc": note, "view": "compact"})
+        assert compact.json().get("warnings", {}).get("sources", {}) == warnings
+
+
+async def test_malformed_confirmation_rejected_online_and_offline(client, tmp_path):
+    from server.storage_verification import verify_wiki
+    from server.wiki.store import WikiError
+
+    note = "Library/note.md"
+    _, config, jobs = await maintenance.prepare(client, tmp_path, {
+        note: "---\nsources: [{resource: source.html, revision: old, location: L1}]\n---\n# Note",
+        "Library/source.html": "<p>Condition"})
+    _, receipt = await confirm(client, config, jobs, note, "recheck-html")
+    store = jobs.store
+    with store.connect() as db:
+        verify_wiki(db, config)
+        db.execute("UPDATE wiki_protocols SET version=1 WHERE name='registration_config'")
+        with pytest.raises(WikiError, match="incompatible"):
+            verify_wiki(db, config)
+        db.rollback()
+        details = db.execute("SELECT details FROM operation_receipts WHERE id=?", (receipt["receipt_id"],)).fetchone()[0]
+    original = json.loads(details)["source_confirmation"]
+    check = original["checks"][0]
+    invalid_checks = [{k: v for k, v in check.items() if k != key}
+                      for key in ("ordinal", "occurrence", "binding", "doc", "revision", "location")]
+    invalid_checks.extend(check | {"ordinal": value} for value in (False, -1, 1, "0"))
+    invalid_checks.extend(check | {"extraction": value} for value in (None, {}, "g" * 64, "a" * 63))
+    invalid_checks.extend(check | {key: None} for key in ("occurrence", "binding", "doc", "revision", "location"))
+    invalid_checks.extend(check | {key: ""} for key in ("revision", "location"))
+    invalid_checks.extend(check | {key: uuid.uuid4().hex} for key in ("occurrence", "binding", "doc"))
+    invalid = [original | {"checks": [bad]} for bad in invalid_checks]
+    invalid.extend([None, {"checks": [check]}, original | {"observation": 1}, original | {"checks": []},
+                    original | {"checks": {}}, original | {"checks": [None]},
+                    original | {"checks": [check, check]}, original | {"observation": uuid.uuid4().hex}])
+    for malformed in invalid:
+        with store.connect() as db:
+            db.execute("""UPDATE operation_receipts SET details=json_set(details,
+                '$.source_confirmation',json(?)) WHERE id=?""",
+                (json.dumps(malformed), receipt["receipt_id"]))
+            with pytest.raises(WikiError, match="source confirmation"):
+                verify_wiki(db, config)
+        with pytest.raises(WikiError, match="source confirmation"):
+            store.read(note)
+
+
 async def confirm(client, config, jobs, path, key, *, read_sources=True):
     job = jobs.maintain(key, "", "Recheck the existing direct sources", [path], None, [], "human")
     session = SimpleNamespace(id="source-confirmation-worker", user_id=jobs.user_id,
@@ -36,7 +319,8 @@ async def confirm(client, config, jobs, path, key, *, read_sources=True):
             else:
                 current = jobs.store.read(ref["doc"])
             checks.append({"resource": ref["resource"], "doc": current["id"],
-                           "revision": current["revision"], "location": ref["location"]})
+                           "revision": current["revision"], "location": ref["location"],
+                           "text_revision": current["text_revision"]})
         response = await client.post("/api/wiki/revise", headers=headers, json={
             "doc": document["id"], "expected_revision": document["revision"],
             "operation": "confirm_sources", "checks": checks,
@@ -86,8 +370,11 @@ async def test_three_reciprocal_notes_finish_source_review_without_version_churn
     assert unaffected["source_warnings"] == {} and not unaffected["actionable"]
 
 
-@pytest.mark.parametrize("transition", ["move", "journal_move", "unchanged_save", "reopen_rebuild", "edit", "restore_same_bytes", "restore_after_edit", "copy", "replace_source"])
-async def test_source_checks_follow_moves_and_rebuilds_but_not_restores_or_copies(client, tmp_path, transition):
+@pytest.mark.parametrize("transition", [
+    "move", "interrupted_move", "journal_move", "interrupted_journal_move", "unchanged_save", "reopen_rebuild",
+    "edit", "restore_same_bytes", "restore_after_edit", "copy", "replace_source",
+])
+async def test_source_checks_follow_moves_and_rebuilds_but_not_restores_or_copies(client, tmp_path, transition, monkeypatch):
     vault, config, jobs = await maintenance.prepare(client, tmp_path, {"Library/source.md": "# Source\nA condition.\n"})
     store = jobs.store
     history = WikiHistory(store)
@@ -97,16 +384,36 @@ async def test_source_checks_follow_moves_and_rebuilds_but_not_restores_or_copie
     with store.connect() as db:
         observation = source_bindings.current(db, before["id"])
     path = "Library/note.md"
-    if transition in {"move", "journal_move"}:
+    if transition.endswith("move"):
         path = "Library/moved.md"
-        if transition == "journal_move":
+        journal = transition.endswith("journal_move")
+        if journal:
             atomic(history.state / "external-change.json", json.dumps({
-                "version": 2, "source_binding_protocol": 1, "id": uuid.uuid4().hex,
+                "version": 3, "phase": "dispatched", "source_binding_protocol": 1, "id": uuid.uuid4().hex,
                 "before": history.capture_external(), "paths": None,
                 "actor": "app:sapphire", "reason": "rename",
             }).encode())
         (vault / "Library/note.md").rename(vault / path)
-        if transition == "journal_move":
+        if transition.startswith("interrupted_"):
+            from server.wiki import store as store_module
+
+            extract = store_module.extract
+
+            def interrupted(data, suffix):
+                if data == raw:
+                    raise MemoryError("temporary extraction failure")
+                return extract(data, suffix)
+
+            with monkeypatch.context() as fault:
+                fault.setattr(store_module, "extract", interrupted)
+                if journal:
+                    history.recover()
+                store.refresh()
+                with store.connect() as db:
+                    failed = db.execute("SELECT * FROM documents WHERE path=?", (path,)).fetchone()
+                    assert (failed["id"], failed["revision"], failed["quality"]) == (before["id"], before["revision"], "error")
+                    assert source_bindings.current(db, before["id"])["id"] == observation["id"]
+        elif journal:
             history.recover()
         store.refresh()
     elif transition == "unchanged_save":
@@ -142,7 +449,7 @@ async def test_source_checks_follow_moves_and_rebuilds_but_not_restores_or_copie
         assert store.read("Library/source.md")["id"] != original["id"]
     current = (await maintenance.current_read(client, path)).json()
     ref = current["metadata"]["source_refs"][0]
-    if transition in {"move", "journal_move", "unchanged_save", "reopen_rebuild"}:
+    if transition.endswith("move") or transition in {"unchanged_save", "reopen_rebuild"}:
         assert not current["stale"] and ref["confirmation_receipt_id"] == result["receipt_id"]
         assert ref["confirmed_revision"] == ref["current_revision"]
         assert not any(item["current"]["id"] == current["id"] for item in (await maintenance.state(client))["items"])
@@ -231,3 +538,27 @@ async def test_confirmed_unversioned_source_deletion_is_stale_on_every_surface(c
         assert note["stale"] is True, route
     state = (await maintenance.state(client, document["id"]))["items"][0]
     assert state["source_warnings"] == {"missing": 1}
+
+
+@pytest.mark.parametrize("note_first", [False, True])
+async def test_command_note_reader_requirement_coexists_with_html_receipts(client, tmp_path, note_first):
+    from server.storage_verification import verify_wiki
+    from server.wiki import protocols
+
+    path = "Library/consumer.md"
+    _, config, jobs = await maintenance.prepare(client, tmp_path, {
+        path: "---\nsources: [{resource: source.html, revision: old, location: L1}]\n---\n# Consumer",
+        "Library/source.html": "<p>Condition",
+        "Library/other.md": "# Other",
+    })
+    for note in (note_first, not note_first):
+        if note:
+            async with maintenance.entry(client, request="/wiki维护 Library/other.md\n保留标题") as (headers, _):
+                result = await client.post("/api/wiki/maintain", headers=headers, json={
+                    "paths": ["Library/other.md"], "idempotency_key": "test-note"})
+                assert result.status_code == 200, result.text
+        else:
+            await confirm(client, config, jobs, path, "confirm-html")
+        with jobs.store.connect() as db:
+            verify_wiki(db, config)
+            protocols.require(db, "registration_config", 3 if note_first or note else 2)

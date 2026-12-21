@@ -106,169 +106,96 @@ asyncio.run(main())
         assert Path(config.master_key_file).read_bytes() == previous
 
 
-@pytest.mark.parametrize("managed", [True, False])
-def test_managed_startup_retries_directory_sync_before_opening_publication_storage(tmp_path, monkeypatch, managed):
-    from scripts import publish_main_19 as publisher
-    from scripts import upgrade_main_18_to_19 as upgrade
+@pytest.mark.parametrize("entry", ["service", "offline", "setup"])
+def test_unfinished_publication_requires_its_original_release(tmp_path, entry):
     from server.service_installation import (
+        InstallationError,
         InstallationOwner,
-        PublicationRecovery,
         configure_service,
         environment_path,
         profile_path,
-        publication_start_path,
     )
-    from tests.installation_settings import initialize_format_18
 
-    config, configuration = installation_settings(tmp_path)
-    with closing(sqlite3.connect(config.db_path)) as original:
-        initialize_format_18(original)
-    Path(config.master_key_file).write_text("original-test-key")
-    source = Path(__file__).resolve().parents[1]
-    if managed:
-        configure_service(config, unit="octopus.service", manager="user")
+    config, _ = installation_settings(tmp_path)
+    receipt = Path(config.db_path + ".publication-start")
+    receipt.write_bytes(b'{"format":19,"writer_started":true}')
+    receipt.chmod(0o600)
     owner = InstallationOwner(config)
-    with monkeypatch.context() as system:
-        system.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(
-            a, 0, stdout="MainPID=0\nActiveState=inactive\nJob=\n"))
-        owner.acquire_offline()
-    proof, backup = tmp_path / "baseline.json", tmp_path / "backup.db"
     try:
-        upgrade.snapshot_owned(owner, backup)
-        report = tmp_path / "old-output" / "job" / "evidence.json"
-        report.parent.mkdir(parents=True)
-        report.write_bytes(b"original")
-        plan = {"root": upgrade.report_root_binding(tmp_path / "old-output"), "original": managed}
-        inventory = publisher._reports(config, plan, backup, tmp_path / "reports.tar")
-        for name in ("plan.json", "accepted.json", "retired.json"):
-            publisher._save(tmp_path / name, plan)
-        upgrade._save_baseline(proof, {
-            "binding": upgrade._binding(config, source, backup),
-            "inventory": inventory,
-            "materials": {name: upgrade._digest(tmp_path / name) for name in
-                          ("plan.json", "accepted.json", "retired.json", "reports.tar")},
-            "target_files": {p.name: upgrade._digest(p) for p in
-                             (profile_path(config), environment_path(config)) if managed},
-        })
-        recovery = PublicationRecovery(source, proof, backup, upgrade._digest(proof))
-        owner.prepare_publication_start(source, recovery, pending=True)
-        with upgrade._reader(backup) as before, closing(sqlite3.connect(config.db_path)) as current:
-            upgrade.convert(current, before)
+        with pytest.raises(InstallationError, match="original release"):
+            if entry == "service":
+                owner.acquire()
+            elif entry == "offline":
+                owner.acquire_offline()
+            else:
+                configure_service(config, unit="octopus.service", manager="user")
+        assert receipt.read_bytes() == b'{"format":19,"writer_started":true}'
+        assert not profile_path(config).exists() and not environment_path(config).exists()
+        receipt.unlink()
+        receipt.symlink_to(tmp_path / "missing")
+        with pytest.raises(InstallationError, match="original release"):
+            owner.acquire()
+        assert receipt.is_symlink()
+        receipt.unlink()
+        owner.acquire()
     finally:
         owner.close()
-    receipt = publication_start_path(Path(config.db_path))
-    opened = tmp_path / "opened"
 
-    program = r'''
-import asyncio, json, os, sqlite3, stat, sys
+
+@pytest.mark.parametrize("managed", [True, False])
+def test_startup_preserves_committed_wal_and_refuses_reserved_storage(tmp_path, managed):
+    from server import service_installation
+
+    config, settings_file = installation_settings(tmp_path)
+    if managed:
+        service_installation.configure_service(config, unit="octopus.service", manager="user")
+    outside = tmp_path / "outside"
+    shadow = outside / "scripts"
+    shadow.mkdir(parents=True)
+    (shadow / "__init__.py").write_text('raise AssertionError("imported scripts from cwd")')
+    program = """
+import asyncio, json, sys
 from pathlib import Path
-from server import service_installation as installation
+sys.path.insert(1, sys.argv[1])
+from server import service_installation
 from server.config import settings
-
-configuration, receipt, opened = map(Path, sys.argv[1:4])
-for name, value in json.loads(configuration.read_text()).items():
+assert Path(service_installation.__file__).resolve().parents[1] == Path(sys.argv[1])
+for name, value in json.loads(Path(sys.argv[2]).read_text()).items():
     setattr(settings, name, value)
-# Exercise the managed ASGI startup with a real installation lock and profile.
-installation._verify_service = lambda profile: None
+service_installation._verify_service = lambda profile: None
 from server.main import app
-
-real_sync, real_connect = os.fsync, sqlite3.connect
-real_confirm = installation.InstallationOwner.confirm_publication_start
-confirming = False
-synced = False
-
-def confirm(owner):
-    global confirming
-    confirming = True
-    try:
-        return real_confirm(owner)
-    finally:
-        confirming = False
-
-def sync(fd):
-    global synced
-    if (confirming and stat.S_ISDIR(os.fstat(fd).st_mode)
-            and Path(os.readlink(f"/proc/self/fd/{fd}")) == receipt.parent
-            and json.loads(receipt.read_text())["writer_started"]):
-        if sys.argv[4] == "unavailable":
-            raise OSError("publication directory sync unavailable")
-        real_sync(fd)
-        synced = True
-        return
-    real_sync(fd)
-
-def connect(path, *args, **kwargs):
-    if str(path) == settings.db_path:
-        opened.write_text("synced" if synced else "unconfirmed")
-    return real_connect(path, *args, **kwargs)
-
-os.fsync = sync
-sqlite3.connect = connect
-installation.InstallationOwner.confirm_publication_start = confirm
 
 async def start():
     async with app.router.lifespan_context(app):
-        assert opened.read_text() == ("synced" if receipt.exists() else "unconfirmed")
+        print("admitted")
 
 asyncio.run(start())
-'''
-    argv = [sys.executable, "-c", program, str(configuration), str(receipt), str(opened)]
-    def refused():
-        failed = subprocess.run([*argv, "invalid"], cwd=source, capture_output=True, text=True, timeout=15)
-        assert failed.returncode == 70, failed.stderr
-        assert json.loads(receipt.read_text())["writer_started"] is False
-        assert not opened.exists()
+"""
+    release = Path(service_installation.__file__).resolve().parents[1]
 
-    refused()  # Converted, but not yet released by the publisher.
-    with monkeypatch.context() as system:
-        system.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(
-            a, 0, stdout="MainPID=0\nActiveState=inactive\nJob=\n"))
-        owner.acquire_offline()
-    try:
-        upgrade.verify_running_recovery(config, recovery, writer_started=False)
-        owner.prepare_publication_start(source, recovery)
-    finally:
-        owner.close()
-    original_receipt = receipt.read_bytes()
-    report.write_bytes(b"modified")
-    refused()
-    report.unlink()
-    with pytest.raises(RuntimeError, match="report"):
-        upgrade.verify_running_recovery(config, recovery, writer_started=False)
-    report.write_bytes(b"original")
-    receipt.write_text(json.dumps(json.loads(original_receipt) | {"format": 18}))
-    refused()
-    receipt.write_bytes(original_receipt)
-    displaced = backup.rename(tmp_path / "displaced.db")
-    refused()
-    displaced.rename(backup)
-    original_proof = proof.read_bytes()
-    proof.write_bytes(original_proof + b" ")
-    refused()
-    proof.write_bytes(original_proof)
-    for _ in range(2):
-        failed = subprocess.run([*argv, "unavailable"], cwd=source, capture_output=True, text=True, timeout=15)
-        assert json.loads(receipt.read_text())["writer_started"] is True
-        assert not opened.exists(), failed.stderr
-        assert failed.returncode == 70, failed.stderr
+    def start():
+        return subprocess.run([sys.executable, "-c", program, release, settings_file],
+                              cwd=outside, capture_output=True, text=True, timeout=15)
 
-    recovered = subprocess.run([*argv, "available"], cwd=source, capture_output=True, text=True, timeout=15)
-    assert recovered.returncode == 0, recovered.stderr
-    assert opened.read_text() == "synced"
-    report.write_bytes(b"edited after startup")
-    with closing(sqlite3.connect(config.db_path)) as current:
-        current.execute("INSERT INTO users(id,username,password_hash,created_at) VALUES ('new','new','test','now')")
-        current.commit()
-    for retire in (False, True):
-        if retire:
-            receipt.unlink()
-        opened.unlink()
-        result = subprocess.run([*argv, "available"], cwd=source, capture_output=True, text=True, timeout=15)
-        assert result.returncode == 0, result.stderr
-        with closing(sqlite3.connect(config.db_path)) as current:
-            assert current.execute("SELECT id FROM users WHERE id='new'").fetchone() == ("new",)
-        assert report.read_bytes() == b"edited after startup"
-    assert profile_path(config).exists() is managed
+    receipt = Path(config.db_path + ".publication-start")
+    receipt.write_bytes(b"reserved")
+    refused = start()
+    assert refused.returncode != 0 and "original release" in refused.stderr
+    assert "admitted" not in refused.stdout and not Path(config.db_path).exists()
+    assert receipt.read_bytes() == b"reserved"
+    receipt.unlink()
+    initial = start()
+    assert initial.returncode == 0 and "admitted" in initial.stdout, initial.stderr
+    with closing(sqlite3.connect(config.db_path)) as writer:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("INSERT INTO users(id,username,password_hash,created_at) VALUES ('new','new','test','now')")
+        writer.commit()
+        assert Path(config.db_path + "-wal").stat().st_size > 0
+        restarted = start()
+        assert restarted.returncode == 0 and "admitted" in restarted.stdout, restarted.stderr
+        # The pre-restart connection could still see a displaced database.
+        with closing(sqlite3.connect(Path(config.db_path).as_uri() + "?mode=ro", uri=True)) as reader:
+            assert reader.execute("SELECT id FROM users WHERE id='new'").fetchone() == ("new",)
 
 
 @pytest.fixture

@@ -1,4 +1,5 @@
 import { selectSession } from "../lib/selectSession";
+import { sessions } from "../lib/sessionList";
 import { phaseLabel } from "../lib/delegationState";
 import { delegationControlFinished, refreshDelegations, watchDelegation } from "../lib/delegationReads";
 /**
@@ -32,7 +33,7 @@ import {
 import { projectToolCall } from "../lib/toolIdentity";
 import { useSessionStore, type Delegation, type Message } from "../stores/sessionStore";
 import { useTaskControl } from "../hooks/useTaskControl";
-import { TaskControlFeedback } from "./TaskControlFeedback";
+import { TaskControlFeedback, TaskRefreshButton } from "./TaskControlFeedback";
 
 const STATUS_LABEL: Record<Delegation["state"], string> = {
   running: "running",
@@ -110,52 +111,59 @@ export function DelegationRoundCard({
   const match = useSessionStore(useShallow((s) => (s.delegations[sessionId] || []).find((delegation) =>
     Boolean(delegationId && workId) && delegation.delegation_id === delegationId && delegation.work_id === workId
   )));
-  const control = useTaskControl(sessionId, JSON.stringify([delegationId, workId]));
+  const control = useTaskControl(sessionId, JSON.stringify([delegationId, workId]), (s) =>
+    !!s.delegations[sessionId]?.some((row) => row.delegation_id === delegationId && row.work_id === workId && row.state !== "running"));
   const state = match?.state;
   const displayName = match?.target_agent_name || agentName || "agent";
 
   const terminal = Boolean(state && state !== "running");
   const observationKey = JSON.stringify([sessionId, delegationId, workId, account, token, connected, generation]);
-  const [unavailable, setUnavailable] = useState<string | null>(null);
+  const [unavailable, setUnavailable] = useState<{ key: string; message: string } | null>(null);
+  const warning = !terminal && unavailable?.key === observationKey ? unavailable.message : null;
   const [retry, setRetry] = useState(0);
   // The session coordinator owns transport and retry budget; this card owns
   // only demand for its exact receipt and its publication lifetime.
   useEffect(() => {
-    if (!delegationId || !workId || terminal) return;
+    if (!token || !delegationId || !workId || terminal) return;
+    const source = sessions.capture();
     let observation: ReturnType<typeof watchDelegation> | undefined;
-    const update = () => {
+    const update = (fromList = false) => {
       // Visibility owns only this continuous consumer. Hydration and command
       // confirmations retain their independent shared-read lifetimes.
       const view = useSessionStore.getState();
-      if (document.hidden || view.mainView !== "chat" || (view.activeSessionId && view.activeSessionId !== sessionId)) {
+      if (document.hidden || !sessions.current(source) || view.connected !== connected ||
+          view.mainView !== "chat" || (view.activeSessionId && view.activeSessionId !== sessionId)) {
         observation?.cancel(); observation = undefined;
       } else if (!observation) {
         observation = watchDelegation(sessionId, { delegation_id: delegationId, work_id: workId },
-          (failed) => setUnavailable(failed ? observationKey : null));
+          (message) => setUnavailable(message ? { key: observationKey, message } : null), fromList);
       }
     };
     const unsubscribe = useSessionStore.subscribe((state, previous) => {
-      if (state.mainView !== previous.mainView || state.activeSessionId !== previous.activeSessionId) update();
+      if (!sessions.current(source) || state.connected !== connected) {
+        // A hidden card still needs a fresh scope when it becomes visible.
+        unsubscribe();
+        observation?.cancel();
+        observation = undefined;
+        setUnavailable(null);
+        setRetry((count) => count + 1);
+      } else if (state.mainView !== previous.mainView || state.activeSessionId !== previous.activeSessionId) update();
     });
-    document.addEventListener("visibilitychange", update);
-    update();
+    const visibility = () => update();
+    document.addEventListener("visibilitychange", visibility);
+    // The list has already fetched this row. Start with the next polling interval.
+    update(listed);
     return () => {
-      unsubscribe(); document.removeEventListener("visibilitychange", update);
+      unsubscribe(); document.removeEventListener("visibilitychange", visibility);
       observation?.cancel();
     };
-  }, [delegationId, workId, terminal, sessionId, observationKey, retry]);
+  }, [delegationId, workId, terminal, sessionId, observationKey, retry, connected, token, listed]);
 
   const refresh = () => {
     if (!delegationId || !workId) return;
-    void control.refresh(() => {
-      const read = refreshDelegations(sessionId, { delegation_id: delegationId, work_id: workId });
-      return { ...read, done: read.done.then((rows) => {
-        if (rows && !match) {
-          setUnavailable(null);
-          setRetry((count) => count + 1);
-        }
-        return rows;
-      }) };
+    void control.refresh(() => refreshDelegations(sessionId, { delegation_id: delegationId, work_id: workId }), () => {
+      setUnavailable(null);
+      if (!match) setRetry((count) => count + 1);
     });
   };
 
@@ -169,8 +177,10 @@ export function DelegationRoundCard({
     const url = `${window.location.origin}/api/sessions/${encodeURIComponent(
       sessionId
     )}/delegations/${encodeURIComponent(match.delegation_id)}/cancel`;
-    await control.cancel(url, { reason: "cancelled from UI", work_id: match.work_id });
-    delegationControlFinished(sessionId, match);
+    await control.cancel(url, {
+      body: { reason: "cancelled from UI", work_id: match.work_id },
+      onSettled: () => delegationControlFinished(sessionId, match),
+    });
   };
 
   const label = state ? STATUS_LABEL[state] : failed ? "failed to start" : identity ? "status unavailable" : hasResult ? "receipt unavailable" : "awaiting receipt";
@@ -191,11 +201,11 @@ export function DelegationRoundCard({
     >
       <IconSubtask size={14} className="text-primary mt-0.5 shrink-0" />
       <div className="flex-1 min-w-0 space-y-0.5">
-        <div className="flex items-center gap-2 flex-wrap">
-          <span className="font-medium truncate">
-            {request && !listed ? continued ? "Continued" : "Asked" : "Delegation to"} {displayName}
+        <div className="flex items-center gap-1">
+          <span className="font-medium truncate" title={displayName}>
+            <span className="max-sm:sr-only">{request && !listed ? continued ? "Continued" : "Asked" : "Delegation to"} </span>{displayName}
           </span>
-          <span className="inline-flex items-center gap-1 text-muted-foreground">
+          <span className="inline-flex shrink-0 items-center gap-1 text-muted-foreground">
             {state && <StatusIcon state={state} />}
             <span>{label}</span>
           </span>
@@ -204,15 +214,10 @@ export function DelegationRoundCard({
           “{request}”
         </div>}
         {listed && <div className="font-mono text-[11px]">Delegation {delegationId} · Work {workId}</div>}
-        {match?.phase && <div>{phaseLabel[match.phase]}</div>}
+        {match?.phase && match.phase !== "executing" && <div>{phaseLabel[match.phase]}</div>}
         {!match && identity && !listed && <div>Accepted delegation {delegationId}, work {workId}. Round details unavailable.</div>}
-        <TaskControlFeedback control={control} onRefresh={refresh} />
-        {unavailable === observationKey && !terminal && <div className="mt-1">
-          <div role="alert">Delegation status could not be confirmed.</div>
-        </div>}
-        {!control.result && (terminal || unavailable === observationKey) &&
-          <button type="button" className="text-primary underline disabled:opacity-50" disabled={control.pending}
-            onClick={refresh}>Refresh status</button>}
+        <TaskControlFeedback control={control} />
+        {warning && warning !== control.readError && <div role="alert">{warning}</div>}
         {returnLabel && (
           <div className="text-muted-foreground">
             <div>{returnLabel}</div>
@@ -226,6 +231,8 @@ export function DelegationRoundCard({
         )}
       </div>
       <div className="flex items-center gap-1 shrink-0">
+        {(terminal || warning || control.cancellation || control.controlError || control.readError) &&
+          <TaskRefreshButton control={control} onRefresh={refresh} />}
         {delegationId && (
           <button
             type="button"

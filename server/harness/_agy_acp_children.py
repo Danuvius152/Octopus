@@ -183,6 +183,31 @@ class AcpChild:
         return event
 
 
+def scoped_file_paths(lookup: Callable[[str], AcpChild | None], child: AcpChild | None,
+                      original: str | None, paths: set[str]) -> set[Path] | None:
+    if original is None or len(paths) > _DIRECTORY_LIMIT:
+        return None
+    cwd, additional = (child.cwd, child.additional) if child else (None, None)
+    parent = lookup(child.parent_id) if child else None
+    while parent is not None and (cwd is None or additional is None):
+        if cwd is None:
+            cwd = parent.cwd
+        if additional is None:
+            additional = parent.additional
+        parent = lookup(parent.parent_id)
+    if cwd is False or additional is False:
+        return None
+    root = Path(original)
+    authorized = (cwd or root, *(additional or ()))
+    resolved_paths: set[Path] = set()
+    for path in paths:
+        candidate = _physical_path(path, root, directory=False)
+        if candidate is None or not any(candidate.is_relative_to(directory) for directory in authorized):
+            return None
+        resolved_paths.add(candidate)
+    return resolved_paths
+
+
 class AcpChildren:
     def __init__(self) -> None:
         self.nodes: dict[str, AcpChild] = {}
@@ -287,29 +312,6 @@ class AcpChildren:
             child.foreground_revision += 1
             child.cwd = None
             child.additional = None
-
-    def scoped_file_paths(self, child: AcpChild | None, original: str | None, paths: set[str]) -> set[Path] | None:
-        if original is None or len(paths) > _DIRECTORY_LIMIT:
-            return None
-        cwd, additional = (child.cwd, child.additional) if child else (None, None)
-        parent = self.get(child.parent_id) if child else None
-        while parent is not None and (cwd is None or additional is None):
-            if cwd is None:
-                cwd = parent.cwd
-            if additional is None:
-                additional = parent.additional
-            parent = self.get(parent.parent_id)
-        if cwd is False or additional is False:
-            return None
-        root = Path(original)
-        authorized = (cwd or root, *(additional or ()))
-        resolved_paths: set[Path] = set()
-        for path in paths:
-            candidate = _physical_path(path, root, directory=False)
-            if candidate is None or not any(candidate.is_relative_to(directory) for directory in authorized):
-                return None
-            resolved_paths.add(candidate)
-        return resolved_paths
 
     def announce(self, root_id: str, parent_id: str, update: dict[str, Any], mask: Callable[[str], str], *,
                  original_directory: str | None, historical: bool = False,

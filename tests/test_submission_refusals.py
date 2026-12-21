@@ -172,7 +172,7 @@ async def test_submission_command_field_does_not_consume_command_identity(runtim
             "revision": snapshot["revision"], **command_fields,
         })})
         control = await receipt_frame(socket[1], "command_receipt")
-        assert control["accepted"] is True
+        assert control["accepted"] is False and control["code"] == "stale_command"
         assert control["client_command_id"] == "reused-control-id"
 
     assert await db.get_client_submission(session.id, "misplaced-control-id") is None
@@ -208,13 +208,13 @@ async def test_transports_accept_same_message_text_attachments_and_wiki_control(
     first = save_upload(session.id, "one.txt", b"one", user_id=session.user_id)
     second = save_upload(session.id, "two.txt", b"two", user_id=session.user_id)
     attachment_ids = [second.id, first.id]
-    content = " \n/wiki maintain  保留原文\t "
+    content = " \t/wiki maintain  保留原文\n附加说明\t "
     fields = {"content": content, "attachment_ids": attachment_ids, "wiki_mode": "auto"}
     endpoint = f"/api/sessions/{session.id}/submissions"
 
     async with session_client(manager, session) as http, session_socket(manager, session) as send:
-        async def submit(transport):
-            body = {"operation": {"kind": "message", **fields}} if transport == "typed" else fields
+        async def submit(transport, message=fields):
+            body = {"operation": {"kind": "message", **message}} if transport == "typed" else message
             payload = {"expected_backend": "codex", "client_request_id": "same-input", **body}
             if transport == "http":
                 response = await http.post(endpoint, json=payload)
@@ -222,6 +222,10 @@ async def test_transports_accept_same_message_text_attachments_and_wiki_control(
                 return response.json()
             return await send({"session_id": session.id, **payload})
 
+        refused = await submit(first_transport, fields | {"content": " \n/wiki maintain  保留原文\t "})
+        assert refused["accepted"] is False and "first line" in refused["message"]
+        assert await db.get_client_submission(session.id, "same-input") is None
+        assert starts.empty()
         original = await submit(first_transport)
         assert original["accepted"] is True and original["client_request_id"] == "same-input"
         for transport in {"http", "flat", "typed"} - {first_transport}:

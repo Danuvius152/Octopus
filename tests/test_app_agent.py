@@ -252,6 +252,30 @@ async def test_ask_opens_a_conversation_and_returns_the_reply(aam, am, db, turns
     assert os.path.isdir(session.working_dir)
 
 
+async def test_app_rejects_multiline_wiki_command_before_registration(aam, am, db, turns):
+    row = await _make_app(am, db)
+    turns.prompts.clear()
+    with pytest.raises(AppAgentError, match="first line") as refused:
+        await aam.ask(row, message="\n/wiki maintain Library/A.md")
+    assert refused.value.status_code == 422
+    assert not turns.prompts
+    await aam.ask(row, message="Question", context="/wiki\nmaintain Library/A.md")
+    assert len(turns.prompts) == 1
+
+
+async def test_app_confirms_literal_path_in_owning_account(aam, am, db, turns, tmp_path):
+    from server.wiki.registry import registry
+
+    row = await _make_app(am, db)
+    vault = tmp_path / "vault"
+    (vault / "Library").mkdir(parents=True)
+    (vault / 'Library/A "B.md').write_text("# Selected\n")
+    registry.configure(row["user_id"], vault, row["agent_id"])
+    turns.prompts.clear()
+    await aam.ask(row, message='/wiki maintain Library/A "B.md\nCheck title')
+    assert len(turns.prompts) == 1
+
+
 async def test_app_directory_and_new_requests_isolate_a_bad_bound_agent(aam, am, db, turns):
     row = await _make_app(am, db)
     bound = await db.get_agent(row["agent_id"])
@@ -1283,6 +1307,93 @@ async def test_http_chat_streams_server_sent_events(client, account_token):
     # The type is in both places on purpose — either client style works.
     assert payloads[0]["type"] == "conversation"
     assert payloads[-1]["reply"] == client.turns.reply
+
+
+@pytest.mark.parametrize("endpoint,same_path,competing", [
+    ("ask", True, None), ("chat", False, None), ("ask", True, "input"),
+    ("ask", True, "archive"), ("chat", False, "archive"),
+])
+async def test_app_rechecks_original_vault_before_accepting_first_input(
+    client, account_token, db, endpoint, same_path, competing, tmp_path, monkeypatch,
+):
+    from server.wiki.registry import registry
+
+    row = await _api_app(client, account_token)
+    agent = await db.get_system_agent()
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    path = 'A "B.md'
+    (vault / path).write_text("# Original\n")
+    registry.configure(agent["user_id"], vault, agent["id"])
+    manager = app_agent_mod.app_agent_manager
+    original = manager._register_turn
+    runs = capture_model_runs(session_manager, monkeypatch)
+    monkeypatch.setattr(session_manager, "start_message", SessionManager.start_message.__get__(session_manager))
+
+    async def switched(*args, **kwargs):
+        registered = await original(*args, **kwargs)
+        if competing == "input":
+            other = await session_manager.start_message(registered[0].id, "Keep this human input")
+            await asyncio.wait_for(other.wait(), 5)
+        if not same_path:
+            (vault / path).unlink()
+        registry.configure(agent["user_id"], vault, row["agent_id"] + "-replacement")
+        return registered
+
+    monkeypatch.setattr(manager, "_register_turn", switched)
+    if competing == "archive":
+        close = session_manager._close_original_execution
+        reserved, release = asyncio.Event(), asyncio.Event()
+
+        async def concurrent_archive(owner, command):
+            if command.reason == "archived":
+                result = await close(owner, command)
+                reserved.set()
+                await release.wait()
+                return result
+            if command.only_empty_application is None:
+                return await close(owner, command)
+            archive = asyncio.create_task(session_manager.archive_session(owner.session.id, replace=False))
+            try:
+                await asyncio.wait_for(reserved.wait(), 5)
+                return await close(owner, command)
+            finally:
+                release.set()
+                await asyncio.wait_for(archive, 5)
+
+        monkeypatch.setattr(session_manager, "_close_original_execution", concurrent_archive)
+    before = {s["id"] for s in await db.load_sessions(include_archived=True)}
+    refused = await client.post(
+        f"/apps/{row['id']}/agent/{endpoint}", json={"message": f"/wiki maintain {path}\nCheck title"},
+        headers={"Cookie": f"{applications_mod.APP_TOKEN_COOKIE}={account_token}"},
+    )
+    assert refused.status_code == 422, refused.text
+    if competing == "input":
+        conversation, = manager.list_conversations(row["id"])
+        assert [run.session_id for run in runs] == [conversation["id"]]
+        assert await db.session_has_inputs(conversation["id"])
+        return
+    assert not runs and not manager.list_conversations(row["id"])
+    if competing == "archive":
+        archived, = [s for s in await db.load_sessions(include_archived=True) if s["id"] not in before]
+        assert archived["archived"] and not await db.session_has_inputs(archived["id"])
+        return
+    assert {s["id"] for s in await db.load_sessions(include_archived=True)} == before
+
+
+@pytest.mark.parametrize("endpoint", ["ask", "chat"])
+async def test_unmatched_app_selection_refuses_before_session_creation(client, account_token, db, endpoint):
+    row = await _api_app(client, account_token)
+    client.turns.prompts.clear()
+    message = '/wiki maintain Library/first.md "Library/A.md\ncontinued.md"'
+    before = {s["id"] for s in await db.load_sessions(include_archived=True)}
+    refused = await client.post(
+        f"/apps/{row['id']}/agent/{endpoint}", json={"message": message},
+        headers={"Cookie": f"{applications_mod.APP_TOKEN_COOKIE}={account_token}"},
+    )
+    assert refused.status_code == 422 and "first line" in refused.text
+    assert {s["id"] for s in await db.load_sessions(include_archived=True)} == before
+    assert not client.turns.prompts
 
 
 @pytest.mark.asyncio

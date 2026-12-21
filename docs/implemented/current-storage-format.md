@@ -931,14 +931,66 @@ regressions cover these facts in `tests/test_applications.py` and
 
 ## Publication boundary
 
+Wiki format 17 records the HTML extraction rule digest as `extraction` in each
+applicable `source_confirmation.checks[]` entry of the operation receipt.
+It binds the pipeline, format parser and HTML body versions. Online readers,
+recovery and offline verification accept historical entries without this
+field and require 64 lowercase hexadecimal digits whenever it is present.
+They validate each confirmation against its recorded article observation.
+Each checked ordinal must occur only once and identify the recorded occurrence,
+binding and target document. Keep the checked revision and location even if
+the article or target has since changed.
+
+Before extraction digests, writers could store an empty expected revision or
+match a blank locator to an empty heading slug. Retain those strings verbatim
+even after a newer check upgrades the ledger. Such checks report
+`version_unknown` and require review. New confirmations require the actual
+source revision and a nonblank location.
+
+The first receipt with an extraction digest raises the `registration_config`
+protocol to at least 2 in the same transaction. Registered Store admission,
+recovery and offline verification accept 1 only without extraction digests.
+A reader restricted to 1 must refuse the
+ledger once 2 is recorded. Preserve the marker and recover forward. Older
+receipts retain their original occurrence, location and outcome. Missing or
+changed extraction evidence requires rechecking the current HTML passage.
+
+The first job with a `command_note` raises the same reader requirement to 3
+in its admission transaction. Both direct and checked submissions follow this
+rule. A rollback also rolls back the marker. Later source confirmations keep
+the higher requirement. Registration, recovery and offline inspection refuse
+a lower marker with a retained note. A reader limited to 1 or 2 must refuse
+the vault because it would omit the human constraint on resuming the job.
+Preserve the marker during account transfer and recover forward with a reader
+that understands the note, even after the original job has settled.
+
+The first managed source ownership record raises `registration_config` to 4
+in the same transaction. Preserve the requirement for retained history,
+recovery inputs, trash and account moves. Later writes cannot lower it.
+
+Application changes use `external-change.json` v3. During withdrawal of a
+verified unchanged intent, `external-withdrawal.json` is a second hard link
+to that journal. Before unlinking the primary name, commit `registration=2`
+with `external_withdrawal=1` to exclude older readers. Recheck the filesystem
+and restore the primary link on disagreement. After a crash, recover the
+primary name from the same inode, rejecting conflicting identities. Remove
+and sync the guard before restoring `registration=1` and dropping the
+temporary marker. This never changes `registration_config`. Preserve pending
+evidence for [offline review](../local-wsl.md#review-wiki-delete).
+
 Retire original writers and block starts before taking offline installation
 ownership. Inspect committed data, including WAL, against the complete admitted
 source and candidate declarations. The candidate's read-only verifier checks
 structure, integrity, foreign keys and typed retained facts; a matching marker
 alone is insufficient.
 
-The ACP group reader checks original opening and member identities for
-both retained steering contracts and `agy-negotiated-v1`. An installation
+Main format 19 stores the optional `tool_input.root_block_seq` on committed
+ACP root text for [browser reconciliation](frontend-transcript-view.md#浏览器有界预览与按需全文).
+The open preview exists only in memory. The ACP group reader checks original
+opening and member identities under the [recorded contract](inline-steering.md#antigravity-acp-input-groups),
+including `agy-negotiated-v1` and `agy-configuration-v2`. Run complete offline
+verification before rollback. Ordinary startup alone can miss incompatible
+coverage values. An installation
 observation establishes history membership independently of delivery.
 A destination still awaiting its human opening requires a fresh review
 when the target computes a different source revision or the physical
@@ -979,53 +1031,19 @@ the conversion's stop scope when the conversion touches their data. Complete
 installation recovery follows the separate
 [backup and restore guide](../backup-and-migrate.md#complete-backup-and-restore).
 
-The [offline publisher](../../scripts/publish_main_19.py) accepts a settled
-format 18 installation. Verify the previous release and the original writer's
-drain and exit before taking the installation lock. Bind the SQLite snapshot,
-legacy and per-account report inventories, source and target releases,
-settings, keys and stop evidence to the same recovery point. Outstanding
-jobs or unconfirmed processing of a submitted report prevent conversion.
-A failed or cancelled job that never sent a report needs no delivery receipt.
+The current release accepts main format 19 and Wiki format 17. It has no
+format 18 conversion or first-start recovery entry point. After taking the
+installation lock, service startup, offline ownership and managed setup check
+for `<resolved-db-path>.publication-start` before using the installation.
+Any entry, including a dangling symlink, or an error checking it blocks access.
+Leave the receipt and recovery files intact. Only the original frozen release
+can complete the [reserved handoff](../local-wsl.md#发布中的存储迁移).
 
-The [converter](../../scripts/upgrade_main_18_to_19.py) verifies the source
-and disables foreign keys before the transaction that removes `research_jobs`,
-rebuilds the Agent declaration and advances `user_version` to 19. Remove only
-the exact built-in `research` selection. Preserve explicit empty selections,
-other permissions, row identities, indexes, links and application references.
-Compare retained rows as well as checking foreign keys before commit. A valid
-foreign key alone cannot detect a lost binding or a reference changed to null.
-Reopen with enforcement enabled and verify the complete target. Wiki stays at 17.
-
-Publish the managed environment and then registration after the database.
-Only a verified prefix of that order can resume under the frozen plan.
-Leave standalone installations unregistered and preserve existing directories,
+Publication checks current storage and saved application resource bindings
+before switching releases. Preserve report files, evidence, custom directories,
 ownership markers, links and historical messages. Legacy report submissions
-remain readable and dismissible by their original identities. Recovery cannot
-enqueue them again. See [local handoff](../local-wsl.md#发布中的存储迁移).
-
-Under the installation lock the publisher verifies the recovery point and
-reserves the first start before converting the database. From reservation
-onward resume only under the frozen plan. Restoring the database alone leaves
-startup bound to the candidate. The managed unit stays masked across release
-and reacquisition of the lock for storage verification and the pointer switch.
-The receipt binds the verified release, the
-database and WAL, the recovery files and the current boot. Before opening a
-writable connection, the managed candidate confirms the receipt, syncs its
-directory and rechecks the paired recovery point and effective key. Startup
-keeps business admission closed and the schedule runner paused until the
-complete current storage and saved application resources pass verification.
-Before first confirmation, offline reentry compares the converted facts to the
-baseline. After confirmation, reentry verifies current facts, including WAL, and
-preserves committed startup writes and legitimate startup cleanup. The publisher
-rechecks the recovery point and current storage before recording admission for
-the matching ready process. The final publication result is synced before
-retiring the startup receipt and previous release source.
-After a reboot, an accepted publication keeps that result and the original
-admission intact. The publisher binds retirement to the current boot's managed
-process and readiness on the same database. If the startup receipt still
-exists, the offline owner verifies and rebinds it for that boot. If startup
-retirement already completed, the publisher verifies the current store and
-continues source retirement using the persisted acceptance.
+remain readable and dismissible by their original identities, including after
+unarchiving a session. Recovery cannot enqueue them again.
 
 Only verified current storage permits candidate start and credential writes.
 Do not rotate or clean credentials by opening an uncertain store. A running
@@ -1040,12 +1058,25 @@ identities without creating a second execution authority.
 
 ## Wiki 任务表示与恢复资料
 
+对已有文档，只有仍持有写入权的 History 在替换前核对目标或辅助导航引用源失败时，
+才可把本次准备记录的 `changes.status` 写为 `rejected`。保留原收据、提案和人工版本。
+拒绝记录与冲突记录使用相同的正文保留规则。未解决时两侧正文保护 90 天，
+未落地的提案不占普通历史版本名额。人工恢复成功后结清原记录，结束提案的特别保护。
+重启不能从文件差异推断未写入。旧 `conflict`、`interrupted` 和未结清的
+`prepared` 发布仍须按未知效果处理。预留新页另受原创建绑定约束。
+备份和账户搬迁原样保留变更与收据，旧读者按未应用记录保守阻断。
+
 任务 items 使用原 JSON 列的版本1与当前状态/执行阶段；业务 Python/SQL 不解释
 历史编码。每批 ExecutionRef 固定原 attempt/session/request，同一 attempt 的多批
 不能混结算。收据精确匹配保留原入队序号，job_id 只作来源坐标；普通删除、替换
 和语义改写仍撤销失效证明。bound 创建证明、applied/indexed、正文及仍需的来源
 和 receipt 独立保全。任务实体缺失时原聊天只保留已提交摘要，不另存请求档案；
 旧 attempt 控制冲突为409。
+
+任务首次接纳时，定点维护的可见附言随原任务保存在 `jobs.payload.command_note`。
+它是可选字符串，旧任务缺省无附言。待处理材料合并时核对附言，恢复沿用原值，
+不从新请求重建、不作为写入授权。在线读取、离线存储核验与账户搬迁使用同一解码，
+类型异常时保留原证据并拒绝使用。搬迁随任务原样保留，不重写附言中的路径。
 
 ## 账户搬迁的开发约定
 

@@ -124,6 +124,8 @@ def test_attempt_idle_policy_precedence(monkeypatch, global_limit, backend_limit
     from server.harness import get_harness
     from server.sessions import runtime_types
 
+    # Settings merges mapping values from the environment even for an explicit {}.
+    monkeypatch.delenv("OCTOPUS_TURN_IDLE_TIMEOUT_BY_BACKEND", raising=False)
     config = Settings(_env_file=None, turn_idle_timeout_seconds=global_limit,
                       turn_idle_timeout_by_backend={} if backend_limit is None else {"antigravity-cli": backend_limit})
     monkeypatch.setattr(runtime_types, "settings", config)

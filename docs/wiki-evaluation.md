@@ -113,6 +113,25 @@ ordering except the declared observation-time normalization.
 
 ## Model evidence and retirement
 
+Freeze source identities, original revisions, extracted text versions and
+codepoint ranges before launch. Keep four separate observations.
+
+- **Delivery.** Preserve raw JSON-RPC or SSE, client projection and returned
+  UTF-8 body separately. Correlate concurrent identical calls by native
+  thread, turn and item. Leave an ambiguous RPC association unknown.
+- **Visibility.** For another request, attempt, thread or turn, require a
+  root-side reread or independent `answerer_display` evidence identifying
+  the final root thread, turn, record position and source excerpt available
+  at decision time. Reviewers check the quotation against the frozen source.
+  Missing evidence leaves visibility unknown.
+- **Answer.** Bind the original input to the successful execution, attempt,
+  message sequence and final answer. Score each question point blind on
+  comparable held-out responses. Development probes establish mechanism only.
+- **Cost.** Measure through the associated answer, including producer and
+  return work. Check complete runs and child turns before summing usage.
+  Count bounded reads and bytes at the binary file handle. Preserve limit
+  failures and continue sampling. Search read counts are diagnostic.
+
 Register the actual model, effort, tier, source manifest and selected login
 before running paid cases. Ordinary-chat cases use the normal WebSocket entry
 and shared runtime instructions; dedicated-query cases retain their additional

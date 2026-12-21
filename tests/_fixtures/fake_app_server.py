@@ -4,15 +4,57 @@ import json
 import os
 import runpy
 import select
+import stat
 import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
+
+def private_target(name):
+    # This peer uses absolute pathlib operations. Reject links (even if
+    # subsequently removed), hard-linked files and unresolvable destinations.
+    try:
+        path = Path(name)
+        parts = path.relative_to(root).parts
+        if ".." in parts or Path.cwd() != root or not root.samefile("."):
+            return False
+        current = root
+        for part in parts:
+            current /= part
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                return True
+            if not stat.S_ISDIR(info.st_mode):
+                return current == path and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+        return True
+    except (TypeError, ValueError, OSError):
+        return False
+
+
+def observe_effect(event, args):
+    global isolated
+    if not isolated:
+        return
+    if event == "open" and args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+        isolated = private_target(args[0])
+    elif event in {"os.mkdir", "os.remove"}:
+        isolated = args[-1] == -1 and private_target(args[0])
+    elif event in {"subprocess.Popen", "os.fork", "os.posix_spawn", "os.system", "os.exec", "os.link",
+                   "os.symlink", "os.rename", "os.rmdir", "os.truncate", "sqlite3.connect", "socket.connect"}:
+        isolated = False
+
+
+root, mode = Path(sys.argv[1]), sys.argv[2]
+receipt = os.environ.pop("OCTOPUS_PEER_RECEIPT", None)
+isolated = receipt is not None and os.getpgrp() == os.getpid() and Path.cwd() == root
+if isolated:
+    sys.addaudithook(observe_effect)
+
 # Peers may be embedded with runpy from a different script directory.
 read_frames = runpy.run_path(str(Path(__file__).with_name("jsonl_frames.py")))["read_frames"]
 
-root, mode = Path(sys.argv[1]), sys.argv[2]
 history = root / "native-history.jsonl"
 metrics_enabled = (root / "native-metrics-enabled").exists()
 metrics_root = root / "codex-home" / "sessions"
@@ -463,3 +505,7 @@ if delayed is not None:
         send({"id": identifier, "result": {"turn": {"id": turn_id}}})
     else:
         send({"id": identifier, "error": {"code": -32600, "message": "Input refused before acceptance"}})
+
+# EOF handling can still write or spawn. Publish only after it has finished.
+if isolated:
+    os.write(int(receipt), json.dumps([os.getpid(), sys.orig_argv]).encode())

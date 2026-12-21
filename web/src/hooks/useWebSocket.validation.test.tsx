@@ -49,7 +49,10 @@ it("leaves malformed control and submission receipts pending until their valid o
     dispatchStates: { s: { generation: "g", revision: 1, paused: false, active_request_id: "r", active_operation: "message" as const, items: [] } } });
   const { result } = renderHook(useWebSocket);
   const socket = Socket.instances[0];
-  const control = result.current.interrupt("s");
+  const control = result.current.interrupt("s", {
+      generation: "g", revision: 1, paused: false, active_request_id: "r", active_operation: "message", items: [],
+      stop_target: { kind: "request", request_id: "r", attempt_id: "a", revision: 1 },
+    }, useSessionStore.getState().accountGeneration);
   const sent = JSON.parse(socket.send.mock.calls[0][0]);
   const submission = result.current.sendMessage("s", "Original input", undefined, undefined, "original");
   const settled = vi.fn();

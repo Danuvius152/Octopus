@@ -29,6 +29,16 @@ def test_retry_response_loss_reuses_original_control_after_worker_claim(jobs):
         jobs.retry(job["id"], **(control | {"expected_attempt": current["attempt"]}))
 
 
+async def test_verifying_proven_non_admission_does_not_turn_it_into_unknown(jobs, disk_manager):
+    job, reference = prepare(jobs, enqueue(jobs))
+    job_execution.transition(jobs, job["id"], reference, "rejected", disposition="not_admitted", retired=True)
+    jobs.update(job["id"], status="failed", session_id=None)
+    verified = await jobs.verify(job["id"], disk_manager)
+    assert verified["items"][0]["status"] != "unknown"
+    assert jobs.retry(job["id"])["status"] == "queued"
+    assert disk_manager.turns == disk_manager.sessions == 0
+
+
 def test_absent_runtime_does_not_prove_prepared_execution_retired(jobs):
     job, reference = prepare(jobs, enqueue(jobs))
     jobs.update(job["id"], status="failed", session_id=None)
@@ -129,7 +139,8 @@ async def test_verifying_failed_ingest_without_items_cannot_claim_completion(job
     assert disk_manager.turns == disk_manager.sessions == 0
 
 
-def test_scope_readmission_keeps_evidence_for_original_items_outside_new_scope(jobs):
+@pytest.mark.parametrize("prior_status", ["pending", "failed", "attention"])
+def test_scope_readmission_keeps_evidence_for_original_items_outside_new_scope(jobs, prior_status):
     from server.wiki.history import WikiHistory
     from server.wiki.registry import registry
 
@@ -139,7 +150,9 @@ def test_scope_readmission_keeps_evidence_for_original_items_outside_new_scope(j
     running = jobs.update(job["id"], status="running")
     reference = job_execution.prepare(jobs, running, running["items"], "original", "both-original")
     job_execution.transition(jobs, job["id"], reference, "rejected", disposition="not_admitted", retired=True)
-    old = jobs.update(job["id"], status="failed", session_id=None)
+    items = jobs.get(job["id"])["items"]
+    next(item for item in items if item["path"] == "Library/other.md")["status"] = prior_status
+    old = jobs.update(job["id"], status="failed", session_id=None, items=items)
     registry.configure(jobs.user_id, jobs.store.root, "replacement-curator")
     from server.wiki.jobs import WikiJobs
 
@@ -149,6 +162,58 @@ def test_scope_readmission_keeps_evidence_for_original_items_outside_new_scope(j
     retained = next(item for item in accepted["items"] if item["path"] == "Library/other.md")
     assert retained["worker_request"]["request_id"] == "both-original"
     assert retained["status"] == "excluded"
+    current.update(job["id"], status="failed")
+    retried = current.retry(job["id"])
+    assert [item["path"] for item in retried["items"] if item["status"] == "pending"] == [first["items"][0]["path"]]
+
+
+def test_scope_readmission_cannot_reset_exhausted_item(jobs):
+    from server.wiki.jobs import WikiJobs
+    from server.wiki.registry import registry
+
+    job = enqueue(jobs)
+    item = job["items"][0]
+    item.update(status="attention", retry_count=2)
+    jobs.update(job["id"], status="failed", items=[item])
+    registry.configure(jobs.user_id, jobs.store.root, "replacement-curator")
+    current = WikiJobs(jobs.user_id)
+    accepted = current.readmit(job["id"], [item["path"]])
+    assert accepted["items"][0]["status"] == "attention"
+    assert accepted["items"][0]["retry_count"] == 2
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_unconfirmed_creation_blocks_retry_and_scope_readmission(jobs, legacy):
+    from server.wiki.job_details import detail
+    from server.wiki.jobs import WikiJobs
+    from server.wiki.registry import registry
+    from tests.wiki_job_runtime import Curator
+
+    creation = {"purpose": "requested_knowledge_page", "paths": ["Library/a.md", "Library/b.md"]}
+    job = jobs.maintain("unknown-creation", "", "Create two notes", [], None, [], "human", creation=creation)
+    first, second = job["items"]
+    first.update(status="unknown")
+    if legacy:
+        first.update(status="attention", worker_request={"phase": "unknown", "attempt": job["attempt"],
+                     "session_id": "original", "request_id": "original", "retired": True})
+    second.update(status="failed")
+    jobs.update(job["id"], status="failed", items=[first, second])
+    manager = Curator(jobs)
+    current = WikiJobs(jobs.user_id)
+    for _ in range(2):
+        assert not detail(current, job["id"])["actions"]["retry"]
+        with pytest.raises(WikiError, match="unknown"):
+            current.retry(job["id"])
+        verified = await current.verify(job["id"], manager)
+        assert verified["items"][0]["status"] == "unknown"
+    registry.configure(jobs.user_id, jobs.store.root, "replacement-curator")
+    current = WikiJobs(jobs.user_id)
+    assert not detail(current, job["id"])["actions"]["readmit"]
+    with pytest.raises(WikiError, match="unknown"):
+        current.readmit(job["id"], [], creation=creation)
+    assert current.get(job["id"])["attempt"] == job["attempt"]
+    assert manager.turns == 0 and current.next_queued() is None
+    assert all(not current.store.path(path).exists() for path in creation["paths"])
 
 
 async def test_retry_reacquires_only_creation_paths_inside_readmitted_scope(jobs):

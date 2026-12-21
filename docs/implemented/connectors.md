@@ -280,6 +280,14 @@ rotation retry.
 
 ## GitHub token rotation
 
+Callers share the manager's refresh task. Cancelling a waiter leaves settlement
+with that task. If resolution fails unexpectedly while storage remains trusted,
+the waiter reads the original installation again outside the exception handler.
+A pending rotation returns `rotation_unconfirmed`. Otherwise the waiter reports
+a generic token failure. Storage health failures still propagate. Only the
+retirement callback reports the filtered cause. Shutdown reports an unexpected
+failure without chaining the driver's exception.
+
 Connect and Reconnect request `offline_access` alongside `repo read:org`.
 The [GitHub OAuth App response](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps#refreshing-an-access-token-with-a-refresh-token)
 determines the grant lifetime. Expiring responses require both tokens and

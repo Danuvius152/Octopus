@@ -43,9 +43,20 @@ async function startReset() {
   // reading explicitly before exercising the reset contract.
   fireEvent.click(screen.getByRole("button", { name: "Browse loaded content" }));
   await screen.findByRole("button", { name: "Submit" });
-  fireEvent.change(screen.getByPlaceholderText(/Send to queue/), { target: { value: "/reset" } });
-  fireEvent.click(document.querySelector<HTMLButtonElement>(".btn-send")!);
+  // No dispatch snapshot has identified a stoppable request in this session.
+  const input = screen.getByPlaceholderText("Send to queue…");
+  const queue = screen.getByRole("button", { name: "Queue message" });
+  expect(queue).toBeDisabled();
+  expect(queue).toHaveAttribute("title", "Queue message");
+  expect(screen.queryByText("Queue message")).toBeNull();
+  fireEvent.change(input, { target: { value: "/reset" } });
+  const reset = screen.getByRole("button", { name: "Reset session" });
+  expect(reset).toHaveAttribute("title", "Reset session");
+  fireEvent.click(reset);
   await waitFor(() => expect(resolve).toBeTypeOf("function"));
+  expect(input).toHaveValue("");
+  expect(input).toHaveAttribute("placeholder", "Send to queue…");
+  expect(screen.getByRole("button", { name: "Queue message" })).toBeDisabled();
   return { resolve, reject, requests };
 }
 

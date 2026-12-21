@@ -45,6 +45,8 @@ class ItemObservation:
     start: tuple[bool, str | None, str | None] | None = None
     complete: str | None = None
     spawn_call_id: str | None = None
+    commentary: bool = False
+    progress_reported: bool = False
 
     @property
     def required(self) -> bool:
@@ -60,7 +62,8 @@ class ItemObservation:
 
     @classmethod
     def started(cls, item: dict[str, Any]) -> ItemObservation:
-        return cls(item["type"], (completion_required(item), item.get("tool"), item.get("server")))
+        return cls(item["type"], (completion_required(item), item.get("tool"), item.get("server")),
+                   commentary=item.get("phase") == "commentary")
 
 
 def observation_frame(obj: dict[str, Any]) -> dict[str, Any]:

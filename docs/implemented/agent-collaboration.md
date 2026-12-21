@@ -499,7 +499,10 @@ true while the chain unwinds.
 
 `mcp__ask_agent__list()` → `GET /api/sessions/{parent_sid}/delegations`,
 returns all active rounds and the latest 25 terminal rounds for this parent,
-newest first. The browser and MCP list apply no second limit. Use the same
+newest first. Reconcile this window after acceptance of the initial round
+and each follow-up, including recovered acceptance and a terminal arriving
+first. Reading an older round individually does not extend the window.
+The browser and MCP list apply no second limit. Use the same
 parent and `GET …/delegations/{delegation_id}/rounds/{work_id}` to resolve
 a missing round. An omitted row carries no terminal evidence. Cancellation
 from the card targets that exact work. A retained receipt can outlive the

@@ -88,7 +88,7 @@ it("retains a same-value live observation when an older subagent snapshot arrive
   expect(afterOldRead.call.description).toBe("Observed progress");
 });
 
-it("retains committed return diagnostics when an older delegation list arrives", () => {
+it("retains committed return diagnostics across stale delegation lists and live running events", () => {
   const store = useSessionStore.getState();
   const running: Delegation = { delegation_id: "child", work_id: "work", parent_session_id: "s", state: "running",
     sub_session_id: "child", target_agent_id: "agent", target_agent_name: "Helper", request: "Original work",
@@ -99,6 +99,7 @@ it("retains committed return diagnostics when an older delegation list arrives",
     ...running, state: "completed", terminal_disposition: "unknown", terminal_delivery_error: "Original ACK lost",
   } });
   store.setDelegations("s", [running], before);
+  handleWsMessage({ type: "delegation_delivery", session_id: "s", delegation: running });
   expect(useSessionStore.getState().delegations.s[0]).toMatchObject({
     state: "completed", terminal_disposition: "unknown", terminal_delivery_error: "Original ACK lost",
   });

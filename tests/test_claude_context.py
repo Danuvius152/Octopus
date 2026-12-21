@@ -24,7 +24,9 @@ from server.routers.sessions import (
 from server.session_results import LiveReply
 from server.sessions import SessionManager, owner_runtime
 from server.sessions.client_submissions import submit_client_message
+from server.sessions.commands import process_command
 from server.sessions.owner import SessionOwner
+from server.sessions.owner_questions import BeginQuestionAttempt, OwnerQuestions
 from server.sessions.runtime_types import PreviousWriterUnconfirmed, SessionMailboxFull
 from tests.claude_runtime import MODEL, SID, inject, inputs
 from tests.claude_runtime import claude_runtime as claude_runtime
@@ -872,6 +874,7 @@ async def test_claude_versioned_browser_reply_roundtrip(claude_runtime, tmp_path
     snapshot = response.json()
     result = events[-1]
     scope = {session.id: "browser-session", receipt.request_id: "browser-request", result["attempt_id"]: "browser-attempt"}
+    scope[snapshot["dispatch_state"]["generation"]] = "browser-service"
 
     def stable(value):
         if isinstance(value, dict):
@@ -2316,6 +2319,908 @@ async def test_held_associates_late_steer_observation_without_confirming_lost_dr
     assert len(starts) == 2
 
 
+async def held_children(manager, session, root):
+    first, current = await hold_next(manager, session, root, 1)
+    calls = assistant(current, "five-agents")
+    calls["message"]["content"] = [
+        {"type": "tool_use", "id": f"tool-{i}", "name": "Agent", "input": {}} for i in range(5)
+    ]
+    inject(root, calls, *[
+        {"type": "system", "subtype": "task_started", "task_id": str(i),
+         "tool_use_id": f"tool-{i}", "session_id": SID} for i in range(5)
+    ], child_done(0), terminal(current))
+    assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    detail = await get_session(manager, session.id, user_id=session.user_id)
+    snapshot = detail.dispatch_state.model_dump()
+    assert snapshot["active_request_id"] is None and snapshot["input_action"] == "send"
+    target = snapshot["stop_target"]
+    assert target["kind"] == "claude_host" and target["request_id"] == first.request_id
+    return {"type": "interrupt", "session_id": session.id, "client_command_id": "stop-host",
+            "generation": snapshot["generation"], "request_id": target["request_id"],
+            "attempt_id": target["attempt_id"], "stop_target": target}
+
+
+def child_done(i):
+    return {"type": "system", "subtype": "task_notification", "session_id": SID,
+            "task_id": str(i), "status": "completed", "summary": f"done {i}"}
+
+
+async def test_evicted_child_updates_cannot_reopen_a_completed_host(claude_runtime, tmp_path):
+    manager, _, session, _, _ = claude_runtime
+    first, current = await hold_next(manager, session, tmp_path, 1)
+    calls = assistant(current, "many-agents")
+    calls["message"]["content"] = [
+        {"type": "tool_use", "id": f"tool-{i}", "name": "Agent", "input": {}} for i in range(66)
+    ]
+    frames = []
+    for i in range(66):
+        frames.extend([{"type": "system", "subtype": "task_started", "task_id": str(i),
+                        "tool_use_id": f"tool-{i}", "run_id": f"run-{i}", "session_id": SID}, child_done(i)])
+    inject(tmp_path, calls, *frames,
+           {"type": "system", "subtype": "task_progress", "task_id": "0", "session_id": SID},
+           {"type": "system", "subtype": "task_updated", "task_id": "1", "session_id": SID, "patch": {}},
+           frames[0], frames[2],
+           terminal(current))
+    assert (await asyncio.wait_for(first.wait(), 5)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    snapshot = manager.dispatch_snapshot(session.id)
+    assert "stop_target" not in snapshot and not snapshot["paused"]
+    host = session._run.backend
+    assert host.is_alive() and scope_is_live(McpScope(session.id, user_id=session.user_id, run_lease_id=host.run_lease_id))
+    detail = await get_session(manager, session.id, user_id=session.user_id)
+    assert all(card.status == "completed" for card in detail.subagents)
+
+    # The same short aliases on a new written input still identify fresh work.
+    second, next_input = await hold_next(manager, session, tmp_path, 2)
+    call = assistant(next_input, "new-agent")
+    call["message"]["content"] = calls["message"]["content"][:1]
+    inject(tmp_path, call, {**frames[0], "user_message_uuid": next_input, "run_id": "new-run"},
+           frames[0], terminal(next_input))
+    assert (await asyncio.wait_for(second.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    assert session._run.backend is host
+    assert manager.dispatch_snapshot(session.id)["stop_target"]["request_id"] == second.request_id
+    inject(tmp_path, {**child_done(0), "run_id": "new-run"})
+    async with asyncio.timeout(3):
+        while "stop_target" in manager.dispatch_snapshot(session.id):
+            await asyncio.sleep(.01)
+
+
+def agent_call(source, name, tool="agent"):
+    event = assistant(source, name)
+    event["message"]["content"] = [{"type": "tool_use", "id": tool, "name": "Agent", "input": {}}]
+    return event
+
+
+@pytest.mark.parametrize("late", [False, True])
+async def test_bound_child_keeps_its_tool_after_eviction_before_start(claude_runtime, tmp_path, monkeypatch, late):
+    manager, _, session, starts, events = claude_runtime
+    monkeypatch.setattr("server.harness.claude_code._MAX_TRACKED_SOURCES", 8)
+    first, source = await hold_next(manager, session, tmp_path, 1)
+    start = {"type": "system", "subtype": "task_started", "session_id": SID,
+             "user_message_uuid": source, "task_id": "0", "tool_use_id": "agent"}
+    inject(tmp_path, agent_call(source, "first"), *(assistant(source, f"noise-{i}") for i in range(12)),
+           start, terminal(source))
+    assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    assert manager.dispatch_snapshot(session.id)["stop_target"]["request_id"] == first.request_id
+    second, current = await hold_next(manager, session, tmp_path, 2)
+    done = {**child_done(0), "tool_use_id": "agent", "run_id": "first-run"}
+    inject(tmp_path, agent_call(current, "second"), *([] if late else [done]), terminal(current))
+    assert (await asyncio.wait_for(second.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    if late:
+        assert manager.dispatch_snapshot(session.id)["stop_target"]["request_id"] == first.request_id
+        inject(tmp_path, done)
+    async with asyncio.timeout(3):
+        while not any(e.get("summary") == "done 0" for e in events):
+            await asyncio.sleep(.01)
+    completed, = [e for e in events if e.get("summary") == "done 0"]
+    assert completed["request_id"] == first.request_id
+    state = manager.dispatch_snapshot(session.id)
+    assert "stop_target" not in state and not state["paused"] and len(starts) == 1
+    detail = await get_session(manager, session.id, user_id=session.user_id)
+    assert [card.status for card in detail.subagents if card.task_id == "0"] == ["completed"]
+
+
+@pytest.mark.parametrize("late", [False, True])
+async def test_exhausted_task_history_renews_after_last_child(claude_runtime, tmp_path, monkeypatch, late):
+    manager, _, session, starts, _ = claude_runtime
+    monkeypatch.setattr("server.harness.claude_code._MAX_REPLAY_SOURCES", 2)
+    first, source = await hold_next(manager, session, tmp_path, 1)
+    original = session._run.backend
+    start = {"type": "system", "subtype": "task_started", "session_id": SID,
+             "task_id": "0", "tool_use_id": "agent"}
+    other = {**start, "task_id": "1", "tool_use_id": "other"}
+    inject(tmp_path, agent_call(source, "first"), start, agent_call(source, "another", "other"), other,
+           child_done(0), start, *([] if late else [child_done(1)]), terminal(source))
+    assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    if late:
+        assert session._run.backend is original and original.is_alive()
+        previous = manager.dispatch_snapshot(session.id)
+        old = previous["stop_target"]
+        assert old["request_id"] == first.request_id
+        inject(tmp_path, child_done(1))
+        async with asyncio.timeout(3):
+            while "stop_target" in manager.dispatch_snapshot(session.id):
+                await asyncio.sleep(.01)
+    assert "stop_target" not in manager.dispatch_snapshot(session.id)
+    second, current = await hold_next(manager, session, tmp_path, 2)
+    inject(tmp_path, agent_call(current, "fresh", "fresh-tool"),
+           {**start, "user_message_uuid": current, "task_id": "2", "tool_use_id": "fresh-tool", "run_id": "fresh-run"},
+           terminal(current))
+    assert (await asyncio.wait_for(second.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    assert len(starts) == 2 and starts[1].resume_id == SID
+    assert original.retirement_state == "proven" and session._run.backend is not original
+    state = manager.dispatch_snapshot(session.id)
+    assert state["stop_target"]["request_id"] == second.request_id and not state["paused"]
+    if late:
+        reply = await process_command(manager, {
+            "type": "interrupt", "session_id": session.id, "client_command_id": "old-host",
+            "generation": previous["generation"], "request_id": old["request_id"],
+            "attempt_id": old["attempt_id"], "stop_target": old,
+        }, session.user_id)
+        assert reply["code"] == "stale_command" and manager.dispatch_snapshot(session.id) == state
+        assert scope_is_live(McpScope(session.id, user_id=session.user_id,
+                                      run_lease_id=session._run.backend.run_lease_id))
+    inject(tmp_path, child_done(2))
+    async with asyncio.timeout(3):
+        while "stop_target" in manager.dispatch_snapshot(session.id):
+            await asyncio.sleep(.01)
+
+
+@pytest.mark.parametrize(("start_after", "slots"), [(0, 1), (0, 2), (1, 2), (2, 2)],
+                         ids=["summary-limit", "active-limit", "history-full", "history-incomplete"])
+async def test_full_task_history_does_not_retire_a_new_child(
+    claude_runtime, tmp_path, monkeypatch, start_after, slots,
+):
+    manager, _, session, starts, events = claude_runtime
+    monkeypatch.setattr("server.harness.claude_code._MAX_REPLAY_SOURCES", 2)
+    monkeypatch.setattr("server.harness.claude_code._MAX_ACTIVE_TASKS", 2)
+    monkeypatch.setattr("server.harness.claude_code._MAX_TRACKED_TASKS", slots)
+    first, source = await hold_next(manager, session, tmp_path, 1)
+    host = session._run.backend
+
+    def launch(i):
+        return (agent_call(source, f"call-{i}", f"agent-{i}"),
+                {"type": "system", "subtype": "task_started", "session_id": SID, "task_id": str(i),
+                 "tool_use_id": f"agent-{i}", "user_message_uuid": source})
+
+    # Start the last child while both slots are occupied, just as the
+    # history fills, or after the first terminal that no longer fits.
+    middle = [child_done(0), child_done(1)]
+    middle[start_after:start_after] = launch(2)
+    inject(tmp_path, *launch(0), *launch(1), *middle, terminal(source))
+    assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    assert session._run.backend is host and host.is_alive()
+    assert not any(e.get("task_id") == "2" and e.get("status") == "interrupted" for e in events)
+    if start_after == 1:
+        assert manager.dispatch_snapshot(session.id)["stop_target"]["request_id"] == first.request_id
+    else:
+        assert "stop_target" not in manager.dispatch_snapshot(session.id)
+    inject(tmp_path, child_done(2))
+    async with asyncio.timeout(3):
+        while not any(e.get("summary") == "done 2" for e in events):
+            await asyncio.sleep(.01)
+    detail = await get_session(manager, session.id, user_id=session.user_id)
+    assert {card.task_id: card.status for card in detail.subagents} == {str(i): "completed" for i in range(3)}
+    assert detail.dispatch_state.stop_target is None and not detail.dispatch_state.paused
+    second, current = await hold_next(manager, session, tmp_path, 2)
+    assert len(starts) == 2 and starts[1].resume_id == SID
+    assert host.retirement_state == "proven" and session._run.backend is not host
+    inject(tmp_path, terminal(current))
+    assert (await asyncio.wait_for(second.wait(), 3)).outcome.status == "success"
+
+
+async def test_lost_start_prevents_capacity_retirement(claude_runtime, tmp_path, monkeypatch):
+    manager, _, session, starts, events = claude_runtime
+    monkeypatch.setattr("server.harness.claude_code._MAX_REPLAY_SOURCES", 2)
+    monkeypatch.setattr("server.harness.claude_code._MAX_ACTIVE_TASKS", 1)
+    monkeypatch.setattr("server.harness.claude_code._MAX_TRACKED_TASKS", 1)
+    first, source = await hold_next(manager, session, tmp_path, 1)
+    host = session._run.backend
+    inject(tmp_path, *[
+        {"type": "system", "subtype": "task_started", "session_id": SID, "task_id": str(i),
+         "tool_use_id": f"agent-{i}", "user_message_uuid": source} for i in range(3)
+    ], child_done(0), child_done(2), terminal(source))
+    assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    assert "stop_target" not in manager.dispatch_snapshot(session.id)
+    second, current = await hold_next(manager, session, tmp_path, 2)
+    assert len(starts) == 1 and session._run.backend is host
+    inject(tmp_path, {**child_done(1), "tool_use_id": "agent-1"}, terminal(current))
+    assert (await asyncio.wait_for(second.wait(), 3)).outcome.status == "success"
+    assert any(e.get("summary") == "done 1" and e.get("request_id") == first.request_id for e in events)
+
+
+@pytest.mark.parametrize("with_run", [False, True])
+async def test_evicted_pending_start_cannot_authorize_stop_on_replay(
+    claude_runtime, tmp_path, monkeypatch, with_run,
+):
+    manager, _, session, starts, events = claude_runtime
+    monkeypatch.setattr("server.harness.claude_code._MAX_ACTIVE_TASKS", 1)
+    monkeypatch.setattr("server.harness.claude_code._MAX_TRACKED_TASKS", 1)
+    monkeypatch.setattr("server.harness.claude_code._MAX_TRACKED_SOURCES", 8)
+    first, source = await hold_next(manager, session, tmp_path, 1)
+    host = session._run.backend
+    children = [
+        {"type": "system", "subtype": "task_started", "session_id": SID, "task_id": str(i),
+         "tool_use_id": f"agent-{i}", "user_message_uuid": source} for i in range(3)
+    ]
+    if with_run:
+        children[1]["run_id"] = "evicted-run"
+    # Child 2 displaces child 1 before its task-only terminal. Exercise
+    # both the ordinary source cache and a rollover before that terminal.
+    noise = [assistant(source, f"noise-{i}") for i in range(16)] if with_run else []
+    inject(tmp_path, *children, *noise, child_done(1), child_done(0), child_done(2),
+           children[1], terminal(source))
+    assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    state = manager.dispatch_snapshot(session.id)
+    assert "stop_target" not in state and not state["paused"]
+    assert any(e.get("summary") == "done 1" and e.get("request_id") == first.request_id for e in events)
+    assert session._run.backend is host and host.is_alive()
+    assert scope_is_live(McpScope(session.id, user_id=session.user_id, run_lease_id=host.run_lease_id))
+
+    # An independently bound new input can still reuse the short aliases.
+    second, current = await hold_next(manager, session, tmp_path, 2)
+    fresh = {**children[1], "user_message_uuid": current, "run_id": "fresh-run"}
+    inject(tmp_path, agent_call(current, "fresh", "agent-1"), fresh, children[1], terminal(current))
+    assert (await asyncio.wait_for(second.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    assert len(starts) == 1 and session._run.backend is host
+    assert manager.dispatch_snapshot(session.id)["stop_target"]["request_id"] == second.request_id
+    inject(tmp_path, {**child_done(1), "run_id": "fresh-run"})
+    async with asyncio.timeout(3):
+        while "stop_target" in manager.dispatch_snapshot(session.id):
+            await asyncio.sleep(.01)
+
+
+@pytest.mark.parametrize("bound_at_start", [True, False], ids=["bound", "unattributed"])
+@pytest.mark.parametrize("with_run", [True, False])
+async def test_completed_agent_cannot_borrow_reused_tool_after_source_eviction(
+    claude_runtime, tmp_path, monkeypatch, with_run, bound_at_start,
+):
+    manager, _, session, _, _ = claude_runtime
+    monkeypatch.setattr("server.harness.claude_code._MAX_TRACKED_SOURCES", 8)
+
+    start = {"type": "system", "subtype": "task_started", "session_id": SID,
+             "task_id": "0", "tool_use_id": "agent"}
+    if with_run:
+        start["run_id"] = "old-run"
+    first, source = await hold_next(manager, session, tmp_path, 1)
+    noise = [assistant(source, f"noise-{i}") for i in range(12)]
+    inject(tmp_path, agent_call(source, "first"), *([] if bound_at_start else noise),
+           start, child_done(0), *(noise if bound_at_start else []), terminal(source))
+    assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    host = session._run.backend
+    second, new_source = await hold_next(manager, session, tmp_path, 2)
+    inject(tmp_path, agent_call(new_source, "second"), start, terminal(new_source))
+    assert (await asyncio.wait_for(second.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    state = manager.dispatch_snapshot(session.id)
+    assert "stop_target" not in state and not state["paused"]
+    assert session._run.backend is host and host.is_alive()
+    assert scope_is_live(McpScope(session.id, user_id=session.user_id, run_lease_id=host.run_lease_id))
+    inject(tmp_path, {**start, "run_id": "new-run", "user_message_uuid": new_source})
+    async with asyncio.timeout(3):
+        while not (target := manager.dispatch_snapshot(session.id).get("stop_target")):
+            await asyncio.sleep(.01)
+    assert target["request_id"] == second.request_id
+    inject(tmp_path, {**child_done(0), "run_id": "new-run"})
+    async with asyncio.timeout(3):
+        while "stop_target" in manager.dispatch_snapshot(session.id):
+            await asyncio.sleep(.01)
+
+
+@pytest.mark.parametrize("replay_kind", [
+    "task_started", "evicted-start", "task_progress", "task_updated", "task_notification", "tool",
+])
+async def test_unattributed_replay_cannot_complete_or_relabel_an_active_child(
+    claude_runtime, tmp_path, monkeypatch, replay_kind,
+):
+    manager, _, session, _, events = claude_runtime
+    monkeypatch.setattr("server.harness.claude_code._MAX_TRACKED_SOURCES", 8)
+    old = {"type": "system", "subtype": "task_started", "session_id": SID,
+           "task_id": "0", "tool_use_id": "agent"}
+    if replay_kind == "evicted-start":
+        monkeypatch.setattr("server.harness.claude_code._MAX_TRACKED_TASKS", 1)
+    if replay_kind != "tool":
+        old["run_id"] = "old-run"
+    first, source = await hold_next(manager, session, tmp_path, 1)
+    inject(tmp_path, agent_call(source, "first"), *(assistant(source, f"noise-{i}") for i in range(12)),
+           old, child_done(0), *([child_done(1)] if replay_kind == "evicted-start" else []), terminal(source))
+    assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    host = session._run.backend
+    second, current = await hold_next(manager, session, tmp_path, 2)
+    start = {"type": "system", "subtype": "task_started", "session_id": SID,
+             "task_id": "0", "user_message_uuid": current}
+    replay = old
+    if replay_kind != "tool":
+        start["tool_use_id"] = "agent"
+        if replay_kind != "evicted-start":
+            replay = {**old, "subtype": replay_kind}
+    if replay_kind == "task_notification":
+        replay.update(status="completed", summary="stale completion")
+    tool = "fresh" if replay_kind == "tool" else "agent"
+    done = {**child_done(0), "run_id": "fresh-run", "tool_use_id": tool, "summary": "fresh completion"}
+    late = replay_kind == "task_notification"
+    inject(tmp_path, agent_call(current, "second"), agent_call(current, "extra", "fresh"),
+           start, replay, *([] if late else [done]), terminal(current))
+    assert (await asyncio.wait_for(second.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    assert not any(e.get("summary") == "stale completion" for e in events)
+    if late:
+        assert manager.dispatch_snapshot(session.id)["stop_target"]["request_id"] == second.request_id
+        inject(tmp_path, done)
+        async with asyncio.timeout(3):
+            while not any(e.get("summary") == "fresh completion" for e in events):
+                await asyncio.sleep(.01)
+    assert "stop_target" not in manager.dispatch_snapshot(session.id)
+    assert any(e.get("request_id") == second.request_id and e.get("summary") == "fresh completion" for e in events)
+    detail = await get_session(manager, session.id, user_id=session.user_id)
+    assert any(card.status == "completed" and card.summary == "fresh completion" for card in detail.subagents)
+    assert session._run.backend is host and host.is_alive() and not manager.dispatch_snapshot(session.id)["paused"]
+
+
+@pytest.mark.parametrize("form", ["task-only", "both-short-ids", "unseen-run"])
+async def test_unattributed_late_terminal_cannot_finish_a_reused_child(
+    claude_runtime, tmp_path, monkeypatch, form,
+):
+    manager, _, session, _, events = claude_runtime
+    monkeypatch.setattr("server.harness.claude_code._MAX_TRACKED_SOURCES", 8)
+    start = {"type": "system", "subtype": "task_started", "session_id": SID,
+             "task_id": "0", "tool_use_id": "agent"}
+    first, source = await hold_next(manager, session, tmp_path, 1)
+    inject(tmp_path, agent_call(source, "first"), *(assistant(source, f"noise-{i}") for i in range(12)),
+           start, terminal(source))
+    assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    second, current = await hold_next(manager, session, tmp_path, 2)
+    bound = {**start, "user_message_uuid": current}
+    if form != "unseen-run":
+        bound["run_id"] = "current"
+    inject(tmp_path, agent_call(current, "second"), bound, terminal(current))
+    assert (await asyncio.wait_for(second.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    target = manager.dispatch_snapshot(session.id)["stop_target"]
+    assert target["request_id"] == second.request_id
+    stale = {**child_done(0), "summary": "unattributed completion"}
+    if form == "both-short-ids":
+        stale["tool_use_id"] = "agent"
+    if form == "unseen-run":
+        stale["run_id"] = "late-old-run"
+    inject(tmp_path, stale, {**bound, "subtype": "task_progress", "summary": "still active"})
+    async with asyncio.timeout(3):
+        while not any(e.get("summary") == "still active" for e in events):
+            await asyncio.sleep(.01)
+    assert manager.dispatch_snapshot(session.id).get("stop_target") == target
+    assert not any(e.get("summary") == "unattributed completion" and e.get("request_id") == second.request_id
+                   for e in events)
+    done = {**child_done(0), "run_id": "current", "summary": "current completion"}
+    if form == "unseen-run":
+        done["user_message_uuid"] = current
+    inject(tmp_path, done)
+    async with asyncio.timeout(3):
+        while not any(e.get("summary") == "current completion" for e in events):
+            await asyncio.sleep(.01)
+    assert "stop_target" not in manager.dispatch_snapshot(session.id)
+    assert any(e.get("request_id") == second.request_id and e.get("summary") == "current completion" for e in events)
+
+
+@pytest.mark.parametrize("overflow", ["active", "pending", "history-full", "evicted", "rollover", "late-run"])
+async def test_known_run_can_complete_with_reused_tool_first_named_at_terminal(
+    claude_runtime, tmp_path, monkeypatch, overflow,
+):
+    manager, _, session, starts, events = claude_runtime
+    monkeypatch.setattr("server.harness.claude_code._MAX_ACTIVE_TASKS", 1)
+    monkeypatch.setattr("server.harness.claude_code._MAX_TRACKED_TASKS", 1)
+    rollover = overflow in ("rollover", "late-run")
+    if overflow == "history-full" or rollover:
+        monkeypatch.setattr("server.harness.claude_code._MAX_REPLAY_SOURCES", 3)
+    if rollover:
+        monkeypatch.setattr("server.harness.claude_code._MAX_TRACKED_SOURCES", 8)
+    first, source = await hold_next(manager, session, tmp_path, 1)
+    start = {"type": "system", "subtype": "task_started", "session_id": SID, "task_id": "0"}
+    inject(tmp_path, agent_call(source, "first"), {**start, "tool_use_id": "agent"}, child_done(0), terminal(source))
+    assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    second, current = await hold_next(manager, session, tmp_path, 2)
+    host = session._run.backend
+    filler = {**start, "task_id": "1", "user_message_uuid": current, "run_id": "filler"}
+    extra = [{**filler, "task_id": "2", "run_id": "extra"}, child_done(2)] if overflow == "evicted" else []
+    # Without a tool or run ID the start must use a fresh short task ID.
+    child_id = 2 if overflow == "late-run" else 0
+    child = {**start, "task_id": str(child_id), "user_message_uuid": current}
+    if overflow == "late-run":
+        # Also exhaust the final history slot, so even this fresh task ID
+        # cannot provide a fallback route for the later run ID.
+        inject(tmp_path, {**child, "task_id": "3"}, child_done(3))
+        extra.append({**child, "subtype": "task_progress", "run_id": "unique"})
+    else:
+        child["run_id"] = "unique"
+    if rollover:
+        # The history cannot record the native run.
+        # Force all unpinned driver sources out before the completion arrives.
+        extra.extend(assistant(current, f"noise-{i}") for i in range(20))
+    inject(tmp_path, agent_call(current, "second"), *([filler] if overflow != "active" else []),
+           child, *extra, *([child_done(1)] if overflow != "active" else []), terminal(current))
+    assert (await asyncio.wait_for(second.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    assert ("stop_target" in manager.dispatch_snapshot(session.id)) == (overflow == "active")
+    inject(tmp_path, {**child_done(child_id), "run_id": "unique", "tool_use_id": "agent", "summary": "fresh completion"})
+    async with asyncio.timeout(3):
+        while not any(e.get("summary") == "fresh completion" for e in events):
+            await asyncio.sleep(.01)
+    assert "stop_target" not in manager.dispatch_snapshot(session.id)
+    assert any(e.get("request_id") == second.request_id and e.get("summary") == "fresh completion" for e in events)
+    detail = await get_session(manager, session.id, user_id=session.user_id)
+    assert any(card.status == "completed" and card.summary == "fresh completion" for card in detail.subagents)
+    if rollover:
+        third, resumed = await hold_next(manager, session, tmp_path, 3)
+        assert host.retirement_state == "proven" and session._run.backend is not host
+        assert len(starts) == 2 and starts[1].resume_id == SID
+        inject(tmp_path, terminal(resumed))
+        assert (await asyncio.wait_for(third.wait(), 3)).outcome.status == "success"
+
+
+@pytest.mark.parametrize("kind", ["task_started", "task_progress", "task_notification"])
+async def test_replay_does_not_prevent_identified_completion(claude_runtime, tmp_path, monkeypatch, kind):
+    manager, _, session, _, events = claude_runtime
+    monkeypatch.setattr("server.harness.claude_code._MAX_TRACKED_TASKS", 1)
+    first, source = await hold_next(manager, session, tmp_path, 1)
+    old = {"type": "system", "subtype": "task_started", "session_id": SID,
+           "user_message_uuid": source, "task_id": "0", "tool_use_id": "old"}
+    replay = {**old, "subtype": kind}
+    if kind == "task_notification":
+        replay["status"] = "completed"
+    inject(tmp_path, old, child_done(0), {**old, "task_id": "1", "tool_use_id": "other"}, child_done(1),
+           {**old, "tool_use_id": "new"}, replay,
+           {**child_done(0), "tool_use_id": "new", "summary": "new completed"}, terminal(source))
+    assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    assert "stop_target" not in manager.dispatch_snapshot(session.id)
+    assert any(e.get("summary") == "new completed" for e in events)
+
+
+@pytest.mark.parametrize("scenario", ["same-attempt", "full-history", "lost-summary", "unlabelled", "shared-tool",
+                                      "labelled-task", "labelled-tool", "labelled-missing", "same-input"])
+async def test_collision_survives_task_history_limits(claude_runtime, tmp_path, monkeypatch, scenario):
+    manager, _, session, _, events = claude_runtime
+    monkeypatch.setattr("server.harness.claude_code._MAX_TRACKED_TASKS", 1)
+    if scenario != "same-attempt":
+        monkeypatch.setattr("server.harness.claude_code._MAX_REPLAY_SOURCES", 2)
+    first, source = await hold_next(manager, session, tmp_path, 1)
+    start = {"type": "system", "subtype": "task_started", "session_id": SID, "task_id": "0"}
+    bound = {**start, "user_message_uuid": source}
+    current = {**bound, "tool_use_id": "new", "run_id": "new-run"}
+    initial = dict(current)
+    if scenario == "labelled-missing":
+        initial.pop("run_id")
+    frames = []
+    if scenario == "same-attempt":
+        frames.extend([agent_call(source, "previous", "old"), {**bound, "tool_use_id": "old"}, child_done(0)])
+    # Replace the old summary or exhaust the replay budget before the collision.
+    frames.extend([{**bound, "task_id": "1", "tool_use_id": "filler"}, child_done(1),
+                   agent_call(source, "current", "new"), initial])
+    if scenario != "same-attempt":
+        conflict = {**start, "run_id": "unattributed"}
+        if scenario in ("unlabelled", "shared-tool"):
+            conflict.pop("session_id")
+        if scenario in ("shared-tool", "same-input") or scenario.startswith("labelled-"):
+            conflict["tool_use_id"] = "new"
+        if scenario == "same-input":
+            conflict["user_message_uuid"] = source
+        frames.append(conflict)
+    if scenario == "lost-summary":
+        frames.append({**start, "task_id": "2", "run_id": "other"})
+    inject(tmp_path, *frames, terminal(source))
+    assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    before = manager.dispatch_snapshot(session.id)["stop_target"]
+    assert before["request_id"] == first.request_id
+    stale = {**child_done(0), "summary": "ambiguous completion"}
+    if scenario in ("shared-tool", "labelled-tool"):
+        stale["tool_use_id"] = "new"
+    if scenario == "same-input":
+        stale["user_message_uuid"] = source
+    competing = [{**child_done(0), "run_id": "unattributed", "tool_use_id": "new",
+                  "summary": "other run completed"}] if scenario.startswith("labelled-") else []
+    # With no initial run ID, isolate the competing run's own completion.
+    notifications = competing if scenario == "labelled-missing" else [stale, *competing]
+    inject(tmp_path, *notifications, {**current, "subtype": "task_progress", "summary": "still running"})
+    async with asyncio.timeout(3):
+        while not any(e.get("summary") in {"ambiguous completion", "other run completed", "still running"}
+                      and e.get("request_id") == first.request_id for e in events):
+            await asyncio.sleep(.01)
+    state = manager.dispatch_snapshot(session.id)
+    assert state.get("stop_target") == before and not state["paused"]
+    assert not any(e.get("summary") == "ambiguous completion" for e in events)
+    assert not any(e.get("summary") == "other run completed" and e.get("request_id") == first.request_id
+                   for e in events)
+    detail = await get_session(manager, session.id, user_id=session.user_id)
+    assert any(card.summary == "still running" and card.status == "running" for card in detail.subagents)
+    inject(tmp_path, {**child_done(0), "run_id": "new-run", "summary": "identified completion"})
+    async with asyncio.timeout(3):
+        while not any(e.get("summary") == "identified completion" for e in events):
+            await asyncio.sleep(.01)
+    detail = await get_session(manager, session.id, user_id=session.user_id)
+    assert detail.dispatch_state.stop_target is None and not detail.dispatch_state.paused
+    assert any(card.summary == "identified completion" and card.status == "completed" for card in detail.subagents)
+
+
+@pytest.mark.parametrize("reuse_tool", [False, True])
+@pytest.mark.parametrize("run_at", ["start", "notification", "repeat"])
+async def test_lost_terminal_cannot_drain_a_reused_task(claude_runtime, tmp_path, monkeypatch, reuse_tool, run_at):
+    manager, _, session, starts, events = claude_runtime
+    monkeypatch.setattr("server.harness.claude_code._MAX_TRACKED_TASKS", 1)
+    monkeypatch.setattr("server.harness.claude_code._MAX_REPLAY_SOURCES", 2)
+    first, source = await hold_next(manager, session, tmp_path, 1)
+    host = session._run.backend
+    start = {"type": "system", "subtype": "task_started", "session_id": SID, "user_message_uuid": source}
+    new_tool = "old" if reuse_tool else "new"
+    stale = {**child_done(0), "summary": "stale completion"}
+    if reuse_tool:
+        stale["tool_use_id"] = "old"
+    current = {**start, "task_id": "0", "tool_use_id": new_tool}
+    if run_at == "start":
+        current["run_id"] = "new-run"
+    inject(tmp_path, {**start, "task_id": "1", "tool_use_id": "fill"}, child_done(1),
+           agent_call(source, "old-call", "old"), {**start, "task_id": "0", "tool_use_id": "old"}, child_done(0),
+           {**start, "task_id": "2", "tool_use_id": "evict"}, child_done(2),
+           agent_call(source, "new-call", new_tool), current, stale,
+           {**stale, "tool_use_id": new_tool, "run_id": "unverified-run"}, terminal(source))
+    assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    assert session._run.backend is host and host.is_alive()
+    assert not any(e.get("summary") == "stale completion" for e in events)
+    completion = {**child_done(0), "run_id": "new-run", "summary": "fresh completion"}
+    if run_at == "notification":
+        completion.update(user_message_uuid=source, tool_use_id=new_tool)
+    if run_at == "repeat":
+        inject(tmp_path, {**current, "run_id": "new-run"})
+    inject(tmp_path, completion)
+    async with asyncio.timeout(3):
+        while not any(e.get("summary") == "fresh completion" for e in events):
+            await asyncio.sleep(.01)
+    detail = await get_session(manager, session.id, user_id=session.user_id)
+    assert any(card.summary == "fresh completion" and card.status == "completed" for card in detail.subagents)
+    second, current = await hold_next(manager, session, tmp_path, 2)
+    assert len(starts) == 2 and starts[1].resume_id == SID
+    assert host.retirement_state == "proven" and session._run.backend is not host
+    inject(tmp_path, terminal(current))
+    assert (await asyncio.wait_for(second.wait(), 3)).outcome.status == "success"
+
+
+@pytest.mark.parametrize("window", ["retained", "evicted", "pending", "late", "distinct-tool"])
+async def test_unrecorded_terminal_cannot_drain_a_live_alias(claude_runtime, tmp_path, monkeypatch, window):
+    manager, _, session, starts, events = claude_runtime
+    monkeypatch.setattr("server.harness.claude_code._MAX_TRACKED_TASKS", 1)
+    monkeypatch.setattr("server.harness.claude_code._MAX_REPLAY_SOURCES", 2)
+    monkeypatch.setattr("server.harness.claude_code._MAX_ACTIVE_TASKS", 1)
+    first, source = await hold_next(manager, session, tmp_path, 1)
+    host = session._run.backend
+    bound = {"type": "system", "subtype": "task_started", "session_id": SID, "user_message_uuid": source}
+    old = {"type": "system", "subtype": "task_started", "task_id": "0", "tool_use_id": "agent",
+           "run_id": "old-run"}
+    current = {**bound, "task_id": "0", "tool_use_id": "agent", "run_id": "current-run"}
+    stale = {**child_done(0), "summary": "stale completion"}
+    completion = {**child_done(0), "summary": "current completed"}
+    if window == "distinct-tool":
+        old["tool_use_id"] = "old-agent"
+        current.pop("run_id")
+        completion["tool_use_id"] = "agent"
+    else:
+        stale["tool_use_id"] = "agent"
+        completion["run_id"] = "current-run"
+    old_done = {**old, "subtype": "task_notification", "status": "completed"}
+    # Exhaust the history. The old terminal can now survive only in the
+    # summary window. Reuse the task ID before evicting that summary.
+    inject(tmp_path, {**bound, "task_id": "1", "tool_use_id": "fill"}, child_done(1))
+    if window != "late":
+        inject(tmp_path, old, old_done)
+    if window == "pending":
+        inject(tmp_path, {**bound, "task_id": "2", "tool_use_id": "busy"})
+    inject(tmp_path, agent_call(source, "current"), current)
+    if window == "late":
+        inject(tmp_path, old_done)
+    if window == "pending":
+        inject(tmp_path, child_done(2))
+    elif window != "retained":
+        inject(tmp_path, {**child_done(3), "user_message_uuid": source})
+    inject(tmp_path, terminal(source))
+    assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    before = manager.dispatch_snapshot(session.id)
+    assert ("stop_target" in before) == (window == "late")
+    inject(tmp_path, stale, {**current, "subtype": "task_progress", "summary": "current progress"})
+    async with asyncio.timeout(3):
+        while not any(e.get("summary") in {"stale completion", "current progress"} for e in events):
+            await asyncio.sleep(.01)
+    assert not any(e.get("summary") == "stale completion" for e in events)
+    detail = await get_session(manager, session.id, user_id=session.user_id)
+    assert any(card.status == "running" and card.summary == "current progress" for card in detail.subagents)
+    assert manager.dispatch_snapshot(session.id).get("stop_target") == before.get("stop_target")
+    second, next_source = await hold_next(manager, session, tmp_path, 2)
+    assert len(starts) == 1 and session._run.backend is host and host.is_alive()
+    inject(tmp_path, terminal(next_source))
+    assert (await asyncio.wait_for(second.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    inject(tmp_path, completion)
+    async with asyncio.timeout(3):
+        while not any(e.get("summary") == "current completed" for e in events):
+            await asyncio.sleep(.01)
+    detail = await get_session(manager, session.id, user_id=session.user_id)
+    assert any(card.status == "completed" and card.summary == "current completed" for card in detail.subagents)
+    third, resumed = await hold_next(manager, session, tmp_path, 3)
+    assert len(starts) == 2 and starts[1].resume_id == SID and host.retirement_state == "proven"
+    inject(tmp_path, terminal(resumed))
+    assert (await asyncio.wait_for(third.wait(), 3)).outcome.status == "success"
+
+
+async def test_unlabelled_progress_does_not_create_a_second_task(claude_runtime, tmp_path):
+    manager, _, session, _, events = claude_runtime
+    first, source = await hold_next(manager, session, tmp_path, 1)
+    inject(tmp_path, agent_call(source, "only"),
+           {"type": "system", "subtype": "task_started", "session_id": SID, "task_id": "0", "tool_use_id": "agent"},
+           {"type": "system", "subtype": "task_progress", "task_id": "0"},
+           child_done(0), terminal(source))
+    assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    assert "stop_target" not in manager.dispatch_snapshot(session.id)
+    assert any(e.get("summary") == "done 0" and e.get("request_id") == first.request_id for e in events)
+
+
+@pytest.mark.parametrize(("count", "tracked", "window"), [(2, 2, 8), (65, 65, 1024), (3, 2, 1024)],
+                         ids=["sources", "tasks", "capacity"])
+async def test_active_child_outlives_observation_windows(claude_runtime, tmp_path, monkeypatch, count, tracked, window):
+    manager, _, session, _, _ = claude_runtime
+    monkeypatch.setattr("server.harness.claude_code._MAX_TRACKED_SOURCES", window)
+    if tracked < count:
+        # Excess starts cannot displace a live claim or grant untracked authority.
+        monkeypatch.setattr("server.harness.claude_code._MAX_ACTIVE_TASKS", tracked)
+    first, current = await hold_next(manager, session, tmp_path, 1)
+    calls = assistant(current, "agents")
+    calls["message"]["content"] = [
+        {"type": "tool_use", "id": f"tool-{i}", "name": "Agent", "input": {}} for i in range(count)
+    ]
+    inject(tmp_path, calls, *[
+        {"type": "system", "subtype": "task_started", "task_id": str(i),
+         "tool_use_id": f"tool-{i}", "session_id": SID} for i in range(count)
+    ], *(child_done(i) for i in range(1, tracked)),
+           *(assistant(current, f"noise-{i}") for i in range(10)), terminal(current))
+    assert (await asyncio.wait_for(first.wait(), 5)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    assert manager.dispatch_snapshot(session.id)["stop_target"]["kind"] == "claude_host"
+    inject(tmp_path, child_done(0))
+    async with asyncio.timeout(3):
+        while "stop_target" in manager.dispatch_snapshot(session.id):
+            await asyncio.sleep(.01)
+
+
+async def test_unbound_stop_restores_original_host_and_preserves_backlog(claude_runtime, tmp_path, monkeypatch):
+    manager, _, session, starts, _ = claude_runtime
+    old = await held_children(manager, session, tmp_path)
+    host = session._run.backend
+    binding, release = asyncio.Event(), asyncio.Event()
+    handle = OwnerQuestions.handle
+
+    async def hold_attempt(questions, command):
+        if isinstance(command, BeginQuestionAttempt) and questions.owner.session is session:
+            binding.set()
+            await release.wait()
+        return await handle(questions, command)
+
+    monkeypatch.setattr(OwnerQuestions, "handle", hold_attempt)
+    second = await manager.start_message(session.id, "Cancel before binding")
+    try:
+        await asyncio.wait_for(binding.wait(), 3)
+        opening = manager.dispatch_snapshot(session.id)
+        stop = asyncio.create_task(process_command(manager, {
+            **old, "client_command_id": "opening", "request_id": second.request_id, "attempt_id": None,
+            "stop_target": opening["stop_target"],
+        }, session.user_id))
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+    assert (await asyncio.wait_for(stop, 3))["accepted"]
+    assert (await asyncio.wait_for(second.wait(), 3)).outcome.status == "interrupted"
+    await wait_dispatch_idle(manager, session.id)
+    assert host is session._run.backend and host.is_alive() and len(starts) == 1
+    fresh = manager.dispatch_snapshot(session.id)["stop_target"]
+    assert fresh == {**old["stop_target"], "revision": fresh["revision"]}
+    assert fresh["revision"] > opening["revision"]
+    assert (await process_command(manager, old, session.user_id))["code"] == "stale_command"
+    await manager.start_message(session.id, "Waiting return", source="bg")
+    before = await get_session(manager, session.id, user_id=session.user_id)
+    assert before.dispatch_state.paused and before.dispatch_state.items
+    assert (await process_command(manager, {**old, "stop_target": fresh, "client_command_id": "fresh"},
+                                  session.user_id))["accepted"]
+    await asyncio.wait_for(host.wait_retirement(), 3)
+    after = await get_session(manager, session.id, user_id=session.user_id)
+    assert after.dispatch_state.paused and after.dispatch_state.items == before.dispatch_state.items
+    assert not after.archived and after.working_dir == before.working_dir
+    assert after.messages == before.messages and after.next_message_seq == before.next_message_seq
+
+
+async def test_child_finishes_after_held_stop_before_exit(claude_runtime, tmp_path, monkeypatch):
+    manager, _, session, _, events = claude_runtime
+    payload = await held_children(manager, session, tmp_path)
+    host = session._run.backend
+    retire = host._stop_process
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def wait_for_exit():
+        entered.set()
+        await release.wait()
+        await retire()
+
+    monkeypatch.setattr(host, "_stop_process", wait_for_exit)
+    try:
+        assert (await process_command(manager, payload, session.user_id))["accepted"]
+        await asyncio.wait_for(entered.wait(), 3)
+        assert manager.dispatch_snapshot(session.id)["stop_status"] == "stopping"
+        inject(tmp_path, child_done(1))
+        async with asyncio.timeout(3):
+            while not any(e.get("task_id") == "1" and e.get("status") == "completed" for e in events):
+                await asyncio.sleep(.01)
+        assert not any(e.get("status") == "interrupted" for e in events)
+    finally:
+        release.set()
+    await asyncio.wait_for(host.wait_retirement(), 3)
+    async with asyncio.timeout(3):
+        while manager.dispatch_snapshot(session.id).get("stop_status"):
+            await asyncio.sleep(.01)
+    detail = await get_session(manager, session.id, user_id=session.user_id)
+    assert {card.task_id: card.status for card in detail.subagents} == {
+        "0": "completed", "1": "completed", **{str(i): "interrupted" for i in range(2, 5)}}
+
+
+async def test_held_stop_after_refresh_consumes_only_the_original_target(claude_runtime, tmp_path):
+    from server.users import UserManager
+    from tests.websocket_client import connection, receipt_frame
+
+    manager, db, session, _, events = claude_runtime
+    payload = await held_children(manager, session, tmp_path)
+    original = session._run.backend
+    scope = McpScope(session.id, user_id=session.user_id, run_lease_id=original.run_lease_id)
+    bearer = await UserManager(db).issue_token(session.user_id)
+    async with connection(manager, bearer) as browser, connection(manager, bearer) as other:
+        async def send(client, data):
+            await client[0].put({"type": "websocket.receive", "text": json.dumps(data)})
+            return await receipt_frame(client[1], "command_receipt")
+
+        legacy = {k: v for k, v in payload.items() if k != "stop_target"}
+        for i, invalid in enumerate([legacy, {**legacy, "request_id": None, "attempt_id": None,
+                "revision": manager.dispatch_snapshot(session.id)["revision"]}, {**payload, "generation": "old"}]):
+            assert (await send(browser, {**invalid, "client_command_id": str(i)}))["code"] == "stale_command"
+            assert scope_is_live(scope) and not manager.dispatch_snapshot(session.id)["paused"]
+        replies = await asyncio.gather(send(browser, payload), send(other, {**payload, "client_command_id": "esc"}))
+        assert sum(r["accepted"] for r in replies) == 1
+        assert await send(browser, payload) == replies[0]
+    await asyncio.wait_for(original.wait_retirement(), 3)
+    async with asyncio.timeout(3):
+        while not any(e.get("status") == "interrupted" for e in events):
+            await asyncio.sleep(.01)
+    detail = await get_session(manager, session.id, user_id=session.user_id)
+    assert detail.dispatch_state.paused and detail.dispatch_state.stop_target is None
+    assert detail.dispatch_state.stop_status is None
+    assert any(e.get("dispatch_state", {}).get("stop_status") == "stopping" for e in events)
+    assert {card.task_id: card.status for card in detail.subagents} == {
+        "0": "completed", **{str(i): "interrupted" for i in range(1, 5)}}
+    assert (await db.read_session_result(session.id, payload["request_id"])).outcome.status == "success"
+
+
+@pytest.mark.parametrize("replace_host", [False, True])
+async def test_next_request_retires_the_displayed_stop_even_if_old_children_survive(
+    claude_runtime, tmp_path, replace_host,
+):
+    manager, _, session, starts, _ = claude_runtime
+    payload = await held_children(manager, session, tmp_path)
+    if replace_host:
+        await manager.stop_all_held_processes()
+    second, current = await hold_next(manager, session, tmp_path, 2)
+    original = session._run.backend
+    scope = McpScope(session.id, user_id=session.user_id, run_lease_id=original.run_lease_id)
+    assert (await process_command(manager, payload, session.user_id))["code"] == "stale_command"
+    assert scope_is_live(scope) and manager.dispatch_snapshot(session.id)["stop_target"]["request_id"] == second.request_id
+    inject(tmp_path, terminal(current))
+    assert (await asyncio.wait_for(second.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    snapshot = manager.dispatch_snapshot(session.id)
+    assert not snapshot["paused"]
+    assert len(starts) == 1 + int(replace_host)
+    if replace_host:
+        assert "stop_target" not in snapshot
+    else:
+        assert snapshot["stop_target"]["revision"] > payload["stop_target"]["revision"]
+    late = await process_command(manager, {**payload, "client_command_id": "late"}, session.user_id)
+    assert late["code"] == "stale_command" and scope_is_live(scope)
+    assert manager.dispatch_snapshot(session.id) == snapshot
+
+
+@pytest.mark.parametrize("root", [True, False])
+async def test_parsed_terminal_invalidates_stop_before_owner_consumes_it(claude_runtime, tmp_path, monkeypatch, root):
+    manager, db, session, _, events = claude_runtime
+    if root:
+        request, current = await hold_next(manager, session, tmp_path, 1)
+        snapshot = manager.dispatch_snapshot(session.id)
+        target = snapshot["stop_target"]
+        payload = {"type": "interrupt", "client_command_id": "root", "session_id": session.id,
+                   "generation": snapshot["generation"], "request_id": request.request_id,
+                   "attempt_id": target["attempt_id"], "stop_target": target}
+    else:
+        payload = await held_children(manager, session, tmp_path)
+    backend = session._run.backend
+    scope = McpScope(session.id, user_id=session.user_id, run_lease_id=backend.run_lease_id)
+    saving, release = asyncio.Event(), asyncio.Event()
+    original = db.has_delivery_notice
+
+    async def blocked(sid, delivery_id):
+        if delivery_id == "terminal-barrier":
+            saving.set()
+            await release.wait()
+        return await original(sid, delivery_id)
+
+    monkeypatch.setattr(db, "has_delivery_notice", blocked)
+    barrier = asyncio.create_task(manager.retain_result_notice(session.id, "terminal-barrier", "Barrier"))
+    try:
+        await asyncio.wait_for(saving.wait(), 3)
+        if root:
+            inject(tmp_path, terminal(current))
+        else:
+            inject(tmp_path, *(child_done(i) for i in range(1, 5)),
+                   {"type": "system", "subtype": "task_progress", "session_id": SID, "task_id": "4"})
+        async with asyncio.timeout(3):
+            while backend.native_attempt_ended_at is None or backend.held_work is not None:
+                await asyncio.sleep(.01)
+        stop = asyncio.create_task(process_command(manager, payload, session.user_id))
+        await asyncio.sleep(0)
+        assert scope_is_live(scope) and not stop.done()
+    finally:
+        release.set()
+        await asyncio.wait_for(barrier, 3)
+    assert (await asyncio.wait_for(stop, 3))["code"] == "stale_command"
+    if root:
+        assert (await asyncio.wait_for(request.wait(), 3)).outcome.status == "success"
+    else:
+        async with asyncio.timeout(3):
+            while sum(e.get("task_id") == "4" for e in events) < 3:
+                await asyncio.sleep(.01)
+    await wait_dispatch_idle(manager, session.id)
+    snapshot = manager.dispatch_snapshot(session.id)
+    assert not snapshot["paused"] and "stop_target" not in snapshot and scope_is_live(scope)
+
+
+async def test_failed_host_exit_publishes_unconfirmed_and_preserves_children(claude_runtime, tmp_path, monkeypatch):
+    manager, db, session, _, events = claude_runtime
+    payload = await held_children(manager, session, tmp_path)
+    original = session._run.backend
+    retire = original._stop_process
+    failed = asyncio.Event()
+
+    async def missing_proof():
+        await retire()
+        raise RuntimeError("Exit proof unavailable")
+
+    monkeypatch.setattr(original, "_stop_process", missing_proof)
+    monkeypatch.setattr(db.health, "fail", lambda *args, **kwargs: failed.set())
+    assert (await process_command(manager, payload, session.user_id))["accepted"]
+    await asyncio.wait_for(failed.wait(), 3)
+    async with asyncio.timeout(3):
+        while not any(e.get("dispatch_state", {}).get("stop_status") == "unconfirmed" for e in events):
+            await asyncio.sleep(.01)
+    detail = await get_session(manager, session.id, user_id=session.user_id)
+    assert detail.dispatch_state.stop_status == "unconfirmed" and detail.dispatch_state.stop_target is None
+    assert sum(card.status == "running" for card in detail.subagents) == 4
+
+
 @pytest.mark.parametrize("next_attempt", [False, True], ids=["held", "active"])
 async def test_stop_retires_held_process_while_admitted_observations_wait_for_publication(
     claude_runtime, tmp_path, monkeypatch, next_attempt,
@@ -2423,11 +3328,20 @@ async def test_stop_retires_held_process_while_admitted_observations_wait_for_pu
                 "session_id": SID, "status": "completed", "uuid": "active-completion"})
             await asyncio.wait_for(current_completion.wait(), 3)
         assert scope_is_live(original_scope)
-        stop = asyncio.create_task(manager.interrupt(session.id))
+        snapshot = manager.dispatch_snapshot(session.id)
+        target = snapshot["stop_target"]
+        stop = asyncio.create_task(process_command(manager, {
+            "type": "interrupt", "client_command_id": "stop-tail", "session_id": session.id,
+            "generation": snapshot["generation"], "request_id": target["request_id"],
+            "attempt_id": target["attempt_id"], "stop_target": target,
+        }, session.user_id))
         await asyncio.sleep(0)
         assert not stop.done() and not scope_is_live(original_scope)
+        if not next_attempt:
+            assert manager.dispatch_snapshot(session.id)["stop_status"] == "stopping"
+            assert "stop_target" not in manager.dispatch_snapshot(session.id)
         release_storage.set()
-        assert await asyncio.wait_for(stop, 3) is next_attempt
+        assert (await asyncio.wait_for(stop, 3))["accepted"]
         await asyncio.wait_for(original.wait_retirement(), 3)
         original_result = await database.read_session_result(session.id, first.request_id)
         async with asyncio.timeout(3):

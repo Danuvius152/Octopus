@@ -3,7 +3,6 @@ import { memo, useMemo, useState, type ReactNode } from "react";
 import {
   IconChevronDown,
   IconChevronRight,
-  IconTool,
   IconFile,
   IconArrowBarToRight,
   IconGitFork,
@@ -30,19 +29,15 @@ import { projectToolCall } from "../lib/toolIdentity";
 import { questionClosure } from "../lib/questionPresentation";
 import { backgroundResultMessage, requestSource } from "../lib/injectedTurns";
 import { MessageDetails, SavedMessageRecord } from "./MessageDetails";
-import { versionedToolOrigin, withFullToolRecord } from "../lib/versionedTool";
-import { SavedToolUpdates } from "./SavedToolUpdates";
+import { ToolRecord } from "./ToolRecord";
 import { CopiedManagedReturnStatus, ManagedReturnStatus } from "./ManagedReturnStatus";
-import { ToolInputDetails } from "./ToolInputDetails";
 import { effectiveToolInput } from "../lib/messagePresentation";
-import { nativeCardKey, nativeCardMountKey, parentHelperKey, unnamedReceipt } from "../lib/nativeOutput";
+import { nativeCardKey, nativeCardMountKey, unnamedReceipt } from "../lib/nativeOutput";
 import { chatRehypePlugins, chatRemarkPlugins } from "./chatMarkdown";
 import { markdownImageOptions } from "./MarkdownImage";
 import { chatLinkUrl } from "../lib/fileReference";
 import { ChatLink } from "./MarkdownFileLink";
 import type { ConversationHandoffSelection } from "../lib/conversationHandoff";
-import { acpToolKind, collaborationLabel, foldedSuccess, toolResultPresentation, usesSavedAcpOutput } from "./toolResultPresentation";
-import { ToolResultBlock } from "./ToolResultBlock";
 
 // Store and composer updates still render the card's controls and attribution.
 // Only unchanged completed prose skips the synchronous Markdown pipeline.
@@ -218,7 +213,6 @@ function AttachmentList({
   );
 }
 
-const noToolSettlement: Message = { role: "tool", type: "tool_result" };
 
 function AssistantActivity({ message, sessionId }: { message: Message; sessionId: string }) {
   const [open, setOpen] = useState(false);
@@ -232,7 +226,7 @@ function AssistantActivity({ message, sessionId }: { message: Message; sessionId
       Assistant activity · {rows.length} {rows.length === 1 ? "record" : "records"}
     </button>}
     {(!rows || open) && <div className={rows ? "space-y-1 pl-3" : undefined}>{(rows ?? [message]).map(row =>
-      <div key={row.seq} data-activity-seq={row.seq}>
+      <div key={row.tool_result_anchor ?? row.seq} data-activity-seq={row.tool_result_anchor ?? row.seq}>
         <MessageRecord message={row} sessionId={sessionId} onResultToggle={rows ? undefined : setOpen} />
       </div>
     )}</div>}
@@ -240,7 +234,8 @@ function AssistantActivity({ message, sessionId }: { message: Message; sessionId
 }
 
 export function MessageBubble(props: MessageBubbleProps) {
-  const activity = props.message.helper_activity || (!props.message.is_error && unnamedReceipt(props.message));
+  const receipt = props.message.tool_result_anchor !== undefined ? props.message.tool_output_message : props.message;
+  const activity = props.message.helper_activity || (receipt && !receipt.is_error && unnamedReceipt(receipt));
   return <>
     {activity ? <AssistantActivity message={props.message} sessionId={props.sessionId} /> : <MessageRecord {...props} />}
     {props.message.helper_cards?.map((row) => <NativeSubagentCard key={nativeCardKey(row)}
@@ -254,42 +249,19 @@ function MessageRecord(props: MessageBubbleProps & { onResultToggle?: (open: boo
       <AcpCompactionSummary sessionId={props.sessionId} view={props.message.compactionView} />
     </div> : null;
   }
-  const work = props.message.type === "native_subagent" ? nativeCardMountKey(props.message) : undefined;
-  const call = props.message.type === "tool_use" || props.message.type === "tool_result"
-    ? versionedToolOrigin(props.message.runtime_metadata) : undefined;
-  return <SavedToolUpdates key={JSON.stringify([props.sessionId, work ?? call ?? props.message.seq,
-    work ? "native" : call ? "tool" : props.message.detail_ref])} sessionId={props.sessionId} message={props.message}>
-    {(projected, updates) => <MessageDetails sessionId={props.sessionId} message={projected}
-      toolRecord={projected.tool_records?.find((row) => row.seq === projected.seq)}
-      expandWithMessage={projected.type === "tool_use" || projected.type === "tool_result"}>{(message, loadDetail) => {
-        if (message !== projected && (message.type === "native_subagent" || projected.identity_unavailable)) {
-          return <SavedMessageRecord message={message} label={projected.identity_unavailable ? "Full saved message record" : "Full saved helper record"} />;
-        }
-        let visible = message === projected ? normalizeMessage(message) : withFullToolRecord(projected, normalizeMessage(message));
-        // A full old exec receipt also lacks the action recovered from its opener.
-        if (message !== projected && unnamedReceipt(visible) && collaborationLabel(projected) &&
-            parentHelperKey(visible.runtime_metadata) === parentHelperKey(projected.runtime_metadata)) {
-          visible = { ...visible, tool_name: projected.tool_name };
-        }
-        if (!visible.tool_records && !visible.tool_output_message) return <>
-          <MessageBody {...props} message={visible} onExpand={loadDetail} updates={updates} />
-          {visible.type === "tool_use" && <ToolReceiptControls message={visible} sessionId={props.sessionId} />}
-        </>;
-        const result = visible.tool_output_message ?? (visible.type === "tool_result" ? visible : undefined);
-        return <MessageDetails sessionId={props.sessionId} message={result ?? noToolSettlement}
-          toolRecord={result} expandWithMessage>{(settlement, loadResult) => {
-            const shown = result && settlement !== result ? withFullToolRecord(visible, normalizeMessage(settlement)) : visible;
-            return <>
-              {shown.type !== "tool_result" && <MessageBody {...props} message={shown} onExpand={loadDetail} updates={updates} />}
-              {result && !foldedSuccess(shown.tool_output_message) && <ToolResultBlock sessionId={props.sessionId} call={shown} onExpand={loadResult}
-                message={shown.tool_output_message ?? shown} />}
-              {shown.type === "tool_result" && updates}
-              <ToolReceiptControls message={shown} sessionId={props.sessionId} />
-            </>;
-          }}
-        </MessageDetails>;
-      }}</MessageDetails>}
-  </SavedToolUpdates>;
+  const { sessionId, message } = props;
+  if (message.type === "tool_use" || message.type === "tool_result") {
+    return <ToolRecord sessionId={sessionId} message={message} onResultToggle={props.onResultToggle}
+      controls={shown => <ToolReceiptControls message={shown} sessionId={sessionId} />} />;
+  }
+  const work = message.type === "native_subagent" ? nativeCardMountKey(message) : undefined;
+  return <MessageDetails key={JSON.stringify([sessionId, work ?? message.seq, work ? "native" : message.detail_ref])}
+    sessionId={sessionId} message={message}>{body => {
+      if (body !== message && (body.type === "native_subagent" || message.identity_unavailable && !message.root_text)) {
+        return <SavedMessageRecord message={body} label={message.identity_unavailable ? "Full saved message record" : "Full saved helper record"} />;
+      }
+      return <MessageBody {...props} message={normalizeMessage(body)} />;
+    }}</MessageDetails>;
 }
 
 function StreamingMessageText({ text }: { text: string }) {
@@ -308,17 +280,16 @@ function MessageBody({
   restoreInputDisabled,
   onStartNewConversation,
   formPrompts,
-  onExpand,
-  onResultToggle,
-  updates,
-}: MessageBubbleProps & { onExpand?: () => void; onResultToggle?: (open: boolean) => void; updates: ReactNode }) {
+}: MessageBubbleProps) {
   const assistantLabel = agentName || "Assistant";
   // Mirror the header's avatar treatment: show the agent's emoji, falling
   // back to the default octopus when an agent exists but set no avatar.
   const assistantAvatar = agentName ? agentAvatar || "🐙" : null;
   const asyncQuestion = !plain && message.role === "assistant" &&
     (message.tool_input?.async_questions_preview === true || hasAsyncQuestions(message.tool_input?.native_item));
-  switch (message.type) {
+  // A degraded root commit remains a notice for answer reconciliation.
+  // Display only the text prefix already verified in this view.
+  switch (message.identity_unavailable && message.root_text ? "text" : message.type) {
     case "native_subagent":
       return <NativeSubagentCard sessionId={sessionId} row={message} parent={message.helper_parent} />;
     case "thinking":
@@ -463,13 +434,6 @@ function MessageBody({
         </div>
       );
 
-    case "tool_use":
-      return <ToolUseBlock message={message} onExpand={onExpand}
-        updates={updates} />;
-
-    case "tool_result":
-      return <><ToolResultBlock message={message} sessionId={sessionId} onExpand={onExpand} onExpandedChange={onResultToggle} />{updates}</>;
-
     case "tool_approval_request":
       return (
         <div className="msg msg-approval rounded-lg border border-yellow-200 bg-yellow-50 overflow-hidden">
@@ -557,76 +521,6 @@ function MessageBody({
     default:
       return null;
   }
-}
-
-function ToolUseBlock({
-  message,
-  onExpand,
-  updates,
-}: {
-  message: Message;
-  onExpand?: () => void;
-  updates: ReactNode;
-}) {
-  const [expanded, setExpanded] = useState(false);
-  const input = effectiveToolInput(message);
-  const action = collaborationLabel(message);
-  const folded = foldedSuccess(message.tool_output_message);
-  const preview = (() => {
-    if (!input || typeof input !== "object" || Array.isArray(input)) return null;
-    const kind = acpToolKind(message);
-    if (kind === "command" && "CommandLine" in input && typeof input.CommandLine === "string") return input.CommandLine;
-    if (kind === "file" && "Path" in input && typeof input.Path === "string") return input.Path;
-    if ("command" in input) return String(input.command).slice(0, 80);
-    if ("file_path" in input) return String(input.file_path);
-    return null;
-  })();
-
-  return (
-    <div className="space-y-1.5">
-      <div className="msg msg-tool overflow-hidden rounded-lg border border-gray-300 bg-gray-50">
-        <button
-          type="button"
-          /* `pr-12`, like every other shape: the hover timestamp lives in
-             this corner, and a long tool argument would run under it. */
-          className="tool-header flex w-full items-center gap-2 px-3 py-2 pr-12 text-left font-mono text-[12px] transition-colors hover:bg-gray-100"
-          aria-expanded={expanded}
-          onClick={() => { if (!expanded) onExpand?.(); setExpanded(!expanded); }}
-        >
-          <span className="tool-icon text-muted-foreground shrink-0">
-            {expanded ? <IconChevronDown size={14} /> : <IconChevronRight size={14} />}
-          </span>
-          <IconTool size={14} className="text-primary shrink-0" />
-          <span className="tool-name min-w-0 break-words font-medium text-primary">
-            {action ? `${action} · ${message.tool_name}` : message.tool_name}
-          </span>
-          {folded && <span className="text-green-700">Completed</span>}
-          {preview && (
-            <code className="tool-preview truncate text-xs text-muted-foreground font-mono">
-              {preview}
-            </code>
-          )}
-        </button>
-        {expanded && <>
-          <ToolInputDetails message={message} />
-          {folded && <p className="px-4 py-2 text-xs">{toolResultPresentation(message.tool_output_message!).detail()}</p>}
-          {message.tool_output_capture ? <pre className="tool-detail whitespace-pre-wrap break-words px-4 py-2.5 font-mono text-xs">
-            {toolResultPresentation(message).detail()}
-          </pre> : <>
-            {message.tool_content && !(message.tool_output_message && usesSavedAcpOutput(message.tool_output_message)) &&
-              <pre className="tool-detail whitespace-pre-wrap break-words px-4 py-2.5 font-mono text-xs">
-                {JSON.stringify(message.tool_content, null, 2)}
-              </pre>}
-            {!message.tool_output_message && Object.hasOwn(message, "tool_raw_output") && message.tool_raw_output !== null &&
-              <pre className="tool-detail whitespace-pre-wrap break-words px-4 py-2.5 font-mono text-xs">
-                {JSON.stringify(message.tool_raw_output, null, 2)}
-              </pre>}
-          </>}
-          {updates}
-        </>}
-      </div>
-    </div>
-  );
 }
 
 function delegationInput(value: unknown): Record<string, unknown> | undefined {

@@ -326,7 +326,9 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path) -> d
     if (state / "config.json").exists() or (state / "config.json").is_symlink():
         from .wiki.portability import inspect_wiki
 
-        wiki = inspect_wiki(state)
+        wiki = inspect_wiki(state, application_data={
+            app_id: home / data for app_id, targets in app_files.targets.items() if (data := targets.get("data"))
+        })
         roots.append(Path(wiki["root"]))
         excluded.update(state / name for name in ("index.sqlite3", "index.sqlite3-wal", "index.sqlite3-shm", "observer.lock", "vault.lock"))
     fork_root = account_fork_root(account)
@@ -398,6 +400,7 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path) -> d
 
 def _preflight_source(owner: InstallationOwner, user_id: str, home: Path, archive: Path) -> None:
     """Reject static errors before entering the caller's pause context."""
+    owner.require_completed_publication()
     config = owner.config
     paths = {name: Path(getattr(config, name)).expanduser().resolve() for name in PATH_SETTINGS}
     native_home = antigravity_home_paths(home)
@@ -691,7 +694,9 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
             if manifest["wiki"]:
                 from .wiki.portability import rebind_wiki
 
-                rebind_wiki(staging, home, source_home, manifest["wiki"], Path(config.users_root) / user_id / "wiki")
+                rebind_wiki(staging, home, source_home, manifest["wiki"], Path(config.users_root) / user_id / "wiki",
+                            application_data={app_id: staging / data for app_id, targets in manifest["applications"].items()
+                                              if (data := targets.get("data"))})
             staged_env = staging / env_relative
             staged_env.parent.mkdir(parents=True, exist_ok=True)
             staged_env.write_text(_service_environment(config))

@@ -3,10 +3,10 @@
 import json
 
 from . import format, material_proof, operations
+from . import relations as managed_relations
 from .formats import require_markdown_maintenance
-from .references import path_uri
-from .sections import top_offset
-from .store import WikiError, read_document_bytes
+from .sections import original_text, top_offset
+from .store import WikiError, read_document_bytes, revision
 
 
 def organize(curation, path, expected_revision, key_note, tags, aliases, relations, sources, actor, reason, fields, task=None, item_doc=None, reuse=False):
@@ -24,9 +24,18 @@ def organize(curation, path, expected_revision, key_note, tags, aliases, relatio
         except UnicodeError as exc:
             raise WikiError("Non-UTF-8 originals require encoding review", 422) from exc
         output_revision = expected_revision
+        with store.connect() as db:
+            owned = db.execute("SELECT * FROM managed_notes WHERE path=?", (path,)).fetchone()
+        plan = managed_relations.plan(curation, source, text, owned, sources, relations, task, modern=True)
         trace = material_proof.Trace(text)
-        replaced = [name for name, value in (("tags", tags), ("aliases", aliases), ("sources", sources)) if value is not None]
+        replaced = [name for name, value in (("tags", tags), ("aliases", aliases)) if value is not None]
         edits = operations.replaced_regions(store, path, text, replaced)
+        if owned and relations is not None:
+            for part in json.loads(owned["regions"]):
+                if part["role"] == "relations":
+                    start = text.index(part["raw"])
+                    edits.append((start, start + len(part["raw"]), ""))
+            edits.sort()
         trace.edit(edits)
         for start, end, replacement in reversed(edits):
             text = text[:start] + replacement + text[end:]
@@ -54,25 +63,26 @@ def organize(curation, path, expected_revision, key_note, tags, aliases, relatio
             inserts += "## 正文" + newline * 2
         candidate = text[:offset] + inserts + text[offset:]
         trace.edit([(offset, offset, inserts)])
-        refs = None
-        if sources is not None:
-            for ref in sources:
-                tasks.require_source_read(task, store, ref)
-            refs = curation.sources(sources)
-        if relations:
-            for relation in relations:
-                tasks.require_source_read(task, store, relation)
-            linked = curation.sources(relations)
-            related = newline * 2 + "## 相关笔记" + newline * 2 + newline.join(f"- [[{path_uri(ref['path'])}]]：{relation['explanation']}" for ref, relation in zip(linked, relations, strict=True)) + newline
+        if relations is not None and plan.additions:
+            related = plan.additions[0]["raw"]
             trace.edit([(len(candidate), len(candidate), related)])
             candidate += related
-            refs = (refs if refs is not None else source["metadata"].get("sources", [])) + linked
-            if "sources" not in replaced:
-                replaced.append("sources")
-        candidate = format.patch(candidate, fields=fields, tags=tags, aliases=aliases, sources=refs, uid=source["metadata"].get("uid"), actor=actor)
+        if plan.yaml_sources is not None:
+            replaced.append("sources")
+        candidate = format.patch(candidate, fields=fields, tags=tags, aliases=aliases, sources=plan.yaml_sources,
+                                 uid=source["metadata"].get("uid"), actor=actor)
         context = operations.publication(task, store, source, item_doc)
         trace.metadata(candidate)
         management = operations.management(store, destination, candidate, replaced=replaced)
+        if plan.metadata or plan.additions:
+            regions = json.loads(management["regions"]) if management else []
+            if relations is not None:
+                regions.extend(plan.additions)
+            metadata = json.loads(management["metadata"]) if management else {}
+            metadata.update(plan.metadata)
+            management = {"path": path, "base_hash": revision(original_text(candidate, regions).encode()),
+                          "rendered_revision": revision(candidate.encode()), "regions": json.dumps(regions, ensure_ascii=False),
+                          "metadata": json.dumps(metadata, ensure_ascii=False)}
         curation.validate_links(destination, candidate, candidate=candidate, managed_metadata=json.loads(management["metadata"]) if management else {})
         result = curation.history.write_locked(destination, candidate.encode(), output_revision, actor, reason, management, publication=context, operation="normalize", origin_builder=trace.transition(context, allow_seed=True))
-        return result | {"source_path": path, "original_preserved": True}
+        return result | plan.warnings | {"source_path": path, "original_preserved": True}

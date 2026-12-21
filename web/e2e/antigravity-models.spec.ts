@@ -3,6 +3,7 @@ import path from "node:path";
 import type { DispatchState } from "../src/lib/sessionDispatch";
 import { test, expect, type Page, type WebSocketRoute } from "./test";
 import { accountToken, enterAccountCredentials } from "./current-account";
+import { inspectComposer } from "./composer-action";
 
 const hostSignIn = "Run agy as the account that runs the Octopus service to sign in.";
 
@@ -164,7 +165,13 @@ test("Antigravity chat heading follows host effort on cold resume with the same 
   }
 });
 
-test("Antigravity uses host sign-in and keeps an unconfirmed input recoverable", async ({ page }) => {
+const touchTest = test.extend({ hasTouch: true });
+touchTest("Antigravity uses host sign-in and keeps an unconfirmed input recoverable", async ({ page }) => {
+  const sent: string[] = [];
+  page.on("websocket", socket => socket.on("framesent", ({ payload }) => {
+    const frame = JSON.parse(String(payload));
+    if (frame.type === "send_message") sent.push(frame.client_request_id);
+  }));
   const frames: {
     type: string;
     session_id?: string;
@@ -189,6 +196,8 @@ test("Antigravity uses host sign-in and keeps an unconfirmed input recoverable",
   await expect(page.locator("#agent-credential")).toHaveCount(0);
   await page.locator(".btn-agent-save").click();
 
+  // Touch devices expose the new-session action only on expanded rows.
+  await page.locator(".agent-item").getByText("Host sign-in agent", { exact: true }).tap();
   const session = await createAntigravitySession(page, "Antigravity input recovery", "Host sign-in agent");
 
   const composer = page.locator(".chat-input-bar textarea");
@@ -209,13 +218,22 @@ test("Antigravity uses host sign-in and keeps an unconfirmed input recoverable",
   await send(originalInput);
   await expect(page.getByText("Waiting for browser Stop", { exact: true })).toBeVisible();
   await composer.fill("A follow-up");
-  await expect(page.getByRole("button", { name: "Send to running turn" })).toBeVisible();
+  const steering = page.getByRole("button", { name: "Send to running turn" });
+  await expect(steering).toHaveAttribute("title", "Send to the running turn");
+  await steering.focus();
+  const tooltip = page.locator(".chat-input-bar").getByRole("tooltip");
+  await expect(tooltip).toHaveText("Send to the running turn");
   // Invalidate this connection while keeping the same draft and active request.
   const instructions = path.join(session.working_dir, "GEMINI.md");
   await writeFile(instructions, "Review the updated project instructions.", { flag: "wx" });
   try {
-    await expect(page.getByText("Queue because the running configuration changed.", { exact: true })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Send to running turn" })).toHaveCount(0);
+    const reason = "Queue because the running configuration changed.";
+    await expect(tooltip).toHaveText(reason);
+    await expect(steering).toHaveCount(0);
+    await expect(composer).toHaveValue("A follow-up");
+    await inspectComposer(page, "Queue message", "Send to queue, or press Esc to interrupt…", reason);
+    expect(sent).toHaveLength(2);
+    await composer.fill("A follow-up");
   } finally {
     await rm(instructions, { force: true });
   }
@@ -226,6 +244,15 @@ test("Antigravity uses host sign-in and keeps an unconfirmed input recoverable",
   const followUp = () => frames.find((frame) =>
     frame.session_id === session.id && frame.type === "queued" && frame.content === "A follow-up");
   await expect.poll(() => followUp()?.request_id).toEqual(expect.any(String));
+  expect(sent).toHaveLength(3);
+  const queued = await page.request.get(`http://localhost:8765/api/sessions/${session.id}/submissions/${sent[2]}`, {
+    headers: { Authorization: `Bearer ${accountToken()}` },
+  });
+  expect(queued.ok()).toBe(true);
+  expect(await queued.json()).toMatchObject({
+    request_id: followUp()!.request_id, client_request_id: sent[2], disposition: "accepted",
+    execution: { state: "pending" },
+  });
   await page.getByRole("button", { name: "Stop", exact: true }).click();
   await expect(queue).toContainText("Paused · 1 pending");
 

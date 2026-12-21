@@ -1,10 +1,20 @@
 """Check the MCP assembly on the opening ACP request."""
 
+from pathlib import Path
 from typing import Any
 
 from ..config import settings
 from ._agy_acp_codec import object_fields
+from ._agy_mcp_config import read_mcp_config
 from .profile import McpServerEntry
+
+
+def check_native_namespaces(sources: list[Path], keys: frozenset[str]) -> None:
+    """An unmerged native entry must not shadow a selected Run route."""
+    if keys:
+        for path in sources:
+            if not keys.isdisjoint(read_mcp_config(path).get("mcpServers", {})):
+                raise ValueError("Ambiguous Antigravity MCP configuration")
 
 
 def bound_mcp_routes(

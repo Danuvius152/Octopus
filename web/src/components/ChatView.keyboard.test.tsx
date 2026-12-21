@@ -8,12 +8,14 @@ import { useSessionStore, type SessionInfo } from "../stores/sessionStore";
 
 const a = { id: "key-a", name: "A", status: "running", backend: "codex", working_dir: "/tmp", created_at: "now" } as SessionInfo;
 const b = { ...a, id: "key-b", name: "B" };
+const dispatch = { generation: "service", revision: 2, paused: false, items: [], active_request_id: "r",
+  active_operation: "message" as const, stop_target: { kind: "request" as const, revision: 1, request_id: "r", attempt_id: "a" } };
 beforeEach(() => {
   mockChatViewport();
   useSessionStore.getState().setToken("");
   useSessionStore.getState().setToken("key-test");
   useSessionStore.setState({ mainView: "chat", activeSessionId: a.id, sessions: [a, b], archivedSessions: [], agents: [], messages: {},
-    pendingQuestions: {}, streamingText: {}, dispatchStates: {}, dispatchUnavailable: {}, pendingForks: {}, credentials: [] });
+    pendingQuestions: {}, streamingText: {}, dispatchStates: { [a.id]: dispatch }, dispatchUnavailable: {}, pendingForks: {}, credentials: [] });
   vi.stubGlobal("fetch", vi.fn(async (url: unknown) => Response.json(String(url).endsWith("/submissions") ? { items: [], next_cursor: null } : [])));
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
@@ -40,13 +42,44 @@ it.each(["hidden", "composing", "229", "consumed"])("does not stop the running c
   expect(input).toHaveValue("Keep this draft");
 });
 
-it("targets the current foreground session even before React commits the selection", async () => {
+it("ignores Escape while a different conversation is taking the foreground", async () => {
   const interrupt = await mount();
   act(() => {
     useSessionStore.setState({ activeSessionId: b.id });
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true }));
   });
-  expect(interrupt).toHaveBeenCalledExactlyOnceWith(b.id);
+  expect(interrupt).not.toHaveBeenCalled();
+});
+
+it.each(["button", "Escape"])("binds %s to the displayed idle host before a new request renders", async action => {
+  const held = { ...dispatch, active_request_id: null, active_operation: null,
+    stop_target: { ...dispatch.stop_target, kind: "claude_host" as const } };
+  useSessionStore.setState({ sessions: [{ ...a, backend: "claude-code", status: "idle" }], dispatchStates: { [a.id]: held } });
+  const interrupt = await mount();
+  expect(screen.getByText(/remaining Claude work/)).toBeVisible();
+  const button = screen.getByRole("button", { name: "Stop" });
+  act(() => {
+    useSessionStore.setState({ dispatchStates: { [a.id]: { ...dispatch, revision: 3 } } });
+    if (action === "button") button.click();
+    else window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true }));
+  });
+  expect(interrupt).toHaveBeenCalledExactlyOnceWith(a.id, held, expect.any(Number));
+});
+
+it("dismisses hovered send details before Escape can interrupt the active turn", async () => {
+  const interrupt = await mount();
+  const input = screen.getByRole("textbox");
+  act(() => input.focus());
+  fireEvent.pointerOver(screen.getByRole("button", { name: "Send action details" }), { pointerType: "mouse" });
+  expect(screen.getByRole("tooltip")).toHaveTextContent(/^Queue message$/);
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(interrupt).not.toHaveBeenCalled();
+  expect(screen.queryByRole("tooltip")).toBeNull();
+  fireEvent.keyDown(input, { key: "Escape", repeat: true });
+  expect(interrupt).not.toHaveBeenCalled();
+  fireEvent.keyUp(input, { key: "Escape" });
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(interrupt).toHaveBeenCalledExactlyOnceWith(a.id, dispatch, expect.any(Number));
 });
 
 it("consumes the same Escape that closes a form popover", async () => {

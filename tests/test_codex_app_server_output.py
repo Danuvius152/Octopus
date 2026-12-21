@@ -78,8 +78,65 @@ async def test_child_labels_require_matching_creation_and_ignore_late_activity(n
     assert {row["name"] for row in rows if row["task_id"] == "child"} == {"reviewer"}
     assert all(not row["name"] for row in rows if row["task_id"] == "other")
     assert {event["name"] for event in events if event["type"] == "subagent" and event["task_id"] == "child"} == {"reviewer"}
-    assert any(row["description"] == "/root/helper" for row in rows if row.get("native_turn_id") == "child-turn")
-    assert not any(row["description"] for row in rows if row.get("native_turn_id") == "next")
+    assert {row["native_turn_id"]: row["agent_path"] for row in rows if row["task_id"] == "child"} == {
+        None: "/root/helper", "child-turn": "/root/helper", "next": "/root/helper",
+    }
+    assert not any(row["description"] or row["steps"] for row in rows)
+
+
+async def test_child_steps_follow_bound_items_not_labels_or_current_thread(native_runtime, tmp_path):
+    manager, database, session, _, _, events = native_runtime
+    await start_output(native_runtime)
+    role = {"method": "thread/started", "params": {"thread": {
+        "id": "child", "parentThreadId": ROOT, "agentRole": "reviewer"}}}
+    creation = collaboration("spawn", "spawnAgent", "completed", "child")
+    creation["params"]["item"]["prompt"] = "Audit docs"
+    activity = started_activity()
+    activity["params"]["item"]["prompt"] = "Unverified task"
+
+    def commentary(identifier, turn="child-turn", text="Reading docs"):
+        frame = item("child", turn, identifier, text)
+        frame["params"]["item"]["phase"] = "commentary"
+        return frame
+
+    def delta(identifier):
+        return {"method": "item/agentMessage/delta", "params": {
+            "threadId": "child", "turnId": "child-turn", "itemId": identifier, "delta": "Reading"}}
+
+    inject(tmp_path, creation, activity, commentary("unknown", "unbound"), child_start(),
+           delta("answer"), item("child", "child-turn", "answer", "Final answer"))
+    await until(lambda: any(event.get("content") == "Final answer" for event in events))
+    path_only, = (await get_session(manager, session.id, view="browser", _="")).subagents
+    assert (path_only.agent_path, path_only.name, path_only.description, path_only.steps) == ("/root/helper", "", "", [])
+    inject(tmp_path, role)
+    await until(lambda: any(event.get("name") == "reviewer" for event in events))
+    first, = (await get_session(manager, session.id, view="browser", _="")).subagents
+    assert (first.name, first.agent_path, first.prompt, first.steps) == ("reviewer", "/root/helper", "Audit docs", [])
+
+    opened = {**commentary("progress", text=""), "method": "item/started"}
+    inject(tmp_path, opened, delta("progress"), delta("progress"), child_start(turn="next"))
+    await until(lambda: any(event.get("native_turn_id") == "next" for event in events))
+    cards = {run.native_turn_id: run for run in (await get_session(manager, session.id, view="browser", _="")).subagents}
+    assert cards["child-turn"].steps == ["Commentary"]
+    assert not cards["next"].steps and not cards["next"].prompt
+    assert (cards["next"].name, cards["next"].agent_path) == ("reviewer", "/root/helper")
+
+    command = {"id": "cmd", "type": "commandExecution", "command": "true", "cwd": "/tmp", "commandActions": []}
+    commands = [{"method": f"item/{phase}", "params": {"threadId": "child", "turnId": "next",
+        "item": {**command, "status": state}}} for phase, state in [("started", "inProgress"), ("completed", "completed")]]
+    inject(tmp_path, commentary("progress"), commentary("progress"), commentary("later"),
+           commentary("progress", "next"), *commands, child_end(), child_end(turn="next"),
+           item(ROOT, "turn-1", "progress", "Root reply"), terminal())
+    await wait_dispatch_idle(manager, session.id)
+    rows = [row["tool_input"] for row in await database.load_messages(session.id) if row["type"] == "native_subagent"]
+    assert all("prompt" not in row and "Audit docs" not in str(row) and "Reading docs" not in str(row) for row in rows)
+    live = [event_view(event) for event in events if event.get("type") == "subagent"]
+    assert all(event["prompt"] != "Unverified task" for event in live)
+    assert [event.get("agent_path") for event in live] == [row.get("agent_path") for row in rows]
+    assert [event.get("steps", []) for event in live] == [row["steps"] for row in rows]
+    assert {row["native_turn_id"]: row["steps"] for row in rows if row["native_turn_id"]} == {
+        "child-turn": ["Commentary", "Commentary"], "next": ["Commentary", "Command"],
+    }
 
 
 async def test_root_and_child_same_item_survive_storage_and_ws(native_runtime, tmp_path):
@@ -492,18 +549,41 @@ async def test_late_spawn_links_only_the_original_work_of_each_receiver(native_r
     assert live[first]["tool_call_id"] == live[first]["runtime_metadata"]["tool_call_id"] == call
 
 
-async def test_fast_child_completion_then_late_started_patch_has_one_completed_card(native_runtime, tmp_path):
-    manager, database, session, _, _, _ = native_runtime
+@pytest.mark.parametrize("with_spawn", [False, True])
+async def test_late_creation_labels_completed_turns_without_sharing_their_progress(native_runtime, tmp_path, with_spawn):
+    manager, database, session, _, _, events = native_runtime
     await start_output(native_runtime)
+    progress = item("child", "next", "update", "Reading")
+    progress["params"]["item"]["phase"] = "commentary"
+    role = {"method": "thread/started", "params": {"thread": {
+        "id": "child", "parentThreadId": ROOT, "agentRole": "reviewer"}}}
+    spawn = collaboration("create", "spawnAgent", "completed", "child")
+    spawn["params"]["item"]["prompt"] = "First task"
     inject(tmp_path, child_start(), item("child", "child-turn", "answer", "Fast answer"), child_end(),
+        child_start(turn="next"), progress, child_end(turn="next"), *([spawn] if with_spawn else []),
         {"method": "item/completed", "params": {"threadId": ROOT, "turnId": "turn-1", "item": {
-            "type": "subAgentActivity", "id": "spawn", "kind": "started", "agentThreadId": "child", "agentPath": "/root/fast"}}}, terminal())
+            "type": "subAgentActivity", "id": "spawn", "kind": "started", "agentThreadId": "child", "agentPath": "/root/fast"}}},
+        role, terminal())
     await wait_dispatch_idle(manager, session.id)
-    cards = {row["tool_input"]["card_id"]: row["tool_input"] for row in await database.load_messages(session.id)
-             if row["type"] == "native_subagent"}
-    assert len(cards) == 1
-    assert next(iter(cards.values()))["status"] == "completed"
-    assert next(iter(cards.values()))["name"] == "/root/fast"
+    rows = [row["tool_input"] for row in await database.load_messages(session.id) if row["type"] == "native_subagent"]
+    live = [event_view(event) for event in events if event["type"] == "subagent"]
+    for observations in (rows, live):
+        assert len({row["card_id"] for row in observations}) == 2
+        assert {row["native_turn_id"] for row in observations
+                if row.get("agent_path") == "/root/fast" and not row["name"]} == {"child-turn", "next"}
+        latest = {row["native_turn_id"]: row for row in observations}
+        assert set(latest) == {"child-turn", "next"}
+        assert {row.get("agent_path") for row in latest.values()} == {"/root/fast"}
+        assert {row["name"] for row in latest.values()} == {"reviewer"}
+        assert {row["parent_thread_id"] for row in latest.values()} == {ROOT}
+        assert {row["status"] for row in latest.values()} == {"completed"}
+        assert latest["child-turn"]["steps"] == [] and latest["next"]["steps"] == ["Commentary"]
+        assert bool(latest["child-turn"]["tool_call_id"]) == with_spawn
+        assert latest["next"]["tool_call_id"] is None
+    assert all("prompt" not in row for row in rows)
+    assert {row["native_turn_id"]: row["prompt"] for row in live} == {
+        "child-turn": "First task" if with_spawn else "", "next": "",
+    }
 
 
 async def test_synthetic_helper_interruption_waits_for_process_group_exit(native_runtime, tmp_path, monkeypatch):
@@ -579,7 +659,7 @@ async def test_locked_native_nested_trace_keeps_actual_child_rounds(native_runti
     rows = await database.load_messages(session.id)
     cards = {row["tool_input"]["card_id"]: row["tool_input"] for row in rows if row["type"] == "native_subagent"}
     assert len(cards) == 3 and all(card["status"] == "completed" for card in cards.values())
-    assert sorted(card["name"] for card in cards.values()) == ["/root/worker", "/root/worker", "/root/worker/grand"]
+    assert sorted(card["agent_path"] for card in cards.values()) == ["/root/worker", "/root/worker", "/root/worker/grand"]
     text = [row["content"] for row in rows if row["type"] == "text" and row["role"] == "assistant"]
     assert "NESTED_ROOT_DONE" in text and "GRAND_RESULT" in text and "FOLLOWUP_RESULT" in text
     assert session.claude_session_id == ROOT

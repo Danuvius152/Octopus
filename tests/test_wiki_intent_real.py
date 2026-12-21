@@ -108,7 +108,7 @@ def receipt_state(job, item, reference):
             # WikiJobs.get coalesces a receipt without a change to 'applied'.
             if "change_id" in row and row["change_id"] is None:
                 return "matched", "none"
-            change = known(row.get("status"), {"prepared", "applied", "interrupted", "conflict"})
+            change = known(row.get("status"), {"prepared", "applied", "rejected", "interrupted", "conflict"})
             return "matched", change if row.get("change_id") else "unknown"
     return result, "unknown"
 

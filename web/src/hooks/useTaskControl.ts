@@ -1,96 +1,130 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { accountFetch } from "../lib/accountFetch";
-import { isSelectedChat, sessions } from "../lib/sessionList";
+import { isSelectedChat, sessions, type SessionObservation } from "../lib/sessionList";
+import { TaskHttpError, taskHttpError } from "../lib/taskHttpError";
 import { useSessionStore } from "../stores/sessionStore";
 
-type Start = ReturnType<typeof useSessionStore.getState>;
-interface Feedback { message: string; failed: boolean }
+type State = ReturnType<typeof useSessionStore.getState>;
+type Cancellation = { taskId: string } | { body: object; onSettled: () => void };
 interface Read { done: Promise<unknown>; cancel: () => void }
+interface Feedback {
+  pending?: boolean;
+  cancellation?: "requested" | "unknown";
+  controlError?: string;
+  readError?: string;
+}
+interface Operation {
+  finish: () => void;
+  terminal: boolean;
+  read?: Read;
+}
 
-/** Card-local control feedback, independent of execution and return delivery. */
-export function useTaskControl(sessionId: string, identity: string) {
-  const account = useSessionStore((s) => s.accountGeneration);
-  const token = useSessionStore((s) => s.token);
-  const generation = useSessionStore((s) => s.dispatchGeneration);
-  const selected = useSessionStore((s) => s.activeSessionId);
-  const inChat = useSessionStore((s) => s.mainView === "chat");
-  const connected = useSessionStore((s) => s.connected);
-  // Returning to the same chat or connection value is a new view lifetime.
-  // Its feedback cannot inherit an operation from before leaving.
-  const scope = useMemo(() => ({ sessionId, identity, account, token, generation, selected, inChat, connected }),
-    [sessionId, identity, account, token, generation, selected, inChat, connected]);
-  type Operation = { scope: typeof scope; finish: () => void; read?: Read };
-  const [feedback, setFeedback] = useState<{ scope: typeof scope; pending: boolean; result?: Feedback }>();
+/** A successful observation settles only the read. The store settles cancellation. */
+export function useTaskControl(sessionId: string, identity: string, isTerminal: (state: State) => boolean) {
+  const scope = useMemo(() => ({ sessionId, identity }), [sessionId, identity]);
+  const [feedback, setFeedback] = useState<Feedback & { scope: typeof scope }>();
   const operation = useRef<Operation | null>(null);
-  useEffect(() => () => {
-    const original = operation.current;
-    if (original?.scope === scope) original.finish();
+  const source = useRef<SessionObservation | null>(null);
+  const visible = feedback?.scope === scope ? feedback : undefined;
+
+  const observe = useEffectEvent((state: State, previous: State) => {
+    const active = operation.current;
+    if (!source.current) return;
+    // React may batch leaving and returning to the same chat into one render.
+    if (state.activeSessionId !== previous.activeSessionId || state.mainView !== previous.mainView ||
+        state.connected !== previous.connected || !sessions.current(source.current)) {
+      active?.finish();
+      source.current = null;
+      setFeedback(undefined);
+      return;
+    }
+    if (state.bgTasks === previous.bgTasks && state.delegations === previous.delegations) return;
+    if (!isTerminal(state) || isTerminal(previous)) return;
+    // An older read cannot publish a failure after completion. A late POST
+    // can still supply a real control error, but cannot reopen cancellation.
+    if (active) {
+      active.terminal = true;
+      if (active.read) active.finish();
+    }
+    setFeedback((last) => ({ scope, pending: !!active && !active.read, controlError: last?.controlError }));
+  });
+
+  useLayoutEffect(() => {
+    const unsubscribe = useSessionStore.subscribe((state, previous) => observe(state, previous));
+    return () => { unsubscribe(); operation.current?.finish(); source.current = null; };
   }, [scope]);
 
-  const execute = async (work: (current: () => boolean, start: Start, own: (read: Read) => void) => Promise<Feedback>, unconfirmedMessage: string) => {
-    if (operation.current?.scope === scope) return;
-    const started = useSessionStore.getState();
-    if (!isSelectedChat(started.activeSessionId, started)) return;
-    const original: Operation = { scope, finish };
+  function begin() {
+    const start = useSessionStore.getState();
+    if (operation.current || !isSelectedChat(start.activeSessionId, start) ||
+        (start.activeSessionId && start.activeSessionId !== sessionId)) return;
+    const lifetime = sessions.observe(sessionId, start);
+    source.current = lifetime.observation;
+    const original: Operation = {
+      terminal: isTerminal(start),
+      finish() {
+        if (operation.current !== original) return;
+        operation.current = null;
+        original.read?.cancel();
+        lifetime.finish();
+      },
+    };
     operation.current = original;
-    const lifetime = sessions.observe(sessionId, started);
-    const unsubscribe = useSessionStore.subscribe((state) => {
-      if (isSelectedChat(started.activeSessionId, state)) return;
-      finish();
-      setFeedback((previous) => previous?.scope === scope ? undefined : previous);
-    });
-    function finish() {
-      if (operation.current === original) operation.current = null;
-      unsubscribe();
-      const read = original.read;
-      original.read = undefined;
-      read?.cancel();
-      lifetime.finish();
-    }
-    const current = () => operation.current === original && sessions.current(lifetime.observation);
+    return { start, original, current: () => operation.current === original && sessions.current(lifetime.observation) };
+  }
+
+  const cancel = async (url: string, target: Cancellation) => {
+    const action = begin();
+    if (!action) return;
+    const { start, original, current } = action;
     setFeedback({ scope, pending: true });
+    let result: Feedback;
     try {
-      const result = await work(current, started, (read) => {
-        if (current()) original.read = read;
-        else read.cancel();
+      const body = "body" in target ? target.body : undefined;
+      const response = await accountFetch(url, {
+        method: "POST", headers: { Authorization: `Bearer ${start.token}`, ...(body ? { "Content-Type": "application/json" } : {}) },
+        ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(30_000),
       });
-      if (current()) setFeedback({ scope, pending: false, result });
+      if (!response.ok) {
+        const label = response.status === 409 ? "Cancellation conflicts with the current task state"
+          : response.status === 503 ? "Cancellation is temporarily unavailable" : "Cancellation failed";
+        result = { controlError: (await taskHttpError(response, label)).message };
+      } else if ("taskId" in target) {
+        const receipt = await response.json();
+        if (receipt?.task_id !== target.taskId || typeof receipt.cancelled !== "boolean") {
+          result = { cancellation: "unknown" };
+        } else {
+          result = receipt.cancelled ? { cancellation: "requested" } : { controlError: "No cancellation signal was sent." };
+        }
+      } else result = { cancellation: "requested" };
     } catch {
-      if (current()) setFeedback({ scope, pending: false, result: { message: unconfirmedMessage, failed: true } });
-    } finally {
-      finish();
+      result = { cancellation: "unknown" };
     }
+    if (current()) {
+      if ("onSettled" in target) target.onSettled();
+      setFeedback({ scope, ...result, cancellation: original.terminal ? undefined : result.cancellation });
+    }
+    original.finish();
   };
 
-  const cancel = (url: string, body?: object, consume?: (value: unknown, start: Start) => void) => execute(async (current, start) => {
-    const response = await accountFetch(url, {
-      method: "POST", headers: { Authorization: `Bearer ${start.token}`, ...(body ? { "Content-Type": "application/json" } : {}) },
-      ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(30_000),
-    });
-    if (!response.ok) {
-      const label = response.status === 409 ? "Cancellation conflicts with the current task state"
-        : response.status === 503 ? "Cancellation is temporarily unavailable" : "Cancellation failed";
-      let message = `${label} (HTTP ${response.status}).`;
-      try {
-        const value = await response.json();
-        if (typeof value?.detail === "string") message += ` ${value.detail}`;
-      } catch { /* Keep the status when the body cannot be read. */ }
-      return { message, failed: true };
+  const refresh = async (read: () => Read, onSuccess?: () => void) => {
+    const action = begin();
+    if (!action) return;
+    const { original, current } = action;
+    setFeedback({ ...visible, scope, pending: true });
+    let readError: string | undefined;
+    try {
+      original.read = read();
+      if (await original.read.done === null) readError = "Could not confirm current status.";
+    } catch (error) {
+      readError = error instanceof TaskHttpError ? error.message : "Could not confirm current status.";
     }
-    if (consume) {
-      const value: unknown = await response.json();
-      if (current()) consume(value, start);
+    if (current()) {
+      if (!readError) onSuccess?.();
+      setFeedback({ ...visible, scope, pending: false, readError });
     }
-    return { message: "Cancellation requested. Refresh status to confirm the result.", failed: false };
-  }, "Cancellation result is unconfirmed; refresh current status.");
+    original.finish();
+  };
 
-  const refresh = (read: () => Read) => execute(async (_current, _start, own) => {
-    const observation = read();
-    own(observation);
-    if (await observation.done === null) throw new Error("Status observation ended before confirmation");
-    return { message: "Current status refreshed.", failed: false };
-  }, "Could not confirm current status. Refresh again.");
-
-  return { pending: feedback?.scope === scope && feedback.pending,
-    result: feedback?.scope === scope ? feedback.result : undefined, cancel, refresh };
+  return { ...visible, cancel, refresh };
 }

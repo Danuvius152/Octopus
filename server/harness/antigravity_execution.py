@@ -2,37 +2,36 @@
 
 import asyncio
 import ctypes
-import fcntl
 import hashlib
 import os
-import shutil
+import re
 import stat
 import struct
-import sys
 from collections import deque
 from collections.abc import Awaitable, Callable
-from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from ._agy_mcp_config import LAUNCH_PERMIT, file_revision, parse_mcp_config
-from .events import HarnessDeadlineExceeded, HarnessPreparationError
+from ._agy_mcp_config import MAX_CONFIG_BYTES, file_revision
+from .events import HarnessPreparationError
 from .profile import ExecutionBinding, PreparedExecutable
 
-# These are CLI JSON settings and OAuth metadata, not data or executable files.
-_MAX_CONFIG_BYTES = 1024 * 1024
-_MAX_CONFIG_MEMBERS = 1024
-_MAX_CONFIG_MOUNTS = 256
-_MAX_CONFIG_TOTAL_BYTES = 16 * _MAX_CONFIG_BYTES
 _FILE_ATTEMPTS = 3
-_MOUNT_READY_TIMEOUT = 15.0
 
-PROJECT_SETTINGS = (".agents/settings.json", ".gemini/settings.json", ".gemini/antigravity-cli/settings.json")
-HOST_LOGIN_MATERIAL = "antigravity-oauth-token"
-HOST_SETTINGS = ("settings.json", HOST_LOGIN_MATERIAL)
 HOST_CONFIG = ".gemini/antigravity-cli"
-_CUSTOMIZATION_ENTRIES = ("agents", "agents.json", "hooks.json", "plugins", "plugins.json")
+HOST_LOGIN_MATERIAL = f"{HOST_CONFIG}/antigravity-oauth-token"
+NATIVE_CONFIG = ".gemini/config/config.json"
+_NATIVE_DEFAULT = re.compile(
+    rb'[ \t\r\n]*\{[ \t\r\n]*"plugins"[ \t\r\n]*:[ \t\r\n]*'
+    rb'\{[ \t\r\n]*"swarm"[ \t\r\n]*:[ \t\r\n]*'
+    rb'\{[ \t\r\n]*"enabled"[ \t\r\n]*:[ \t\r\n]*true'
+    rb'[ \t\r\n]*\}[ \t\r\n]*\}[ \t\r\n]*\}[ \t\r\n]*'
+)
+HOST_SETTINGS = (f"{HOST_CONFIG}/settings.json", f"{HOST_CONFIG}/cli/settings.json",
+                 f"{HOST_CONFIG}/secplugins/config.json", NATIVE_CONFIG)
+_CUSTOMIZATION_ENTRIES = ("agents", "agents.json", "hooks.json", "plugins.json", "mcp_config.json")
+_INSTRUCTIONS = ("AGENTS.md", "GEMINI.md")
 # Linux inotify watches both the settings files and their directory entries.
 _ENTRY_EVENTS = 0x00000FC4  # attrib, rename, create, delete, move-self, delete-self
 _CONFIG_EVENTS = _ENTRY_EVENTS | 0xA  # modify, close-write
@@ -41,6 +40,20 @@ _DONT_FOLLOW = 0x02000000
 _EVENT_HEADER = struct.Struct("iIII")
 _EVENT_BUFFER = 65536
 _MAX_EVENT_BYTES = _EVENT_HEADER.size + 256  # Linux NAME_MAX plus terminator and padding
+
+
+def project_directories(cwd: Path, has_marker: Callable[[Path], bool] = Path.exists) -> tuple[Path, ...]:
+    """AGY 1.5.31 discovers customizations up to the nearest Git root, or just cwd."""
+    roots = (cwd, *cwd.parents)
+    for index, root in enumerate(roots):
+        if has_marker(root / ".git"):
+            return roots[:index + 1]
+    return (cwd,)
+
+
+def project_settings(cwd: Path, root: Path) -> tuple[Path, ...]:
+    return (cwd / ".agents/settings.json", cwd / ".gemini/settings.json",
+            cwd / ".gemini/antigravity-cli/settings.json", root / ".gemini/config.json")
 
 
 class _Metadata(NamedTuple):
@@ -52,6 +65,26 @@ class _Metadata(NamedTuple):
 
 def _metadata(info: os.stat_result) -> _Metadata:
     return _Metadata(info.st_mode, info.st_uid, info.st_gid, file_revision(info))
+
+
+def native_initial_settings(path: Path, revision: tuple[int, ...]) -> bool:
+    # 1.5.31 materializes its built-in swarm default even on a catalog probe.
+    # Only that exact document is equivalent to an uninitialized model source.
+    if revision[2] > 256:
+        return False
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or file_revision(info) != revision or info.st_uid != os.geteuid():
+                return False
+            data = os.read(fd, 257)
+            return (len(data) == info.st_size and file_revision(path.lstat()) == revision
+                    and _NATIVE_DEFAULT.fullmatch(data) is not None)
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
 
 
 @dataclass(frozen=True)
@@ -84,7 +117,7 @@ def _read_config(
             if _location(path, project) == location and not path.exists():
                 return _ConfigFile(location, None, None)
             continue
-        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_CONFIG_BYTES:
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CONFIG_BYTES:
             raise ValueError("Unsupported settings file")
         metadata = _metadata(info)
         if prepared is not None and (location, metadata) == (prepared.path, prepared.metadata):
@@ -95,12 +128,12 @@ def _read_config(
             continue
         with os.fdopen(fd, "rb") as file:
             opened = os.fstat(fd)
-            if not stat.S_ISREG(opened.st_mode) or opened.st_size > _MAX_CONFIG_BYTES:
+            if not stat.S_ISREG(opened.st_mode) or opened.st_size > MAX_CONFIG_BYTES:
                 raise ValueError("Unsupported settings file")
             if _metadata(opened) != metadata:
                 continue
-            content = file.read(_MAX_CONFIG_BYTES + 1)
-            if len(content) > _MAX_CONFIG_BYTES:
+            content = file.read(MAX_CONFIG_BYTES + 1)
+            if len(content) > MAX_CONFIG_BYTES:
                 raise ValueError("Settings file exceeds the read limit")
             if _metadata(os.fstat(fd)) != metadata:
                 continue
@@ -129,12 +162,17 @@ def executable_changed(*, before_mount: bool = False) -> HarnessPreparationError
     return HarnessPreparationError.pre_send(f"The selected Antigravity executable {reason}.", "executable_changed")
 
 
-class AcpConfigObservation:
-    """Watch the original effective settings from before exec until admission closes."""
+class AcpExecutionObservation:
+    """Targeted change notifications for effective settings and native routes."""
 
-    def __init__(self, on_change: Callable[[], None]) -> None:
+    def __init__(self, on_change: Callable[[], None],
+                 read: Callable[[Callable[[], Any], Callable[[], None]], Awaitable[Any]]) -> None:
         self.loop = asyncio.get_running_loop()
         self.on_change = on_change
+        self._read = read
+        self._scanning = False
+        self._closing = False
+        self.directories: dict[Path, int] = {}
         libc = ctypes.CDLL(None, use_errno=True)
         self.add_watch = libc.inotify_add_watch
         fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
@@ -142,7 +180,6 @@ class AcpConfigObservation:
             raise OSError(ctypes.get_errno(), "Cannot observe ACP settings changes")
         self.fd = fd
         self.entries: dict[int, set[bytes]] = {}
-        self.all_members: set[int] = set()
 
     def _watch_entries(self, location: Path, names: set[bytes], mask: int) -> int:
         descriptor = self.add_watch(self.fd, os.fsencode(location), mask | _DONT_FOLLOW)
@@ -150,9 +187,6 @@ class AcpConfigObservation:
             raise OSError(ctypes.get_errno(), "Cannot observe ACP settings path")
         self.entries.setdefault(descriptor, set()).update(names)
         return descriptor
-
-    def start(self) -> None:
-        self.loop.add_reader(self.fd, self.confirm)
 
     def confirm(self) -> bool:
         if self.fd < 0:
@@ -166,7 +200,7 @@ class AcpConfigObservation:
                 offset += _EVENT_HEADER.size
                 name = events[offset:offset + length].split(b"\0", 1)[0]
                 offset += length
-                if descriptor < 0 or not name or descriptor in self.all_members or name in self.entries[descriptor]:
+                if descriptor < 0 or not name or name in self.entries[descriptor]:
                     break
             else:
                 if 0 < len(events) <= _EVENT_BUFFER - _MAX_EVENT_BYTES:
@@ -185,6 +219,9 @@ class AcpConfigObservation:
         self.on_change()
 
     def close(self) -> None:
+        if self._scanning:
+            self._closing = True
+            return
         if self.fd >= 0:
             self.loop.remove_reader(self.fd)
             try:
@@ -193,61 +230,9 @@ class AcpConfigObservation:
                 pass  # A lost descriptor invalidates this attempt as well.
             self.fd = -1
 
-
-_CUSTOMIZATIONS = (*_CUSTOMIZATION_ENTRIES, "mcp_config.json", "skills", "rules", "workflows")
-_INSTRUCTIONS = ("AGENTS.md", "GEMINI.md")
-_HOST_CUSTOMIZATIONS = (*_INSTRUCTIONS, "skills", "plugins")
-_PRIVATE_HOST_SOURCES = (*_HOST_CUSTOMIZATIONS, "settings.json")
-
-
-def sealed_input(material: bytes) -> int:
-    """Hand the mount helper exactly the verified bytes, independent of host aliases."""
-    fd = os.memfd_create("octopus-agy-view", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
-    try:
-        with os.fdopen(os.dup(fd), "wb") as snapshot:
-            snapshot.write(material)
-        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
-        os.lseek(fd, 0, os.SEEK_SET)
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
-
-
-class ObservationMountUnavailable(Exception):
-    """No execution permit was sent. The Run must still prove wrapper exit."""
-
-
-class AcpExecutionObservation(AcpConfigObservation):
-    """Run-owned source watches and the read-only inputs of the same CLI."""
-
-    def __init__(self, on_change: Callable[[], None],
-                 read: Callable[[Callable[[], Any], Callable[[], None]], Awaitable[Any]]) -> None:
-        super().__init__(on_change)
-        self._read = read
-        self._scanning = False
-        self._closing = False
-        self._members = 0
-        self._bytes = 0
-        self.directories: dict[Path, int] = {}
-        self.sources: dict[Path, _Metadata] = {}
-        self._unmerged_mcp: dict[Path, frozenset[str]] = {}
-        self.bound_directories: dict[Path, os.stat_result] = {}
-        self.cwd: os.stat_result | None = None
-        self.copies: dict[Path, bytes] = {}
-        self.spawn_fds: list[int] = []
-        self.pid: int | None = None
-        self.program: Path
-        self.image: _Metadata
-        self.uid: int
-        self.interpreter: tuple[bytes, _Metadata] | None = None
-        self.private_config: tuple[Path, Path] | None = None
-
     async def collect[T](self, operation: Callable[[], T]) -> T:
         # The Run joins the worker before the loop can drain events or reuse
         # the descriptor. Kernel subscriptions stay active during collection.
-        # Drain events against the previous plan before adding names such
-        # as the just-created private directory to an existing subscription.
         if not self.confirm():
             raise ValueError
         self.loop.remove_reader(self.fd)
@@ -257,16 +242,10 @@ class AcpExecutionObservation(AcpConfigObservation):
     def _finish_collection(self) -> None:
         self._scanning = False
         if self._closing:
-            super().close()
+            self.close()
         else:
-            self.start()
+            self.loop.add_reader(self.fd, self.confirm)
             self.confirm()
-
-    def close(self) -> None:
-        if self._scanning:
-            self._closing = True
-        else:
-            super().close()
 
     def _directory(self, path: Path) -> int:
         if path not in self.directories:
@@ -305,276 +284,100 @@ class AcpExecutionObservation(AcpConfigObservation):
                 directory = entry
         return directory
 
-    def _source(self, path: Path, *, reserved: frozenset[str] = frozenset()) -> None:
-        pending = [path]
-        while pending:
-            entry = pending.pop()
-            source = self._resolve(entry)
-            if source is None:
-                continue
-            if reserved and entry == path:
-                self._unmerged_mcp[source] = reserved
-            if source in self.sources:
-                continue
-            info = source.lstat()
-            if stat.S_ISDIR(info.st_mode):
-                wd = self._directory(source)
-                if wd not in self.all_members:
-                    self.all_members.add(wd)
-                    with os.scandir(source) as members:
-                        for member in members:
-                            self._members += 1
-                            if self._members > _MAX_CONFIG_MEMBERS:
-                                raise ValueError
-                            pending.append(source / member.name)
-            elif stat.S_ISREG(info.st_mode) and info.st_size <= _MAX_CONFIG_BYTES:
-                self._watch_entries(source, {b""}, _CONFIG_EVENTS)
-                self.sources[source] = _metadata(info)
-            else:
-                raise ValueError
+    def _source(self, path: Path) -> None:
+        source = self._resolve(path)
+        if source is None:
+            return
+        info = source.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            self._directory(source)
+        elif stat.S_ISREG(info.st_mode):
+            self._watch_entries(source, {b""}, _CONFIG_EVENTS)
+        else:
+            raise ValueError("Unsupported ACP settings source")
 
-    def observe(self, home: Path, cwd: Path, executable: Path, *,
-                mcp_keys: frozenset[str] = frozenset(), private_ask: bool = False) -> None:
-        program = self._resolve(executable)
-        if program is None:
-            raise ValueError
-        self._watch_entries(program, {b""}, _CONFIG_EVENTS)
-        self.program = executable
-        self.image = _metadata(program.stat())
-        self.uid = os.geteuid()
-        # For a directly named script the kernel reports the interpreter as
-        # /proc/PID/exe. Bind both objects and the script argument in that case.
-        with os.fdopen(os.open(program, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as stream:
-            header = stream.readline(256)
-        if header.startswith(b"#!"):
-            interpreter, = header[2:].strip().split()
-            target = self._resolve(Path(os.fsdecode(interpreter)))
-            if target is None or not header.endswith(b"\n"):
-                raise ValueError
-            self._watch_entries(target, {b""}, _CONFIG_EVENTS)
-            self.interpreter = interpreter, _metadata(target.stat())
+    def _git_marker(self, path: Path) -> bool:
+        marker = self._resolve(path)
+        if marker is None:
+            return False
+        # A partially initialized .git can become valid in place.
+        if marker.is_dir():
+            self.entries[self._directory(marker)].update({b"objects", b"refs", b"HEAD", b"commondir"})
+            head = self._resolve(marker / "HEAD")
+            if head is not None:
+                self._watch_entries(head, {b""}, _CONFIG_EVENTS)
+        else:
+            self._watch_entries(marker, {b""}, _CONFIG_EVENTS)
+        return True
+
+    def observe(self, home: Path, cwd: Path, executable: Path, *, private_ask: bool = False) -> list[Path]:
+        """Subscribe before assembly reads the selected native MCP sources."""
+        self._source(executable)
         native = home / HOST_CONFIG
         physical = self._resolve(cwd)
         if physical is None:
             raise ValueError
-        self.cwd = physical.stat()
-        for root in (native / "brain", native / "conversations"):
-            target = self._resolve(root)
-            if target is not None:
-                self._directory(target)
-                self.bound_directories[root] = target.stat()
-        for name in (*HOST_SETTINGS, "installation_id", "builtin/plugins", "builtin/skills"):
+        for name in (*HOST_SETTINGS, HOST_LOGIN_MATERIAL):
+            self._source(home / name)
+        for name in ("installation_id", "brain", "conversations"):
             self._source(native / name)
         gemini = home / ".gemini"
-        # The private Gemini view also exposes the general settings entry.
-        # Bind its target separately from the CLI app-data settings.
-        for name in (_PRIVATE_HOST_SOURCES if private_ask else _HOST_CUSTOMIZATIONS):
+        for name in (*_INSTRUCTIONS, "settings.json"):
             self._source(gemini / name)
-        for name in (*_CUSTOMIZATIONS, "config.json", ".migrated"):
-            self._source(gemini / "config" / name,
-                         reserved=mcp_keys if name == "mcp_config.json" and not private_ask else frozenset())
-        # A partially initialized .git can become valid without replacing
-        # the directory. Cover candidate roots and watch only discovery
-        # entries there, leaving ordinary commits and object writes alone.
-        project = physical
-        for root in (physical, *physical.parents):
-            marker = self._resolve(root / ".git")
-            if marker is None:
-                continue
-            project = root
-            if marker.is_dir():
-                self.entries[self._directory(marker)].update({b"objects", b"refs", b"HEAD", b"commondir"})
-                head = self._resolve(marker / "HEAD")
-                if head is not None:
-                    self._watch_entries(head, {b""}, _CONFIG_EVENTS)
-            else:
-                self._watch_entries(marker, {b""}, _CONFIG_EVENTS)
-        for root in (physical, *physical.parents):
-            for name in (*_INSTRUCTIONS, *PROJECT_SETTINGS, ".gemini/config.json"):
+        for name in (*_CUSTOMIZATION_ENTRIES, ".migrated"):
+            self._source(gemini / "config" / name)
+        sources = [] if private_ask else [gemini / "config/mcp_config.json"]
+        roots = project_directories(physical, self._git_marker)
+        for path in project_settings(physical, roots[-1]):
+            self._source(path)
+        for root in roots:
+            for name in _INSTRUCTIONS:
                 self._source(root / name)
             for directory in (".agents", ".agent", "_agents", "_agent"):
-                for name in _CUSTOMIZATIONS:
-                    self._source(root / directory / name, reserved=mcp_keys if name == "mcp_config.json" else frozenset())
-            if root == project:
-                break
+                for name in _CUSTOMIZATION_ENTRIES:
+                    self._source(root / directory / name)
+                sources.append(root / directory / "mcp_config.json")
+        return sources
 
-    def mount(self, argv: list[str], *, private: tuple[Path, Path] | None = None) -> list[str]:
-        options: list[str] = []
-        if private is not None:
-            root, native = private
-            config = root / "gemini/config"
-            self.private_config = native, config
-            merged = root / "overlay/mcp_config.json"
-            self._source(merged)
+    def mounted(self, pid: int, root: Path, *, stdio: bool) -> None:
+        """Observe the effective private files as well as their host sources."""
+        if stdio:
             self._source(root / "ask.json")
-            for source, expected in self.sources.items():
-                if source == merged:
-                    self._copy(merged, expected, options, config / merged.name)
-                elif source.is_relative_to(native) and source != native / merged.name:
-                    self._copy(source, expected, options, source, config / source.relative_to(native))
-                else:
-                    self._copy(source, expected, options, source)
-            boundary = argv.index("--")
-            return [*argv[:boundary], *options, *argv[boundary:]]
-        if not self.sources:
-            return argv
-        wrapper = shutil.which("bwrap", path=os.defpath)
-        if wrapper is None:
-            raise ValueError
-        for path, expected in self.sources.items():
-            self._copy(path, expected, options, path)
-        return [wrapper, "--dev-bind", "/", "/", *options, "--",
-                sys.executable, "-I", str(Path(__file__).with_name("_agy_mcp_config.py")), "--observed", *argv]
+        config = Path(f"/proc/{pid}/root") / root.relative_to("/") / "gemini/config"
+        names = {os.fsencode(name) for name in (*_CUSTOMIZATION_ENTRIES, "config.json", ".migrated")}
+        self._watch_entries(config, names, _CONFIG_EVENTS | _ONLY_DIR)
+        self._watch_entries(config / "mcp_config.json", {b""}, _CONFIG_EVENTS)
 
-    async def confirm_launch(self, process: asyncio.subprocess.Process,
-                             admit: Callable[[Callable[[], None]], Awaitable[None]]) -> None:
-        assert process.stdout is not None and process.stdin is not None
-        deadline = asyncio.get_running_loop().time() + _MOUNT_READY_TIMEOUT
-        stdin = process.stdin
-        try:
-            async with asyncio.timeout_at(deadline):
-                ready = await process.stdout.readline()
-                if not ready:
-                    raise ObservationMountUnavailable
-                pid = int(ready)
-                await self.collect(lambda: self.mounted(process.pid, pid))
-        except HarnessDeadlineExceeded:
-            raise
-        except (OSError, RuntimeError, ValueError) as error:
-            # The helper cannot execute the CLI before admission. This includes
-            # a timeout while reading or verifying the reported mount.
-            stdin.close()
-            self._invalidate()
-            raise ObservationMountUnavailable from error
-        # An admission timeout is never permission to launch a second time.
-        async with asyncio.timeout_at(deadline):
-            await admit(lambda: stdin.write(LAUNCH_PERMIT))
 
-    @staticmethod
-    def _member_names(directory: Path) -> set[str]:
-        names: set[str] = set()
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                if len(names) >= _MAX_CONFIG_MEMBERS:
-                    raise ValueError
-                names.add(entry.name)
-        return names
-
-    def mounted(self, group: int, pid: int) -> None:
-        """The checked mount helper waits for these subscriptions before exec."""
-        if os.getpgid(pid) != group:
-            raise ValueError
-        if self.private_config is None:
-            self._bind(pid)
-            return
-        native, destination = self.private_config
-        config = Path(f"/proc/{pid}/root") / destination.relative_to("/")
-        if config.samefile(destination):
-            raise ValueError
-        names = {b"config", *map(os.fsencode, _PRIVATE_HOST_SOURCES)}
-        self._watch_entries(config.parent, names, _ENTRY_EVENTS | _ONLY_DIR)
-        # Replay the physical directory plan in the overlay. A link such
-        # as plugins -> installed also exposes changes under installed/.
-        for source, wd in self.directories.items():
-            if not source.is_relative_to(native):
-                continue
-            path = config / source.relative_to(native)
-            mounted = self._watch_entries(path, self.entries[wd], _ENTRY_EVENTS | _ONLY_DIR)
-            if wd in self.all_members:
-                self.all_members.add(mounted)
-                if self._member_names(path) != self._member_names(source):
-                    raise ValueError
-            else:
-                for entry in self.entries[wd]:
-                    name = os.fsdecode(entry)
-                    if path == config and name == "mcp_config.json":
-                        continue  # Replaced by the verified Run copy.
-                    if os.path.lexists(path / name) != os.path.lexists(source / name):
-                        raise ValueError
-        self._bind(pid)
-
-    def _copy(self, path: Path, expected: _Metadata, options: list[str], *destinations: Path) -> None:
-        # Shared-mapping writes can evade inotify. Read once for every alias
-        # of this source, including paths in the private overlay.
-        size = expected.revision[2]
-        self._bytes += size * len(destinations)
-        if len(self.spawn_fds) + len(destinations) > _MAX_CONFIG_MOUNTS or self._bytes > _MAX_CONFIG_TOTAL_BYTES:
-            raise ValueError
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as stream:
-            if _metadata(os.fstat(stream.fileno())) != expected:
-                raise ValueError
-            data = stream.read(size + 1)
-            if len(data) != size or _metadata(os.fstat(stream.fileno())) != expected:
-                raise ValueError
-        # Check the exact bytes selected for the CLI, including symlink
-        # targets. Only the private host overlay can resolve collisions.
-        if reserved := self._unmerged_mcp.get(path):
-            try:
-                config = parse_mcp_config(data)
-            except RecursionError as error:
-                raise ValueError from error
-            if not reserved.isdisjoint(config.get("mcpServers", {})):
-                raise ValueError("Ambiguous Antigravity MCP configuration")
-        digest = hashlib.sha256(data).digest()
-        for destination in destinations:
-            fd = sealed_input(data)
-            self.spawn_fds.append(fd)
-            self.copies[destination] = digest
-            options.extend(("--perms", f"{expected.mode & 0o777:o}", "--ro-bind-data", str(fd), str(destination)))
-
-    def finish_spawn(self) -> None:
-        with ExitStack() as cleanup:
-            for fd in self.spawn_fds:
-                cleanup.callback(os.close, fd)
-            self.spawn_fds.clear()
-
-    def _bind(self, pid: int) -> None:
-        root = Path(f"/proc/{pid}/root")
-        if self.private_config is not None:
-            program = root / self.program.relative_to("/")
-            info = program.stat()
-            if info.st_nlink or not os.statvfs(program).f_flag & os.ST_RDONLY:
-                raise ValueError
-            self.image = _metadata(info)
-        for destination, digest in self.copies.items():
-            mounted = root / destination.relative_to("/")
-            if (mounted.stat().st_nlink or not os.statvfs(mounted).f_flag & os.ST_RDONLY
-                    or _read_config(mounted, None, None).digest != digest):
-                raise ValueError
-        self.pid = pid
-
-    def _process_matches(self, proc: Path) -> bool:
+def process_matches(program: PreparedExecutable, group: int, pid: int, cwd: Path, script_fd: int | None) -> bool:
+    """Bind the actual peer, not just the name resolved by the parent."""
+    proc = Path(f"/proc/{pid}")
+    try:
+        if os.getpgid(pid) != group or not (proc / "cwd").samefile(cwd):
+            return False
         with (proc / "status").open("rb") as status:
             uid = next((line.split() for line in status if line.startswith(b"Uid:")), [])
-        if len(uid) != 5 or int(uid[2]) != self.uid:
+        if len(uid) != 5 or int(uid[2]) != os.geteuid():
             return False
-        actual = _metadata((proc / "exe").stat())
-        if self.interpreter is None:
-            return actual == self.image
-        interpreter, expected = self.interpreter
-        prefix = interpreter + b"\0" + os.fsencode(self.program) + b"\0"
+        actual = file_revision((proc / "exe").stat())
+        if program.interpreter is None:
+            return actual == program.revision
+        interpreter, expected = program.interpreter
         with (proc / "cmdline").open("rb") as args:
-            return (actual == expected and args.read(len(prefix)) == prefix
-                    and _metadata((proc / "root" / self.program.relative_to("/")).stat()) == self.image)
-
-    def current(self, group: int) -> bool:
-        if not self.confirm():
+            argv = args.read(8192).split(b"\0")
+        if actual != expected or len(argv) < 3 or argv[0] != os.fsencode(interpreter):
             return False
-        try:
-            if self.pid is None:
-                if self.copies or self.private_config is not None:
-                    raise ValueError
-                self._bind(group)
-            assert self.pid is not None
-            if (os.getpgid(self.pid) != group or self.cwd is None
-                    or not self._process_matches(Path(f"/proc/{self.pid}"))
-                    or not os.path.samestat(os.stat(f"/proc/{self.pid}/cwd"), self.cwd)
-                    or any(not os.path.samestat(path.stat(), info) for path, info in self.bound_directories.items())):
-                raise ValueError
-            return self.confirm()
-        except (OSError, RuntimeError, ValueError):
-            self._invalidate()
-            return False
+        if script_fd is not None:
+            script = proc / "fd" / str(script_fd)
+            if argv[1] != f"/dev/fd/{script_fd}".encode():
+                return False
+        else:
+            script = Path(os.fsdecode(argv[1]))
+            if not script.is_absolute() or script.resolve() != Path(program.path):
+                return False
+        return file_revision(script.stat()) == program.revision
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def capture_execution_binding(working_dir: str, executable: str) -> ExecutionBinding:
@@ -598,10 +401,12 @@ def capture_execution_binding(working_dir: str, executable: str) -> ExecutionBin
     def read_settings(
         cwd: Path, prepared: tuple[_ConfigFile, ...] | None = None,
     ) -> tuple[_ConfigFile, ...]:
-        host = Path.home() / HOST_CONFIG
-        files = tuple((cwd / name, cwd, "Project settings", "project_settings_changed") for name in PROJECT_SETTINGS) + (
-            (host / HOST_SETTINGS[0], None, "Host settings", "configuration_changed"),
-            (host / HOST_SETTINGS[1], None, "Host login material", "host_login_changed"),
+        home = Path.home()
+        paths = project_settings(cwd, project_directories(cwd)[-1])
+        files = (
+            *((path, cwd, "Project settings", "project_settings_changed") for path in paths),
+            *((home / name, None, "Host settings", "configuration_changed") for name in HOST_SETTINGS),
+            (home / HOST_LOGIN_MATERIAL, None, "Host login material", "host_login_changed"),
         )
         snapshots = []
         for index, (path, project, label, code) in enumerate(files):
@@ -609,7 +414,10 @@ def capture_execution_binding(working_dir: str, executable: str) -> ExecutionBin
             try:
                 current = _read_config(path, project, baseline)
                 if baseline is not None and current.identity != baseline.identity:
-                    raise ValueError
+                    if not (path == home / NATIVE_CONFIG and baseline.metadata is None
+                            and baseline.path == current.path and current.metadata is not None
+                            and native_initial_settings(path, current.metadata.revision)):
+                        raise ValueError
             except (OSError, ValueError, RuntimeError):
                 raise HarnessPreparationError.pre_send(
                     f"Antigravity {label.lower()} changed or could not be verified.", code,
@@ -619,22 +427,54 @@ def capture_execution_binding(working_dir: str, executable: str) -> ExecutionBin
 
     cwd, cwd_id = directory(working_dir)
     selected = read_executable(executable)
+    _, resolved, _, metadata = selected
+    interpreter = None
+    try:
+        try:
+            fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except PermissionError:
+            # Direct execution can still use an execute-only binary. A private
+            # launch must independently prove the opened program in its mount.
+            header = b""
+        else:
+            try:
+                if _metadata(os.fstat(fd)) != metadata:
+                    raise executable_changed()
+                header = os.read(fd, 256).partition(b"\n")[0]
+                if _metadata(os.fstat(fd)) != metadata:
+                    raise executable_changed()
+            finally:
+                os.close(fd)
+        if header.startswith(b"#!"):
+            parts = header[2:].split()
+            if len(parts) == 1 and os.path.isabs(parts[0]):
+                interpreter = os.fsdecode(parts[0]), file_revision(os.stat(parts[0]))
+    except (OSError, ValueError):
+        raise executable_changed() from None
     snapshots = read_settings(cwd)
     uid = os.geteuid()
 
     def verify(path: str, current_executable: str) -> None:
+        nonlocal snapshots
         current_dir, current_id = directory(path)
         if current_id != cwd_id:
             raise HarnessPreparationError.pre_send("The Antigravity working directory changed.",
                                                    "working_directory_changed")
         if current_executable != executable or read_executable(executable) != selected:
             raise executable_changed()
+        if interpreter is not None:
+            try:
+                if file_revision(os.stat(interpreter[0])) != interpreter[1]:
+                    raise executable_changed()
+            except OSError:
+                raise executable_changed() from None
         if os.geteuid() != uid:
             raise HarnessPreparationError.pre_send("Antigravity execution permissions changed.", "configuration_changed")
-        read_settings(current_dir, snapshots)
+        # Bind the actual file after native initialization. Subsequent removal
+        # or any different settings must fail the same way as a warm launch.
+        snapshots = read_settings(current_dir, snapshots)
 
-    _, resolved, _, metadata = selected
     return ExecutionBinding(
-        (cwd_id, selected, uid, tuple(item.identity for item in snapshots)),
-        verify, PreparedExecutable(str(resolved), metadata.revision),
+        (cwd_id, selected, uid, interpreter, tuple(item.identity for item in snapshots)),
+        verify, PreparedExecutable(str(resolved), metadata.revision, interpreter),
     )

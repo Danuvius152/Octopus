@@ -265,12 +265,24 @@ it("previews independent text while reporting the empty command field in detail"
   expect(body).toHaveTextContent("Tool reported null output.");
 });
 
+it.each(["completed", "failed", "cancelled", "unknown"])("only hides a successful numeric zero (%s)", status => {
+  const settlement = { ...result, tool_input: { acp_output: "raw_output", _acp: { status } } };
+  const zero = update(3, { raw_output: { exit_code: 0 } });
+  const view = render(bubble([command, zero, settlement]));
+  const label = screen.getByRole("button", { name: /^(Result|Error)/ });
+  if (status === "completed") expect(label).not.toHaveTextContent("Exit 0");
+  else expect(label).toHaveTextContent("Exit 0");
+  if (status === "unknown") expect(label).toHaveTextContent("Unknown");
+  view.rerender(bubble([command, zero, { ...settlement, is_error: true }]));
+  expect(screen.getByRole("button", { name: /^Error/ })).toHaveTextContent("Exit 0");
+});
+
 it.each(["change", "exit", "independent text"])("rechecks queued output at the opening and counts the first readable %s once", kind => {
   const pending: PendingTranscriptOutput = { awaitingToolOutput: new Set(), live: new Map(), saved: new Map(),
     helpers: new Map(), background: new Map() };
   const state = useSessionStore.getState();
   const call = kind === "change" ? opening : command;
-  const output = kind === "exit" ? { raw_output: { exit_code: 0 } } : kind === "change" ? { content: [diff] } : independentText;
+  const output = kind === "exit" ? { raw_output: { exit_code: 7 } } : kind === "change" ? { content: [diff] } : independentText;
   let before = { ...state, messages: { s: [normalizeMessage(call)] }, oldestSeq: { s: 1 }, lastAppliedSeq: { s: 1 } };
   const messages: MessageInput[] = [call];
   const deliver = (...next: MessageInput[]) => {
@@ -281,17 +293,18 @@ it.each(["change", "exit", "independent text"])("rechecks queued output at the o
     return chatProjectionIndex(nativeChatMessages(current.messages.s));
   };
   deliver(result);
+  if (kind === "exit") deliver(update(5, { raw_output: { exit_code: 0 } }));
   expect(pending.saved.size).toBe(0);
-  deliver(update(5, output));
+  deliver(update(6, output));
   expect([...pending.saved.keys()]).toEqual([4]);
-  deliver({ ...preview(6, "content"), tool_patch_omitted: [kind === "exit" ? "raw_output" : "content"] });
+  deliver({ ...preview(7, "content"), tool_patch_omitted: [kind === "exit" ? "raw_output" : "content"] });
   expect(pending.saved.size).toBe(0);
-  const shown = deliver(update(7, output));
+  const shown = deliver(update(8, output));
   expect([...pending.saved.keys()]).toEqual([4]);
   expect(shown.toolResults.get(4)?.index).toBe(0);
   pending.saved.clear();
   deliver();
-  deliver(update(8, output));
+  deliver(update(9, output));
   expect(pending.saved.size).toBe(0);
 });
 
@@ -436,7 +449,7 @@ it("preserves a literal command object and the output when only a secondary fiel
   const view = render(bubble([command, update(2, { raw_output: {} }), result]));
   expect(screen.getByRole("button", { name: /^Result/ })).toHaveTextContent("{}");
   view.rerender(bubble([command, update(2, { raw_output: { output: "saved stdout", exit_code: 0 } }), preview(3, "content"), result]));
-  expect(screen.getByRole("button", { name: /^Result/ })).toHaveTextContent("Exit 0");
+  expect(screen.getByRole("button", { name: /^Result/ })).not.toHaveTextContent("Exit 0");
   expect(screen.getByRole("button", { name: /^Result/ })).toHaveTextContent("saved stdout");
   expand();
   expect(view.container.querySelector(".tool-detail")?.textContent).toContain("saved stdout");

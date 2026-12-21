@@ -1540,7 +1540,8 @@ async def installation_peer(acp_peer, monkeypatch, octopus_write_consumers):
     # Group installation uses the fixture workspace and its own callback host.
     binary = acp_peer.parent / "agy"
     peer = PrivateModel(binary, monkeypatch, octopus_write_consumers, workspace=acp_peer)
-    peer.commands.add((str(binary), *ACP_ARGS))
+    for driver in (AntigravityDriver, antigravity_history.AcpHistoryDriver):
+        peer.track_driver(monkeypatch, driver, expected=(str(binary), *ACP_ARGS))
     yield
     await peer.retire()
 
@@ -1988,6 +1989,7 @@ async def test_rewind_queues_correction_without_required_history_capabilities(ac
             await _send(socket, child, "opening", "fixture steering reservation")
             await _events(socket, lambda e: e.get("session_id") == child and e["type"] == "assistant_delta")
             try:
+                assert (await client.get(f"/api/sessions/{child}")).json()["input_reason"] == "capability_missing"
                 later = await managers[0].start_message(child, "Correction", client_request_id="later", steerable=True)
                 assert later.disposition == "accepted"
                 assert not (await client.get(f"/api/sessions/{child}")).json()["can_steer"]

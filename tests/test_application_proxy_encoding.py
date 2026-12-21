@@ -100,8 +100,14 @@ async def test_proxy_encoding_matches_raw_stream_or_decoded_mutation(backend, mo
     class Mutation(app_bridge.AppMutation):
         def __init__(self):
             self.body = {}
+            self.reason = "save"
+            self.phases = []
+
+        async def _publish_phase(self, phase):
+            self.phases.append(phase)
 
         async def finish(self):
+            assert self.phases == ["sending", "dispatched"]
             upstream_closed.append("finished")
 
     async def begin(*args):

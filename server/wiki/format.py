@@ -10,9 +10,11 @@ import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from typing import Any
+from typing import Any, override
 
 import yaml
+from justhtml import Element, Node, Template
+from justhtml.parser.engine import ParseEngine, compile_raw_engine_plan
 from markdown_it import MarkdownIt
 from markdown_it.rules_core import StateCore
 from markdown_it.token import Token
@@ -278,6 +280,68 @@ class _HTMLAnchors(HTMLParser):
 
     def handle_comment(self, data: str) -> None:
         self.comments.append(data)
+
+
+def _shadow_host(parent: Node) -> bool:
+    """DOM valid shadow host names, including autonomous custom elements."""
+    if parent.namespace != "html":
+        return False
+    tag = parent.name
+    if "-" in tag:
+        return tag not in {
+            "annotation-xml", "color-profile", "font-face", "font-face-src", "font-face-uri",
+            "font-face-format", "font-face-name", "missing-glyph",
+        }
+    return tag in {
+        "article", "aside", "blockquote", "body", "div", "footer", "h1", "h2", "h3", "h4",
+        "h5", "h6", "header", "main", "nav", "p", "section", "span",
+    }
+
+
+class _AnchorDocument(ParseEngine):
+    """Observe template insertion before HTML formatting repair can move it."""
+
+    def __init__(self, text: str) -> None:
+        # JustHTML's unsanitized full-document plan keeps original attributes.
+        # Scripting mode makes noscript literal, no scripts are executed.
+        super().__init__(text.removeprefix("\ufeff"), fragment=False, scripting_enabled=True,
+                         plan=compile_raw_engine_plan(fragment=False, scripting_enabled=True))
+        self.hosts: set[Node] = set()
+
+    # JustHTML's public DOM exposes only the final parent. Keep this hook
+    # isolated to the pinned engine and test it against reparented templates.
+    @override
+    def _insert_raw_element(self, name: str, attrs: dict[str, str | None], self_closing: bool,
+                            parent: Node, **positions: int | None) -> Element:
+        node = super()._insert_raw_element(name, attrs, self_closing, parent, **positions)
+        if isinstance(node, Template) and (node.attrs.get("shadowrootmode") or "").lower() in {"open", "closed"}:
+            host = node.parent
+            if host is not None and host not in self.hosts and _shadow_host(host):
+                self.hosts.add(host)
+                # Keep the parser's template marker, but remove its target in
+                # this anchor-only tree before selectedcontent clones it.
+                node.attrs.pop("id", None)
+        return node
+
+
+def html_anchors(text: str) -> set[str]:
+    """Collect targets remaining in the document after tree construction."""
+    document = _AnchorDocument(text)
+    # Template contents are separate document fragments, outside these lists.
+    parents: list[Node] = [document.parse()]
+    anchors: set[str] = set()
+    while parents:
+        parent = parents.pop()
+        for node in parent.children or ():
+            if not isinstance(node, Element):
+                continue
+            if identifier := node.attrs.get("id"):
+                anchors.add(identifier)
+            if node.namespace == "html" and node.name == "a" and (name := node.attrs.get("name")):
+                anchors.add(name)
+            if node.children:
+                parents.append(node)
+    return anchors
 
 
 def _explicit_locations(result: DocumentFormat, text: str) -> None:

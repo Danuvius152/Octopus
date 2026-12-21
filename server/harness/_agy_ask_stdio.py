@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import os
 import signal
+import stat
 import sys
 from collections.abc import AsyncIterator
 from contextlib import suppress
-from pathlib import Path
 
 import httpx
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
@@ -161,6 +163,20 @@ async def run(url: str, bearer: str, setup_timeout: float) -> None:
         input_pipe.close()
 
 
+def _load_route(path: str, digest: str) -> dict:
+    # Read once. A delayed relay must never open a connection using a
+    # different route from the one carried by the mounted MCP entry.
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 1024 * 1024:
+            raise ValueError("invalid private ask route")
+        data = stream.read(info.st_size + 1)
+    if len(data) != info.st_size or hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("private ask route changed")
+    return json.loads(data)
+
+
 if __name__ == "__main__":
-    config = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    config = _load_route(*sys.argv[1:])
     asyncio.run(run(**config))

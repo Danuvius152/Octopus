@@ -712,7 +712,9 @@ async def test_app_cancel_uses_the_original_job_and_rejects_stale_target_without
     assert jobs.get(original["id"])["status"] == "queued"
 
 
-async def test_app_keeps_its_operation_allowlist_and_empty_path_validation(bound):
+async def test_app_keeps_its_operation_allowlist_and_empty_path_validation(bound, monkeypatch):
+    # The optional static mount otherwise answers partial API matches before 405/307.
+    monkeypatch.setattr(api.app.router, "routes", [r for r in api.app.routes if r.name != "spa"])
     client, jobs, headers = bound
     before = admission_evidence(jobs)
     for method, operation, app_status, public_status in [

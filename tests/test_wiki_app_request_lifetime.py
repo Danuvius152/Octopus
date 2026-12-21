@@ -7,6 +7,7 @@ import json
 import os
 import signal
 import threading
+import uuid
 import weakref
 from pathlib import Path
 
@@ -18,11 +19,26 @@ from starlette.requests import Request
 
 from server import app_backends
 from server.app_backends import BackendCapacityError, BackendSupervisor
+from server.deps import AccountAuthentication
 from server.routers import applications as route
+from server.routers.auth import logout
+from server.users import UserManager, token_digest
 from server.wiki import app_bridge
+from server.wiki.registry import WikiRegistry, registry
 from server.wiki.store import WikiError
 from tests.app_proxy import application, paused_observer, write_backend
-from tests.test_wiki_history import sapphire as sapphire
+from tests.wiki_app import sapphire_account
+
+
+@pytest.fixture
+async def account(tmp_path, monkeypatch):
+    async with sapphire_account(tmp_path, monkeypatch) as session:
+        yield session
+
+
+@pytest.fixture
+def sapphire(account):
+    return account[:2]
 
 
 @pytest.fixture
@@ -270,13 +286,13 @@ async def test_interrupted_wiki_write_returns_503_even_when_crash_proof_fails(
             raise
 
     settled = []
-    finish = app_bridge.WikiHistory.finish_external
+    finish = app_bridge.WikiHistory._finish_external
 
     def settle(writer, entry):
         settled.append(entry["id"])
         return finish(writer, entry)
 
-    monkeypatch.setattr(app_bridge.WikiHistory, "finish_external", settle)
+    monkeypatch.setattr(app_bridge.WikiHistory, "_finish_external", settle)
 
     async def exit_after_connect(**kwargs):
         stream = await connect(**kwargs)
@@ -353,16 +369,21 @@ async def test_interrupted_wiki_write_returns_503_even_when_crash_proof_fails(
                 await pending
             assert refused.value.status_code == 503
         if sent_headers:
-            assert use.retired and settled == [intent]
-        assert len(settled) == 1 and not journal.exists()
-        assert not app_bridge.drain_blockers() and not supervisor.drain_blockers()
+            assert use.retired
+            retained = json.loads(journal.read_bytes())
+            assert retained["id"] == intent and retained["phase"] == "sending"
+            with pytest.raises(WikiError) as unconfirmed:
+                history.recover()
+            assert unconfirmed.value.status == 409
+        assert not settled and journal.exists() == sent_headers
+        assert bool(app_bridge.drain_blockers()) == sent_headers and not supervisor.drain_blockers()
         assert state.process is None and id(state) not in supervisor._slots
         with (history.state / "vault.lock").open("a+b") as probe:
             fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
     finally:
         resume.set()
         await supervisor.shutdown()
-    assert len(settled) == 1
+    assert not settled
 
 
 async def test_stop_timeout_retains_crashed_writer_until_original_journal_finishes(bridge, monkeypatch, tmp_path):
@@ -784,3 +805,370 @@ async def test_closed_poll_responses_are_released_while_original_job_use_remains
         release.set()
     await wait_until(lambda: not supervisor.drain_blockers() and not app_bridge.drain_blockers())
     assert history.store.read("note.md")["content"] == "final effect"
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+@pytest.mark.parametrize("trigger", ["inner", "outer", "account", "stop", "service", "logout"])
+async def test_cancel_preparation_before_dispatch(bridge, account, monkeypatch, when, trigger):
+    supervisor, row, history = bridge
+    _, _, database, user, token = account
+    directory = Path(row["app_dir"])
+    journal = history.state / "external-change.json"
+    entered, release = threading.Event(), threading.Event()
+    atomic = app_bridge.atomic
+
+    def pause(path, data):
+        if entered.is_set():
+            return atomic(path, data)
+        if when == "after":
+            atomic(path, data)
+        entered.set()
+        assert release.wait(8)
+        if when == "before":
+            atomic(path, data)
+
+    async def service_stop():
+        # Service shutdown retires application processes before Wiki writers.
+        supervisor.begin_shutdown()
+        await supervisor.shutdown()
+        await app_bridge.shutdown()
+
+    stop = None
+    with monkeypatch.context() as patch:
+        patch.setattr(app_bridge, "atomic", pause)
+        request = asyncio.create_task(dispatch(row))
+        try:
+            await wait_until(entered.is_set)
+            assert journal.exists() == (when == "after")
+            owner, = app_bridge._preparations
+            if trigger == "inner":
+                owner.cancel()
+            elif trigger == "outer":
+                request.cancel()
+            elif trigger == "account":
+                stop = asyncio.create_task(app_bridge.shutdown(user_id=user["id"]))
+            elif trigger == "stop":
+                stop = asyncio.create_task(supervisor.stop(row["id"]))
+            elif trigger == "service":
+                stop = asyncio.create_task(service_stop())
+            else:
+                users = UserManager(database)
+                assert await users.resolve_token(token)
+                await logout(users, AccountAuthentication(user, token_digest(token)))
+                assert not await users.resolve_token(token)
+                (directory / "complete").touch()
+            if trigger != "logout":
+                await wait_until(lambda: request.cancelling() or owner.cancelling())
+            with (history.state / "vault.lock").open("a+b") as probe:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            release.set()
+        if trigger == "logout":
+            assert (await request).status_code == 202
+            await wait_until(lambda: not app_bridge.drain_blockers())
+            assert history.store.read("note.md")["content"] == "committed effect"
+        else:
+            with pytest.raises(asyncio.CancelledError):
+                await request
+        if stop:
+            await stop
+    if trigger == "account":
+        app_bridge.reopen(user["id"])
+    elif trigger == "service":
+        app_bridge.reopen()
+    assert (directory / "mutations").exists() == (trigger == "logout")
+    assert not journal.exists()
+    assert not app_bridge.drain_blockers()
+    mutation = await app_bridge.begin(row, "POST", "save", {"vault": "obv"}, b'{"path":"next.md","content":"next"}')
+    await mutation.confirm_dispatch()
+    history.store.path("next.md").write_bytes(b"next")
+    await mutation.finish()
+    registry.close()
+    cold = WikiRegistry()
+    try:
+        assert cold.store(row["user_id"]).read("next.md")["content"] == "next"
+    finally:
+        cold.close()
+
+
+@pytest.mark.parametrize("target", ["inner", "outer"])
+@pytest.mark.parametrize("change", ["edit", "replace", "same-bytes", "late", "unlink"])
+async def test_unsent_request_cannot_claim_external_edit(bridge, monkeypatch, target, change):
+    _, row, history = bridge
+    journal = history.state / "external-change.json"
+    path = history.store.path("note.md")
+    entered, release = threading.Event(), threading.Event()
+    atomic = app_bridge.atomic
+    content = b"original" if change == "same-bytes" else b"external"
+
+    def pause(destination, data):
+        atomic(destination, data)
+        entered.set()
+        assert release.wait(8)
+
+    def edit():
+        if change in {"replace", "same-bytes"}:
+            other = path.with_suffix(".tmp")
+            other.write_bytes(content)
+            other.replace(path)
+        else:
+            path.write_bytes(content)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(app_bridge, "atomic", pause)
+        request = asyncio.create_task(dispatch(row))
+        try:
+            await wait_until(entered.is_set)
+            raw = journal.read_bytes()
+            entry = json.loads(raw)
+            owner, = app_bridge._preparations
+            (owner if target == "inner" else request).cancel()
+            if change == "late":
+                read = Path.read_bytes
+                checks = 0
+
+                def after_check(file):
+                    nonlocal checks
+                    data = read(file)
+                    if file == journal:
+                        checks += 1
+                        if checks == 2:
+                            edit()
+                    return data
+
+                patch.setattr(Path, "read_bytes", after_check)
+            elif change == "unlink":
+                unlink = Path.unlink
+
+                def during_unlink(file, **kwargs):
+                    if file == journal:
+                        edit()
+                    return unlink(file, **kwargs)
+
+                patch.setattr(Path, "unlink", during_unlink)
+            else:
+                edit()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    assert not (Path(row["app_dir"]) / "mutations").exists()
+    assert path.read_bytes() == content
+    assert journal.read_bytes() == raw
+    change_id = uuid.uuid5(uuid.NAMESPACE_URL, entry["id"] + ":note.md").hex
+    for _ in range(2):
+        with pytest.raises(WikiError) as failure:
+            history.recover()
+        assert failure.value.status == 409
+        with history.store.connect() as db:
+            assert not db.execute("SELECT 1 FROM changes WHERE id=?", (change_id,)).fetchone()
+            assert db.execute("SELECT id FROM document_identities WHERE path='note.md'").fetchone()[0] == (
+                entry["before"]["note.md"]["document_id"]
+            )
+        assert path.read_bytes() == content and journal.read_bytes() == raw
+    registry.close()
+    cold = WikiRegistry()
+    try:
+        with pytest.raises(WikiError):
+            cold.store(row["user_id"])
+        assert path.read_bytes() == content and journal.read_bytes() == raw
+    finally:
+        cold.close()
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_rejected_save_never_credits_external_change(sapphire, interrupted):
+    row, history = sapphire
+    path = history.store.path("note.md")
+    before = history.store.read("note.md")
+    body = {"path": "note.md", "revision": before["revision"], "content": "draft"}
+    request = httpx.Request("POST", "http://localhost/api/save?vault=obv", json=body)
+    mutation = await app_bridge.begin(row, "POST", "save", {"vault": "obv"}, request.content)
+    captured = []
+
+    class Reply(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            captured.append(mutation.journal.read_bytes())
+            if interrupted:
+                raise httpx.ReadError("interrupted before body")
+            yield b'{}'
+
+    class Use:
+        dispatched = True
+
+        def __init__(self):
+            self.cleanup = []
+
+        def add_cleanup(self, action):
+            self.cleanup.append(action)
+
+        async def release_cleanup(self, action):
+            self.cleanup.remove(action)
+            await action()
+
+        async def send(self, client, request):
+            path.write_bytes(b"outside")
+            return httpx.Response(409, stream=Reply(), request=request)
+
+        async def abort(self):
+            pass
+
+        async def finish(self):
+            while self.cleanup:
+                await self.cleanup.pop()()
+
+    if interrupted:
+        with pytest.raises(httpx.ReadError):
+            await mutation.forward(Use(), request)
+    else:
+        assert (await mutation.forward(Use(), request)).status_code == 409
+    with history.store.connect() as db:
+        assert not db.execute("SELECT 1 FROM changes WHERE actor='app:sapphire' AND status='applied'").fetchone()
+        if not interrupted:
+            draft = db.execute("SELECT after_hash FROM changes WHERE status='conflict'").fetchone()
+            assert (history.blobs / draft[0]).read_bytes() == b"draft"
+        assert db.execute("SELECT id FROM document_identities WHERE path='note.md'").fetchone()[0] == before["id"]
+    assert mutation.journal.read_bytes() == captured[0]
+    registry.close()
+    for _ in range(2):
+        cold = WikiRegistry()
+        try:
+            with pytest.raises(WikiError) as blocked:
+                cold.store(row["user_id"])
+            assert blocked.value.status == 409
+            assert path.read_bytes() == b"outside" and mutation.journal.read_bytes() == captured[0]
+        finally:
+            cold.close()
+
+
+async def test_interrupted_withdrawal_keeps_recoverable_intent(sapphire, monkeypatch):
+    from server.storage_verification import verify_wiki
+
+    row, history = sapphire
+    operation = await app_bridge.begin(row, "POST", "save", {"vault": "obv"}, b'{"path":"note.md"}')
+    raw = operation.journal.read_bytes()
+    unlink = Path.unlink
+
+    def interrupted(file, **kwargs):
+        unlink(file, **kwargs)
+        if file == operation.journal:
+            history.store.path("note.md").write_bytes(b"outside")
+            raise RuntimeError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            await operation.finish()
+    assert not operation.journal.exists()
+    with history.store.connect() as db:
+        assert db.execute("SELECT version FROM wiki_protocols WHERE name='registration'").fetchone()[0] == 2
+        verify_wiki(db, registry.config(row["user_id"]))
+    with pytest.raises(WikiError):
+        history.store.synchronize()
+    registry.close()
+    cold = WikiRegistry()
+    try:
+        with pytest.raises(WikiError) as conflict:
+            cold.store(row["user_id"])
+        assert conflict.value.status == 409 and operation.journal.read_bytes() == raw
+    finally:
+        cold.close()
+
+
+async def test_completed_withdrawal_reopens_after_crash_before_reader_reset(sapphire, monkeypatch):
+    row, history = sapphire
+    operation = await app_bridge.begin(row, "POST", "save", {"vault": "obv"}, b'{"path":"note.md"}')
+    original = Path.unlink
+
+    def crash(file, **kwargs):
+        original(file, **kwargs)
+        if file == history.state / "external-withdrawal.json":
+            raise RuntimeError("crash after removal")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", crash)
+        with pytest.raises(RuntimeError, match="crash after removal"):
+            await operation.finish()
+    registry.close()
+    reopened = registry.store(row["user_id"])
+    with reopened.connect() as db:
+        assert db.execute("SELECT version FROM wiki_protocols WHERE name='registration'").fetchone()[0] == 1
+        assert not db.execute("SELECT 1 FROM wiki_protocols WHERE name='external_withdrawal'").fetchone()
+    app_bridge.WikiHistory(reopened).write("other.md", b"later", None, "human", "create")
+
+
+async def test_retained_intent_shutdown_receives_without_applying(sapphire):
+    import sqlite3
+    from contextlib import closing
+
+    row, history = sapphire
+    operation = await app_bridge.begin(row, "POST", "save", {"vault": "obv"}, b'{"path":"note.md"}')
+    raw = operation.journal.read_bytes()
+    history.store.path("note.md").write_bytes(b"external")
+    await operation.finish()
+    await registry.stop()
+    registry.resume_access()
+    assert operation.journal.read_bytes() == raw
+    with closing(sqlite3.connect(history.state / "index.sqlite3")) as db:
+        assert db.execute("SELECT received_seq > applied_seq FROM filesystem_state").fetchone()[0]
+    with pytest.raises(WikiError) as conflict:
+        registry.store(row["user_id"])
+    assert conflict.value.status == 409
+
+
+@pytest.mark.parametrize("after_hook", [False, True])
+async def test_cold_crash_between_send_intent_and_headers_never_owns_foreign_edit(bridge, monkeypatch, after_hook):
+    _, row, history = bridge
+    journal = history.state / "external-change.json"
+    path = history.store.path("note.md")
+    ready = asyncio.Event()
+    connect = anyio.connect_tcp
+
+    async def hold_connection(**kwargs):
+        if after_hook:
+            stream = await connect(**kwargs)
+
+            async def before_write(item):
+                assert item.startswith(b"POST ")
+                ready.set()
+                await asyncio.Event().wait()
+
+            stream.send = before_write
+            return stream
+        ready.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(anyio, "connect_tcp", hold_connection)
+    request = asyncio.create_task(dispatch(row))
+    try:
+        await asyncio.wait_for(ready.wait(), 5)
+        at_crash = journal.read_bytes()
+        path.write_bytes(b"unrelated edit")
+    finally:
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    assert journal.exists()
+    assert not (Path(row["app_dir"]) / "mutations").exists()
+    if after_hook:
+        assert journal.read_bytes() == at_crash
+    entry = json.loads(at_crash)
+    with history.store.connect() as db:
+        change = uuid.uuid5(uuid.NAMESPACE_URL, entry["id"] + ":note.md").hex
+        assert not db.execute("SELECT 1 FROM changes WHERE id=?", (change,)).fetchone()
+        assert db.execute("SELECT id FROM document_identities WHERE path='note.md'").fetchone()[0] == (
+            entry["before"]["note.md"]["document_id"]
+        )
+    # Replay the persisted state as if power was lost before cancellation.
+    journal.write_bytes(at_crash)
+    with pytest.raises(WikiError) as failure:
+        history.recover()
+    assert failure.value.status == 409
+    for action in (lambda: history.store.read("note.md"), history.store.refresh,
+                   lambda: history.write("new.md", b"must block", None, "human", "create")):
+        with pytest.raises(WikiError) as conflict:
+            action()
+        assert conflict.value.status == 409
+    assert not history.store.path("new.md").exists()
+    assert path.read_bytes() == b"unrelated edit" and journal.read_bytes() == at_crash

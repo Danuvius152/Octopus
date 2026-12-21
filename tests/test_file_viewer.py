@@ -2246,7 +2246,28 @@ async def test_showme_keeps_parser_failure_reasons_distinct(client, session_with
     failure = response.json()
     assert failure["description"] == "the plan"
     assert detail in failure["detail"]
+    assert "probe diagnostic" not in failure["detail"]
     assert failure.get("code") == (None if code == "timeout" else code)
+
+
+async def test_showme_unconfirmed_exit_preserves_description_and_direct_open(client, session_with_files, monkeypatch):
+    from server.harness import HarnessOneshotError
+
+    async def fail():
+        raise HarnessOneshotError("exit_unconfirmed", "private exit diagnostic")
+
+    captured = await _patch_showme(monkeypatch, before_reply=fail)
+    sid, _ = session_with_files
+    url = f"/api/sessions/{sid}/showme/resolve"
+    response = await client.post(url, json={"text": "the plan"})
+    assert response.status_code == 502
+    assert response.json()["description"] == "the plan"
+    assert "confirm" in response.json()["detail"]
+    assert "private exit diagnostic" not in response.text
+    direct = await client.post(url, json={"text": "plan.md"})
+    assert direct.status_code == 200
+    assert direct.json()["target"] == {"path": "plan.md"}
+    assert captured["calls"] == 1
 
 
 async def test_showme_exact_path_does_not_require_model_authentication(client, session_with_files, monkeypatch):

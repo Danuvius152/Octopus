@@ -4,3 +4,4 @@ markdown-it-py==4.2.0
 mdurl==0.1.2
 PyYAML==6.0.3
 jieba==0.42.1
+JustHTML==3.21.0

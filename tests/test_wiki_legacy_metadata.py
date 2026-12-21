@@ -223,7 +223,7 @@ async def test_preserved_owned_key_note_does_not_revalidate_old_missing_links(cl
     assert rejected.status_code == 422 and "resolve" in rejected.text
 
 
-async def test_native_sources_are_not_masked_on_omission_or_revived_after_explicit_clear(client, notes):
+async def test_native_sources_are_not_masked_on_omission_or_explicit_clear(client, notes):
     root, store, _ = notes
     source = await read(client, SOURCE)
     native = NATIVE.replace("---\r\n# Note", (
@@ -242,11 +242,11 @@ async def test_native_sources_are_not_masked_on_omission_or_revived_after_explic
     assert "sources" not in managed(store)[0]
     cleared = await organize(client, sources=[])
     assert cleared.status_code == 200, cleared.text
-    assert (await read(client))["metadata"]["source_refs"] == []
+    assert cleared.json()["limitations"]
+    assert (await read(client))["metadata"]["source_refs"][0]["doc"] == source["id"]
     omitted_again = await organize(client)
     assert omitted_again.status_code == 200, omitted_again.text
-    assert managed(store)[0]["sources"] == []
-    assert (await read(client))["metadata"]["source_refs"] == []
+    assert (await read(client))["metadata"]["source_refs"][0]["doc"] == source["id"]
     assert original_text((root / NOTE).read_bytes().decode(), managed(store)[1]) == native
 
 

@@ -30,6 +30,15 @@ def hold_model_runs(manager, monkeypatch):
         def __init__(self):
             super().__init__()
             self.stopped = asyncio.Event()
+            self.progress = asyncio.Event()
+
+        @property
+        def activity_scope(self):
+            return "root"
+
+        @property
+        def unconfirmed_calls(self):
+            return 0
 
         def is_alive(self):
             return not self.stopped.is_set()
@@ -40,10 +49,14 @@ def hold_model_runs(manager, monkeypatch):
 
         async def _stream(self):
             yield HarnessEvent(type="text", content="Holding the original request.")
+            await self.progress.wait()
+            if not self.stopped.is_set():
+                yield HarnessEvent(type="text", content="Still working.")
             await self.stopped.wait()
 
         async def _stop_process(self):
             self.stopped.set()
+            self.progress.set()
 
         async def interrupt(self):
             await self.stop()
@@ -321,10 +334,11 @@ async def test_submission_identity_survives_ack_loss_reconnect_and_manager_resta
     assert starts.empty()
 
 
-async def test_control_receipts_bind_stop_and_reject_a_new_attempt(runtime, monkeypatch, tmp_path):
+@pytest.mark.parametrize("backend", ["claude-code", "codex", "antigravity-cli"])
+async def test_control_receipts_bind_stop_and_reject_a_new_attempt(runtime, monkeypatch, tmp_path, backend):
     manager, db, bearer = runtime
     agent = await db.get_system_agent()
-    session = await manager.create_session(agent["id"], "scoped Stop", str(tmp_path), backend="codex")
+    session = await manager.create_session(agent["id"], "scoped Stop", str(tmp_path), backend=backend)
     starts = hold_model_runs(manager, monkeypatch)
     original, scope = await start_held_request(manager, session.id, "first")
     first_run = await asyncio.wait_for(starts.get(), 2)
@@ -337,6 +351,20 @@ async def test_control_receipts_bind_stop_and_reject_a_new_attempt(runtime, monk
             payload = {"type": "interrupt", "session_id": session.id, "client_command_id": "stop-1",
                        "request_id": original.request_id, "attempt_id": scope["attempt_id"],
                        "generation": manager.dispatch_snapshot(session.id)["generation"]}
+            snapshot = manager.dispatch_snapshot(session.id)
+            target = snapshot["stop_target"]
+            assert target["kind"] == "request"
+            assert target["request_id"] == original.request_id and target["attempt_id"] == scope["attempt_id"]
+            stale = await send({**payload, "client_command_id": "old-version",
+                                "stop_target": {**target, "revision": target["revision"] - 1}})
+            assert stale["code"] == "stale_command"
+            assert not manager.dispatch_snapshot(session.id)["paused"] and not first_run.stopped.is_set()
+            first_run.progress.set()
+            async with asyncio.timeout(2):
+                while (updated := manager.dispatch_snapshot(session.id))["revision"] <= snapshot["revision"]:
+                    await asyncio.sleep(.01)
+            assert updated["stop_target"] == target and updated["activity"]["last_activity_scope"] == "root"
+            payload.update(stop_target=target, revision=snapshot["revision"])
             first = await send(payload)
             assert first["accepted"]
             assert (await asyncio.wait_for(original.wait(), 2)).outcome.status == "interrupted"
@@ -344,11 +372,15 @@ async def test_control_receipts_bind_stop_and_reject_a_new_attempt(runtime, monk
             next_run = await asyncio.wait_for(starts.get(), 2)
             assert next_scope["attempt_id"] != scope["attempt_id"]
             assert await send(payload) == first  # replays only the original Stop receipt
-            stale = await send({**payload, "client_command_id": "late-stop"})
+            stale = await send({**payload, "stop_target": target, "client_command_id": "late-stop"})
             assert stale["accepted"] is False and stale["code"] == "stale_command"
             assert first_run.stopped.is_set() and not next_run.stopped.is_set()
             assert manager.dispatch_snapshot(session.id)["active_request_id"] == successor.request_id
             assert starts.empty()
+            legacy = await send({"type": "interrupt", "client_command_id": "legacy", "session_id": session.id,
+                                 "request_id": successor.request_id, "attempt_id": next_scope["attempt_id"],
+                                 "generation": snapshot["generation"]})
+            assert legacy["accepted"]
         finally:
             await manager.interrupt(session.id)
             if successor is not None:
@@ -374,8 +406,8 @@ async def test_idle_stop_and_specific_question_commands_reject_stale_scope(runti
         snapshot = manager.dispatch_snapshot(session.id)
         assert not (await send("interrupt", generation="retired", revision=snapshot["revision"]))["accepted"]
         assert not manager.dispatch_snapshot(session.id)["paused"]
-        assert (await send("interrupt", generation=snapshot["generation"], revision=snapshot["revision"]))["accepted"]
         assert not (await send("interrupt", generation=snapshot["generation"], revision=snapshot["revision"]))["accepted"]
+        assert manager.dispatch_snapshot(session.id) == snapshot
         try:
             active, scope = await start_held_request(manager, session.id, "The new question attempt")
             await asyncio.wait_for(starts.get(), 2)

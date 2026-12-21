@@ -3,12 +3,26 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ..models import NativeSource, RuntimeMetadata
-from .events import HarnessEvent, SubagentUpdate
+from ..runtime_output_capture import CapturedText
+from .codex_items import ItemObservation
+from .events import MAX_SUBAGENT_STEPS, HarnessEvent, SubagentUpdate
+
+# A thread path repeats on every turn's status rows. The creation item
+# retains the full original for audit, including the omitted middle.
+_CARD_PATH_BYTES = 512
+
+# Status rows retain only the kind of work. Bodies and arguments belong
+# to the collected child messages, including when a saved preview omits them.
+_TOOL_STEPS = {
+    "commandExecution": "Command", "fileChange": "File change", "webSearch": "Web search",
+    "mcpToolCall": "MCP tool", "dynamicToolCall": "Tool call", "imageView": "Image view",
+    "imageGeneration": "Image generation", "collabAgentToolCall": "Assistant action",
+}
 
 
 @dataclass
@@ -36,6 +50,13 @@ class _Work:
     source: NativeSource
     parent_turn: str | None = None
     waits: _Waits = field(default_factory=_Waits)
+    # Last thread labels included in this turn's own observation.
+    label_version: int = 0
+
+
+@dataclass(kw_only=True)
+class _ThreadLabels(HarnessEvent):
+    label_version: int
 
 
 @dataclass
@@ -56,6 +77,7 @@ class CodexNativeOutput:
         # A thread announcement can precede creation. These display hints
         # never establish ancestry or admit work, even when the ID matches.
         self._roles = roles if roles is not None else {}
+        self._label_version = 0
         self._work: dict[tuple[str, str], _Work] = {}
         self._pending: dict[str, _Work] = {}
         self._first: dict[str, _Work] = {}
@@ -100,22 +122,82 @@ class CodexNativeOutput:
             return True
         return False
 
-    def _event(self, work: _Work) -> HarnessEvent:
+    def _event(self, work: _Work, *, refresh_thread: bool = False) -> HarnessEvent:
+        child = work.update.task_id
+        parent = work.update.parent_thread_id
+        name = self._roles.get((child, parent), "") if parent else ""
+        # Only the path and role are shared with later turns.
+        path = self._first.get(child, work).update.agent_path
+        if refresh_thread:
+            self._label_version += 1
+        work.label_version = self._label_version
+        return self._card(work, name, path, refresh_thread=refresh_thread)
+
+    def _card(self, work: _Work, name: str, path: str | None, *, refresh_thread: bool = False) -> HarnessEvent:
         metadata = self.metadata(work.source)
         if work.update.tool_call_id is not None:
             metadata["tool_call_id"] = work.update.tool_call_id
-        update = replace(work.update, runtime_metadata=metadata)
-        if update.parent_thread_id and (role := self._roles.get((update.task_id, update.parent_thread_id))):
-            update.description, update.name = update.name, role
-        elif not update.name and (first := self._first.get(update.task_id)):
-            update.name = first.update.name
+        update = replace(work.update, runtime_metadata=metadata, name=name, agent_path=path)
+        if refresh_thread:
+            return _ThreadLabels(type="subagent", subagent=update, runtime_metadata=metadata,
+                                 identity_checked=True, label_version=self._label_version)
         return HarnessEvent(type="subagent", subagent=update, runtime_metadata=metadata, identity_checked=True)
 
+    def _thread_event(self, first: _Work) -> HarnessEvent:
+        # One late notification consumes one queue slot even if the writer
+        # is stalled and hundreds of turns have already finished.
+        child = first.update.task_id
+        parent = first.update.parent_thread_id
+        if first.update.native_turn_id and first.source.parent_thread_id != parent:
+            for (thread, _), work in self._work.items():
+                if thread != child:
+                    continue
+                work.update = replace(work.update, parent_thread_id=parent)
+                work.source = work.source.model_copy(update={"parent_thread_id": parent})
+        return self._event(first, refresh_thread=self._current.get(child, first) is not first)
+
+    def stream_events(self, event: HarnessEvent) -> Iterable[HarnessEvent]:
+        if not isinstance(event, _ThreadLabels):
+            yield event
+            return
+        assert event.subagent is not None
+        child, name, path = event.subagent.task_id, event.subagent.name, event.subagent.agent_path
+        yield event
+        # Only references to the bounded attempt projection survive a yield.
+        # A newer turn observation already carries these labels. Never pull
+        # its progress or terminal forward across the queued notification.
+        for work in tuple(self._work.values()):
+            if work.update.task_id != child or work.label_version >= event.label_version:
+                continue
+            yield self._card(work, name, path)
+
     def refresh_role(self, child: str, parent: str) -> list[HarnessEvent]:
-        work = self._current.get(child) or self._pending.get(child)
-        if not work or work.update.parent_thread_id != parent:
+        first = self._first.get(child) or self._pending.get(child)
+        if not first or first.update.parent_thread_id != parent:
             return []
-        return [self._event(work)]
+        return [self._thread_event(first)]
+
+    def progress(self, source: NativeSource, observed: ItemObservation,
+                 item: dict[str, Any], delta: str | None) -> HarnessEvent | None:
+        # The driver's per-attempt item owns deduplication across starts,
+        # deltas and completions. A known thread alone cannot bind a turn.
+        work = self._work.get((source.thread_id, source.turn_id))
+        if work is None or observed.progress_reported:
+            return None
+        if observed.kind == "agentMessage":
+            if not item:
+                if not observed.commentary or not delta or not delta.strip():
+                    return None
+            elif item.get("phase") != "commentary" or not item["text"].strip():
+                return None
+            step = "Commentary"
+        else:
+            if not item or observed.kind not in _TOOL_STEPS:
+                return None
+            step = _TOOL_STEPS[observed.kind]
+        observed.progress_reported = True
+        work.update = replace(work.update, steps=[*work.update.steps, step][-MAX_SUBAGENT_STEPS:])
+        return self._event(work)
 
     def _observe_wait(self, method: str, source: tuple[str, str, str], item: dict[str, Any],
                       interrupt_reason: str) -> list[HarnessEvent]:
@@ -216,13 +298,15 @@ class CodexNativeOutput:
         return events
 
     def _creation(self, child: str, source: NativeSource, call: str | None, prompt: str,
-                  unsuccessful: bool, name: str | None = None) -> list[HarnessEvent]:
+                  unsuccessful: bool, agent_path: str | None = None) -> list[HarnessEvent]:
         thread = source.thread_id
         original = self._first.get(child) or self._pending.get(child)
         if child == thread or original and (original.update.parent_thread_id not in {None, thread}
                 or original.parent_turn not in {None, source.turn_id}
                 or call and original.update.tool_call_id not in {None, call}):
             return []
+        if agent_path:
+            agent_path = CapturedText(agent_path, len(agent_path)).fit(_CARD_PATH_BYTES, inline_notice=False).body
         self.parents[child] = thread
         early = self._unbound_waits.pop((thread, source.turn_id, child), None)
         opening = original is None
@@ -230,7 +314,7 @@ class CodexNativeOutput:
             self._check_capacity(1)
             card = json.dumps([self.request_id, self.attempt_id, child, thread, source.turn_id, source.item_id])
             update = SubagentUpdate(task_id=child, card_id=card, native_thread_id=child, parent_thread_id=thread,
-                name=name or "", prompt=prompt,
+                agent_path=agent_path, prompt=prompt,
                 tool_call_id=call, status="unknown" if unsuccessful else "running")
             original = self._pending[child] = _Work(update, source, source.turn_id)
 
@@ -248,14 +332,16 @@ class CodexNativeOutput:
         original.parent_turn = source.turn_id
         update = original.waits.settle(original.update)
         status = "unknown" if unsuccessful and update.native_turn_id is None else update.status
-        update = replace(update, name=name or update.name,
+        update = replace(update, agent_path=agent_path or update.agent_path,
                          parent_thread_id=thread, tool_call_id=call or original.update.tool_call_id,
                          prompt=prompt or original.update.prompt, status=status)
         if update == original.update:
             return []
+        parent_changed = original.update.parent_thread_id != thread
+        path_changed = original.update.agent_path != update.agent_path
         original.update = update
-        if update.native_turn_id is not None:
-            original.source = original.source.model_copy(update={"parent_thread_id": thread})
+        if parent_changed or path_changed:
+            return [self._thread_event(original)]
         return [self._event(original)]
 
     def observe(self, method: str, params: dict[str, Any], *, spawn_call_id: str | None = None,
@@ -279,10 +365,10 @@ class CodexNativeOutput:
         if method == "item/completed" and item.get("type") == "subAgentActivity":
             child = item["agentThreadId"]
             if child and child != self.thread_id:
-                name = item.get("agentPath")
                 if item["kind"] == "started":
                     source = self.source(thread, params["turnId"], item["id"])
-                    events.extend(self._creation(child, source, None, item.get("prompt") or "", False, name))
+                    # Activity supplies a path. Only a matched spawn owns the task.
+                    events.extend(self._creation(child, source, None, "", False, item.get("agentPath")))
                 else:
                     # An interaction can be mailbox-only. Only a real child
                     # turn starts another round.

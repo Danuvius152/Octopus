@@ -116,11 +116,21 @@ async def test_busy_compact_precedes_ordinary_queue_without_reordering_it(queued
     runtime.hold()
     active = await manager.start_message(session.id, "A: current work", wiki_mode=None)
     record = await runtime.input(2)
-    before = await manager.start_message(session.id, "B: ordinary return", source="bg", wiki_mode=None)
+    await runtime.message_ready(record, 2)
+    before = await manager.start_message(session.id, "B: ordinary return", source="bg", delivery_id="bg:prior", wiki_mode=None)
+    queued = manager.dispatch_snapshot(session.id)
+    assert (queued["input_action"], queued["input_reason"]) == ("queued", "earlier_background")
     compact = await submit_input(manager, session.id, ClientSubmissionRequest.model_validate({
         "client_request_id": "queued-compact", "expected_backend": session.backend, "operation": {"kind": "compact"},
     }), user_id=session.user_id)
     assert compact["accepted"]
+    revised = manager.dispatch_snapshot(session.id)
+    assert (revised["input_action"], revised["input_reason"]) == ("queued", "earlier_compact")
+    assert revised["revision"] > queued["revision"]
+    await until(lambda: any(event["type"] == "status" and event.get("input_reason") == "earlier_compact"
+                            and event.get("revision") == revised["revision"] for event in runtime.events))
+    detail = await get_session(manager, session.id, user_id=session.user_id)
+    assert detail.input_reason == detail.dispatch_state.input_reason == "earlier_compact"
     after = await manager.start_message(session.id, "D: later human", steerable=True, wiki_mode=None)
     assert after.disposition != "steered"
     snapshot = manager.dispatch_snapshot(session.id)
@@ -490,13 +500,18 @@ async def test_proven_rejected_steer_requeues_after_compact_in_original_order(na
         await asyncio.wait_for(requeued.wait(), 3)
     finally:
         manager.remove_broadcast("rejected-steer")
-    assert any(i["request_id"] == steer.request_id for i in manager.dispatch_snapshot(session.id)["items"])
+    queued = [i["request_id"] for i in manager.dispatch_snapshot(session.id)["items"]]
+    assert queued.count(steer.request_id) == 1
     sent, = read_frames(tmp_path / "native-steers.jsonl")
     assert sent["params"]["clientUserMessageId"] == steer.request_id
     runtime.ready()
     runtime.finish_message(record, 2)
     await wait_dispatch_idle(manager, session.id)
     core = {active.request_id, compact.request_id, steer.request_id, before.request_id}
+    assert len(core) == 4
+    assert [item["clientUserMessageId"] for item in runtime.records()[1:]] == [
+        active.request_id, steer.request_id, before.request_id,
+    ]
     assert [e["request_id"] for e in runtime.events if e["type"] == "result" and e.get("terminal")
         and e.get("request_id") in core] == [active.request_id, compact.request_id, steer.request_id, before.request_id]
     assert (await steer.wait()).outcome.status == "success"

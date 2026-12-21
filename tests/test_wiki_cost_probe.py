@@ -9,7 +9,76 @@ import pytest
 from server.service_health import ServiceHealth
 from server.wiki import storage
 from tests import test_wiki_phase1_baseline as baseline
+from tests import wiki_api
 from tests.wiki_cost_probe import CostProbe, work_counts
+
+client = wiki_api.client
+
+
+async def test_http_limit_then_success_in_same_matrix(client, tmp_path):
+    from server.wiki.store import MAX_DOCUMENT_BYTES
+
+    root = tmp_path / "vault"
+    root.mkdir()
+    (root / "a.md").write_text("some text")
+    with (root / "oversize.md").open("wb") as stream:
+        stream.truncate(MAX_DOCUMENT_BYTES + 1)
+    await wiki_api.configure(client, root)
+    probe = CostProbe({"cases": []}, lambda: None, "http")
+
+    def check(response):
+        assert response.status_code == 200, response.text
+
+    for doc, length in (("a.md", 24001), ("oversize.md", 4), ("a.md", 4)):
+        await probe.measure_async(f"{doc}-{length}", lambda doc=doc, length=length: client.get(
+            "/api/wiki/read", params={"doc": doc, "length": length}), check, repeat=1)
+    invalid, oversize, passed = probe.report["cases"]
+    for rejected, status in ((invalid, 422), (oversize, 413)):
+        assert rejected["status"] == "failed" and rejected["failure"]["status"] == status
+        assert rejected["failure"]["response"] and rejected["samples"][0]["response_bytes"]
+    assert passed["status"] == "passed"
+
+
+async def test_over_limit_samples_are_failed_without_losing_remaining_measurements():
+    from server.wiki.store import DocumentTooLarge
+
+    probe = CostProbe({"cases": []}, lambda: None, "limit")
+
+    def large():
+        raise DocumentTooLarge("large.md")
+
+    async def async_large():
+        return large()
+
+    for row in (probe.measure("large", large, pytest.fail),
+                await probe.measure_async("async large", async_large, pytest.fail)):
+        assert row["status"] == "failed" and row["failure"]["status"] == 413
+    assert probe.measure("next", lambda: "ok", lambda _: None)["status"] == "passed"
+
+
+def test_original_limits_count_only_bytes_actually_read(tmp_path, monkeypatch):
+    from server.wiki.store import (
+        MAX_DOCUMENT_BYTES,
+        DocumentTooLarge,
+        read_document_bytes,
+    )
+    from tests.byte_reads import observe_byte_reads
+
+    path = tmp_path / "sample.txt"
+    path.write_bytes(b"x" * (MAX_DOCUMENT_BYTES + 2))
+    with work_counts([tmp_path]) as refused, pytest.raises(DocumentTooLarge):
+        read_document_bytes(path)
+    assert refused["file_reads"] == refused["file_bytes"] == 0
+    path.write_bytes(b"x")
+
+    def grow(current):
+        if current == path:
+            current.write_bytes(b"x" * (MAX_DOCUMENT_BYTES + 2))
+
+    observe_byte_reads(monkeypatch, before=grow)
+    with work_counts([tmp_path]) as grown, pytest.raises(DocumentTooLarge):
+        read_document_bytes(path)
+    assert (grown["file_reads"], grown["file_bytes"]) == (1, MAX_DOCUMENT_BYTES + 1)
 
 
 def test_diagnostics_count_returned_utf8_and_blobs_and_keep_row_access(tmp_path):

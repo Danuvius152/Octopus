@@ -364,6 +364,10 @@ def navigation(db, task, store, document, inputs):
     return context
 
 
+class NavigationDrift(WikiError):
+    """An authorized supporting link lost its physical input or target proof."""
+
+
 def check_navigation(db, store, context, path, doc_id=None):
     task = context["authority"]
     active(db, task, store)
@@ -396,7 +400,7 @@ def check_navigation(db, store, context, path, doc_id=None):
         except (OSError, WikiError):
             unchanged = False
         if not unchanged:
-            raise WikiError("A supporting navigation document identity or revision changed", 409)
+            raise NavigationDrift("A supporting navigation document identity or revision changed", 409)
 
 
 def prepare_creation(db, context, store, path, document_id, change_id, output_revision):

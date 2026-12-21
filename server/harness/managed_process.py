@@ -44,6 +44,14 @@ class RetirementUnconfirmed(RuntimeError):
         super().__init__("Harness process retirement remains unconfirmed")
         self.cancellation = interruption if isinstance(interruption, asyncio.CancelledError) else None
 
+    def propagate_cancellation(self, operation: ManagedOperation) -> None:
+        # Check after the execution timer withdraws its own cancellation.
+        # A cancelled exit proof alone says nothing about the caller.
+        observer = asyncio.current_task()
+        assert observer is not None
+        if self.cancellation is not None and observer.cancelling() > operation.initial_cancellations:
+            raise self.cancellation
+
 
 class ProbeExitError(HarnessOneshotError):
     """A safe explanation for catalog readers and sign-in deletion."""

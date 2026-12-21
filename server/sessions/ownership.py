@@ -125,6 +125,7 @@ class OwnershipMixin(SessionManagerBase):
         session._dispatch_paused = True
         session._steer_open = False
         session._run.idle_warning = None
+        session._run.root_text.retire()
         if self.sessions.get(session.id) is session:
             projection = owner.manager._dispatch_event(session, observation="owner_failed")
             owner.publisher.offer_dispatch_observation(projection, session.user_id)

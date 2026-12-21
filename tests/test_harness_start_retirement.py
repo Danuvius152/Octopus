@@ -246,10 +246,12 @@ async def test_failed_launch_still_exposes_private_settings_cleanup_failure(tmp_
     harness = Harness(profile)
     run = harness.create_run()
     try:
-        with pytest.raises((RuntimeError, PermissionError)):
-            if kind == "oneshot":
+        if kind == "oneshot":
+            with pytest.raises(HarnessOneshotError) as failed:
                 await harness.run_oneshot(OneShotContext(prompt="cleanup failure"))
-            else:
+            assert failed.value.code == "exit_unconfirmed"
+        else:
+            with pytest.raises((RuntimeError, PermissionError)):
                 await run.start("cleanup failure", str(tmp_path))
         assert captured and captured[0].exists()
         if kind == "oneshot":

@@ -45,7 +45,8 @@ from tests.agy_acp_support import acp_peer as acp_peer
 @pytest.mark.parametrize("original", [
     "covered", "config-aba", "config-duplicate", "protocol-gap", "middle-error", "missing-coverage", "missing-member-contract",
     "missing-exit", "missing-group-and-exit", "missing-submissions", "protocol-gap-missing-submissions",
-    "duplicate-contract", "duplicate-opening",
+    "duplicate-contract", "duplicate-opening", "unknown-recipe", "old-release", "new-recipe-old-coverage",
+    "old-recipe-new-coverage", "mixed-member",
 ])
 async def test_cold_resume_uses_the_original_steer_contract(
     acp_installation, monkeypatch, _hermetic_execution_boundary, original,
@@ -67,8 +68,8 @@ async def test_cold_resume_uses_the_original_steer_contract(
         row, = [row for row in await db.load_messages(sid) if row["type"] == "result"]
         group = row["tool_input"]["acp_input_group"]
         assert (group["agent_name"], group["agent_version"]) == ("controlled-agy", "1.5.28")
-        assert group["contract"] == {"protocol": "acp-v1", "recipe": "agy-negotiated-v1"}
-        assert group["coverage"] == ("covered" if mode in {"after-tool", "config-echo"} else "invalidated")
+        assert group["contract"] == {"protocol": "acp-v1", "recipe": "agy-configuration-v2"}
+        assert group["coverage"] == ("configuration_covered" if mode in {"after-tool", "config-echo"} else "invalidated")
         if original == "protocol-gap":
             assert "acp_input_group" not in (frames[-1].get("tool_input") or {})
             session = f"/api/sessions/{sid}"
@@ -137,6 +138,9 @@ async def test_cold_resume_uses_the_original_steer_contract(
             assert inconsistent.status_code == 400 and inconsistent.json()["detail"] == "invalid_runtime_record"
 
     mutations = {
+        "mixed-member": ("UPDATE client_submissions SET native_inputs=json_set(native_inputs,"
+                         "'$[0].steer_contract.recipe','agy-negotiated-v1') WHERE session_id=? AND client_id='middle'",
+                         (sid,)),
         "missing-coverage": ("UPDATE messages SET tool_input=json_remove(tool_input,'$.acp_input_group.coverage') "
                              "WHERE session_id=? AND terminal_request_id=?", (sid, request)),
         "missing-member-contract": ("UPDATE client_submissions SET native_inputs=json_remove(native_inputs,'$[0].steer_contract') "
@@ -157,15 +161,23 @@ async def test_cold_resume_uses_the_original_steer_contract(
         async with db.transaction(write=True) as tx:
             await tx.execute(sql, params)
 
-    if original == "covered":
-        # Recreate the previous writer's identifier on the original group and
-        # its receipts before opening a different, compatible executable.
-        prior = "agy-1.5.29-linux-x86_64-bg-new"
+    contracts = {
+        "covered": ("agy-negotiated-v1", "covered"),
+        "old-release": ("agy-1.5.29-linux-x86_64-bg-new", "covered"),
+        "unknown-recipe": ("future-agy", "covered"),
+        "new-recipe-old-coverage": ("agy-configuration-v2", "covered"),
+        "old-recipe-new-coverage": ("agy-negotiated-v1", "configuration_covered"),
+    }
+    if original in contracts:
+        # Even unanimous receipts cannot establish the meaning of an unknown recipe.
+        prior, coverage = contracts[original]
         async with db.transaction(write=True) as tx:
-            await tx.execute("UPDATE messages SET tool_input=json_set(tool_input,'$.acp_input_group.contract.recipe',?) "
-                             "WHERE session_id=? AND terminal_request_id=?", (prior, sid, request))
+            await tx.execute("UPDATE messages SET tool_input=json_set(tool_input,'$.acp_input_group.contract.recipe',?,"
+                             "'$.acp_input_group.coverage',?) WHERE session_id=? AND terminal_request_id=?",
+                             (prior, coverage, sid, request))
             await tx.execute("UPDATE client_submissions SET native_inputs=json_set(native_inputs,'$[0].steer_contract.recipe',?) "
                              "WHERE session_id=? AND client_id IN ('original','middle','tail')", (prior, sid))
+    if original == "covered":
         source = work.parent / "agy"
         alternate = work.parent / "compatible-agy"
         alternate.write_bytes(source.read_bytes() + b"\n# new executable\n")
@@ -179,6 +191,7 @@ async def test_cold_resume_uses_the_original_steer_contract(
         assessment = await db.read_resume_facts(sid, proof=AcpResumeInputProof())
         with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored:
             errors = {
+                "mixed-member": "invalid ACP",
                 "missing-coverage": "invalid ACP resume exit evidence",
                 "missing-member-contract": "invalid ACP resume exit evidence",
                 "missing-submissions": "invalid ACP group answer opening or member",
@@ -206,11 +219,16 @@ async def test_cold_resume_uses_the_original_steer_contract(
             assert frames[-1]["accepted"] is False
             assert not any(frame.get("prompt") == "fixture probe tools" for frame in _wire(work))
             return
+        if original in {"unknown-recipe", "new-recipe-old-coverage", "old-recipe-new-coverage", "mixed-member"}:
+            assert assessment.risk == "input_unconfirmed"
+        healthy = original in {"covered", "old-release"}
+        before = len(_wire(work))
         frames = await _turn(address, sid, "next", "fixture probe tools")
+        assert [frame["prompt"] for frame in _wire(work)[before:] if "prompt" in frame] == ["fixture probe tools"]
         calls = [(frame["mcp"], frame["accepted"]) for frame in _wire(work) if "mcp" in frame]
-        assert (assessment.risk is None) == (original == "covered"), assessment
-        assert any(event.get("code") == "resume_tools_restricted" for event in frames) == (original != "covered")
-        assert calls[-3:] == [("old missing token", False), ("old token", False), ("current tool", original == "covered")]
+        assert (assessment.risk is None) == healthy, assessment
+        assert any(event.get("code") == "resume_tools_restricted" for event in frames) != healthy
+        assert calls[-3:] == [("old missing token", False), ("old token", False), ("current tool", healthy)]
         if original == "covered":
             async with connect(address) as socket:
                 await _send(socket, sid, "hold", "fixture steering group-answer-live-handoff")
@@ -235,8 +253,8 @@ async def test_cold_resume_uses_the_original_steer_contract(
                 saved_rows = await db.load_messages(copy_id)
                 groups = [message["tool_input"]["acp_input_group"] for message in saved_rows
                           if "acp_input_group" in (message["tool_input"] or {})]
-                assert [g["contract"]["recipe"] for g in groups] == [prior, "agy-negotiated-v1"]
-                assert all(g["coverage"] == "covered" for g in groups)
+                assert [g["contract"]["recipe"] for g in groups] == ["agy-negotiated-v1", "agy-configuration-v2"]
+                assert [g["coverage"] for g in groups] == ["covered", "configuration_covered"]
                 assert (await db.read_session_result(copy_id, request)).missing is None
                 draft = await client.get(f"/api/sessions/{copy_id}/handoff-draft")
                 assert draft.is_success, draft.text
@@ -262,7 +280,7 @@ async def _check_mixed_history_restore(installation, sid, requests):
     with closing(sqlite3.connect(config.db_path)) as source, closing(sqlite3.connect(backup)) as target:
         source.backup(target)
         target.execute("UPDATE client_submissions SET native_inputs=json_set(native_inputs,"
-                       "'$[0].steer_contract.recipe','agy-negotiated-v1') WHERE session_id=? AND client_id='middle'",
+                       "'$[0].steer_contract.recipe','agy-configuration-v2') WHERE session_id=? AND client_id='middle'",
                        (sid,))
         with pytest.raises(RuntimeError, match="invalid ACP"):
             verify_main(target)
@@ -305,11 +323,13 @@ async def _check_mixed_history_restore(installation, sid, requests):
             assert reader.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)
 
 
-@pytest.mark.parametrize("settings_scope", ["session", "inherited-agent", "overridden-agent"])
+@pytest.mark.parametrize("settings_scope", ["session", "inherited-agent", "overridden-agent", "tool-grant"])
 async def test_committed_settings_invalidate_the_original_steer_after_its_reservation(
     acp_installation, monkeypatch, settings_scope,
 ):
     boot, db, work, agent_id = acp_installation
+    if settings_scope == "tool-grant":
+        await db.update_agent(agent_id, mcp_servers=["bg"])
     managers = []
     reserved, release = asyncio.Event(), asyncio.Event()
     write = HarnessRun.write_steering_input
@@ -344,6 +364,13 @@ async def test_committed_settings_invalidate_the_original_steer_after_its_reserv
         try:
             await asyncio.wait_for(reserved.wait(), 5)
             for version, effort in enumerate(("high", None)):
+                if settings_scope == "tool-grant":
+                    await db.update_agent(agent_id, mcp_servers=[] if version == 0 else ["bg"])
+                    async with asyncio.timeout(3):
+                        while (snapshot := (await client.get(path)).json())["can_steer"]:
+                            await asyncio.sleep(.01)
+                    assert snapshot["input_reason"] == "tools_changed"
+                    continue
                 if settings_scope == "session":
                     updated = await client.patch(path, json={"reasoning_effort": effort, "expected_backend": BACKEND,
                                                              "expected_configuration_version": version})
@@ -372,7 +399,8 @@ async def test_committed_settings_invalidate_the_original_steer_after_its_reserv
         }]
         assert (initial["pid"] == reassigned["pid"]) == keeps_qualification
         row = next(row for row in await db.load_messages(sid) if (row.get("tool_input") or {}).get("acp_input_group"))
-        assert row["tool_input"]["acp_input_group"]["coverage"] == ("covered" if keeps_qualification else "invalidated")
+        expected = "configuration_covered" if keeps_qualification else "invalidated"
+        assert row["tool_input"]["acp_input_group"]["coverage"] == expected
         assert ((await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is None) == keeps_qualification
 
 

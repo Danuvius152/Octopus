@@ -321,6 +321,74 @@ async def transferable_wiki(tmp_path, monkeypatch):
     return home, config, owner, vault, state, receipt
 
 
+async def test_html_receipt_survives_transfer_but_continuation_and_old_reader_do_not(
+    transferable_wiki, tmp_path, monkeypatch,
+):
+    from server.wiki import operations, protocols, source_bindings
+    from server.wiki.contracts import ConfirmRevision
+    from server.wiki.curation import WikiCuration
+    from server.wiki.revise import revise
+    from server.wiki.store import WikiError
+
+    home, config, owner, vault, _, _ = transferable_wiki
+    (vault / "source.htm").write_text("<p>Scope<p>Except R&D")
+    registry = WikiRegistry()
+    try:
+        store = registry.store(owner["id"])
+        source = store.read("source.htm")
+        note = ("---\nsources:\n  - {resource: source.htm, location: L2, revision: '"
+                + source["revision"] + "'}\n---\n# Scope\n")
+        WikiHistory(store).write("scope.md", note.encode(), None, "human", "Create dependency")
+        document = store.read("scope.md")
+        assert document["stale"]
+        # A previous writer accepted an empty expected revision and saved it verbatim.
+        with store.connect() as db:
+            observation = source_bindings.current(db, document["id"])
+            entry = observation["entries"][0]
+            legacy = operations.record(db, doc_id=document["id"], path=document["path"],
+                                       before=document["revision"], after=document["revision"],
+                                       operation="confirm_sources", reason="Prior check",
+                                       details={"source_confirmation": {"observation": observation["id"], "checks": [{
+                                           "ordinal": 0, "occurrence": entry["occurrence_id"], "binding": entry["binding_id"],
+                                           "doc": source["id"], "revision": "", "location": "L2"}]}})
+            original = db.execute("SELECT details FROM operation_receipts WHERE id=?", (legacy,)).fetchone()[0]
+        registry.close()
+        inspect_wiki(store.state)
+        registry = WikiRegistry()
+        store = registry.store(owner["id"])
+        pending = store.read(document["id"])
+        assert pending["stale"] and pending["metadata"]["source_refs"][0]["status"] == "version_unknown"
+        body = ConfirmRevision.model_validate({
+            "doc": document["id"], "expected_revision": document["revision"],
+            "operation": "confirm_sources", "reason": "Check exception",
+            "checks": [{"resource": "source.htm", "doc": source["id"], "revision": source["revision"],
+                        "text_revision": source["text_revision"], "location": "L2"}]})
+        receipt = revise(WikiCuration(store), body, "human", None, owner=True)
+        with store.connect() as db, pytest.raises(WikiError, match="incompatible"):
+            protocols.require(db, "registration_config", 1)
+    finally:
+        registry.close()
+    archive = tmp_path / "account.zip"
+    export_account(config, owner["id"], archive, home=home)
+    restored = import_account(archive, home=tmp_path / "target")
+    for name, value in restored.model_dump().items():
+        monkeypatch.setattr(settings, name, value)
+    registry = WikiRegistry()
+    try:
+        store = registry.store(owner["id"])
+        assert store.read(source["id"])["text_revision"] != source["text_revision"]
+        with pytest.raises(WikiError, match="restart"):
+            store.read(source["id"], start=1, expected_revision=source["revision"],
+                       expected_text_revision=source["text_revision"])
+        current = store.read(document["id"])
+        assert not current["stale"] and current["content"] == note
+        assert current["metadata"]["source_refs"][0]["confirmation_receipt_id"] == receipt["receipt_id"]
+        with store.connect() as db:
+            assert db.execute("SELECT details FROM operation_receipts WHERE id=?", (legacy,)).fetchone()[0] == original
+    finally:
+        registry.close()
+
+
 async def test_transfer_keeps_conflicting_prefix_evidence_without_reusing_material(
     transferable_wiki, tmp_path, monkeypatch,
 ):
@@ -463,6 +531,61 @@ async def test_account_round_trip_retains_resource_rejected_text_without_accepti
         registry.close()
 
 
+async def test_rejected_proposal_survives_collection_and_transfer(transferable_wiki, tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from server.wiki import retention
+    from server.wiki.job_details import output_page
+    from server.wiki.jobs import WikiJobs
+
+    home, config, owner, vault, _, _ = transferable_wiki
+    user = owner["id"]
+    path = "original.md"
+    before = (vault / path).read_bytes()
+    proposal = b"# Rejected proposal\n"
+    now = datetime.now(UTC)
+
+    def check(jobs):
+        receipt, = jobs.get(job["id"])["receipts"]
+        assert receipt["status"] == "rejected"
+        assert WikiHistory(jobs.store).read_blob(receipt["input_revision"]) == before
+        assert output_page(jobs, job["id"], receipt["id"], attempt=job["attempt"])["content"] == proposal.decode()
+
+    registry = WikiRegistry()
+    try:
+        jobs = WikiJobs(user, store=registry.store(user), registration=registry.config(user))
+        job = jobs.maintain("rejected", "", "review", [path], None, [], "human")
+        history = WikiHistory(jobs.store)
+        # Reconstruct the original prepared receipt with no second conflict
+        # row, as when the live file grew beyond the reader limit.
+        change = history.record(path, before, proposal, "agent", "review", "prepared")
+        with jobs.store.connect() as db:
+            assert db.execute("UPDATE operation_receipts SET job_id=? WHERE change_id=?",
+                              (job["id"], change["id"])).rowcount == 1
+        history.status(change["id"], "rejected")
+        jobs.update(job["id"], status="completed_with_attention")
+        history.write(path, b"# New version\n", change["before_hash"], "human", "edit")
+        retention.collect(history, now + timedelta(days=89))
+        check(jobs)
+    finally:
+        registry.close()
+    archive = tmp_path / "rejected.zip"
+    export_account(config, user, archive, home=home)
+    restored = import_account(archive, home=tmp_path / "restored")
+    for name, value in restored.model_dump().items():
+        monkeypatch.setattr(settings, name, value)
+    registry = WikiRegistry()
+    try:
+        jobs = WikiJobs(user, store=registry.store(user), registration=registry.config(user))
+        check(jobs)
+        retention.collect(WikiHistory(jobs.store), now + timedelta(days=91))
+        with jobs.store.connect() as db:
+            assert tuple(db.execute("SELECT before_available,after_available FROM change_retention WHERE change_id=?",
+                                    (change["id"],)).fetchone()) == (0, 0)
+    finally:
+        registry.close()
+
+
 async def test_export_rejects_corrupt_retained_wiki_history(transferable_wiki, tmp_path):
     home, config, owner, vault, state, receipt = transferable_wiki
     blob = state / "blobs" / receipt["revision"]
@@ -493,3 +616,177 @@ async def test_stat_metadata_cannot_bypass_markdown_byte_stability(transferable_
         export_account(config, owner["id"], archive, home=home)
     assert not archive.exists()
     assert original.read_bytes() == b"# Knowledge\n\nChanged! knowledge.\n"
+
+
+async def test_transfer_keeps_settled_outcome_without_reconstructing_missing_terminals(transferable_wiki, tmp_path, monkeypatch):
+    from server.wiki.jobs import WikiJobs
+    from tests.wiki_job_runtime import Curator
+
+    home, config, owner, _, _, _ = transferable_wiki
+    user = owner["id"]
+    registry = WikiRegistry()
+    try:
+        jobs = WikiJobs(user, store=registry.store(user), registration=registry.config(user))
+        ids = {}
+        for case in ("settled", "unconfirmed", "conflict"):
+            job = jobs.maintain(case, "", case, ["original.md"], None, [], "human")
+            job = jobs.update(job["id"], status="running")
+            ref = {"attempt": job["attempt"], "session_id": "retired-session", "request_id": case,
+                   "retired": True, "phase": "unknown"}
+            if case != "unconfirmed":
+                ref.update(phase="settled", recording_state="committed", terminal={"request_id": case, "status": "failed"})
+            job["items"][0].update(status="attention", worker_request=ref)
+            jobs.update(job["id"], status="completed_with_attention", items=job["items"])
+            ids[case] = job["id"]
+        archive = tmp_path / "jobs.zip"
+        export_account(config, user, archive, home=home)
+    finally:
+        registry.close()
+    restored = import_account(archive, home=tmp_path / "target")
+    for name, value in restored.model_dump().items():
+        monkeypatch.setattr(settings, name, value)
+    registry = WikiRegistry()
+    db = Database(restored.db_path)
+    await db.initialize()
+    try:
+        copied = WikiJobs(user, store=registry.store(user), registration=registry.config(user))
+        manager = Curator(copied)
+        manager.db = db
+        assert await db.get_committed_terminal("retired-session", "settled") is None
+        for case, job_id in ids.items():
+            if case == "conflict":
+                manager.db = manager
+                manager.terminals["retired-session", case] = {"request_id": case, "status": "success"}
+            for _ in range(2):
+                result = await copied.verify(job_id, manager)
+                assert result["items"][0]["status"] == ("attention" if case == "settled" else "unknown")
+                assert (copied.control_blockers(result)["readmit"] is None) == (case == "settled")
+        assert manager.sessions == manager.turns == 0
+    finally:
+        await db.close()
+        registry.close()
+
+
+async def test_relation_ownership_survives_restore_and_account_transfer(transferable_wiki, tmp_path, monkeypatch):
+    from server.wiki import protocols
+    from server.wiki.curation import WikiCuration
+    from server.wiki.store import WikiError
+
+    home, config, owner, vault, state, _ = transferable_wiki
+    user = owner["id"]
+    path = "Library/note.md"
+    (vault / "Library").mkdir()
+    manual = "# Note\nOriginal.\n\n## 相关笔记\n\nManual context.\n"
+    (vault / path).write_text(manual)
+
+    def organize(store, relations, *, modern=False):
+        doc = store.read(path)
+        return WikiCuration(store).organize(path, doc["revision"], None, None, relations, None, "human",
+                                             "Review", reuse_existing_summary=True,
+                                             frontmatter_patch={} if modern else None)
+
+    registry = WikiRegistry()
+    try:
+        store = registry.store(user)
+        target = store.read("original.md")
+        relation = {"doc": target["id"], "revision": target["revision"], "location": "L1", "explanation": "Support"}
+        added = organize(store, [relation], modern=True)
+        with store.connect() as db:
+            protocols.require(db, "registration_config", 4)
+            with pytest.raises(WikiError, match="incompatible"):
+                protocols.require(db, "registration_config", 3)
+        history = WikiHistory(store)
+        restored = history.restore(added["change_id"], added["revision"], "before", "human")
+        assert (vault / path).read_text() == manual
+        with store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            payload = db.execute("SELECT after_state FROM change_management WHERE change_id=?", (added["change_id"],)).fetchone()[0]
+            for location in ("history", "trash"):
+                if location == "trash":
+                    db.execute("UPDATE change_management SET before_state='null',after_state='null'")
+                    db.execute("INSERT INTO app_trash(trash_id,path,management) VALUES('old',?,?)", (path, payload))
+                db.execute("SAVEPOINT damaged")
+                db.execute("UPDATE wiki_protocols SET version=3 WHERE name='registration_config'")
+                with pytest.raises(WikiError, match="incompatible"):
+                    protocols.require_registration(db)
+                db.execute("ROLLBACK TO damaged")
+                if location == "history":
+                    db.execute("""UPDATE change_management SET after_state=json_set(after_state,'$.metadata',
+                        CAST(json_set(json_extract(after_state,'$.metadata'),'$.source_ownership.roles',42) AS TEXT))
+                        WHERE change_id=?""", (added["change_id"],))
+                else:
+                    db.execute("""UPDATE app_trash SET management=json_set(management,'$.metadata',
+                        CAST(json_set(json_extract(management,'$.metadata'),'$.source_ownership.roles',42) AS TEXT))""")
+                with pytest.raises(WikiError, match="ownership"):
+                    protocols.require_registration(db)
+                db.execute("ROLLBACK TO damaged")
+                db.execute("RELEASE damaged")
+            db.rollback()
+        history.restore(added["change_id"], restored["revision"], "after", "human")
+        assert len(store.read(path)["metadata"]["source_refs"]) == 1
+        archive = tmp_path / "account.zip"
+        export_account(config, user, archive, home=home)
+        with store.connect() as db:
+            db.execute("UPDATE managed_notes SET metadata=json_set(metadata,'$.source_ownership.roles',42) WHERE path=?", (path,))
+        with pytest.raises(WikiError, match="ownership"):
+            inspect_wiki(state)
+    finally:
+        registry.close()
+    restored_config = import_account(archive, home=tmp_path / "target")
+    for name, value in restored_config.model_dump().items():
+        monkeypatch.setattr(settings, name, value)
+    registry = WikiRegistry()
+    try:
+        store = registry.store(user)
+        organize(store, [])
+        assert not store.read(path)["metadata"]["source_refs"]
+        assert store.path(path).read_text().endswith(manual)
+    finally:
+        registry.close()
+
+
+async def test_job_command_note_survives_transfer_and_is_verified(transferable_wiki, tmp_path, monkeypatch):
+    from server.wiki.jobs import WikiJobs
+    from server.wiki.store import WikiError
+    from server.wiki.tasks import WikiTask
+
+    home, config, owner, _, state, _ = transferable_wiki
+    user = owner["id"]
+    registry = WikiRegistry()
+    try:
+        store = registry.store(user)
+        jobs = WikiJobs(user, store=store, registration=registry.config(user))
+        task = WikiTask("session", user, "reader", "maintain", "/wiki维护 original.md\n保留标题")
+        for key in ("legacy", "note"):
+            job = jobs.maintain(key, "", "organize", ["original.md"], None, [], "human")
+            jobs.update(job["id"], status="completed")
+        payload = jobs.get(job["id"])["payload"]
+        with store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            raw = jobs.encode_payload(db, payload, task)
+            db.execute("UPDATE jobs SET payload=?,payload_hash=? WHERE id=?",
+                       (raw, hashlib.sha256(raw.encode()).hexdigest(), job["id"]))
+            db.commit()
+        archive = tmp_path / "account.zip"
+        export_account(config, user, archive, home=home)
+        with store.connect() as db:
+            db.execute("UPDATE jobs SET payload=json_set(payload,'$.command_note',42) WHERE id=?", (job["id"],))
+            db.commit()
+        with pytest.raises(WikiError, match="command_note"):
+            jobs.get(job["id"])
+        with pytest.raises(WikiError, match="command_note"):
+            inspect_wiki(state)
+    finally:
+        registry.close()
+    restored = import_account(archive, home=tmp_path / "target")
+    for name, value in restored.model_dump().items():
+        monkeypatch.setattr(settings, name, value)
+    registry = WikiRegistry()
+    try:
+        copied = WikiJobs(user, store=registry.store(user), registration=registry.config(user))
+        assert copied.get(job["id"])["payload"]["command_note"] == "保留标题"
+        with copied.store.connect() as db:
+            legacy = db.execute("SELECT id FROM jobs WHERE request_key='legacy'").fetchone()[0]
+        assert "command_note" not in copied.get(legacy)["payload"]
+    finally:
+        registry.close()

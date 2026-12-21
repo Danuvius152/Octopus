@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, cast
 import aiosqlite
 from pydantic import ValidationError
 
+from ..diagnostics import history_diagnostics
 from ..message_relations import (
     ForkMessageClaim,
     install_new_session_relations,
@@ -2097,7 +2098,8 @@ class SessionsMixin(DatabaseBase):
             try:
                 while batch := await cursor.fetchmany(200):
                     for row in batch:
-                        yield (json.dumps(dict(zip(columns, row, strict=True)), ensure_ascii=False) + "\n").encode()
+                        exported = history_diagnostics(dict(zip(columns, row, strict=True)), encoded=True)
+                        yield (json.dumps(exported, ensure_ascii=False) + "\n").encode()
             finally:
                 await cursor.close()
 

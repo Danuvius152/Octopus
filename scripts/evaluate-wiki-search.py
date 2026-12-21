@@ -17,8 +17,10 @@ from statistics import median
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from server.wiki import protocols
 from server.wiki.store import WikiStore
 from tests.test_wiki_search import CASES, populate
+from tests.wiki_cost_probe import capture_limit, observe_file_reads
 
 
 def baseline(rows, query):
@@ -58,23 +60,37 @@ def baseline_search(store, query):
     return {"items": [store.public(by_path[path]) for path in paths[:3]], "paths": paths}
 
 
-def measure(store, operation):
+def measure(store, operation, prefix=""):
     reads = []
-    original = Path.read_bytes
+    metrics = {prefix + "file_reads": reads, prefix + "file_bytes": 0}
 
-    def watch(path):
-        if path.is_relative_to(store.root):
-            reads.append(path.relative_to(store.root).as_posix())
-        return original(path)
+    def record(path, size):
+        reads.append(path.relative_to(store.root).as_posix())
+        metrics[prefix + "file_bytes"] += size
 
-    Path.read_bytes = watch
-    try:
+    with observe_file_reads(lambda path: path.is_relative_to(store.root), record):
         began = time.perf_counter()
-        result = operation()
+        result = None
+        with capture_limit(metrics):
+            result = operation()
         elapsed = (time.perf_counter() - began) * 1000
-    finally:
-        Path.read_bytes = original
-    return result, elapsed, reads
+    return result, elapsed, metrics
+
+
+def read_sample(store, item, start, length):
+    version = None
+    if Path(item["path"]).suffix.lower() in {".htm", ".html"}:
+        with store.connect() as db:
+            row = db.execute("SELECT * FROM documents WHERE id=?", (item["id"],)).fetchone()
+            version = store.text_version(row, json.loads(row["metadata"])).get("text_revision")
+    read, elapsed, metrics = measure(store, lambda: store.read(
+        item["id"], start=start, length=length, expected_revision=item["revision"],
+        expected_text_revision=version,
+    ))
+    metrics.update(path=item["path"], start=start, revision=item["revision"], read_ms=round(elapsed, 3))
+    if read is not None:
+        metrics["characters"] = len(read["content"])
+    return read, metrics
 
 
 def main():
@@ -103,7 +119,7 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_SH)
                 source = sqlite3.connect((options.metadata_state / "index.sqlite3").resolve().as_uri() + "?mode=ro", uri=True)
                 try:
-                    if source.execute("SELECT 1 FROM changes WHERE status='prepared' LIMIT 1").fetchone() or (options.metadata_state / "external-change.json").exists():
+                    if source.execute("SELECT 1 FROM changes WHERE status='prepared' LIMIT 1").fetchone() or protocols.external_pending(options.metadata_state):
                         raise RuntimeError("Evaluation requires a quiescent journal; no live recovery was attempted")
                     with store.connect() as destination:
                         for table, columns in (("document_identities", "id,path,file_key"), ("managed_notes", "path,base_hash,rendered_revision,regions,metadata")):
@@ -128,7 +144,14 @@ def main():
                 operations = [lambda query=query: baseline_search(store, query), lambda query=query: store.search(query, limit=3)]
                 measured = {}
                 for index in ((0, 1) if iteration % 2 == 0 else (1, 0)):
-                    measured[index] = measure(store, operations[index])
+                    measured[index] = measure(store, operations[index], ("baseline_", "chapter_")[index])
+                    if "failure" in measured[index][2]:
+                        break
+                if "failure" in measured[index][2]:
+                    results.append({"query": query, "expected": expected, "samples": samples,
+                                    "failed_sample_ms": measured[index][1],
+                                    "operation": ("baseline", "chapter")[index], **measured[index][2]})
+                    break
                 previous, old_ms, old_reads = measured[0]
                 found, new_ms, new_reads = measured[1]
                 old_times.append(old_ms)
@@ -136,8 +159,10 @@ def main():
                 samples.append({
                     "first": "baseline" if iteration % 2 == 0 else "chapter",
                     "baseline_ms": old_ms, "chapter_ms": new_ms,
-                    "baseline_file_reads": old_reads, "chapter_file_reads": new_reads,
+                    **old_reads, **new_reads,
                 })
+            if len(samples) < 5:
+                continue
             old = previous["paths"]
             paths = [item["path"] for item in found["items"]]
             evidence = []
@@ -145,8 +170,10 @@ def main():
                 if item["path"] != expected:
                     continue
                 for part in item["sections"]:
-                    read, read_ms, read_files = measure(store, lambda item=item, part=part: store.read(item["id"], start=part["start"], length=part["end"] - part["start"], expected_revision=item["revision"]))
-                    evidence.append({"section": part, "revision": read["revision"], "contains_query": query.casefold() in read["content"].casefold(), "characters": len(read["content"]), "read_ms": round(read_ms, 3), "file_reads": read_files})
+                    read, sample = read_sample(store, item, part["start"], part["end"] - part["start"])
+                    if read is not None:
+                        sample["contains_query"] = query.casefold() in read["content"].casefold()
+                    evidence.append({"section": part, **sample})
             results.append(
                 {
                     "query": query,
@@ -161,11 +188,10 @@ def main():
                     else None,
                     "baseline_ms": round(median(old_times), 3),
                     "chapter_ms": round(median(new_times), 3),
-                    "baseline_file_reads": old_reads,
-                    "chapter_file_reads": new_reads,
+                    **old_reads, **new_reads,
                     "samples": samples,
                     "evidence": evidence,
-                    "read_characters": sum(part["characters"] for part in evidence),
+                    "read_characters": sum(part["characters"] for part in evidence if "characters" in part),
                     "match_mode": found["match_mode"],
                 }
             )
@@ -173,17 +199,22 @@ def main():
         if options.vault:
             offset = 0
             while True:
-                page, page_ms, page_reads = measure(store, lambda offset=offset: store.documents(directory="Library/Me", limit=1, offset=offset))
+                page, page_ms, page_reads = measure(store, lambda offset=offset: store.documents(directory="Library/Me", limit=1, offset=offset), "list_")
+                if page is None:
+                    personal.append({"offset": offset, "list_ms": page_ms, **page_reads})
+                    break
                 entries = []
                 for item in page["items"]:
                     start = 0
                     while start < item["characters"]:
-                        read, read_ms, read_files = measure(store, lambda item=item, start=start: store.read(item["id"], start=start, length=24000, expected_revision=item["revision"]))
-                        entries.append({"path": item["path"], "revision": read["revision"], "start": start, "characters": len(read["content"]), "read_ms": round(read_ms, 3), "file_reads": read_files})
+                        read, sample = read_sample(store, item, start, 24000)
+                        entries.append(sample)
+                        if read is None:
+                            break
                         start += len(read["content"])
                         if not read["content"]:
                             raise RuntimeError("Personal evidence read did not advance")
-                personal.append({"offset": offset, "total": page["total"], "next_offset": page["next_offset"], "list_ms": round(page_ms, 3), "list_file_reads": page_reads, "reads": entries})
+                personal.append({"offset": offset, "total": page["total"], "next_offset": page["next_offset"], "list_ms": round(page_ms, 3), **page_reads, "reads": entries})
                 if page["next_offset"] is None:
                     break
                 offset = page["next_offset"]

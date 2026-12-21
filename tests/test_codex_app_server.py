@@ -9,8 +9,8 @@ import pytest
 from server.harness import Harness, codex_app_server
 
 
-@pytest.mark.parametrize("confirmation", ["delayed_ack", "input_echo", "unicode_echo", "none"])
-async def test_native_root_binding_requires_correlated_acceptance(tmp_path, monkeypatch, confirmation):
+@pytest.mark.parametrize("confirmation", ["delayed_ack", "input_echo", "unicode_echo", "none", "bad_request"])
+async def test_native_root_binding_requires_correlated_acceptance(tmp_path, monkeypatch, confirmation, caplog):
     monkeypatch.setattr("server.harness.codex_rpc.RPC_TIMEOUT", 0.5)
     received = tmp_path / "business-input"
     script = '''import json,sys
@@ -24,6 +24,16 @@ for line in sys.stdin:
  if method=='turn/start':
   Path(sys.argv[1]).write_text(params['input'][0]['text'])
   send({'method':'turn/started','params':{'threadId':'thread-1','turn':{'id':'turn-1'}}})
+  if sys.argv[2]=='bad_request':
+   private='synthetic-quote-'*60
+   send({'id':47,'method':'unsupported/api key='+'synthetic-314159-'*70,'params':{'threadId':'thread-1','region':'visible-west',
+         'retry_count':47,
+         'headers':[['Authorization','Token '+private],['Region','visible-east']],
+         'cookie_detail':'Cookie: "mode=dark"; session_id='+private+'\\nafter-cookie',
+         'digest_detail':'Authorization: Digest username="alice", response='+private+'\\nafter-digest',
+         'detail':'Proxy-Authorization: Token '+'synthetic-proxy-'*60,
+         'DATADOGAPIKEY':'synthetic-vendor-'*60}})
+   continue
   if sys.argv[2] in {'input_echo','unicode_echo'}: send({'method':'item/completed','params':{'threadId':'thread-1','turnId':'turn-1','item':{'type':'userMessage','id':'user-1','clientId':params['clientUserMessageId'],'content':params['input']}}})
   send({'method':'item/completed','params':{'threadId':'thread-1','turnId':'turn-1','item':{'type':'agentMessage','id':'answer-1','phase':'final_answer','text':'Bound answer'}}})
   send({'method':'turn/completed','params':{'threadId':'thread-1','turn':{'id':'turn-1','status':'completed'}}})
@@ -46,6 +56,21 @@ for line in sys.stdin:
 
     run.bind_input_recorder(record)
     try:
+        if confirmation == "bad_request":
+            with pytest.raises(codex_app_server.NativeProtocolError, match="Unsupported native request") as rejected:
+                await run.start("Original input", str(tmp_path))
+            assert evidence[-1].state == "unknown"
+            assert "synthetic-314159" not in caplog.text and "fatal_protocol_error" in caplog.text
+            assert "synthetic-314159" not in str(rejected.value)
+            for marker in ("synthetic-proxy", "synthetic-vendor", "synthetic-quote"):
+                assert marker not in caplog.text and marker not in str(rejected.value)
+            assert "visible-east" in str(rejected.value)
+            assert "after-digest" in str(rejected.value) and "after-cookie" in str(rejected.value)
+            assert "retry_count" in str(rejected.value)
+            assert "visible-west" in str(rejected.value) and "unbound observations" in str(rejected.value)
+            assert run.collection_error.error_code == "native_protocol_failed"
+            assert run.collection_error.content == str(rejected.value)
+            return
         if confirmation == "none":
             with pytest.raises(codex_app_server.NativeProtocolError, match="acceptance is unknown"):
                 await run.start("Original input", str(tmp_path))

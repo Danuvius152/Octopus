@@ -3,6 +3,7 @@
 import pytest
 
 from server.wiki.extract import (
+    HTML_ANCHOR_VERSION,
     HTML_BODY_VERSION,
     HTMLBodyAnalyzer,
     extract,
@@ -214,6 +215,7 @@ def test_html_body_metadata_preserves_extracted_text_encoding_and_offsets(
         "limitations": "Text extraction does not verify image, table or formula semantics.",
         "encoding": "utf-8-sig" if encoding == "utf-8" else encoding,
         "html_body_version": HTML_BODY_VERSION,
+        "html_anchors": {"version": HTML_ANCHOR_VERSION, "names": []},
         "html_body_readable": True,
         "html_media_refs": [],
     }

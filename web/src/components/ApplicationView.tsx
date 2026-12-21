@@ -77,7 +77,7 @@ function ApplicationPane({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   );
 
   const draft = useMemo(() => applicationDraft(activeApplicationId ?? ""), [activeApplicationId]);
-  const { text: request, saveError } = useStore(draft.text.store);
+  const { text: request, saveError, readError } = useStore(draft.text.store);
   const { busy, error } = useStore(draft.store);
   const [iterateOpen, setIterateOpen] = useState(false);
   const dialog = useRef<symbol | null>(null);
@@ -304,6 +304,9 @@ function ApplicationPane({ onToggleSidebar }: { onToggleSidebar: () => void }) {
         {read.error && <button onClick={() => void applicationList.refresh()} className="ml-2 underline">Refresh applications</button>}
       </div>}
       {saveError && <div role="alert" className="px-3 py-2 text-xs text-destructive">{saveError}</div>}
+      {readError && <div role="alert" className="px-3 py-2 text-xs text-destructive">{readError}
+        <button className="ml-2 underline" onClick={() => draft.text.restore()}>Retry draft check</button>
+      </div>}
 
       <div className="application-frame-wrap flex-1 min-h-0 bg-background relative">
         {app.deletion ? (

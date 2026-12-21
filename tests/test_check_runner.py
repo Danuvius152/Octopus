@@ -836,7 +836,7 @@ def test_combined_release_detects_drift_in_explicit_excluded_gate_source_files(
         row.update(status="passed", returncode=0, counts={"total": 1, "passed": 1, "failed": 0, "errors": 0, "skipped": 0})
         name = "tests/test_ok.py"
         selection = {name: runner.FileSelection(snapshot.files[name], [name + "::test_ok"])}
-        return runner.NativeBackendResult(selection, {}, can_reuse_files=True)
+        return runner.NativeBackendResult(selection, {}, can_reuse_files=True, streams_complete=True)
 
     monkeypatch.setattr(runner, "run_native_backend", fake_native)
     program = controlled_live_command(tmp_path, "tests/test_ok.py", monkeypatch, _hermetic_execution_boundary) + f'''

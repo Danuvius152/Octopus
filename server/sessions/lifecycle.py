@@ -1591,13 +1591,14 @@ class LifecycleMixin(SessionManagerBase):
     async def delete_session(
         self, session_id: str, *, only_empty_application: str | None = None, expected_session: Session | None = None,
         archived_user_id: str | None = None,
+        only_empty_origin: Literal["application", "app"] = "application",
     ) -> bool:
         session = self.sessions.get(session_id)
         if only_empty_application is not None:
-            if session is None:
+            if session is None or (expected_session is not None and session is not expected_session):
                 return False
             conditional = asyncio.create_task(
-                self._delete_empty_application_session(session, only_empty_application),
+                self._delete_empty_application_session(session, only_empty_origin, only_empty_application),
                 name=f"delete-empty-session-{session_id}",
             )
             self._own_task(conditional)
@@ -1650,10 +1651,10 @@ class LifecycleMixin(SessionManagerBase):
         return ForkError("A fork or archive is still using this session; retry deletion when it completes",
                          reason="session_lifecycle_busy", status_code=409)
 
-    async def _delete_empty_application_session(self, session: Session, app_id: str) -> bool:
+    async def _delete_empty_application_session(self, session: Session, origin: str, app_id: str) -> bool:
         async with self._retirement_operation(session.agent_id):
             owner = self._session_owners.get(id(session)) or self._session_owner(session)
-            if not await self._close_original_execution(owner, CloseExecution("deleted", only_empty_application=app_id)):
+            if not await self._close_original_execution(owner, CloseExecution("deleted", only_empty_application=(origin, app_id))):
                 return False
             # A successful proof can outlive the live registry entry. Its original
             # Session still holds the result of an overlapping explicit deletion.

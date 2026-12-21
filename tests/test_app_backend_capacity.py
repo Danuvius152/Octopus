@@ -13,6 +13,7 @@ from starlette.requests import Request
 from server import app_backends
 from server.app_backends import FAILED, RUNNING, BackendCapacityError, BackendSupervisor
 from server.routers import applications as route
+from server.service_health import ServiceUnavailable
 from server.wiki import app_bridge
 from tests.app_proxy import paused_observer, write_backend
 
@@ -234,8 +235,20 @@ async def test_invalid_script_keeps_slot_until_original_retirement_is_confirmed(
         use.add_cleanup(cleanup)
     (app / "start.sh").chmod(0o600)
     try:
-        with pytest.raises(RuntimeError, match="unconfirmed"):
-            await supervisor.ensure_running("app", str(app))
+        async def authorized(*args):
+            return {"id": "app", "app_dir": str(app)}
+
+        monkeypatch.setattr(route, "backend_supervisor", supervisor)
+        monkeypatch.setattr(route, "_application_for_request", authorized)
+        request = Request({"type": "http", "method": "GET", "path": "/apps/app/api/info",
+                           "headers": [], "query_string": b""})
+        with pytest.raises(HTTPException) as unavailable:
+            await route.proxy_application_api(request, "app", "info")
+        assert unavailable.value.status_code == 503
+        admission = unavailable.value.__cause__
+        assert isinstance(admission, BackendCapacityError)
+        reason = "process exit unconfirmed" if failure == "process" else "request cleanup unconfirmed"
+        assert reason in str(admission.__cause__)
         assert state.process is process and state._retiring and id(state) in supervisor._slots
         with pytest.raises(BackendCapacityError):
             await supervisor.ensure_running("other", str(other))
@@ -246,6 +259,9 @@ async def test_invalid_script_keeps_slot_until_original_retirement_is_confirmed(
         monkeypatch.setattr(app_backends, "wait_group_exit", real_wait)
         await supervisor.stop("app")
         assert state.process is None and not state._uses and id(state) not in supervisor._slots
+        with pytest.raises(HTTPException) as absent:
+            await route.proxy_application_api(request, "app", "info")
+        assert absent.value.status_code == 404
     finally:
         release.set()
         monkeypatch.setattr(app_backends, "wait_group_exit", real_wait)
@@ -768,6 +784,40 @@ async def test_reclaim_skips_exited_instance_sealed_for_deletion(tmp_path, monke
         await supervisor.stop("sealed")
         assert sealed.state == app_backends.STOPPED and sealed.process is None
     finally:
+        await supervisor.shutdown()
+
+
+@pytest.mark.parametrize("failure", ["local", "storage"])
+async def test_idle_scan_continues_only_after_local_retirement_failure(tmp_path, monkeypatch, caplog, failure):
+    monkeypatch.setattr(app_backends, "IDLE_TIMEOUT_S", 0)
+    supervisor = BackendSupervisor()
+    real_wait = app_backends.wait_group_exit
+
+    async def check_exit(pid, **kwargs):
+        if pid == original.pid:
+            if failure == "storage":
+                raise ServiceUnavailable("storage unavailable")
+            raise TimeoutError("group exit unknown")
+        await real_wait(pid, **kwargs)
+
+    try:
+        first = await supervisor.ensure_running("first", str(_app(tmp_path, "first", ready=True)))
+        second = await supervisor.ensure_running("second", str(_app(tmp_path, "second", ready=True)))
+        original = first.process
+        monkeypatch.setattr(app_backends, "wait_group_exit", check_exit)
+        if failure == "storage":
+            monkeypatch.setattr(app_backends, "REAP_INTERVAL_S", 0)
+            supervisor.start_reaper()
+            with pytest.raises(ServiceUnavailable, match="storage unavailable"):
+                await asyncio.wait_for(supervisor._reaper, 3)
+            assert second.state == RUNNING
+        else:
+            assert await supervisor.reap_idle() == 1
+            assert any("first" in record.message and "idle" in record.message for record in caplog.records)
+            assert second.state == app_backends.STOPPED and second.process is None
+        assert first.process is original and supervisor.drain_blockers()
+    finally:
+        monkeypatch.setattr(app_backends, "wait_group_exit", real_wait)
         await supervisor.shutdown()
 
 

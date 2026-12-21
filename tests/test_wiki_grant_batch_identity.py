@@ -55,7 +55,8 @@ async def test_batch_keeps_its_original_identities_when_another_job_item_moves_i
         assert (root / a).read_bytes() == before
 
 
-async def test_navigation_no_change_cannot_complete_a_changed_created_navigation_page(client, tmp_path):
+@pytest.mark.parametrize('primary_review', [False, True])
+async def test_navigation_no_change_cannot_complete_a_changed_created_navigation_page(client, tmp_path, primary_review):
     root, jobs, _, config, _ = await setup_notes(client, tmp_path)
     a, b = 'Library/requested.md', 'Library/created-index.md'
     job = jobs.maintain('mixed-created-index', '', 'Review A and create a finite navigation page', [a], None, [], 'human',
@@ -86,13 +87,24 @@ async def test_navigation_no_change_cannot_complete_a_changed_created_navigation
             if item.get('doc') == source['id']:
                 assert jobs.recover_publication(job['id'], item) and item['status'] == 'done'
     before = (root / b).read_bytes()
-    jobs.update(job['id'], status='completed_with_attention', session_id=None, items=job['items'])
-    retry = await client.post(f"/api/wiki/jobs/{job['id']}/retry", headers=client.headers)
-    assert retry.status_code == 200, retry.text
-    job = retry.json()
     item = next(item for item in job['items'] if item.get('kind') == 'creation')
+    assert jobs.recover_creation(job['id'], item)
     assert item['status'] == 'attention' and item.get('operation') != 'navigation_link', item
     assert (root / b).read_bytes() == before
+    if not primary_review:
+        saved = jobs.update(job['id'], status='completed_with_attention', session_id=None, items=job['items'])
+        retry = await client.post(f"/api/wiki/jobs/{job['id']}/retry", headers=client.headers)
+        assert retry.status_code == 409 and 'No proven unfinished work' in retry.text
+        verified = await client.post(f"/api/wiki/jobs/{job['id']}/verify", headers=client.headers, json={})
+        assert verified.status_code == 200, verified.text
+        checked = verified.json()
+        assert checked['attempt'] == saved['attempt'] and checked['receipts'] == saved['receipts']
+        assert checked['status'] == 'completed_with_attention'
+        assert next(i for i in checked['items'] if i.get('kind') == 'creation')['status'] == 'attention'
+        assert (root / b).read_bytes() == before
+        return
+
+    # A primary review in the still-active attempt can settle B independently.
     async with assigned(job, config, paths=[b], client=client) as (headers, _):
         navigation = await read(client, headers, b)
         accepted = await client.post('/api/wiki/revise', headers=headers, json={'doc': navigation['id'], 'expected_revision': navigation['revision'], 'operation': 'no_change', 'reason': 'B itself has now been fully reviewed'})

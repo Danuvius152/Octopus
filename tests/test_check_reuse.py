@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -15,6 +16,7 @@ from scripts import check_runner as runner
 from scripts.backend_inputs import backend_inputs
 from scripts.backend_ledger import read_ledger
 from tests.check_fixtures import (
+    PROJECT,
     active_failures,
     backend_check,
     git,
@@ -138,6 +140,40 @@ def test_backend_failure_record_is_required_before_settlement(pytest_checkout, t
     assert not ledger.exists() and row["first_failure"]["phase"] == "call"
 
 
+def version_three_ledger(current, name, first):
+    # Version 3 predates both per-file sources and release history.
+    legacy = {key: current[key] for key in (
+        "head", "shared_key", "files", "env_key", "rebuild_reason", "selection",
+    )}
+    legacy["version"] = 3
+    legacy["passed"] = {path: key for path, key in current["passed"].items() if path != name}
+    legacy["failed"] = {name: {"key": current["selection"][name]["key"],
+                               "nodes": first["failed_nodes"], "report": first["report"]}}
+    return legacy
+
+
+def test_pre_provenance_ledger_retests_failures_without_reusing_passes(pytest_checkout, tmp_path, check_backend):
+    root, _ = pytest_checkout
+    name = "tests/test_gate.py"
+    ledger = root / ".git/octopus-check/backend.json"
+    ready = tmp_path / "ready"
+    (root / "tests/test_other.py").write_text("def test_peer(): pass\n")
+    (root / name).write_text(f"from pathlib import Path\ndef test_gate(): assert Path({str(ready)!r}).exists()\n")
+
+    # Start without a release checkpoint, as on the first run after an upgrade.
+    first = check_backend("first", 1)
+    legacy = version_three_ledger(json.loads(ledger.read_text()), name, first)
+    assert set(legacy["passed"]) == {"tests/test_other.py"}
+    assert not runner.history_marker(ledger).exists()
+    ledger.write_text(json.dumps(legacy))
+    ready.touch()
+    migrated = check_backend("legacy", 0)
+    assert migrated["executed_files"] == 2 and not migrated["reused_files"]
+    assert json.loads(Path(migrated["retest_report"]).read_text())[name]["report"] == first["report"]
+    updated = json.loads(ledger.read_text())
+    assert not updated["failed"] and not updated["receipts"] and not updated["delivery"]
+
+
 def test_backend_failure_survives_cold_switch_and_failed_publication(pytest_checkout, tmp_path, monkeypatch, check_backend):
     root, _ = pytest_checkout
     name = "tests/test_gate.py"
@@ -179,14 +215,21 @@ def test_gate(value):
     assert first["report"] not in ledger.read_text()
     assert check_backend("hit", 0)["action"] == "reuse"
 
-    # A pre-provenance ledger can carry failures but cannot authorize a hit.
-    legacy = json.loads(ledger.read_text())
-    legacy.update(version=3, failed={name: {"key": legacy["passed"].pop(name),
-                                          "nodes": first["failed_nodes"], "report": first["report"]}})
-    ledger.write_text(json.dumps(legacy))
-    migrated = check_backend("legacy", 0)
-    assert migrated["executed_files"] == 2 and not migrated["reused_files"]
-    assert json.loads(Path(migrated["retest_report"]).read_text())[name]["report"] == first["report"]
+    # A same-HEAD rollback cannot discard the release failure, even if the
+    # replacement uses a valid old format without any delivery fields.
+    current = json.loads(ledger.read_text())
+    legacy = version_three_ledger(current, name, first)
+    marker = runner.history_marker(ledger)
+    checkpoint = marker.read_bytes()
+    assert current["receipts"]
+    for label, replacement in (("mixed", current | legacy), ("rollback", legacy)):
+        contents = json.dumps(replacement)
+        ledger.write_text(contents)
+        blocked = check_backend(label, 1)
+        assert blocked["returncode"] is None and "restore backend history" in blocked["evidence_error"]
+        assert ledger.read_text() == contents and marker.read_bytes() == checkpoint
+    ledger.write_text(json.dumps(current))
+    assert check_backend("restored", 0)["action"] == "reuse"
 
 
 def test_failed_file_versions_close_only_on_matching_execution(pytest_checkout, tmp_path, monkeypatch):
@@ -889,28 +932,179 @@ async def test_only_a_live_private_listener_bounds_callback_writes(monkeypatch, 
     assert effects.write_scope(request.node) == (None, "other unknown")
 
 
-async def test_each_private_launch_needs_its_own_retirement(tmp_path, monkeypatch, request, octopus_write_consumers):
+@pytest.mark.parametrize("extra", [False, True, "forced", "withdrawn", "render"])
+async def test_each_private_launch_needs_its_own_retirement(
+    tmp_path, monkeypatch, request, octopus_write_consumers, extra,
+):
     import asyncio
 
     from scripts.pytest_worker import octopus_pytest_worker as worker
+    from server.harness import run
     from tests.harness_profiles import PrivateModel
 
     script = tmp_path / "peer.py"
-    script.write_text("pass\n")
+    script.write_text("import time; time.sleep(30)\n" if extra == "forced" else "pass\n")
     peer = PrivateModel(script, monkeypatch, octopus_write_consumers)
-    command = peer.argv()
+    if extra == "render":
+        peer.render(cwd=str(tmp_path))
+    command, options = run.prepare_spawn(*peer.render(cwd=str(tmp_path)))
+    if extra == "withdrawn":
+        # An unrelated spawn has the same command, directory and environment
+        # values. It did not receive this invocation's prepared options.
+        options = {**options, "env": options["env"].copy()}
     effects = worker.CaseEffects()
     monkeypatch.setattr(worker, "_current", effects)
     # The outer self-test runs without the formal worker's audit hook.
     event = (command[0], command, tmp_path, None)
     worker.observe_write("subprocess.Popen", event)
-    process = await asyncio.create_subprocess_exec(*command, cwd=tmp_path, start_new_session=True)
-    await process.wait()
+    process = await asyncio.create_subprocess_exec(*command, **options)
+    if extra != "forced":
+        await process.wait()
+    if extra is True:
+        worker.observe_write("subprocess.Popen", event)
+        duplicate = await asyncio.create_subprocess_exec(*command, cwd=tmp_path, start_new_session=True)
+        await duplicate.wait()
     await peer.retire()
+    assert process.returncode == (-9 if extra == "forced" else 0)
+    if extra and extra != "render":
+        assert effects.write_scope(request.node) == (None, "command mismatch")
+        return
     assert effects.write_scope(request.node) == ([], None)
     worker.observe_write("subprocess.Popen", event)
     subprocess.run(command, cwd=tmp_path, check=True)
     assert effects.write_scope(request.node) == (None, "command mismatch")
+
+
+def test_native_peer_registration_belongs_to_the_authorized_launch(pytest_checkout, tmp_path):
+    root, env = pytest_checkout
+    env["PYTEST_XDIST_AUTO_NUM_WORKERS"] = "2"
+    shutil.copytree(PROJECT / "server", root / "server", ignore=shutil.ignore_patterns("__pycache__"))
+    for name in ("__init__", "native_app_server", "accounts", "harness_profiles", "codex_jsonl", "conftest",
+                 "hermetic_guard", "wiki_cost_probe", "_fixtures/jsonl_frames", "_fixtures/fake_app_server"):
+        path = Path("tests") / f"{name}.py"
+        (root / path).parent.mkdir(exist_ok=True)
+        shutil.copyfile(PROJECT / path, root / path)
+    neighbor = "tests/test_neighbor.py"
+    (root / neighbor).write_text("def test_independent(): pass\n")
+    source = root / "tests/test_gate.py"
+    case = """
+import asyncio, sys, pytest
+from server.config import settings
+from server.harness import get_harness, run
+from server.harness.antigravity_acp import AntigravityDriver
+from server.harness.antigravity_models import ACP_ARGS
+from server.harness.profile import TurnContext
+from server.harness.run import RunConfig
+from tests.harness_profiles import PrivateModel
+from tests.native_app_server import PEER, native_runtime, until
+
+async def test_acp(tmp_path, monkeypatch, octopus_write_consumers, _hermetic_execution_boundary):
+    binary = tmp_path / "agy"
+    binary.write_text("#!/bin/sh\\nexit 0\\n")
+    binary.chmod(0o700)
+    _hermetic_execution_boundary.allow_fake_executable(binary)
+    monkeypatch.setattr(settings, "antigravity_cli_binary", str(binary))
+    peer = PrivateModel(binary, monkeypatch, octopus_write_consumers)
+    peer.track_driver(monkeypatch, AntigravityDriver, expected=(str(binary), *ACP_ARGS))
+    driver = AntigravityDriver(get_harness("antigravity-cli").profile)
+    context = TurnContext("input", str(tmp_path), None, "", None, None, None, [], None)
+    driver.build_argv(context)
+    command, options = run.prepare_spawn(*driver.build_argv(context))
+    if "withdrawn" in SCENARIOS:
+        # The authorized call never spawns. Another caller independently
+        # prepares the very same command while the first awaits permission.
+        command, options = run.prepare_spawn(command, {"cwd": str(tmp_path)})
+    process = await asyncio.create_subprocess_exec(*command, **options)
+    assert await process.wait() == 0
+    await peer.retire()
+    pytest.fail("expected body failure")
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+async def test_model(native_runtime, tmp_path, monkeypatch, scenario):
+    manager, database, session, mode, starts, _ = native_runtime
+    get_harness("codex").validate_configuration(RunConfig())
+    get_harness("codex").validate_replay(RunConfig(), "check", str(tmp_path))
+    authorize = database.require_run_authority
+    extra = []
+    async def at_authority(*args):
+        await authorize(*args)
+        if starts and not extra and scenario in {"extra", "withdrawn"}:
+            process = await asyncio.create_subprocess_exec(
+                sys.executable, "-u", str(PEER), str(tmp_path), "normal",
+                cwd=tmp_path, start_new_session=True, stdin=asyncio.subprocess.DEVNULL)
+            extra.append(await process.wait())
+            if scenario == "withdrawn":
+                raise RuntimeError("authority withdrawn")
+    monkeypatch.setattr(database, "require_run_authority", at_authority)
+    if scenario == "unknown":
+        mode[0] = "unregistered"
+    if scenario == "child":
+        mode[0] = "control_group"
+    receipt = await manager.start_message(session.id, "bounded writes", wiki_mode=None)
+    if scenario == "child":
+        try:
+            await until(lambda: (tmp_path / "native-group-ready").exists())
+        finally:
+            (tmp_path / "native-group-release").touch()
+        await manager.interrupt(session.id)
+    await asyncio.wait_for(receipt.wait(), 5)
+    assert len(starts) == 1 and extra == ([0] if scenario in {"extra", "withdrawn"} else [])
+    assert (tmp_path / "native-business.jsonl").exists() == (scenario != "withdrawn")
+    pytest.fail("expected body failure")
+"""
+    for scenarios in (["private"], ["extra", "withdrawn", "unknown", "child"]):
+        source.write_text(case.replace("SCENARIOS", repr(scenarios)))
+        result, row = backend_check(root, env, tmp_path / scenarios[0])
+        assert result.returncode == 1 and not row.get("evidence_error"), result.stdout + result.stderr
+        detail = json.loads(Path(row["execution_context"]).read_text())
+        assert len(detail["failures"]) == len(scenarios) + 1
+        for failure in detail["failures"]:
+            assert failure["test_body"] and "Failed: expected body failure" in failure["error"], failure["error"]
+        private = scenarios == ["private"]
+        for node in ["test_acp", *(f"test_model[{scenario}]" for scenario in scenarios)]:
+            teardown = detail["phases"][f"tests/test_gate.py::{node}"][-1]
+            assert teardown["consumers"] == ([] if private else None)
+            assert teardown["write_reason"] == (None if private else "command mismatch")
+        ledger = json.loads((root / ".git/octopus-check/backend.json").read_text())
+        assert list(ledger["passed"]) == ([neighbor] if private else [])
+
+
+@pytest.mark.parametrize("effect", ["private", "link", "hardlink", "other-cwd"])
+async def test_native_peer_requires_private_outputs_through_exit(
+    tmp_path, monkeypatch, request, octopus_write_consumers, effect,
+):
+    import asyncio
+
+    from scripts.pytest_worker import octopus_pytest_worker as worker
+    from tests.native_app_server import PEER, NativePeer
+
+    root = tmp_path / "private"
+    root.mkdir()
+    shared = tmp_path / "shared"
+    shared.write_text("")
+    target = root / "native-frames.jsonl"
+    if effect == "link":
+        target.symlink_to(shared)
+    if effect == "hardlink":
+        target.hardlink_to(shared)
+    peer = NativePeer(root, monkeypatch, octopus_write_consumers, request)
+    command = [sys.executable, "-u", str(PEER), str(root), "normal"]
+    cwd = tmp_path if effect == "other-cwd" else root
+    options = {"cwd": cwd, "env": os.environ.copy(), "start_new_session": True}
+    peer.prepare(command, options)
+    effects = worker.CaseEffects()
+    monkeypatch.setattr(worker, "_current", effects)
+    worker.observe_write("subprocess.Popen", (command[0], command, cwd, None))
+    process = await asyncio.create_subprocess_exec(*command, **options, stdin=asyncio.subprocess.PIPE,
+                                                   stdout=asyncio.subprocess.PIPE)
+    await asyncio.wait_for(process.communicate(b'{"method":"initialize","id":1}\n'), 5)
+    assert process.returncode == 0
+    if effect in {"link", "hardlink"}:
+        assert shared.read_text()
+        target.unlink()
+        shared.write_text("")
+    await peer.retire()
+    assert effects.write_scope(request.node) == (([], None) if effect == "private" else (None, "command mismatch"))
 
 
 def test_private_creation_and_unresolved_link(tmp_path):

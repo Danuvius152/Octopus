@@ -84,10 +84,12 @@ const ObservedCard = memo(function ObservedCard({
     !saved?.runtime_metadata?.native && !saved?.runtime_metadata?.record && !saved?.native_thread_id;
   const displayKey = verified ? reference : work;
   const mountKey = mount ?? displayKey;
+  const livePrompt = saved?.runtime_metadata?.native &&
+    (!saved.tool_call_id || saved.tool_call_id !== saved.runtime_metadata.tool_call_id) ? undefined : saved?.prompt;
   return <SubagentCard key={JSON.stringify([sessionId, mountKey ?? id])}
     sessionId={sessionId} observedRun={saved} answer={answer} detailAnchor={anchorSeq} streaming={streaming}
     displayKey={displayKey} mountKey={mountKey} parentStatus={parentStatus} invocationOnly={invocationOnly}
-    role={role} kind={kind} prompt={saved?.prompt || brief} classic={classic} />;
+    role={role} kind={kind} prompt={livePrompt || brief} classic={classic} />;
 });
 
 type HelperAnswer = ReturnType<typeof nativeAnswer>;
@@ -218,7 +220,8 @@ function SubagentCard({
   const observation = run.runtime_metadata?.record?.observation;
   const exitCode = observation?.exit_code;
   const stopReason = !invocationOnly && run.stop_reason ? stopReasons[run.stop_reason] : undefined;
-  const steps = invocationOnly || run.runtime_metadata?.record?.source.kind === "acp" ? [] : run.steps ?? [];
+  const appServer = run.runtime_metadata?.native;
+  const steps = invocationOnly || run.runtime_metadata?.record?.source.kind === "acp" || appServer && !work ? [] : run.steps ?? [];
   const dispatch = parentStatus === "cancelled" || run.status === "cancelled" ? "Dispatch cancelled" :
     parentStatus === "failed" || run.status === "failed" ? "Dispatch failed" :
     parentStatus === "returned" || run.status === "unknown" ? "Dispatched" : "Dispatching";
@@ -326,7 +329,7 @@ function SubagentCard({
           {!command && steps.length > 0 && (
             <div>
               <Label>
-                {running ? `doing now · ${steps.length} steps` : `${steps.length} steps`}
+                {running && "doing now · "}{steps.length} {steps.length === 1 ? "step" : "steps"}
               </Label>
               <ol className="subagent-steps mt-0.5 space-y-0.5">
                 {steps.map((step, i) => (
@@ -353,6 +356,9 @@ function SubagentCard({
           {parentStatus && !command && run.runtime_metadata?.record?.source.kind === "acp" &&
             <p className="text-xs text-gray-700">Parent call: {parentStatus}</p>}
           {kind && <div><Label>Assistant type</Label><p className="break-words text-xs">{kind}</p></div>}
+          {appServer && run.agent_path && <div>
+            <Label>Agent path</Label><code className="break-all text-xs">{run.agent_path}</code>
+          </div>}
           {invocationOnly && run.tool_use_id && <p className="break-all font-mono text-xs">{run.tool_use_id}</p>}
           {prompt && (
             <div>

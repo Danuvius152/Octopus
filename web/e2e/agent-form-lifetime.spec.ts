@@ -1,7 +1,7 @@
 import type { Page, Request as BrowserRequest } from "@playwright/test";
 import { deferred } from "../src/test-support/deferred";
 import { accountToken, openAsCurrentAccount } from "./current-account";
-import { test, expect } from "./test";
+import { test, expect, type WebSocketRoute } from "./test";
 
 const agentsUrl = "http://localhost:8765/api/agents";
 const headers = { get Authorization() { return `Bearer ${accountToken()}`; } };
@@ -12,6 +12,58 @@ async function stubConnectorCatalog(page: Page, ids: string[]) {
     external_account_id: id, enable_by_default: false, created_at: "2026-11-10T00:00:00Z",
   })) }));
 }
+
+test("after the first dispatch snapshot an uncertain PATCH is checked by GET only", async ({ page, request }) => {
+  const created = await request.post(agentsUrl, { headers, data: { name: "E2E Unconfirmed edit" } });
+  expect(created.ok()).toBe(true);
+  const agent = await created.json();
+  const release = deferred<void>();
+  const requests: BrowserRequest[] = [];
+  try {
+    // StrictMode may retire the first connection before the form opens.
+    let socket: WebSocketRoute | undefined;
+    await page.routeWebSocket(/\/ws(?:\?|$)/, route => {
+      socket = route;
+      route.onClose(() => { if (socket === route) socket = undefined; });
+    });
+    let patchStatus: number | undefined;
+    await page.route(`**/api/agents/${agent.id}`, async route => {
+      if (route.request().method() !== "PATCH") return route.fallback();
+      const response = await route.fetch();
+      patchStatus = response.status();
+      await release.promise;
+      await route.fulfill({ status: 503, json: {} });
+    });
+    await openAsCurrentAccount(page);
+    await page.locator(".agent-item", { hasText: agent.name }).dblclick();
+    const role = page.getByLabel("One-line role");
+    await role.fill("Saved role");
+    page.on("request", req => {
+      if (/^\/api\/agents(?:\/[^/]+)?$/.test(new URL(req.url()).pathname)) requests.push(req);
+    });
+    await page.getByRole("button", { name: "Save Agent", exact: true }).click();
+    await expect.poll(() => patchStatus, { message: "Agent PATCH reached the server" }).toBe(200);
+    if (!socket) throw new Error("No active socket for the first dispatch snapshot");
+    const refresh = page.waitForRequest(req => req.method() === "GET" && req.url().endsWith("/api/agents"), { timeout: 5000 });
+    socket.send(JSON.stringify({ type: "dispatch_state", session_id: "observed", dispatch_state: {
+      generation: "first", revision: 1, paused: false, active_request_id: null, active_operation: null, items: [],
+    } }));
+    await refresh;
+    release.resolve();
+    await expect(page.getByText(/Save result unknown/)).toBeVisible();
+    await role.fill("Unsent follow-up");
+    const checks = () => requests.filter(req => req.url().endsWith("/api/agents?include_archived=true"));
+    expect(checks()).toHaveLength(0);
+    await page.getByRole("button", { name: "Check saved values" }).click();
+    await expect(page.getByText("One-line role: Saved role", { exact: true })).toBeVisible();
+    await expect(role).toHaveValue("Unsent follow-up");
+    expect(checks().map(req => req.method())).toEqual(["GET"]);
+    expect(requests.map(req => req.method()).filter(method => method !== "GET")).toEqual(["PATCH"]);
+  } finally {
+    // The account fixture archives this agent with its captured account even on failure.
+    release.resolve();
+  }
+});
 
 test("a saved Agent remains saved while its delayed receipt leaves the reopened draft alone", async ({ page, request }) => {
   const created = await request.post(agentsUrl, { headers, data: { name: "E2E Form lifetime" } });

@@ -43,7 +43,7 @@ it("keeps the retry attached to its transcript when a virtual row unmounts", () 
     runtime_metadata: { request_id: "request", attempt_id: "attempt", tool_call_id: "call",
       receipt: { kind: "bg", task_id: "task" } },
   }]);
-  state.setAuxiliaryTaskFailure("s", "task", true);
+  state.setAuxiliaryTaskFailure("s", "task", "Could not read summary");
   const notice = <SessionAuxiliaryNotice sessionId="s" />;
   const content = () => <>{notice}<BgTaskChip sessionId="s" taskId="task" /></>;
   const view = render(content());

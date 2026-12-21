@@ -28,6 +28,54 @@ async def prepare(client, tmp_path):
     return root, config, source
 
 
+async def test_html_extractor_upgrade_restarts_coverage_even_with_identical_bytes(client, tmp_path, monkeypatch):
+    from server.wiki import extract
+
+    root, config, _ = await prepare(client, tmp_path)
+    raw = b"<p>Require phase A<p>Do not apply to R&D"
+    (root / "policy.html").write_bytes(raw)
+    doc = {"doc": "policy.html"}
+    async with active_worker(config, ["target.md"], client=client) as worker:
+        store = registry.store(worker.task.user_id)
+
+        async def read(**params):
+            return await client.get("/api/wiki/read", headers=worker.headers, params=doc | params)
+
+        async def summary():
+            guide = await client.get("/api/wiki/guide", headers=worker.headers, params={"module": "maintenance"})
+            return guide.json()["reading"]["documents"]
+
+        with monkeypatch.context() as legacy:
+            legacy.setattr(extract, "HTML_BODY_VERSION", "html-body-v4")
+            legacy.setattr(extract.HTMLText, "close", lambda self: None)
+            old = (await read()).json()
+            assert old["content"] == "Require phase A"
+            assert (await summary())[0]["full_text_delivered"]
+        source = {"doc": old["id"], "revision": old["revision"], "location": "L1"}
+        version = {"expected_revision": old["revision"]}
+        for missing in ({}, {"expected_text_revision": old["text_revision"]}):
+            assert (await read(start=7, **version, **missing)).status_code == 409
+        assert not any(item["full_text_delivered"] for item in await summary())
+        with pytest.raises(WikiError, match="full current note"):
+            tasks.require_read(worker.task, store, doc["doc"], old["revision"])
+        with pytest.raises(WikiError, match="cited current passage"):
+            tasks.require_source_read(worker.task, store, source)
+        initial = (await read(length=7, view="compact")).json()
+        assert initial["revision"] == old["revision"] and initial["id"] == old["id"]
+        assert initial["text_revision"] != old["text_revision"]
+        version["expected_text_revision"] = initial["text_revision"]
+        request = {"items": [doc | version | {"start": initial["next_start"], "length": 8}], "reuse_delivered": True}
+        result = (await client.post("/api/wiki/read-many", headers=worker.headers, json=request)).json()
+        assert result["ranges"][0]["content"] == " phase A"
+        assert not (await summary())[0]["full_text_delivered"]
+        assert (await client.post("/api/wiki/read-many", headers=worker.headers, json=request)).json()["items"][0]["status"] == "already_delivered"
+        tail = (await read(start=result["items"][0]["next_start"], **version)).json()
+        assert tail["content"] == "\nDo not apply to R&D" and tail["end"] == 35
+        assert (await summary())[0]["full_text_delivered"]
+        tasks.require_read(worker.task, store, doc["doc"], old["revision"])
+        assert (root / "policy.html").read_bytes() == raw
+
+
 async def test_compact_source_details_continue_without_body_evidence_and_expire_on_source_change(client, tmp_path):
     root, config, source = await prepare(client, tmp_path)
     async with active_worker(config, ['target.md'], client=client) as worker:
@@ -157,7 +205,7 @@ async def test_raw_delivery_does_not_reuse_offsets_when_extraction_removes_a_bom
         key = (document['id'], document['path'], document['revision'])
         task = worker.task
         assert task.raw_reads[key] == [(0, 8)]
-        assert key not in task.reads
+        assert not task.reads
 
 
 async def test_explicit_reuse_returns_only_the_next_gap_and_does_not_cross_revisions(client, tmp_path):

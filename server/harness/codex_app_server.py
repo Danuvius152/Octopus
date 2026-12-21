@@ -14,7 +14,7 @@ import os
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -957,14 +957,17 @@ class AppServerDriver(RunDriver):
         return self._io.format_provider_error(obj)
 
     def _protocol_failure(self, obj: dict[str, Any], error: Exception) -> ParseOutput:
+        assert self._io is not None
         frame = json.dumps(self._diagnostic_copy(obj))
-        detail = f"{error}; native frame: {frame}"
+        # An exception can repeat a raw method or turn id. Keep each context
+        # on its own line so a header in the exception cannot hide the frame.
+        detail = f"{error}\nnative frame: {frame}"
         if self._input is not None and self._input.state == "unknown":
-            detail += f"; unbound observations: {self._unbound_diagnostic()}"
+            detail += f"\nunbound observations: {self._unbound_diagnostic()}"
+        detail = self._diagnostic_copy({"detail": detail})["detail"]
         self._rpc.reject_all(NativeProtocolError(detail), exclude=self._protected_rpc_proofs())
-        if self._io is not None:
-            self._io.note_protocol_issue("fatal_protocol_error", frame, error=error)
-            self._io.fail_stream("native_protocol_failed", detail)
+        self._io.note_protocol_issue("fatal_protocol_error", frame, error=error)
+        self._io.fail_stream("native_protocol_failed", detail)
         return ParseOutput(activity=False)
 
     def _protected_rpc_proofs(self) -> set[str]:
@@ -1307,13 +1310,14 @@ class AppServerDriver(RunDriver):
             self._started_turns.add(turn_key)
             if len(self._started_turns) > 16384:
                 raise NativeProtocolError("Native turn identity capacity exceeded")
+        tracked: ItemObservation | None = None
         if method == "item/agentMessage/delta":
             if not isinstance(params.get("delta"), str):
                 raise NativeProtocolError("Native message delta has no text")
-            previous = self._items.get((params["threadId"], turn_id, params["itemId"]))
-            if previous is not None and previous.complete is not None:
+            tracked = self._items.get((params["threadId"], turn_id, params["itemId"]))
+            if tracked is not None and tracked.complete is not None:
                 return ParseOutput(activity=False)
-        item = params.get("item") or {}
+        item = params["item"] if method in {"item/started", "item/completed"} else {}
         spawn_call_id = None
         if method in {"item/started", "item/completed"}:
             if not isinstance(item.get("id"), str) or not item["id"]:
@@ -1349,6 +1353,7 @@ class AppServerDriver(RunDriver):
                 spawn_call_id = observed.spawn_call_id
             elif observed.spawn_call_id is not None:
                 raise NativeProtocolError("Conflicting native spawn operation")
+            tracked = observed
             self._items_changed.set()
         if len(self._items) > 16384:
             raise NativeProtocolError("Native item identity capacity exceeded")
@@ -1390,6 +1395,9 @@ class AppServerDriver(RunDriver):
         interrupt_reason = (self._io.native_end_reason if self._io and self._io.admission_closed_at is not None
                             else "native_interrupted")
         observations = self._output.observe(method, params, spawn_call_id=spawn_call_id, interrupt_reason=interrupt_reason)
+        if not root_output and tracked is not None:
+            if progress := self._output.progress(source, tracked, item, params.get("delta")):
+                observations.append(progress)
         output.events.extend(observations)
         if observer is not None and self._output.contains_turn(params["threadId"], turn_id):
             observer.start_live()
@@ -1419,6 +1427,11 @@ class AppServerDriver(RunDriver):
             answer_source=CodexRecordSource(kind="codex", **root.model_dump()) if partial else None,
             answer_group=0 if partial else None))
         return events
+
+    def stream_events(self, event: HarnessEvent) -> Iterable[HarnessEvent]:
+        if self._output is None:
+            return (event,)
+        return self._output.stream_events(event)
 
     def release_output(self) -> None:
         self._items.clear()

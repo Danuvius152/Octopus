@@ -10,7 +10,7 @@
 
 ## 来源确认与 no_change
 
-来源重读后原解释仍适用，用 confirm_sources 在操作收据中记录实际检查的直接依赖；文章字节和 revision 不变，source_refs 分别返回原 revision、confirmed_revision 及 confirmation_receipt_id，不为刷新来源版本改写 YAML。同一 resource 有多条时用原 location 区分，可在一次 checks 中确认不同位置，未检查部分保留。此操作不要求补正文、Key note、重套模板或写后回读。文章已经满足任务，用 no_change 记录当前实际复核，不为结束队列改字；全篇任务仍需同版全文，局部任务读足目标与上下文。不能以一次来源确认或“已核验”认证未读整篇，verified 不由模型自报。正文修订不顺带重做标签、摘要或来源。
+来源重读后原解释仍适用，用 confirm_sources 在操作收据中记录实际检查的直接依赖。文章字节和 revision 不变，source_refs 分别返回原 revision、confirmed_revision 及 confirmation_receipt_id，不为刷新来源版本改写 YAML。同一 resource 有多条时用 occurrence 或 original_location 选原引用，location 填当前正文位置。HTML/HTM 每个 check 同时填来源当前 revision 和 text_revision，任务内先读完整引用段。新发布或整理的 HTML 引用也需按此复核。可在一次 checks 中确认多个位置，未检查部分保留。此操作不要求补正文、Key note、重套模板或写后回读。文章已经满足任务，用 no_change 记录当前实际复核，不为结束队列改字。全篇任务仍需同版全文，局部任务读足目标与上下文。不能以一次来源确认或“已核验”认证未读整篇，verified 不由模型自报。正文修订不顺带重做标签、摘要或来源。
 
 ## 异常恢复
 

@@ -1,7 +1,6 @@
 """Final checked admission commits observations, aliases and provenance together."""
 
 import hashlib
-import json
 import sqlite3
 import uuid
 from datetime import UTC, datetime
@@ -131,7 +130,7 @@ def _insert(jobs, db, key, request, items, task, *, aliases=()):
 
     payload = {"kind": "curation", "new_only": False, "material": "", "scope": DAILY_SCOPE,
                "paths": request["paths"], "target": None, "sources": [], "actor": request["actor"], "request": request}
-    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    raw = jobs.encode_payload(db, payload, task)
     job_id, now = uuid.uuid4().hex, datetime.now(UTC).isoformat()
     db.execute("INSERT INTO jobs(id,request_key,payload_hash,payload,status,items,error,session_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
                (job_id, key, hashlib.sha256(raw.encode()).hexdigest(), raw, "queued", job_items.encode(items), None, None, now, now))

@@ -155,8 +155,9 @@ class SubagentUpdate:
     # give for a run that makes eighty tool calls.
     steps: list[str] = field(default_factory=list)
     status_seq: int | None = None  # Session snapshot only, assigned after persistence.
+    agent_path: str | None = None  # App Server creation label, independent of the role and task.
 
-    def merged_with(self, older: SubagentUpdate | None, *, description_is_step: bool = True) -> SubagentUpdate:
+    def merged_with(self, older: SubagentUpdate | None, *, description_is_step: bool = False) -> SubagentUpdate:
         """This observation, carrying forward anything it doesn't restate.
 
         Progress events are partial by design — `task_updated` is only a
@@ -194,6 +195,7 @@ class SubagentUpdate:
             status_seq=self.status_seq,
             stop_reason=reason,
             name=presentation.get("name", self.name or older.name),
+            agent_path=self.agent_path or older.agent_path,
             description=presentation.get("description", self.description or older.description),
             prompt=self.prompt or older.prompt,
             summary=self.summary or older.summary,

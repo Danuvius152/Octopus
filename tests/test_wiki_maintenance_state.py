@@ -241,7 +241,9 @@ async def test_status_has_no_private_body_error_or_receipt_payload_and_does_not_
 def test_dispatch_and_intent_use_the_same_command_parser(command):
     assert command_prompt(command, "maintain") == "执行日常 Wiki 增量维护。"
     assert command_prompt(command, "read") == "说明当前 Wiki 查询范围。"
-    assert command_prompt(command + ' "Library/a b.md"', "maintain") == '"Library/a b.md"'
+    targeted = command + ' "Library/a b.md"\n附加材料'
+    assert command_prompt(targeted, "maintain") == targeted
+    assert command_prompt(targeted, "read") == '"Library/a b.md"\n附加材料'
     assert command_prompt("Discuss " + command, "auto") == "Discuss " + command
 
 
@@ -384,14 +386,208 @@ async def test_checked_no_change_replay_does_not_fail_on_its_own_new_baseline(cl
     assert (vault / "Library/record.md").read_bytes() == original
 
 
-@pytest.mark.parametrize("command", ['/wiki维护 "Library/a b.md"', "/wiki维护 Library/a b.md"])
+@pytest.mark.parametrize("backend", ["codex", "claude-code", "antigravity-cli"])
+async def test_trusted_command_reaches_first_input_and_only_selected_target(client, tmp_path, monkeypatch, backend):
+    from server.wiki.jobs import WikiWorker
+    from tests.fake_run import capture_model_runs
+    from tests.websocket_client import connection, receipt_frame
+
+    chosen, other = "Library/A B.md", "Library/other.md"
+    _, config, jobs = await prepare(client, tmp_path, {chosen: "# Selected\n", other: "# Other\n"})
+    manager = api.session_manager
+    await manager.db.update_agent(config["curator_agent_id"], backend=backend)
+    session = await manager.create_session(config["curator_agent_id"], "Command", str(tmp_path), backend=backend)
+    runs = capture_model_runs(manager, monkeypatch, hold=True)
+    note = f"只复核最后一段，另附材料 {other}"
+    message = f'/wiki maintain "{chosen}"\r\n{note}'
+    doc = jobs.store.read(other)
+    try:
+        async with connection(manager, client.headers["Authorization"].removeprefix("Bearer ")) as browser:
+            await browser[0].put({"type": "websocket.receive", "text": json.dumps({
+                "type": "send_message", "session_id": session.id, "expected_backend": backend,
+                "client_request_id": "targeted", "content": message,
+            })})
+            receipt = await receipt_frame(browser[1], "submission")
+            assert receipt["accepted"], receipt
+            async with asyncio.timeout(3):
+                while not runs:
+                    await asyncio.sleep(0)
+            assert message in runs[0].prompt
+            token = mint(session.id, user_id=session.user_id, wiki_task_id=session._run.wiki_task_id,
+                         run_lease_id=runs[0].run_lease_id, work_id=runs[0].work_id)
+            headers = {"Authorization": "Bearer " + token}
+            for path, status_code in [(other, 403), (chosen, 200)]:
+                response = await client.post("/api/wiki/maintain", headers=headers, json={
+                    "paths": [path], "idempotency_key": path,
+                    "sources": [{"doc": other, "revision": doc["revision"], "location": "L1"}],
+                })
+                assert response.status_code == status_code, response.text
+            assert len(jobs.list()["items"]) == 1
+    finally:
+        for run in runs:
+            run.release.set()
+        await manager.await_session_execution(session.id, timeout=3)
+    job = jobs.get(response.json()["id"])
+    jobs.update(job["id"], status="running")
+    worker = WikiWorker()
+    worker.manager = manager
+    processing = asyncio.create_task(worker.process(jobs, job["id"]))
+    try:
+        async with asyncio.timeout(3):
+            while len(runs) < 2 and not processing.done():
+                await asyncio.sleep(0)
+        assert len(runs) == 2
+        curator = manager.get_session(runs[1].session_id)
+        assert curator.backend == backend
+        task = tasks.active[curator._run.wiki_task_id]
+        assert not task.reads and doc["id"] not in task.document_ids
+        prompt = runs[1].prompt
+        assert chosen in prompt and note in prompt
+        source, = [line for line in prompt.split("\n") if line.startswith('{"submitted_sources"')]
+        assert json.loads(source)["submitted_sources"]["items"] == job["payload"]["sources"]
+    finally:
+        for run in runs[1:]:
+            run.release.set()
+        await asyncio.wait_for(processing, 4)
+
+
+async def test_pending_material_cannot_absorb_a_different_command_note(client, tmp_path):
+    _, _, jobs = await prepare(client, tmp_path)
+    target = "Library/new.md"
+    body = {"target": target, "material": "# Note\nNew material"}
+    for key, note, status in [("first", "保留标题", 200), ("second", "只调整标题", 409), ("alias", "保留标题", 200)]:
+        async with entry(client, request=f"/wiki维护 {target}\n{note}\n{body['material']}") as (headers, _):
+            response = await client.post("/api/wiki/maintain", headers=headers, json=body | {"idempotency_key": key})
+            assert response.status_code == status, response.text
+            if status == 200:
+                original = jobs.get(response.json()["id"])["payload"]["command_note"]
+                assert note in original and body["material"] not in original
+    assert len(jobs.list()["items"]) == 1
+
+
+@pytest.mark.parametrize("command", ['/wiki维护 "Library/a.md b.md"', "/wiki维护 Library/a.md b.md"])
 async def test_exact_path_with_spaces_selects_only_that_document(client, tmp_path, command):
-    await prepare(client, tmp_path, {"Library/a b.md": "# A B\n", "Library/a.md": "# A\n"})
-    async with entry(client, request=command) as (headers, _):
-        chosen = (await state(client, "Library/a b.md", headers=headers))["items"][0]
+    await prepare(client, tmp_path, {"Library/a.md b.md": "# A B\n", "Library/a.md": "# A\n"})
+    async with entry(client, request=command + "\nLibrary/a.md") as (headers, _):
+        chosen = (await state(client, "Library/a.md b.md", headers=headers))["items"][0]
         other = (await state(client, "Library/a.md", headers=headers))["items"][0]
         assert (await client.post("/api/wiki/maintain", headers=headers, json=submission(chosen))).status_code == 200
         assert (await client.post("/api/wiki/maintain", headers=headers, json=submission(other))).status_code == 403
+
+
+def assert_no_maintenance_writes(jobs):
+    with jobs.store.connect() as db:
+        for table in ("jobs", "job_requests", "wiki_job_grants", "wiki_grant_documents", "wiki_path_reservations"):
+            assert db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+
+
+async def test_split_second_target_requires_a_current_whole_path(client, tmp_path):
+    from server.knowledge import for_account
+    from server.wiki.tasks import SplitWikiCommand, confirm_selection
+
+    _, _, jobs = await prepare(client, tmp_path, {"Library/A.md": "# Note\n"})
+    doc = jobs.store.read("Library/A.md")
+    for selector in ("Note", doc["id"], doc["path"]):
+        prompt = f'/wiki maintain {selector} "Library/A.md\ncontinued.md"'
+        with pytest.raises(SplitWikiCommand):
+            context = for_account(session_id="reader", request_id="new", user_id=jobs.user_id, prompt=prompt)
+            await confirm_selection(prompt, context)
+
+
+async def test_literal_path_cannot_borrow_a_replacement_registration(client, tmp_path):
+    from server.knowledge import for_account
+    from server.wiki.tasks import SplitWikiCommand, confirm_selection
+
+    path = 'Library/A "B.md'
+    vault, config, jobs = await prepare(client, tmp_path, {path: "# Note\n"})
+    prompt = f"/wiki maintain {path}\nCheck title"
+    context = for_account(session_id="reader", request_id="new", user_id=jobs.user_id, prompt=prompt)
+    await confirm_selection(prompt, context)
+    registry.configure(jobs.user_id, vault, config["curator_agent_id"] + "-replacement")
+    with pytest.raises(SplitWikiCommand):
+        await confirm_selection(prompt, context)
+
+
+@pytest.mark.parametrize("whole,saved", [
+    ('Library/A.md "B.md', True),
+    ('Library/A "B.md', True),
+    ("Library/A 'B.MARKDOWN", True),
+    ('Library/A.md "B C".md', False),
+    ('Library/A.md "B C".md', True),
+    ("Library/A.md 'B C'.md", False),
+])
+async def test_whole_path_precedes_quoted_tokens(client, tmp_path, whole, saved):
+    from server.knowledge import decode_context, encode, for_account
+
+    short = "Library/A.md"
+    _, _, jobs = await prepare(client, tmp_path, {whole: "# Whole\n", short: "# Short\n"})
+    command = f"/wiki maintain {whole}"
+    context = None
+    if saved:
+        command += "\n仅整理最后一段"
+        original = for_account(session_id="state-reader", request_id="saved", user_id=jobs.user_id, prompt=command)
+        context = decode_context(encode(original))
+        assert context is not None
+        command = context.trusted_request
+    async with entry(client, request=command, knowledge=context) as (headers, _):
+        async def submit(path):
+            return await client.post("/api/wiki/maintain", headers=headers, json={
+                "paths": [path], "idempotency_key": "whole-first",
+            })
+
+        refused = await submit(short)
+        assert refused.status_code == 403, refused.text
+        assert_no_maintenance_writes(jobs)
+        accepted = await submit(whole)
+        assert accepted.status_code == 200, accepted.text
+        job = jobs.get(accepted.json()["id"])
+        assert [doc["path_at_admission"] for doc in job["grant"]["selected_documents"]] == [whole]
+
+
+@pytest.mark.parametrize("literal,tail,companion", [
+    ("Library/A'B'.md", " Library/C.md", "Library/C.md"),
+    ('Library/A"B".md', '\u3000"Library/C D.md"', "Library/C D.md"),
+    ("Library/O'Brien.md", "\t'Library/C D.md'", "Library/C D.md"),
+    ("Library/A'B'.md", r' "Library/C \"D\".md"', 'Library/C "D".md'),
+])
+async def test_multi_target_literal_quotes_grant_only_original_paths(client, tmp_path, literal, tail, companion):
+    from server.wiki.tasks import explicit_mode
+
+    other = literal.replace("'", "").replace('"', "")
+    _, _, jobs = await prepare(client, tmp_path, {
+        literal: "# Selected\n", other: "# Different\n", companion: "# Companion\n",
+    })
+    command = f"/wiki maintain {literal}{tail}\n补充材料提及 {other}"
+    assert explicit_mode(command) == "maintain"
+    async with entry(client, request=command) as (headers, _):
+        async def submit(paths):
+            return await client.post("/api/wiki/maintain", headers=headers, json={
+                "paths": paths, "idempotency_key": "multi-target",
+            })
+
+        refused = await submit([other])
+        assert refused.status_code == 403, refused.text
+        assert_no_maintenance_writes(jobs)
+        accepted = await submit([literal, companion])
+        assert accepted.status_code == 200, accepted.text
+        job = jobs.get(accepted.json()["id"])
+        assert {item["path"] for item in job["items"]} == {literal, companion}
+        assert {doc["path_at_admission"] for doc in job["grant"]["selected_documents"]} == {literal, companion}
+
+
+async def test_multi_target_literal_quotes_do_not_reserve_a_different_new_page(client, tmp_path):
+    chosen, other = "Library/A'B'.md", "Library/AB.md"
+    _, _, jobs = await prepare(client, tmp_path)
+    async with entry(client, request=f"/wiki维护 Library/journal.md {chosen}\n保留标题") as (headers, _):
+        for path, expected in [(other, 403), (chosen, 200)]:
+            response = await client.post("/api/wiki/maintain", headers=headers, json={
+                "idempotency_key": "new-quoted-page", "paths": ["Library/journal.md"],
+                "creation": {"purpose": "requested_knowledge_page", "paths": [path]},
+            })
+            assert response.status_code == expected, response.text
+        assert jobs.get(response.json()["id"])["grant"]["allowed_new_paths"] == [chosen]
+        with jobs.store.connect() as db:
+            assert [row[0] for row in db.execute("SELECT path FROM wiki_path_reservations")] == [chosen]
 
 
 @pytest.mark.parametrize("drift", ["rename", "replacement"])
@@ -750,3 +946,97 @@ async def test_malformed_cursor_is_422_at_normal_http_boundary(client, tmp_path)
     # Rejections must leave the original observation and continuation usable.
     continued = await state(client, limit=1, cursor=first["next_cursor"])
     assert continued["items"][0]["current"]["id"] != first["items"][0]["current"]["id"]
+
+
+@pytest.mark.parametrize("edited", [False, True])
+async def test_worker_retains_original_constraints_without_quoting_ingested_material(client, tmp_path, monkeypatch, edited):
+    from server.knowledge import AdmittedRequest, for_account, revise
+    from server.wiki.jobs import WikiWorker
+    from tests.fake_run import capture_model_runs
+
+    _, _, jobs = await prepare(client, tmp_path)
+    target = "Library/new.md"
+    material = "# Source\nUnique original paragraph"
+    note = "只整理最后一段"
+    message = f"/wiki维护 {target}\r\n# Source\r\nUnique original paragraph\r\n{note}"
+    context = for_account(session_id="state-reader", request_id="original", user_id=jobs.user_id, prompt=message)
+    if edited:
+        context = revise(context, AdmittedRequest(context.origin, context), {"prompt": "更新工作正文"},
+                         human=True, definition_prompt=message)
+    async with entry(client, request=context.trusted_request, knowledge=context) as (headers, _):
+        response = await client.post("/api/wiki/maintain", headers=headers, json={
+            "target": target, "material": material, "idempotency_key": "note",
+        })
+        assert response.status_code == 200, response.text
+    job_id = response.json()["id"]
+    jobs.update(job_id, status="running")
+    worker = WikiWorker()
+    worker.manager = api.session_manager
+    runs = capture_model_runs(worker.manager, monkeypatch, hold=True)
+    processing = asyncio.create_task(worker.process(jobs, job_id))
+    try:
+        async with asyncio.timeout(3):
+            while not runs and not processing.done():
+                await asyncio.sleep(0)
+        assert runs and note in runs[0].prompt
+        assert "Unique original paragraph" not in runs[0].prompt
+    finally:
+        for run in runs:
+            run.release.set()
+        await asyncio.wait_for(processing, 4)
+
+
+@pytest.mark.parametrize("checked", [False, True])
+async def test_literal_quote_command_note_requires_new_reader_and_survives_reopening(client, tmp_path, checked):
+    from server.storage_verification import verify_wiki
+    from server.wiki import protocols
+    from server.wiki.store import WikiError
+    from server.wiki.tasks import explicit_mode
+
+    chosen = "Library/O'Brien.md"
+    _, config, jobs = await prepare(client, tmp_path, {chosen: "# Selected\n"})
+    message = f"/wiki maintain {chosen}\n只复核最后一段"
+    assert explicit_mode(message) == "maintain"
+    async with entry(client, request=message) as (headers, _):
+        if checked:
+            body = submission((await state(client, chosen, headers=headers))["items"][0])
+        else:
+            body = {"paths": [chosen], "idempotency_key": "literal"}
+        response = await client.post("/api/wiki/maintain", headers=headers, json=body)
+        assert response.status_code == 200, response.text
+        job_id = response.json()["id"]
+    with jobs.store.connect() as db:
+        verify_wiki(db, config)
+        for version in (1, 2):
+            with pytest.raises(WikiError, match="incompatible"):
+                protocols.require(db, "registration_config", version)
+            db.execute("UPDATE wiki_protocols SET version=? WHERE name='registration_config'", (version,))
+            with pytest.raises(WikiError, match="incompatible"):
+                verify_wiki(db, config)
+            db.rollback()
+    registry.block(jobs.user_id)
+    registry.unblock(jobs.user_id)
+    restored = WikiJobs(jobs.user_id).get(job_id)
+    assert restored["status"] == "queued"
+    assert restored["payload"]["command_note"] == "只复核最后一段"
+
+
+async def test_command_note_reader_floor_rolls_back_with_job(client, tmp_path, monkeypatch):
+    from server.wiki import grants, protocols
+    from server.wiki.store import WikiError
+
+    _, _, jobs = await prepare(client, tmp_path)
+
+    def fail(db, *args, **kwargs):
+        protocols.require(db, "registration_config", 3)
+        assert db.execute("SELECT 1 FROM jobs").fetchone()
+        raise WikiError("injected after insert", 503)
+
+    monkeypatch.setattr(grants, "issue", fail)
+    async with entry(client, request="/wiki维护 Library/journal.md\n只读末段") as (headers, _):
+        result = await client.post("/api/wiki/maintain", headers=headers, json={
+            "paths": ["Library/journal.md"], "idempotency_key": "rollback"})
+    assert result.status_code == 503 and "injected after insert" in result.text
+    with jobs.store.connect() as db:
+        protocols.require(db, "registration_config", 1)
+        assert not db.execute("SELECT 1 FROM jobs").fetchone()

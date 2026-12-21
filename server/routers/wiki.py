@@ -342,6 +342,40 @@ def info(request: Request, view: ReadView = "full", user_id: ScopeUser = None, _
     }
 
 
+@router.get("/index-errors")
+def index_errors(
+    request: Request,
+    limit: int = Query(100, ge=1, le=100),
+    cursor: str | None = None,
+    user_id: ScopeUser = None,
+    token: str = Depends(verify_token),
+):
+    from anyio import from_thread
+
+    from ..deps import resolve_principal
+
+    caller = _wiki_caller(request)
+    original = access(request)
+    try:
+        with registry.using(user_id) as (store, registration):
+            result = store.index_errors(user_id, limit=limit, cursor=cursor)
+            with registry.registered(user_id, store, registration):
+                caller.task(user_id, registration, original=original)
+        # Finish all blocking Wiki work before the last credential check.
+        # Never wait on the event loop while holding a registration lock.
+        principal = from_thread.run(resolve_principal, token)
+        if principal is None or principal.user_id != user_id:
+            raise HTTPException(401, "Wiki read access expired")
+        if principal.scope is not None:
+            tasks.caller(user_id, principal.scope, registration, original=original)
+        return result
+    except WikiError as exc:
+        if exc.status in {404, 409, 503}:
+            exc.response.setdefault("hint", "Index error list incomplete. Discard earlier pages and restart when "
+                                    "available. If unstable, report coverage as unknown.")
+        raise
+
+
 @router.get("/guide")
 def get_guide(request: Request, module: GuideModule, known_context_digest: str | None = None, user_id: ScopeUser = None, _: str = Depends(verify_token)):
     from ..wiki.workflow import view
@@ -353,7 +387,7 @@ def get_guide(request: Request, module: GuideModule, known_context_digest: str |
     current = view(task)
     response = current.guide_response(module, known_context_digest)
     if task.job_id:
-        response['reading'] = tasks.reading_summary(task)
+        response['reading'] = tasks.reading_summary(task, registry.store(user_id))
     return response
 
 
@@ -461,6 +495,7 @@ def read(
     start: int = Query(0, ge=0),
     length: int = Query(16000, ge=1, le=24000),
     expected_revision: str | None = None,
+    expected_text_revision: str | None = None,
     page: int | None = Query(None, ge=1),
     view: ReadView = "full",
     location: str | None = None,
@@ -472,6 +507,7 @@ def read(
     from ..wiki.reading import read as read_document
 
     return read_document(registry.store(user_id), doc, user_id, start=start, length=length,
+                         expected_text_revision=expected_text_revision,
                          expected_revision=expected_revision, page=page, view=view, location=location,
                          source_cursor=source_cursor, source_limit=source_limit, task=access(request))
 

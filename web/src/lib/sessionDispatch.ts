@@ -2,6 +2,7 @@ import type { IdleWarning } from "../api";
 import type { components } from "../api/contracts";
 
 export type InputAction = components["schemas"]["DispatchState"]["input_action"];
+type InputReason = NonNullable<components["schemas"]["DispatchState"]["input_reason"]>;
 export type AttemptActivity = components["schemas"]["AttemptActivity"];
 
 export function readActivity(value: unknown): AttemptActivity | undefined {
@@ -40,9 +41,26 @@ export const inputHints: Record<InputAction, string> = {
 export const isInputAction = (value: unknown): value is InputAction =>
   typeof value === "string" && Object.hasOwn(inputHints, value);
 
+export const reasonHints: Record<InputReason, string> = {
+  capability_missing: "Queue because this connection does not support additional input.",
+  route_mismatch: "Queue because the running tool routes could not be verified.",
+  assembly_mismatch: "Queue because the tool configuration could not be verified at startup.",
+  configuration_changed: inputHints.configuration_changed,
+  tools_changed: "Queue because the available tools changed.",
+  authority_revoked: "Queue because this turn no longer has permission to accept input.",
+  earlier_delegation: "Queue behind an earlier delegation result.",
+  earlier_background: "Queue behind an earlier background result.",
+  earlier_message: "Queue behind an earlier message.",
+  earlier_compact: "Queue behind pending compaction.",
+};
+
+export const isInputReason = (value: unknown): value is InputReason =>
+  typeof value === "string" && Object.hasOwn(reasonHints, value);
+
 /** The server's in-memory dispatch snapshot; revision is per session. */
 export interface DispatchState {
   input_action?: InputAction;
+  input_reason?: InputReason | null;
   generation: string;
   revision: number;
   paused: boolean;
@@ -50,6 +68,8 @@ export interface DispatchState {
   active_operation: "message" | "compact" | null;
   idle_warning?: IdleWarning | null;
   activity?: AttemptActivity | null;
+  stop_target?: components["schemas"]["StopTarget"] | null;
+  stop_status?: components["schemas"]["DispatchState"]["stop_status"];
   items: components["schemas"]["DispatchQueueItem"][];
 }
 
@@ -70,10 +90,19 @@ export function readDispatchState(value: unknown): DispatchState | null {
   if (!value || typeof value !== "object") return null;
   const data = value as DispatchState;
   const warning = data.idle_warning;
+  const stop = data.stop_target;
+  if (data.stop_status != null && (stop != null || !["stopping", "unconfirmed"].includes(data.stop_status))) return null;
+  if (stop != null && (!Number.isSafeInteger(stop.revision) || stop.revision < 1 || stop.revision > data.revision ||
+      typeof stop.request_id !== "string" || !stop.request_id ||
+      !(stop.attempt_id === null || typeof stop.attempt_id === "string" && stop.attempt_id) ||
+      !(stop.kind === "request" && stop.request_id === data.active_request_id &&
+        (!data.activity || data.activity.attempt_id === stop.attempt_id) ||
+        stop.kind === "claude_host" && data.active_request_id === null && stop.attempt_id))) return null;
   if (data.activity != null && (!readActivity(data.activity) || !data.active_request_id ||
       (warning != null && warning.attempt_id !== data.activity.attempt_id))) return null;
   if (typeof data.generation !== "string" || !data.generation ||
       (data.input_action !== undefined && !isInputAction(data.input_action)) ||
+      (data.input_reason != null && !isInputReason(data.input_reason)) ||
       !Number.isInteger(data.revision) || data.revision < 0 ||
       typeof data.paused !== "boolean" ||
       !(data.active_request_id === null || typeof data.active_request_id === "string") ||

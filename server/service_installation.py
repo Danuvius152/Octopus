@@ -757,46 +757,6 @@ def main() -> int:
         return 78
 
 
-def publication_start_path(database: Path) -> Path:
-    return database.with_name(database.name + ".publication-start")
-
-
-def _start_record(database: Path) -> dict | None:
-    path = publication_start_path(database)
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return None
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
-        raise InstallationError("Expected a private publication receipt owned by the installation")
-    record = json.loads(path.read_bytes())
-    if not isinstance(record, dict):
-        raise InstallationError("Invalid publication receipt")
-    return record
-
-
-def _publication_database_stamp(database: Path) -> tuple[list[int], list[int] | None]:
-    def stamp(path: Path) -> list[int]:
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode):
-            raise InstallationError("Publication storage must use regular SQLite files")
-        return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
-
-    try:
-        wal = stamp(database.with_name(database.name + "-wal"))
-    except FileNotFoundError:
-        wal = None
-    return stamp(database), wal
-
-
-@dataclass(frozen=True)
-class PublicationRecovery:
-    source: Path
-    proof: Path
-    backup: Path
-    digest: str
-
-
 class InstallationOwner:
     def __init__(self, config: Settings):
         self.config = config
@@ -821,97 +781,21 @@ class InstallationOwner:
             raise InstallationError("An offline owner of the persistent database is required")
         return self.db_path
 
-    def prepare_publication_start(self, release: Path, recovery: PublicationRecovery, *, pending: bool = False) -> None:
-        """Reserve the installation before conversion, then seal its verified files."""
-        database = self.offline_database()
-        files = {"source": str(recovery.source.resolve(strict=True)),
-                 "proof": str(recovery.proof.absolute()), "backup": str(recovery.backup.absolute())}
-        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        receipt = publication_start_path(database)
-        started = self.publication_writer_started(release, recovery.digest)
-        if receipt.exists():
-            record = json.loads(receipt.read_text())
-            if record["recovery"] != files:
-                raise InstallationError("Publication recovery files changed")
-            if pending:
-                raise InstallationError("Publication already reserved")
-        if started:
-            if record["boot_id"] != boot:
-                _publish(receipt, json.dumps(record | {"boot_id": boot}))
-            else:
-                _sync_directory(database.parent)
+    def require_completed_publication(self) -> None:
+        """Only the original release can settle a reserved first start."""
+        if self.db_path is None:
             return
-        record = {
-            "format": 19,
-            "pending": pending,
-            "managed": self.profile is not None,
-            "release": str(release.resolve(strict=True)),
-            "verification_digest": recovery.digest,
-            "recovery": files,
-            "database_files": _publication_database_stamp(database),
-            "boot_id": boot,
-            "writer_started": False,
-        }
-        _publish(receipt, json.dumps(record))
-
-    def publication_writer_started(self, release: Path, verification_digest: str) -> bool:
-        """Observe the first writer under the offline lock for this publication."""
-        database = self.offline_database()
-        record = _start_record(database)
-        if record is None:
-            return False
-        identity = database.stat()
-        if (record.get("format") != 19 or record.get("managed") is not (self.profile is not None)
-                or record["release"] != str(release.resolve(strict=True))
-                or record["verification_digest"] != verification_digest
-                or record["database_files"][0][:2] != [identity.st_dev, identity.st_ino]
-                or type(record["writer_started"]) is not bool):
-            raise InstallationError("Publication start receipt is bound to a different conversion")
-        return record["writer_started"]
-
-    def confirm_publication_start(self) -> PublicationRecovery | None:
-        if self.db_path is None or self._lock is None:
-            return None
-        path = publication_start_path(self.db_path)
-        record = _start_record(self.db_path)
-        if record is None:
-            return None
-        # Only a service holding the installation lock can cross this boundary.
-        if (self._offline or record.get("format") != 19 or record.get("pending") is not False
-                or record.get("managed") is not (self.profile is not None)
-                or record["release"] != str(Path(__file__).resolve().parents[1])):
-            raise InstallationError("Publication requires its verified release and completed offline handoff")
-        current_files = _publication_database_stamp(self.db_path)
-        if record["database_files"][0][:2] != current_files[0][:2]:
-            raise InstallationError("Publication is bound to a different database file")
-        if record["boot_id"] != Path("/proc/sys/kernel/random/boot_id").read_text().strip():
-            raise InstallationError("Publication start must be verified for the current boot")
-        files = record["recovery"]
-        recovery = PublicationRecovery(Path(files["source"]), Path(files["proof"]),
-                                       Path(files["backup"]), record["verification_digest"])
-        from .storage_verification import verify_publication_recovery
-
-        if record["writer_started"] is True:
-            # A prior rename could have become visible before directory sync failed.
-            _sync_directory(path.parent)
-            verify_publication_recovery(self.config, recovery, writer_started=True)
-            return recovery
-        if record["writer_started"] is not False or record["database_files"] != list(current_files):
-            raise InstallationError("Publication storage changed before its first writer started")
-        verify_publication_recovery(self.config, recovery, writer_started=False)
-        if _publication_database_stamp(self.db_path) != current_files:
-            raise InstallationError("Publication storage changed during first-start verification")
-        _publish(path, json.dumps(record | {"writer_started": True}))
-        return recovery
+        receipt = self.db_path.with_name(self.db_path.name + ".publication-start")
+        try:
+            receipt.lstat()
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            raise InstallationError("Cannot check for an unfinished publication") from error
+        raise InstallationError("Unfinished publication: resume with the original release")
 
     def _acquire(self, *, service_process: bool) -> None:
         self._acquire_lock()
-        self._validate_locked(service_process=service_process)
-
-    def _validate_locked(self, *, service_process: bool) -> None:
-        """Repeat all installation checks after offline registration changes."""
-        if self.db_path is not None and self._lock is None:
-            raise InstallationError("Installation validation requires its owner lock")
         try:
             if self.db_path is not None:
                 incomplete = self.db_path.with_name(self.db_path.name + ".importing")
@@ -951,6 +835,7 @@ class InstallationOwner:
         handle = open(lock_path, "a+b", opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW, 0o666))
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.require_completed_publication()
         except BlockingIOError as error:
             handle.close()
             raise InstallationError("Installation is already owned by another service process") from error

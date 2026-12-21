@@ -452,13 +452,18 @@ async def test_explicit_rejection_requeues_an_independent_build(native_runtime, 
     try:
         root = await active_root(native_runtime, tmp_path)
         correction = await submit_client_message(manager, session.id, "Rejected build revision", [], "revision", wiki_mode=None)
-        assert correction["disposition"] == "steered"
-        await native_tests.until(lambda: any(
-            item["request_id"] == correction["request_id"] for item in manager.dispatch_snapshot(session.id)["items"]
-        ))
-        monkeypatch.setattr(database, "claim_client_submission", hold_independent_claim)
-        mode[0] = "normal"
-        (tmp_path / "native-finish").touch()
+
+        async def requeued():
+            return any(item["request_id"] == correction["request_id"]
+                       for item in manager.dispatch_snapshot(session.id)["items"])
+
+        try:
+            assert correction["disposition"] == "steered"
+            await wait_until(requeued)
+            monkeypatch.setattr(database, "claim_client_submission", hold_independent_claim)
+        finally:
+            mode[0] = "normal"
+            (tmp_path / "native-finish").touch()
         await asyncio.wait_for(claim_waiting.wait(), 3)
         await asyncio.wait_for(root_observed.wait(), 3)
         pending = await database.get_submission_for_request(session.id, correction["request_id"])

@@ -316,7 +316,7 @@ def test_initialized_registration_cannot_recreate_missing_generation(registered)
     assert path.read_bytes() == before
 
 
-@pytest.mark.parametrize("remove", ["table", "marker", "shape"])
+@pytest.mark.parametrize("remove", ["table", "marker", "shape", "incomplete-withdrawal", "unknown-withdrawal"])
 def test_missing_initialized_protocol_is_not_rebuilt_as_an_empty_cache(registered, remove):
     registry, _, _ = registered
     store = registry.store(None)
@@ -328,6 +328,10 @@ def test_missing_initialized_protocol_is_not_rebuilt_as_an_empty_cache(registere
             db.execute("DROP TABLE wiki_protocols")
         elif remove == "marker":
             db.execute("DELETE FROM wiki_protocols WHERE name='registration'")
+        elif remove in {"incomplete-withdrawal", "unknown-withdrawal"}:
+            db.execute("UPDATE wiki_protocols SET version=2 WHERE name='registration'")
+            if remove == "unknown-withdrawal":
+                db.execute("INSERT INTO wiki_protocols VALUES ('external_withdrawal', 999)")
         else:
             db.execute("ALTER TABLE wiki_protocols RENAME TO incompatible_protocols")
             db.execute("CREATE TABLE wiki_protocols(name TEXT,version INTEGER)")

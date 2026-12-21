@@ -121,11 +121,16 @@ async def test_publication_race_keeps_attention_and_unindexed_receipt(client, no
                                  publication=publication, operation="organize")
         assert conflict.value.status == 409
     item = dict(jobs.get(job["id"])["items"][0])
-    assert jobs.recover_publication(job["id"], item)
-    assert item["status"] == "attention" and not item["index_complete"]
+    assert not jobs.recover_publication(job["id"], item)
+    assert item["status"] == "pending"
     assert jobs.has_conflict(job["id"], document["id"])
-    receipt = jobs.publication(job["id"], document["id"])
-    assert receipt["change_status"] == "conflict" and not receipt["indexed"]
+    assert jobs.publication(job["id"], document["id"]) is None
+    receipt, = jobs.get(job["id"])["receipts"]
+    assert receipt["status"] == "rejected"
+    with store.connect() as db:
+        publication = db.execute("SELECT indexed FROM job_publications WHERE job_id=? AND source_doc=?",
+                                 (job["id"], document["id"])).fetchone()
+        assert publication is not None and not publication["indexed"]
     assert (root / NOTE).read_bytes() == human
 
 
@@ -260,6 +265,8 @@ def test_valid_portable_fields_recover_after_bad_metadata_without_losing_identit
 @pytest.mark.parametrize("field", ["tags", "aliases", "sources"])
 @pytest.mark.parametrize("mode", ["omitted", "null", "clear", "replace"])
 async def test_legacy_to_yaml_replacement_is_independent_and_restorable(client, notes, field, mode):
+    from server.wiki import source_bindings
+
     root, store, _ = notes
     source = await initially_organize(client)
     assert (await organize(client, aliases=["obsoletepseudonym"])).status_code == 200
@@ -295,7 +302,14 @@ async def test_legacy_to_yaml_replacement_is_independent_and_restorable(client, 
     WikiHistory(store).restore(response.json()["change_id"], current["revision"], "before", "human")
     assert (root / NOTE).read_bytes() == old_raw
     restored = await read(client)
-    assert restored["metadata"]["source_refs"] == before["metadata"]["source_refs"]
+    # Restore rebinds the same citation under a fresh occurrence identity.
+    prior_ref, = before["metadata"]["source_refs"]
+    restored_ref, = restored["metadata"]["source_refs"]
+    assert restored_ref["occurrence"] and restored_ref["occurrence"] != prior_ref["occurrence"]
+    assert restored_ref == prior_ref | {"occurrence": restored_ref["occurrence"]}
+    with store.connect() as db:
+        active, = source_bindings.current(db, restored["id"])["entries"]
+        assert active["occurrence_id"] == restored_ref["occurrence"]
     assert managed(store)[0] == old_metadata
 
 

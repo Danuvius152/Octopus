@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import re
 import secrets
-import shlex
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from ..mcp_identity import McpScope
-from .store import WikiError
+from .store import WikiError, read_status
 
 if TYPE_CHECKING:
     from ..knowledge import KnowledgeContext
@@ -220,6 +221,23 @@ class WikiTasks:
             if task.knowledge.registration != expected:
                 raise WikiError("The knowledge request's original Wiki registration is unavailable or changed", 403)
 
+    def maintenance_note(self, task: WikiTask | None, material: str) -> str:
+        """Only the original targeted command may supply worker context, never a grant."""
+        if task is None or task.mode != "maintain" or not self.may_submit(task):
+            return ""
+        request = task.knowledge.visible_maintenance_selection() if task.knowledge is not None else task.request
+        mode, body = wiki_command(request)
+        if mode != "maintain" or not body:
+            return ""
+        note = "".join(body.splitlines(keepends=True)[1:])
+        if not material.strip():
+            return note
+        # Match complete lines across CRLF, LF and Unicode separators, without
+        # removing a substring of a constraint. Adjacent copies also match.
+        block = "\n".join(material.strip().splitlines())
+        normalized = "\n".join(note.splitlines())
+        return re.sub(r"(?m)^" + re.escape(block) + r"$", "〔已提交的原文见任务目标〕", normalized)
+
     def require_submission(self, task, proposal, store, db, scope, registration, *, actual_paths=(), checked=False):
         """One final gate for the entire effective maintenance proposal."""
         from . import grants
@@ -278,25 +296,32 @@ class WikiTasks:
         # body, retrieved notes and model-supplied scope descriptions cannot.
         first_line = next(iter(request.splitlines()), "")
         _, selection = wiki_command(first_line)
-        try:
-            words = shlex.split(selection)
-        except ValueError:
-            words = []
-        if all(path in words for path in paths):
-            return
-        if store is not None:
-            from .maintenance_state import selected_document
+        selection = selection.strip()
+        if store is None:
+            words = _parse_targets(selection) or []
+            if all(path in words for path in paths):
+                return
+        else:
+            from .maintenance_state import exact_document, selected_document
 
             def permitted(db):
-                whole = selected_document(db, selection.strip()) if selection.strip() else None
-                selectors = [selection.strip()] if whole is not None else words
-                selected = set()
-                for selector in selectors:
-                    if (row := selected_document(db, selector)) is not None:
-                        selected.add(row["id"])
-                if all((row := selected_document(db, path)) is not None and row["id"] in selected for path in paths):
-                    return True
-                return False
+                # Quotes can belong to an existing filename, even after a space.
+                words = _parse_targets(selection)
+                if words is None and len(_command_text(request).splitlines()) > 1:
+                    # The literal path admitted with a note cannot later
+                    # fall back to another document's title or basename.
+                    whole = exact_document(db, selection)
+                else:
+                    whole = selected_document(db, selection) if selection else None
+                if whole is not None:
+                    selected = {whole["id"]}
+                else:
+                    words = words or []
+                    # Literal names still allow selected, not-yet-created outputs.
+                    if all(path in words for path in paths):
+                        return True
+                    selected = {row["id"] for word in words if (row := selected_document(db, word)) is not None}
+                return all((row := selected_document(db, path)) is not None and row["id"] in selected for path in paths)
 
             if db is not None:
                 if permitted(db):
@@ -307,18 +332,22 @@ class WikiTasks:
                         return
         raise WikiError("Select an unambiguous current file explicitly, or use a checked daily maintenance observation", 403)
 
+    @staticmethod
+    def text_key(document):
+        return (document["id"], document["path"], document["revision"], document["text_revision"])
+
     def record_read(self, task, document):
-        if task is None or document.get("page"):
+        if task is None or document.get("page") or read_status(document) != "ok":
             return
-        key = (document["id"], document["path"], document["revision"])
+        key = self.text_key(document)
         task.reads.setdefault(key, []).append((document["start"], document["end"]))
         task.read_sizes[key] = document["characters"]
 
-    @staticmethod
-    def delivered(task, document):
+    def delivered(self, task, document):
         """Extracted coordinates, including raw delivery verified to be identical."""
-        key = (document['id'], document['path'], document['revision'])
-        ranges = task.reads.get(key, []) if task else []
+        if not task or read_status(document) != "ok":
+            return []
+        ranges = task.reads.get(self.text_key(document), [])
         merged = []
         for first, last in sorted(ranges):
             if merged and first <= merged[-1][1]:
@@ -327,33 +356,40 @@ class WikiTasks:
                 merged.append((first, last))
         return merged
 
-    def reading_summary(self, task):
+    def reading_summary(self, task, store):
         documents = []
-        for key in list(dict.fromkeys([*task.reads, *task.raw_reads]))[-8:]:
-            document = {'id': key[0], 'path': key[1], 'revision': key[2]}
+        identifiers = list(dict.fromkeys(key[0] for key in [*task.reads, *task.raw_reads]))
+        for identifier in identifiers[-8:]:
+            try:
+                document = store.read(identifier, length=1, index_error_limit=0)
+            except WikiError as exc:
+                if exc.status in (404, 409, 413):
+                    continue
+                raise
+            if read_status(document) != "ok":
+                continue
+            key = self.text_key(document)
             ranges = self.delivered(task, document)
-            raw = task.raw_reads.get(key, [])
-            documents.append({'doc': key[0], 'path': key[1], 'revision': key[2],
+            raw = task.raw_reads.get(key[:3], [])
+            if not ranges and not raw:
+                continue
+            documents.append({'doc': key[0], 'path': key[1], 'revision': key[2], 'text_revision': key[3],
                               'ranges': ranges[:8], 'ranges_complete': len(ranges) <= 8,
                               'raw_ranges': sorted(raw)[:8], 'raw_ranges_complete': len(raw) <= 8,
-                              'full_raw_delivered': key in task.raw_read_sizes and self.coverage(raw, 0) >= task.raw_read_sizes[key],
-                              'full_text_delivered': key in task.read_sizes and self.coverage(ranges, 0) >= task.read_sizes[key]})
-        return {'documents': documents, 'documents_complete': len(set(task.reads) | set(task.raw_reads)) <= 8,
+                              'full_raw_delivered': key[:3] in task.raw_read_sizes and self.coverage(raw, 0) >= task.raw_read_sizes[key[:3]],
+                              'full_text_delivered': self.full_text(task, document, ranges)})
+        return {'documents': documents, 'documents_complete': len(identifiers) <= 8,
                 'scope': 'This task only. Delivery does not prove text remains in model context.'}
+
+    def full_text(self, task, document, ranges):
+        return (bool(ranges) and task.read_sizes.get(self.text_key(document)) == document["characters"]
+                and self.coverage(ranges, 0) >= document["characters"])
 
     def require_read(self, task, store, path, expected_revision):
         if task is None:
             return
-        document = store.read(path, length=1)
-        key = (document["id"], document["path"], expected_revision)
-        covered = 0
-        for start, end in sorted(task.reads.get(key, [])):
-            if start > covered:
-                break
-            covered = max(covered, end)
-        raw_covered = self.coverage(task.raw_reads.get(key, []), 0)
-        raw_complete = key in task.raw_read_sizes and raw_covered >= task.raw_read_sizes[key]
-        if not raw_complete and (key not in task.read_sizes or covered < task.read_sizes[key]):
+        document = store.read(path, length=1, expected_revision=expected_revision)
+        if not self.full_text(task, document, self.delivered(task, document)):
             raise WikiError("Read the full current note before organizing it", 422)
 
     @staticmethod
@@ -378,36 +414,149 @@ class WikiTasks:
         if key not in task.raw_read_sizes or self.coverage(task.raw_reads.get(key, []), start) < end:
             raise WikiError("Read the current raw passage and context before revising it", 422)
 
-    def require_source_read(self, task, store, source):
+    def require_source_read(self, task, store, source, *, confirming=False):
         from .links import source_span
 
-        snapshot = store.read_snapshot(source["doc"], length=1, expected_revision=source["revision"])
+        snapshot = store.read_snapshot(source["doc"], length=1, expected_revision=source["revision"],
+                                       expected_text_revision=source.get("text_revision"))
         document = snapshot.document
+        if read_status(document) != "ok":
+            raise WikiError("Source text unavailable or excluded", 422)
+        if confirming and snapshot.extraction and not source.get("text_revision"):
+            raise WikiError("HTML confirmation requires current text_revision; restart at 0 and relocate", 409)
+        if confirming and not source["location"].strip():
+            raise WikiError("Source confirmation requires an explicit location", 422)
         span = source_span(snapshot.text, source["location"])
         if span is None:
             raise WikiError("A relation needs an existing line, heading or block locator", 422)
-        if task is None:
-            return
-        covered = span[0]
-        for start, end in sorted(task.reads.get((document["id"], document["path"], document["revision"]), [])):
-            if start > covered:
-                break
-            covered = max(covered, end)
-        if covered < span[1]:
-            raise WikiError("Read the relation's cited current passage before adding its link", 422)
+        if task is not None:
+            delivered = self.delivered(task, document)
+            if not delivered or self.coverage(delivered, span[0]) < span[1]:
+                raise WikiError("Read the relation's cited current passage before adding its link", 422)
+        return snapshot
+
+
+class SplitWikiCommand(ValueError):
+    def __init__(self) -> None:
+        super().__init__("Put the Wiki maintenance command and its target together on the first line.")
+
+
+def _command_text(message: str) -> str:
+    """Only a BOM at an outer edge participates in composer trimming."""
+    start, end = 0, len(message)
+    while start < end and (message[start].isspace() or message[start] == "\ufeff"):
+        start += 1
+    while end > start and (message[end - 1].isspace() or message[end - 1] == "\ufeff"):
+        end -= 1
+    return message[start:end]
+
+
+def _parse_targets(selection: str) -> list[str] | None:
+    """Split individual selectors without deciding whether a whole path exists.
+
+    Only a token's opening quote is a delimiter. Never authorize a partial
+    list if the line ends inside a quoted path or an escape.
+    """
+    words: list[str] = []
+    word: list[str] = []
+    quote = ""
+    escaped = False
+    boundary = True
+    for char in selection:
+        if escaped:
+            if quote == '"' and char not in {'"', "\\"}:
+                word.append("\\")
+            word.append(char)
+            escaped = False
+        elif char == "\\" and quote != "'":
+            escaped = True
+        elif char == quote:
+            quote = ""
+        elif not quote and boundary and char in {"'", '"'}:
+            quote = char
+        elif not quote and char.isspace():
+            if not boundary:
+                words.append("".join(word))
+                word.clear()
+            boundary = True
+            continue
+        else:
+            word.append(char)
+        boundary = False
+    if quote or escaped:
+        return None
+    if not boundary:
+        words.append("".join(word))
+    return words
+
+
+def _parse_command(message: str) -> tuple[str | None, str, str | None]:
+    """Return syntax, original body and any literal path needing confirmation."""
+    text = _command_text(message)
+    words = text.split(maxsplit=2)
+    if not words or words[0] not in {"/wiki", "/wiki维护"}:
+        return None, message, None
+    if words[0] == "/wiki" and (len(words) == 1 or words[1] not in {"maintain", "维护"}):
+        return "auto", text.split(maxsplit=1)[1] if len(words) > 1 else "", None
+    # Inspect only the leading tokens. Once the first line selects a target,
+    # subsequent lines remain supporting material, never additional selectors.
+    prefix = 1 if words[0] == "/wiki维护" else 2
+    line = _command_text(message.splitlines()[0])
+    first = line.split(maxsplit=prefix)
+    body = text.split(maxsplit=prefix)[-1] if len(words) > prefix else ""
+    if len(first) < prefix or (body and len(first) == prefix):
+        return "rewrite", body, None
+    if body and len(text.splitlines()) > 1 and _parse_targets(first[prefix]) is None:
+        selection = first[prefix]
+        if selection.startswith(("'", '"')) or not selection.lower().endswith((".md", ".markdown")):
+            return "rewrite", body, None
+        return "maintain", body, selection
+    return "maintain", body, None
 
 
 def wiki_command(message: str) -> tuple[str | None, str]:
-    """Parse only a leading human command; preserve its remaining text."""
-    text = message.strip()
-    words = text.split(maxsplit=2)
-    if words and words[0] == "/wiki维护":
-        return "maintain", text.split(maxsplit=1)[1] if len(words) > 1 else ""
-    if words and words[0] == "/wiki":
-        if len(words) > 1 and words[1] in {"maintain", "维护"}:
-            return "maintain", words[2] if len(words) > 2 else ""
-        return "auto", text.split(maxsplit=1)[1] if len(words) > 1 else ""
-    return None, message
+    """Classify text for display and receipt identity, without reading a live vault."""
+    mode, body, _ = _parse_command(message)
+    return mode, body
+
+
+async def confirm_selection(message: str, context: KnowledgeContext) -> None:
+    """Reject split commands before dispatch and bind literal paths to the captured registration."""
+    if not context.maintenance.may_submit:
+        return
+    command, _, path = _parse_command(message)
+    if command == "rewrite":
+        raise SplitWikiCommand()
+    if path is not None:
+        if context.registration is None:
+            raise SplitWikiCommand()
+        await asyncio.to_thread(_check_path, context.origin.user_id, path, context.registration)
+
+
+async def confirm_app_selection(message: str, user_id: str | None) -> tuple[str, str] | None:
+    """An App has an account but no session or request yet."""
+    _, _, path = _parse_command(message)
+    if path is not None:
+        return await asyncio.to_thread(_check_path, user_id, path, None)
+    return None
+
+
+def _check_path(user_id: str | None, path: str, registration: tuple[str, str] | None) -> tuple[str, str]:
+    from .maintenance_state import exact_document
+    from .registry import registry
+
+    try:
+        with registry.using(user_id) as (store, current):
+            binding = (current["vault_id"], current["registration_generation"])
+            if registration is not None and registration != binding:
+                raise SplitWikiCommand()
+            with store.connect() as db:
+                if exact_document(db, path) is None or not store.path(path).is_file():
+                    raise SplitWikiCommand()
+            with registry.registered(user_id, store, current):
+                return binding
+    except (OSError, WikiError) as exc:
+        raise SplitWikiCommand() from exc
 
 
 def daily_command(message: str) -> bool:
@@ -420,7 +569,7 @@ def command_prompt(message: str, mode: str | None) -> str:
     if command is None or mode not in {"auto", "read", "maintain"}:
         return message
     if body:
-        return body
+        return message if command == mode == "maintain" else body
     return "执行日常 Wiki 增量维护。" if command == mode == "maintain" else "说明当前 Wiki 查询范围。"
 
 
@@ -433,6 +582,8 @@ def explicit_mode(message: str, selected: str | None = None) -> str | None:
     if selected == "read":
         return "read"
     mode, _ = wiki_command(message)
+    if mode == "rewrite":
+        raise SplitWikiCommand()
     if mode == "maintain":
         return mode
     if selected == "maintain":

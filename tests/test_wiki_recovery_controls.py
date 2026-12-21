@@ -199,7 +199,8 @@ async def test_explicit_retention_preserves_identity_aliases_history_and_opaque_
     assert (root / original["path"]).read_bytes() == raw
 
 
-async def test_retained_consumer_never_rebinds_to_replacement_at_old_source_path(client, tmp_path):
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_retained_consumer_never_rebinds_to_replacement_at_old_source_path(client, tmp_path, monkeypatch, interrupted):
     owner = (await wiki_api.session_manager.db.get_system_agent())["user_id"]
     root = tmp_path / "source-case"
     (root / "Library").mkdir(parents=True)
@@ -209,6 +210,7 @@ async def test_retained_consumer_never_rebinds_to_replacement_at_old_source_path
     store = registry.store(owner)
     original, consumer = store.read("Library/note.md"), store.read("Library/consumer.md")
     assert consumer["metadata"]["source_refs"][0]["doc"] == original["id"]
+    observation = sql(store, "SELECT observation_id FROM source_binding_head WHERE source_doc=?", (consumer["id"],))
     with store.connect() as db:
         bindings = [dict(row) for row in db.execute("SELECT * FROM source_bindings")]
         db.execute("UPDATE filesystem_state SET uncertain='Unknown replacement interval' WHERE singleton=1")
@@ -219,11 +221,29 @@ async def test_retained_consumer_never_rebinds_to_replacement_at_old_source_path
         (root / original["path"]).write_bytes(replacement)
     result = await plan(client, [{"doc": consumer["id"], "path": consumer["path"], "expected_revision": consumer["revision"]}])
     await approve(client, result)
+    if interrupted:
+        from server.wiki import store as store_module
+
+        await stage(client, result, "mapping_applied")
+        extract = store_module.extract
+
+        def fail_consumer(raw, suffix):
+            if raw == consumer_raw:
+                raise MemoryError("temporary extraction failure")
+            return extract(raw, suffix)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(store_module, "extract", fail_consumer)
+            response = await apply(client, result)
+            assert response.status_code == 503 and "extraction interrupted" in response.text
+            row, = sql(store, "SELECT phase,rebuild_cursor FROM filesystem_recoveries")
+            assert row == {"phase": "mapping_applied", "rebuild_cursor": 0}
     await finish(client, result)
     current = registry.store(owner)
     assert current.read(original["path"])["id"] != original["id"]
     ref = current.read(consumer["id"])["metadata"]["source_refs"][0]
     assert ref["doc"] == original["id"] and ref["status"] == "missing"
+    assert sql(store, "SELECT observation_id FROM source_binding_head WHERE source_doc=?", (consumer["id"],)) == observation
     for binding in bindings:
         assert sql(store, "SELECT * FROM source_bindings WHERE id=?", (binding["id"],)) == [binding]
     assert (root / consumer["path"]).read_bytes() == consumer_raw

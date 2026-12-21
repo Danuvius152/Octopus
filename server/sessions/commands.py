@@ -46,7 +46,7 @@ async def process_command(manager: SessionManager, data: dict[str, Any], user_id
     return await manager._session_owner(session).call_runtime(CorrelatedControl(dict(data), user_id, source))
 
 
-def current_interrupt(manager: SessionManager, session: Any, data: dict[str, Any], user_id: str | None) -> bool:
+def current_interrupt(manager: SessionManager, session: Session, data: dict[str, Any], user_id: str | None) -> bool:
     """Validate the captured Stop target without awaiting its storage/publication."""
     identifier = data.get("client_command_id")
     if (data.get("type") != "interrupt" or data.get("session_id") != session.id or session.user_id != user_id
@@ -54,14 +54,26 @@ def current_interrupt(manager: SessionManager, session: Any, data: dict[str, Any
             or identifier in session._command_receipts or "request_id" not in data or "attempt_id" not in data):
         return False
     owner = manager._session_owners.get(id(session))
-    if owner is not None and owner.control_conflicts(data):
+    if owner is None or manager.get_session(session.id) is not session or owner.control_conflicts(data):
         return False
-    request = session._run.request
-    request_id = request.request_id if request else None
-    snapshot = manager.dispatch_snapshot(session.id)
-    return (data["request_id"] == request_id and data["attempt_id"] == session._run.question_attempt_id
-            and data.get("generation") == snapshot["generation"]
-            and (request_id is not None or data.get("revision") == snapshot["revision"]))
+    snapshot = session._dispatch_projection or {}
+    target = snapshot.get("stop_target")
+    if (not target or data.get("generation") != snapshot["generation"]
+            or data["request_id"] != target["request_id"] or data["attempt_id"] != target["attempt_id"]
+            or not owner.runtime.stop_current()):
+        return False
+    if "stop_target" not in data:
+        if target["kind"] != "request":
+            return False
+        # A retry can repeat the initial (request, null) pair. Legacy clicks
+        # in that interval need a snapshot from this appearance of the target.
+        execution = owner.runtime.current
+        if target["attempt_id"] is None and execution and execution.attempt:
+            revision = data.get("revision")
+            return type(revision) is int and target["revision"] <= revision <= snapshot["revision"]
+        return True
+    supplied = data["stop_target"]
+    return isinstance(supplied, dict) and type(supplied.get("revision")) is int and supplied == target
 
 
 async def _process_owned_command(manager: SessionManager, session: Session, data: dict[str, Any], user_id: str | None,

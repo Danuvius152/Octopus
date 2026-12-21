@@ -10,10 +10,10 @@ from contextlib import closing
 from pathlib import Path
 
 from ..storage_verification import _reader, verify_wiki
-from . import job_events, protocols
+from . import app_trash, job_events, protocols
 from . import store as document_storage
 from .event_inbox import read_state
-from .store import WikiStore, file_revision, stat_revision
+from .store import WikiError, WikiStore, file_revision, stat_revision
 
 
 def _within(root: Path, name: str) -> Path:
@@ -23,7 +23,10 @@ def _within(root: Path, name: str) -> Path:
     return path
 
 
-def _stable(db: sqlite3.Connection, registration: dict, root: Path, state: Path, *, source: bool = False) -> None:
+def _stable(db: sqlite3.Connection, registration: dict, root: Path, state: Path, *, source: bool = False,
+            application_data: dict[str, Path] | None = None) -> None:
+    # Job payloads (including optional command_note) are verified on both sides
+    # and copied verbatim. No task text is a local path to rebind.
     verify_wiki(db, registration)
     reception = read_state(db, registration["root"], registration["vault_id"])
     pending = (reception["received_seq"] != reception["applied_seq"] or reception["armed_epoch"] or reception["uncertain"]
@@ -31,8 +34,21 @@ def _stable(db: sqlite3.Connection, registration: dict, root: Path, state: Path,
                or db.execute("SELECT 1 FROM changes WHERE status='prepared' LIMIT 1").fetchone()
                or db.execute("SELECT 1 FROM jobs WHERE status IN ('queued','running','interrupted') LIMIT 1").fetchone()
                or db.execute("SELECT 1 FROM wiki_job_state WHERE settlement_phase='pending' LIMIT 1").fetchone())
-    if pending or (state / "external-change.json").exists() or (state / "external-change.json").is_symlink():
+    if pending or protocols.external_pending(state) or protocols.require_store_reader(db):
         raise ValueError("Wiki has unfinished writes or filesystem reception; settle them on the source before exporting")
+    for binding in db.execute("SELECT * FROM app_trash WHERE document_id IS NOT NULL"):
+        data = root.parent.parent.parent
+        app_id = registration.get("app_id")
+        if (not app_id or root.parent.parent.name != "vaults" or root.name != "repo"
+                or application_data is not None and application_data.get(app_id) != data):
+            raise ValueError("Wiki trash is outside the registered application's data")
+        try:
+            item = app_trash.snapshot(data / "trash" / root.parent.name, binding["trash_id"])
+            app_trash.check_binding(binding, item)
+        except (WikiError, KeyError, TypeError, ValueError) as error:
+            raise ValueError("Wiki trash binding cannot be verified against application data") from error
+        if not db.execute("SELECT 1 FROM document_identities WHERE id=?", (binding["document_id"],)).fetchone():
+            raise ValueError("Wiki trash binding refers to a missing identity")
     for row in db.execute("SELECT path,revision,json_extract(metadata,'$.resource_error'),json_extract(metadata,'$.revision_kind') FROM documents"):
         path = _within(root, row[0])
         # This projection explicitly has no accepted current revision. Archive
@@ -70,15 +86,16 @@ def _stable(db: sqlite3.Connection, registration: dict, root: Path, state: Path,
                     raise ValueError("Wiki history contains a missing or corrupted retained blob")
 
 
-def inspect_wiki(state: Path) -> dict:
+def inspect_wiki(state: Path, *, application_data: dict[str, Path] | None = None) -> dict:
     """Read-only source admission; no recovery or key/ledger creation."""
     registration = protocols.read_registration(state)
     with _reader(state / "index.sqlite3") as db:
-        _stable(db, registration, Path(registration["root"]), state, source=True)
+        _stable(db, registration, Path(registration["root"]), state, source=True, application_data=application_data)
     return registration
 
 
-def rebind_wiki(staging: Path, home: Path, source_home: Path, registration: dict, target_state: Path) -> None:
+def rebind_wiki(staging: Path, home: Path, source_home: Path, registration: dict, target_state: Path,
+                *, application_data: dict[str, Path]) -> None:
     """Rebind a private copy without rewriting immutable historical evidence."""
     def relative(value: Path) -> Path:
         path = value.relative_to(source_home)
@@ -96,7 +113,7 @@ def rebind_wiki(staging: Path, home: Path, source_home: Path, registration: dict
     if marker.is_symlink() or (marker.exists() and marker.read_text().strip() != str(source_home / target_state.relative_to(home))):
         raise ValueError("Wiki vault belongs to another authoritative state")
     with _reader(state / "index.sqlite3") as db:
-        _stable(db, registration, root, state)
+        _stable(db, registration, root, state, application_data=application_data)
     restored = registration | {"root": str(home / root_relative), "registration_generation": uuid.uuid4().hex}
     with closing(sqlite3.connect(state / "index.sqlite3")) as db, db:
         db.row_factory = sqlite3.Row

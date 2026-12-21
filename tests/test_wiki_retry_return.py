@@ -123,8 +123,12 @@ async def test_lost_group_ack_and_member_transfer_never_create_a_second_report(j
     from tests.test_wiki_maintenance_state import settle
 
     first, second = submitted(jobs, returning, "group-a"), submitted(jobs, returning, "group-b")
-    for job in [first, second]:
-        await settle(client, jobs, jobs.registration, path=job["items"][0]["path"], job=job)
+    # Only an unfinished member can transfer to a new dispatcher. The other
+    # member's durable no_change belongs to the original grouped report.
+    jobs.update(first["id"], status="running")
+    jobs.update(first["id"], status="completed_with_attention",
+                items=[item | {"status": "failed"} for item in first["items"]])
+    await settle(client, jobs, jobs.registration, path=second["items"][0]["path"], job=second)
     await finish_original(returning)
     ack = job_notifications._acknowledge
 
@@ -137,8 +141,6 @@ async def test_lost_group_ack_and_member_transfer_never_create_a_second_report(j
     reports = await return_inputs(returning.manager, returning.original.id)
     assert len(reports) == 1
     await wait_return(returning.manager, returning.original.id, reports[0][1])
-    jobs.update(first["id"], status="completed_with_attention",
-                items=[item | {"status": "attention"} for item in first["items"]])
     response = await client.post(f"/api/wiki/jobs/{first['id']}/retry", json={})
     assert response.status_code == 200, response.text
     with jobs.store.connect() as db:

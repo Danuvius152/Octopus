@@ -57,24 +57,46 @@ def build_corpus(root: Path, *, count=100):
         path.write_bytes(text.encode())
 
 
-def coverage(trace, path, revision, text):
-    """Only successful returned content grants code-point ranges, never requests/snippets."""
-    intervals = []
-    for call in trace:
-        result = call.get('response', {})
-        if call['operation'] == 'read':
-            ranges = [(result, result)]
-        elif call['operation'] == 'read-many':
-            docs = {item['id']: item for item in result.get('documents', [])}
-            ranges = [(docs.get(part.get('doc'), {}), part) for part in result.get('ranges', [])]
-        else:
+def returned_ranges(trace):
+    """Only the final successful tool response can grant new coverage."""
+    for index, call in enumerate(trace):
+        if call.get("delivered") is not True:
             continue
-        for document, part in ranges:
-            start, end = part.get('start'), part.get('end')
-            if (document.get('path') == path and document.get('revision') == revision
-                    and type(start) is int and type(end) is int and 0 <= start < end <= len(text)
-                    and part.get('content') == text[start:end]):
-                intervals.append((start, end))
+        result = call["response"]
+        if "error" in result:
+            continue
+        if call["operation"] == "read":
+            if result.get("status", "ok") in {"ok", "partial"} and "content" in result:
+                yield index, result, result
+        elif call["operation"] == "read-many":
+            docs = {doc["id"]: doc for doc in result.get("documents", [])}
+            for part in result.get("ranges", []):
+                doc = docs.get(part["doc"])
+                if not doc or part.get("revision") != doc.get("revision"):
+                    continue
+                spans = sorted((item["start"], item["end"]) for item in result["items"]
+                               if item.get("status") in {"ok", "partial"} and item.get("range_id") == part["id"]
+                               and all(item.get(key) == doc.get(key) for key in ("id", "revision", "text_revision")))
+                cursor = part["start"]
+                for start, end in spans:
+                    if not part["start"] <= start <= cursor <= part["end"] or not start <= end <= part["end"]:
+                        break
+                    cursor = max(cursor, end)
+                else:
+                    if spans and cursor == part["end"]:
+                        yield index, doc, part
+
+
+def coverage(ranges, document, text):
+    intervals, evidence = [], []
+    for index, actual, part in ranges:
+        start, end = part.get("start"), part.get("end")
+        if (document["status"] == "ok" and actual.get("quality") not in {"excluded", "error"}
+                and all(actual.get(key) == document[key] for key in ("path", "id", "revision", "text_revision"))
+                and type(start) is int and type(end) is int and 0 <= start <= end <= len(text)
+                and part.get("content") == text[start:end]):
+            intervals.append((start, end))
+            evidence.append({"delivery": index, "start": start, "end": end})
     missing, position, covered = [], 0, 0
     for start, end in sorted(intervals):
         if start > position:
@@ -83,5 +105,6 @@ def coverage(trace, path, revision, text):
         position = max(position, end)
     if position < len(text):
         missing.append([position, len(text)])
-    return {'covered_characters': covered, 'duplicate_characters': sum(end - start for start, end in intervals) - covered,
-            'missing': missing, 'complete': not missing}
+    return {"covered_characters": covered, "duplicate_characters": sum(end - start for start, end in intervals) - covered,
+            "missing": missing, "complete": bool(intervals) and not missing, "ranges": evidence,
+            "visibility": "unknown"}

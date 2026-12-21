@@ -124,7 +124,7 @@ describe("SlashCommandMenu", () => {
       (c) => c.name === "/archive"
     );
     const archive = screen.getByRole("option", { name: /\/archive/ });
-    fireEvent.mouseEnter(archive);
+    fireEvent.mouseMove(archive);
     expect(onHoverIndex).toHaveBeenCalledWith(archiveIndex);
     fireEvent.click(archive);
     expect(onSelect).toHaveBeenCalledWith(SLASH_COMMANDS[archiveIndex]);

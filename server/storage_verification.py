@@ -27,7 +27,6 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from .config import Settings
-    from .service_installation import PublicationRecovery
 
 
 @contextmanager
@@ -471,7 +470,7 @@ def _verify_schedule_facts(db: sqlite3.Connection) -> None:
 
 
 def _verify_main_facts(db: sqlite3.Connection) -> None:
-    """Check retained facts shared by current inspection and finite publication."""
+    """Check retained facts shared by publication and account inspection."""
     from pydantic import ValidationError
 
     from .agent_memory import valid_private_agent_identity
@@ -947,8 +946,6 @@ def verify_wiki(db: sqlite3.Connection, registration: dict) -> int:
         raise RuntimeError("Wiki ledger does not match the current storage format")
     expected, markers, repairable, replaceable = _reference()
     actual = _catalog(db)
-    if dict(db.execute("SELECT name,version FROM wiki_protocols")) != markers or actual.keys() - expected.keys():
-        raise RuntimeError("Wiki ledger contains an incompatible structure or protocol")
     for key, value in expected.items():
         if key not in actual:
             if key in repairable:
@@ -959,6 +956,12 @@ def verify_wiki(db: sqlite3.Connection, registration: dict) -> int:
             if replaceable[key] is None or actual[key] in replaceable[key]:
                 continue
         raise RuntimeError("Wiki ledger does not have the current durable structure")
+    # Registration reads receipts and their source observations. Check their tables first.
+    markers["registration_config"] = protocols.require_registration(db)
+    if protocols.require_store_reader(db):
+        markers.update(registration=2, external_withdrawal=1)
+    if dict(db.execute("SELECT name,version FROM wiki_protocols")) != markers or actual.keys() - expected.keys():
+        raise RuntimeError("Wiki ledger contains an incompatible structure or protocol")
     validate_filesystem_ledger(db)
     source_bindings.validate(db)
     grants.require(db)
@@ -967,12 +970,12 @@ def verify_wiki(db: sqlite3.Connection, registration: dict) -> int:
     job_events.require(db)
     recovery_state.require(db)
     maintenance_inputs.require(db)
-    protocols.require(db, "registration_config")
     binding = db.execute("SELECT root,vault_id FROM filesystem_state WHERE singleton=1").fetchone()
     if binding is None or dict(binding) != {key: registration[key] for key in ("root", "vault_id")}:
         raise RuntimeError("Wiki registration has a different durable ledger binding")
-    for row in db.execute("SELECT items FROM jobs"):
+    for row in db.execute("SELECT items,payload FROM jobs"):
         job_items.decode(row[0])
+        job_items.decode_payload(row[1])
     return version
 
 
@@ -985,26 +988,6 @@ def verify_storage(config: Settings) -> dict:
         main_version = verify_main(db)
     return {"passed": True, "read_only": True, "main_integrity": "ok",
             "main_format_version": main_version, "registered_wiki_ledgers": _verify_registered_wikis(config)}
-
-
-def verify_publication_recovery(config: Settings, recovery: PublicationRecovery, *, writer_started: bool) -> None:
-    """Use the bound release's finite verifier while its start receipt exists."""
-    from scripts.upgrade_main_18_to_19 import verify_running_recovery
-
-    verify_running_recovery(config, recovery, writer_started=writer_started)
-
-
-def verify_publication_storage(config: Settings) -> dict:
-    """Validate the current store and retained application resource bindings."""
-    from .application_resources import require_application_resources
-
-    report = verify_storage(config)
-    main_path = persistent_database_file(config.db_path)
-    if main_path is None:
-        raise RuntimeError("Publication requires the retained primary database")
-    with _reader(main_path) as db:
-        require_application_resources(db.execute("SELECT id,user_id,app_dir FROM applications ORDER BY id"))
-    return report
 
 
 def _verify_registered_wikis(config: Settings) -> list[dict]:

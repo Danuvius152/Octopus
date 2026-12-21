@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import sys
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 from typing import NamedTuple
@@ -17,6 +18,7 @@ from server.sessions import Session, SessionManager
 from server.sessions.client_submissions import submit_client_message
 from tests._fixtures.jsonl_frames import read_frames
 from tests.accounts import create_account
+from tests.harness_profiles import PrivateModel
 
 PEER = Path(__file__).parent / "_fixtures" / "fake_app_server.py"
 ROOT = "exact-native-thread"
@@ -91,8 +93,50 @@ for line in sys.stdin:
     return sign_in
 
 
+class NativePeer(PrivateModel):
+    # Only these message/compact modes have bounded outputs and no child.
+    modes = {
+        "normal", "control_output", "compact_ack_first", "compact_ack_last",
+        "control_interrupt_rejected", "control_interrupt_unacknowledged",
+    }
+
+    def __init__(self, root, monkeypatch, consumers, request):
+        super().__init__(PEER, monkeypatch, consumers, workspace=root)
+        self.receipts: dict[int, list[str]] = {}
+        self.descriptors = ExitStack()
+        request.addfinalizer(self.descriptors.close)
+
+    def prepare(self, command, options):
+        # Bind only the final AppServerDriver render. Static renders, history
+        # operations and peers redirected to another root receive no descriptor.
+        if (not command or command[-1] not in self.modes
+                or command != [sys.executable, "-u", str(PEER), str(self.workspace), command[-1]]
+                or "pass_fds" in options):
+            return
+        fd = os.memfd_create("native-peer")
+        self.descriptors.callback(os.close, fd)
+        self.receipts[fd] = command.copy()
+        options["pass_fds"] = (fd,)
+        options["env"] = {**options["env"], "OCTOPUS_PEER_RECEIPT": str(fd), "PYTHONDONTWRITEBYTECODE": "1"}
+        super().prepare(command, options)
+
+    def confirmed(self) -> bool:
+        if not super().confirmed() or any(p.returncode != 0 for p in self.processes):
+            return False
+        remaining = {p.pid for p in self.processes}
+        for fd, command in self.receipts.items():
+            try:
+                pid, actual = json.loads(os.pread(fd, 8192, 0))
+                if actual != command or pid not in remaining:
+                    return False
+                remaining.remove(pid)
+            except (OSError, ValueError, TypeError):
+                return False
+        return not remaining
+
+
 @pytest.fixture
-async def native_runtime(tmp_path, monkeypatch):
+async def native_runtime(tmp_path, monkeypatch, octopus_write_consumers, request):
     monkeypatch.setattr("server.harness.codex_rpc.RPC_TIMEOUT", 0.5)
     mode, starts, events = ["normal"], [], []
 
@@ -101,6 +145,7 @@ async def native_runtime(tmp_path, monkeypatch):
             "cwd": context.working_dir, "env": {**os.environ, "CODEX_HOME": str(tmp_path / "codex-home")},
         }
 
+    peer = NativePeer(tmp_path, monkeypatch, octopus_write_consumers, request)
     bind = codex_app_server.AppServerDriver.bind_launch
 
     def capture_launch(driver, context, env):
@@ -108,6 +153,7 @@ async def native_runtime(tmp_path, monkeypatch):
         return bind(driver, context, env)
 
     monkeypatch.setattr(codex_app_server, "build_argv", argv)
+    peer.track_driver(monkeypatch, codex_app_server.AppServerDriver)
     monkeypatch.setattr(codex_app_server.AppServerDriver, "bind_launch", capture_launch)
     harness = get_harness("codex")
     monkeypatch.setattr(harness, "profile", replace(codex_app_server.profile(),
@@ -136,6 +182,7 @@ async def native_runtime(tmp_path, monkeypatch):
         # registered resource cleanup instead of submitting another interrupt.
         await manager.close_session_owners()
         await database.close()
+        await peer.retire()
 
 
 async def until(predicate):

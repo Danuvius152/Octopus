@@ -4,7 +4,8 @@ import { bgTaskOutputLine } from "../lib/bgTaskOutput";
 import { isConfirmingBackgroundCompletion } from "../lib/hydrateSession";
 import { backgroundResultMessage } from "../lib/injectedTurns";
 import { isNativeChild, nativeAnswer, nativeCardId, nativeCardKey, nativeCardState, nativeChatMessages, nativeItemKey, nativeWorkKey, nativeWorkPreviews, parentHelperKey, unnamedReceipt } from "../lib/nativeOutput";
-import { readAttemptIdentity, sameAttempt } from "../lib/toolIdentity";
+import { readAttemptIdentity, sameAttempt, toolReadKey } from "../lib/toolIdentity";
+import { sameBlock } from "../lib/rootText";
 import { streamingTranscriptSource, type BgTask, type Message, type SubagentRun, type useSessionStore } from "../stores/sessionStore";
 import type { RuntimeMetadata } from "../api";
 import { clippedMathmlSelector, formulaBodySelector, formulaProbeOptions, projectMarkdownOutput } from "./chatMarkdown";
@@ -79,7 +80,13 @@ export function groupAssistantActivity(rows: Message[], previous: Message[] = EM
   // Partition in transcript order. Splitting an already folded group would
   // pull later readers in front of any cards between the original receipts.
   const anchors = new Set<number>();
+  const resultReaders = new Set<string>();
   for (const row of previous) {
+    const result = row.tool_result_anchor !== undefined ? row.tool_output_message : row;
+    if (result?.type === "tool_result" && !result.runtime_metadata?.record) {
+      const key = toolReadKey(result);
+      if (key) resultReaders.add(key);
+    }
     if (row.seq !== undefined && (row.helper_activity || (!row.is_error && unnamedReceipt(row)))) {
       anchors.add(row.helper_activity_anchor ?? row.seq);
     }
@@ -89,6 +96,10 @@ export function groupAssistantActivity(rows: Message[], previous: Message[] = EM
   const openings = new Map<string, string | undefined>();
   for (const original of rows) {
     let row = original;
+    if (resultReaders.size && row.tool_output_message && !row.tool_records) {
+      const key = toolReadKey(row.tool_output_message);
+      if (key && resultReaders.has(key)) row = { ...row, tool_result_anchor: row.tool_output_message.seq };
+    }
     // Old exec settlements omitted the name. Recover only an unambiguous
     // preceding call in this attempt, never a provider's short tool ID.
     if ((row.type === "tool_use" || row.type === "tool_result") && !row.runtime_metadata?.native &&
@@ -139,13 +150,14 @@ export function matchTranscriptTransfers(sid: string, state: SessionState, befor
   const oldest = before.oldestSeq[sid] ?? ((before.lastAppliedSeq[sid] ?? -1) + 1);
   for (const message of state.messages[sid] ?? []) {
     if (message.seq === undefined || message.seq < oldest || known.has(message.seq) || message.role !== "assistant" ||
-      message.type !== "text" || !message.content || isNativeChild(message.runtime_metadata)) continue;
+      (message.type !== "text" && !message.root_text) || !message.content || isNativeChild(message.runtime_metadata)) continue;
     const key = nativeItemKey(message.runtime_metadata) ?? "";
     if (transfers.has(key)) continue;
     const remaining = key ? state.streamingItems[sid]?.[key] : state.streamingText[sid];
     if (remaining) continue;
     const attempt = readAttemptIdentity(message);
     const oldRoot = before.streamingText[sid];
+    if (!key && oldRoot?.root_text && !sameBlock(message.root_text, oldRoot.root_text)) continue;
     const preview = key ? before.streamingItems[sid]?.[key] : oldRoot;
     if (!preview || (!key && attempt && !sameAttempt(attempt, oldRoot?.attempt))) continue;
     const { text, afterSeq } = streamingTranscriptSource(preview);
@@ -339,8 +351,8 @@ export function recordTranscriptOutput(pending: PendingTranscriptOutput, sid: st
         const result = patchBacked ? (projection ??= chatProjectionIndex(
           chatProjection(rows, cards, state.dispatchStates[sid]?.active_request_id),
         )).toolResults.get(seq)?.result ?? message : message;
-        const { preview, unavailable, errored, savedPath, exit } = toolResultPresentation(result);
-        if ((!unavailable && toolPreviewHasText(preview)) || errored || exit !== undefined || savedPath?.trim()) {
+        const { preview, unavailable, errored, savedPath, visibleExit } = toolResultPresentation(result);
+        if ((!unavailable && toolPreviewHasText(preview)) || errored || visibleExit !== undefined || savedPath?.trim()) {
           pending.saved.set(seq, { message: result, previous: "" });
         } else if (patchBacked) {
           pending.saved.delete(seq);
@@ -356,6 +368,7 @@ export function recordTranscriptOutput(pending: PendingTranscriptOutput, sid: st
         continue;
       }
       if (message.role !== "assistant" || message.type !== "text") continue;
+      if (message.root_text && seq <= (state.lastAppliedSeq[sid] ?? -1)) continue;
       if (isNativeChild(message.runtime_metadata)) {
         newHelperRows.add(seq);
         noteHelper(message.runtime_metadata);
@@ -373,7 +386,7 @@ export function recordTranscriptOutput(pending: PendingTranscriptOutput, sid: st
     if (text?.trim()) pending.live.set(key, { previous: pending.live.get(key)?.previous ?? previous ?? "", text });
     else pending.live.delete(key);
   };
-  live("", oldRoot?.content, root?.content);
+  if (!root?.recovered) live("", oldRoot?.content, root?.content);
   if (items !== oldItems) {
     for (const [key, item] of Object.entries(items ?? {})) {
       if (!isNativeChild(item.runtime_metadata)) live(key, oldItems?.[key]?.content, item.content);
@@ -554,8 +567,8 @@ function toolPreviewOutside(body: HTMLElement, port?: ReturnType<typeof scrollpo
 }
 
 function collapsedToolResultHasBody(message: Message, row: HTMLElement) {
-  const { preview, errored, savedPath, label, unavailable, exit } = toolResultPresentation(message);
-  if (errored || exit !== undefined || savedPath?.trim()) return true;
+  const { preview, errored, savedPath, label, unavailable, visibleExit } = toolResultPresentation(message);
+  if (errored || visibleExit !== undefined || savedPath?.trim()) return true;
   if (unavailable || !row.clientWidth || !toolPreviewHasText(preview)) return false;
 
   const doc = row.ownerDocument;
@@ -619,7 +632,7 @@ export function savedOutputOutside(row: HTMLElement, change: SavedOutputChange, 
   if (change.message.type === "tool_result") {
     const card = row.querySelector<HTMLElement>(".msg-tool-result");
     if (!card) return false;
-    const { preview, unavailable, parts, changes, errored, exit, savedPath } = toolResultPresentation(change.message);
+    const { preview, unavailable, parts, changes, errored, visibleExit, savedPath } = toolResultPresentation(change.message);
     if (!unavailable && toolPreviewHasText(preview)) {
       const collapsed = card.querySelector<HTMLElement>(".tool-preview");
       if (collapsed && toolPreviewOutside(collapsed, port)) return true;
@@ -646,7 +659,7 @@ export function savedOutputOutside(row: HTMLElement, change: SavedOutputChange, 
       const body = card.querySelector<HTMLElement>(selector);
       return !!body && readableSpansOutside(body, [{ start: 0, end: body.textContent?.length ?? 0 }], port, clip);
     };
-    return errored && outside("[data-tool-result-error]") || exit !== undefined && outside("[data-tool-result-exit]") ||
+    return errored && outside("[data-tool-result-error]") || visibleExit !== undefined && outside("[data-tool-result-exit]") ||
       !!savedPath && outside("[data-tool-result-path]");
   }
   const body = row.querySelector<HTMLElement>(".msg-content");

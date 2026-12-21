@@ -34,6 +34,38 @@ async def client(auth_client, tmp_path):
     yield http, users, db
 
 
+async def test_old_diagnostics_are_masked_on_read_without_rewriting_recovery_material(client, tmp_path):
+    http, _, db = client
+    owner = (await db.get_system_agent())["user_id"]
+    agent = await AgentManager(db).create_agent(name="History", backend="codex", user_id=owner)
+    session = await session_manager.create_session(agent["id"], "Recovered", str(tmp_path), backend="codex")
+    marker = "legacy-placeholder-938" * 47
+    await db.append_message(session.id, 1, "user", "text", "example api key=keep-user-text")
+    await db.append_message(session.id, 2, "system", "recovery", {
+        "kind": "recovery", "request_id": "original", "phase": "diagnostic", "code": "refused",
+        "message": f"Gateway denied\nAuthorization: Token {marker}\nregion-east",
+    }, tool_input={"provider_error": {"X-Service-Api-Key": marker, "retry_count": 37}})
+    await db.append_message(session.id, 3, "system", "result", {
+        "kind": "outcome", "status": "failed", "request_id": "original", "code": "native_protocol_failed",
+        "message": json.dumps({"headers": [["Cookie", marker]], "X-Service-Cookie": marker, "region": "west"}),
+        "error_details": {"client secret": marker},
+        "operation": "compact", "compact": {"effect": "unknown", "reason": "Compact refused\nCookie: " + marker},
+    })
+    for suffix in ("", "?view=browser", "/message-export", "/transcript-export"):
+        response = await http.get(f"/api/sessions/{session.id}{suffix}")
+        assert response.status_code == 200
+        assert "legacy-placeholder" not in response.text, suffix
+        assert all(word in response.text for word in (
+            "keep-user-text", "Gateway denied", "region-east", "native_protocol_failed", "west", "[redacted]",
+            "Compact refused", "unknown", "original",
+        )), suffix
+    _, recovery, result = await db.load_messages(session.id)
+    assert marker in recovery["content"]["message"] and marker in result["content"]["message"]
+    assert recovery["tool_input"]["provider_error"]["X-Service-Api-Key"] == marker
+    assert result["content"]["error_details"]["client secret"] == marker
+    assert marker in result["content"]["compact"]["reason"]
+
+
 @pytest.mark.parametrize("typed", [False, True])
 async def test_exec_provider_codes_reach_socket_result_and_exports_safely(client, monkeypatch, tmp_path, caplog, typed):
     caplog.set_level(logging.INFO, logger="server")
@@ -48,6 +80,7 @@ async def test_exec_provider_codes_reach_socket_result_and_exports_safely(client
         assert any(entry.credential == marker for entry in context.mcp_servers)
         code = "server_overloaded" if typed else marker
         detail = json.dumps({"status": "Bearer '", "Cookie": "name='private-cookie",
+                             "headers": [["Authorization", "Token " + "ws-opaque-4931" * 72]],
                              "detail": 'Authorization: Bearer\t"private-auth" visible suffix', "region": "visible-west"})
         lines = [
             {"type": "error", "code": marker, "message": f"First refusal {marker} {detail}"},
@@ -80,11 +113,12 @@ async def test_exec_provider_codes_reach_socket_result_and_exports_safely(client
     assert "visible-west" in str(frames) and "visible-west" in outcome.message
     assert "visible suffix" in str(frames) and "visible suffix" in outcome.message
     for copy in (frames, await db.load_messages(session.id), outcome, caplog.text):
-        assert not any(value in str(copy) for value in (marker, "private-auth", "private-cookie"))
+        assert not any(value in str(copy) for value in (marker, "private-auth", "private-cookie", "ws-opaque-4931"))
     for path in ("message-export", "transcript-export"):
         response = await http.get(f"/api/sessions/{session.id}/{path}")
         assert response.status_code == 200
         assert "First refusal" in response.text and marker not in response.text
+        assert "ws-opaque-4931" not in response.text
         assert "visible-west" in response.text and "private-auth" not in response.text and "private-cookie" not in response.text
 
 

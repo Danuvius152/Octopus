@@ -13,6 +13,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+from websockets.asyncio.client import connect
 
 from server.agent_manager import AgentManager
 from server.config import settings
@@ -34,13 +35,73 @@ from server.sessions.commands import process_command
 from server.sessions.owner_questions import BeginQuestionAttempt, OwnerQuestions
 from server.workspace import paths_for
 from tests import test_live_account_authorization as live_authorization
+from tests.agy_acp_support import _conversation, _events, _send, _turn
+from tests.agy_acp_support import acp_installation as acp_installation
+from tests.agy_acp_support import acp_peer as acp_peer
 from tests.claude_runtime import claude_runtime as claude_runtime
 from tests.claude_runtime import inject, inputs
 from tests.harness_profiles import process_profile
+from tests.native_app_server import native_runtime as native_runtime
+from tests.native_app_server import start_output
 from tests.session_runtime import wait_dispatch_idle
+from tests.websocket_client import connection, receipt_frame
 
 accounts = live_authorization.accounts
 client = live_authorization.client
+
+
+async def check_native_stop(manager, session, frames):
+    from server.deps import get_user_manager
+
+    stale = next(f["dispatch_state"] for f in frames
+                 if f.get("dispatch_state", {}).get("stop_target", {}).get("attempt_id"))
+    current = manager.dispatch_snapshot(session.id)
+    backend = session._run.backend
+    scope = McpScope(session.id, user_id=session.user_id, run_lease_id=backend.run_lease_id)
+    assert current["stop_target"]["attempt_id"] != stale["stop_target"]["attempt_id"]
+    assert current["stop_target"]["request_id"] != stale["stop_target"]["request_id"]
+    bearer = await get_user_manager().issue_token(session.user_id)
+    async with connection(manager, bearer) as (incoming, outgoing, *_):
+        for name, snapshot in (("stale", stale), ("current", current)):
+            target = snapshot["stop_target"]
+            command = {"type": "interrupt", "session_id": session.id, "client_command_id": name,
+                       "generation": snapshot["generation"], "stop_target": target,
+                       "request_id": target["request_id"], "attempt_id": target["attempt_id"]}
+            await incoming.put({"type": "websocket.receive", "text": json.dumps(command)})
+            reply = await receipt_frame(outgoing, "command_receipt")
+            if name == "stale":
+                assert not reply["accepted"] and reply["code"] == "stale_command"
+                after = manager.dispatch_snapshot(session.id)
+                assert after["stop_target"] == current["stop_target"] and not after["paused"]
+                assert after["items"] == current["items"] and backend.admission_closed_at is None
+                assert session._run.backend is backend and scope_is_live(scope)
+            else:
+                assert reply["accepted"]
+    await wait_dispatch_idle(manager, session.id)
+    assert manager.dispatch_snapshot(session.id)["paused"] and not scope_is_live(scope)
+
+
+async def test_app_server_previous_attempt_cannot_seal_the_new_turn(native_runtime):
+    manager, _, session, _, _, frames = native_runtime
+    first = await manager.start_message(session.id, "First native request")
+    assert (await asyncio.wait_for(first.wait(), 5)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    previous = frames.copy()
+    await start_output(native_runtime)
+    await check_native_stop(manager, session, previous)
+
+
+async def test_acp_previous_attempt_cannot_seal_the_new_turn(acp_installation):
+    boot, _, work, agent_id = acp_installation
+    managers = []
+    async with boot(managers.append) as (browser, address):
+        sid = await _conversation(browser, work, agent_id)
+        first = await _turn(address, sid, "first", "Hello")
+        assert first[-1]["content"]["status"] == "success"
+        async with connect(address) as socket:
+            await _send(socket, sid, "next", "fixture root progress")
+            await _events(socket, lambda f: f.get("dispatch_state", {}).get("activity", {}).get("last_activity_at"))
+            await check_native_stop(managers[0], managers[0].get_session(sid), first)
 
 
 async def test_correlated_stop_keeps_its_target_before_attempt_binding(claude_runtime, tmp_path, monkeypatch):
@@ -75,7 +136,7 @@ async def test_correlated_stop_keeps_its_target_before_attempt_binding(claude_ru
     assert not starts and not (tmp_path / "claude-inputs.jsonl").exists()
 
 
-async def test_idle_stop_revokes_the_held_run_while_owner_storage_waits(claude_runtime, monkeypatch):
+async def test_empty_stop_cannot_revoke_an_idle_host_while_owner_storage_waits(claude_runtime, monkeypatch):
     manager, database, session, starts, _ = claude_runtime
     assert (await (await manager.start_message(session.id, "First request")).wait()).outcome.status == "success"
     await wait_dispatch_idle(manager, session.id)
@@ -105,16 +166,16 @@ async def test_idle_stop_revokes_the_held_run_while_owner_storage_waits(claude_r
         }, session.user_id))
         await asyncio.sleep(0)
         assert not stop.done()
-        assert not scope_is_live(scope)
+        assert scope_is_live(scope)
     finally:
         release.set()
         await asyncio.wait_for(notice, 3)
         if stop is not None:
-            assert (await asyncio.wait_for(stop, 3))["accepted"]
-    await asyncio.wait_for(run.wait_retirement(), 3)
+            assert (await asyncio.wait_for(stop, 3))["code"] == "stale_command"
+    assert scope_is_live(scope) and not manager.dispatch_snapshot(session.id)["paused"]
     followup = await manager.start_message(session.id, "A new request after Stop")
     assert (await asyncio.wait_for(followup.wait(), 3)).outcome.status == "success"
-    assert len(starts) == 2
+    assert len(starts) == 1
 
 
 @pytest.mark.parametrize("while_binding", [False, True])

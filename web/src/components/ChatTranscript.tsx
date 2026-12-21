@@ -112,10 +112,16 @@ function visibleReadingRow(viewport: HTMLElement) {
   });
 }
 
+function mountedReadingRow(viewport: HTMLElement, key: string) {
+  return Array.from(viewport.querySelectorAll<HTMLElement>("[data-message-key]"))
+    .find(row => row.dataset.messageKey === key);
+}
+
 function selectedWork(selection?: Selection | null) {
   const node = selection?.anchorNode;
   const element = node instanceof Element ? node : node?.parentElement;
-  return element?.closest<HTMLElement>(".subagent-card, [data-activity-seq]");
+  return element?.closest<HTMLElement>(".subagent-card, [data-activity-seq]") ??
+    element?.closest<HTMLElement>(".msg-tool-result");
 }
 
 function captureReadingAnchor(viewport: HTMLElement, selection?: Selection | null, firstVisible?: HTMLElement) {
@@ -136,7 +142,7 @@ function captureReadingAnchor(viewport: HTMLElement, selection?: Selection | nul
   const activitySeq = target.dataset.activitySeq;
   // Older pages can insert both output and labels inside an open card.
   // Its top edge no longer identifies the passage being read.
-  const range = preferred?.classList.contains("subagent-card") && selection?.getRangeAt(0);
+  const range = preferred && selection?.getRangeAt(0);
   const top = range && preferred?.contains(range.commonAncestorContainer) ? range.getClientRects()[0]?.top : undefined;
   const cardSelection = range && top !== undefined ? { range, offset: top - bounds.top } : undefined;
   return { key: row.dataset.messageKey!, activitySeq, cardSelection,
@@ -148,7 +154,7 @@ function captureReadingAnchor(viewport: HTMLElement, selection?: Selection | nul
 // selected work mounted until the normal range has reached its position.
 function keepReadingRows(viewport: HTMLElement, selection: Selection | null): true | undefined {
   return selectedWork(selection) || viewport.querySelector(
-    ".subagent-summary-row[aria-expanded='true'], .assistant-activity-toggle[aria-expanded='true'], [data-activity-seq] .tool-header[aria-expanded='true']"
+    ".subagent-summary-row[aria-expanded='true'], .assistant-activity-toggle[aria-expanded='true'], .tool-header[aria-expanded='true']"
   ) ? true : undefined;
 }
 
@@ -323,7 +329,7 @@ function chatMessageKey(message: Message): string {
     const call = versionedToolOrigin(message.runtime_metadata);
     if (call) return `tool:${call}`;
   }
-  if (message.seq !== undefined) return `message:${message.helper_activity_anchor ?? message.seq}`;
+  if (message.seq !== undefined) return `message:${message.helper_activity_anchor ?? message.tool_result_anchor ?? message.seq}`;
   let key = localMessageKeys.get(message);
   if (!key) { key = `local-message:${++localMessageSerial}`; localMessageKeys.set(message, key); }
   return key;
@@ -724,7 +730,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
       for (let index = 0; index < rows.length; index++) {
         const id = projectBgTaskId(rows[index], committed.current.messages);
         const change = id && pending.background.get(id);
-        if (!id || !change || !outsideMountedRange(index) || state.bgTaskReadFailures[sid]?.includes(id)) continue;
+        if (!id || !change || !outsideMountedRange(index) || state.bgTaskReadFailures[sid]?.has(id)) continue;
         const task = state.bgTasks[sid]?.find((task) => task.id === id);
         pending.background.delete(id);
         if (task && collapsedBackgroundHasChangedText(task, change, first)) {
@@ -1246,8 +1252,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
         setReadingBoundary(true);
         finish(); return;
       }
-      const element = Array.from(viewport.querySelectorAll<HTMLElement>("[data-message-key]"))
-        .find((row) => row.dataset.messageKey === operation.key);
+      const element = mountedReadingRow(viewport, operation.key);
       if (element) {
         const result = alignReadingAnchor(operation, element, writePosition);
         if (result === "superseded") return;
@@ -1397,14 +1402,32 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     // A shrinking row can clamp the browser first. Virtuoso may then
     // compensate the same shrink as upward scrolling in this size update.
     const { top, maximum } = sampleScroll(viewport);
-    if (!top || maximum - top > 1 || (handoff.clampedTop !== top && lastScroll.current.top <= maximum)) return;
+    const clamped = maximum - top <= 1 && (handoff.clampedTop === top || lastScroll.current.top > maximum);
+    const anchor = handoff.anchor;
+    if (!top || (!clamped && !anchor)) return;
     queueMicrotask(() => {
       if (readingHandoff.current !== handoff || scroller.current !== viewport || !currentViewportView(handoff.view) ||
           document.hidden || viewportInputHeld() || following.current || position.current) return;
       const after = sampleScroll(viewport);
-      if (after.top < top && after.maximum === maximum) restorePhysicalReading(handoff.view, viewport, top);
+      if (after.top === top || after.maximum !== maximum) return;
+      if (clamped && after.top < top) {
+        restorePhysicalReading(handoff.view, viewport, top);
+        return;
+      }
+      // Virtuoso can also compensate a resize *below* a reader who just
+      // scrolled up. Undo only the synchronous movement that displaced an
+      // otherwise stationary passage, never a resize above that passage.
+      if (!anchor || pendingReadingHandoff(handoff, handoff.view, viewport)) return;
+      const row = mountedReadingRow(viewport, anchor.key);
+      const target = anchor.activitySeq ? row?.querySelector<HTMLElement>(`[data-activity-seq="${anchor.activitySeq}"]`) : row;
+      if (!target) return;
+      const offset = target.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
+      const shift = scrollDeltaForClientOffset(viewport, offset - anchor.offset);
+      if (Math.abs(shift + after.top - top) <= 1) {
+        writePosition(viewport, handoff.view, () => { viewport.scrollTop = top; });
+      }
     });
-  }, [positionMeasuredOutput, measurePausedOutput, viewportInputHeld, currentViewportView, restorePhysicalReading]);
+  }, [positionMeasuredOutput, measurePausedOutput, viewportInputHeld, currentViewportView, restorePhysicalReading, writePosition]);
   useEffect(() => {
     const changed = () => {
       const viewport = scroller.current;

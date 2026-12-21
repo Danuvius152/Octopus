@@ -400,10 +400,13 @@ class BgTaskManager:
             parent_session = session_mgr.get_session(session_id, scope.user_id if scope is not None else None)
             if parent_session is None:
                 raise SessionConfigurationError("Session not found", 404)
-        try:
-            require_live_scope(scope, session_id)
-        except ValueError as exc:
-            raise BgTaskError(str(exc)) from exc
+        def require_run() -> None:
+            try:
+                require_live_scope(scope, session_id)
+            except ValueError as exc:
+                raise BgTaskError(str(exc)) from exc
+
+        require_run()
         if scope is not None:
             work_id = scope.work_id
             if owned_context is None:
@@ -425,6 +428,10 @@ class BgTaskManager:
             raise BgTaskError("Background task request belongs to a different account")
         if (scope is not None or work_id is not None) and owned_context.return_binding.work_id != work_id:
             raise BgTaskError("Background task request belongs to a different work")
+        from .wiki.tasks import confirm_selection
+
+        await confirm_selection(command, owned_context.execution)
+        require_run()
         work_id = owned_context.return_binding.work_id
         if not work_is_open(work_id):
             raise BgTaskError("Delegated work is closed")
@@ -520,6 +527,7 @@ class BgTaskManager:
                 idle_timeout_seconds=limits.idle_timeout_seconds,
                 timeout_seconds=limits.timeout_seconds, work_id=work_id,
                 knowledge_context=record.knowledge_context,
+                before_commit=require_run if scope is not None else None,
             )
         except BaseException:
             await await_owned_task(compensate_start(None))
@@ -547,6 +555,13 @@ class BgTaskManager:
             if session_id in self._closed_sessions or not work_is_open(work_id):
                 reservation.stop_reason = reservation.stop_reason or "work_cancelled"
             if self._shutting_down or reservation.stop_reason:
+                return None
+            # The committed startup still owns compensation. Once launched,
+            # an ordinary background task can outlive its requesting turn.
+            try:
+                require_run()
+            except BgTaskError:
+                reservation.stop_reason = "work_cancelled"
                 return None
             if time.monotonic() >= deadline:
                 reservation.stop_reason = "total_timeout"

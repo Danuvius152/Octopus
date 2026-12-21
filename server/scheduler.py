@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from server.sessions.submission import SubmissionReceipt
 
 from .db.schedules import (
+    ScheduleCaller,
     ScheduleChangedError,
     ScheduleFire,
     ScheduleFireOutstanding,
@@ -491,14 +492,14 @@ class ScheduleRunner:
         ))
 
     async def update(self, existing: dict, updates: dict, *, request: AdmittedRequest | None = None,
-                     require_future: bool = False) -> dict:
+                     caller: ScheduleCaller | None = None, require_future: bool = False) -> dict:
         committed = await self._change(existing["id"], lambda: self._db.update_schedule(
-            existing["id"], expected=existing, request=request, require_future=require_future, **updates,
+            existing["id"], expected=existing, request=request, caller=caller, require_future=require_future, **updates,
         ))
         return committed if committed is not None else existing
 
     async def delete(self, schedule_id: str, *, request: AdmittedRequest | None = None,
-                     agent_id: str | None = None) -> None:
+                     agent_id: str | None = None, caller: ScheduleCaller | None = None) -> None:
         async def delete_visible() -> None:
             expected = None
             if request is not None:
@@ -507,7 +508,7 @@ class ScheduleRunner:
                 )
                 if expected is None:
                     raise ScheduleNotFound
-            await self._db.delete_schedule(schedule_id, expected=expected, request=request)
+            await self._db.delete_schedule(schedule_id, expected=expected, request=request, caller=caller)
 
         await self._change(schedule_id, delete_visible)
 

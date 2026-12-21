@@ -603,7 +603,34 @@ async def test_run_oneshot_reaps_group_on_cancel(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_cancelled_oneshot_reports_unconfirmed_process_retirement(tmp_path, monkeypatch, short_process_shutdown):
+async def test_schedule_timeout_with_cancelled_exit_proof_is_not_caller_cancellation(monkeypatch):
+    from server import process_groups
+    from server.schedule_ai import ScheduleParseError, parse_schedule_text
+
+    wait_group_exit = process_groups.wait_group_exit
+
+    async def lost_proof(pid, **kwargs):
+        await wait_group_exit(pid, **kwargs)
+        raise asyncio.CancelledError("exit observer lost")
+
+    def argv(context):
+        return [sys.executable, "-c", "import time; time.sleep(60)"], {}
+
+    monkeypatch.setattr(process_groups, "wait_group_exit", lost_proof)
+    harness = Harness(replace(_stream_profile(), oneshot=OneshotAdapter.strict(argv, str)))
+
+    async def run(ctx):
+        return await harness.run_oneshot(ctx, timeout=0)
+
+    with pytest.raises(ScheduleParseError, match="could not confirm"):
+        await parse_schedule_text("remind me tomorrow", runner=run)
+    assert harness.drain_blockers()
+    with pytest.raises(RuntimeError, match="retirement was cancelled"):
+        await harness.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_oneshot_preserves_cancellation_despite_unconfirmed_exit(tmp_path, monkeypatch, short_process_shutdown):
     import os
     import signal
 
@@ -632,7 +659,7 @@ async def test_cancelled_oneshot_reports_unconfirmed_process_retirement(tmp_path
                 await asyncio.sleep(.01)
         pid = int(pid_file.read_text())
         task.cancel("shutdown")
-        with pytest.raises(RuntimeError, match="retirement.*unconfirmed"):
+        with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(asyncio.shield(task), 4)
         assert alive(pid), "the fault gate must leave the captured process unretired"
     finally:
@@ -683,9 +710,10 @@ async def test_cancelled_oneshot_retires_process_delivered_after_cancellation(
         else:
             if cleanup_wait == "cancelled":
                 invocation.cancel("second shutdown")
-            with pytest.raises(RuntimeError, match="retirement.*unconfirmed"):
+            with pytest.raises(asyncio.CancelledError, match="shutdown") as error:
                 async with asyncio.timeout(3):
                     await invocation
+            assert error.value.args == ("shutdown",)
             assert process.returncode is None
             # The failed public call retains its local retirement owner: a
             # late handle still gets reaped without calling the harness again.

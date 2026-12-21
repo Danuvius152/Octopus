@@ -86,5 +86,8 @@ test("the existing snapshot supplies an active card when the loaded window has o
   render(<>{rows.map((row) => <MessageBubble key={row.seq ?? "snapshot"} sessionId="s" message={row} />)}</>);
   expect(screen.getByText("/root/cached")).toBeInTheDocument();
   expect(screen.getByText("working")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: /cached/ }));
+  expect(screen.queryByText("Agent path")).toBeNull();
+  expect(screen.queryByText("Original task")).toBeNull();
   expect(screen.queryByText("helper finished")).not.toBeInTheDocument();
 });

@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AgentDelegationRequestCard } from "./AgentDelegationRequestCard";
 import { observeDelegations } from "../lib/delegationReads";
+import { sessions } from "../lib/sessionList";
 import { useSessionStore, type Delegation, type Message } from "../stores/sessionStore";
 
 const tool: Message = { role: "assistant", type: "tool_use", tool_name: "mcp__ask_agent__ask", tool_use_id: "call",
@@ -62,6 +63,24 @@ it("starts no continuous demand until both the document and chat panel are visib
   expect(fetch).toHaveBeenCalledTimes(2);
 });
 
+it("starts a current observation when the socket was replaced while hidden", async () => {
+  hidden = true;
+  const observe = vi.fn(async () => Response.json([{ ...round, phase: "waiting_answer" }]));
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => url.endsWith("/delegations") ? observe() : Response.json([{ id: "parent" }])));
+  render(card);
+  const source = { socket: {}, accountGeneration: useSessionStore.getState().accountGeneration };
+  try {
+    await act(async () => sessions.connect(source));
+    expect(observe).not.toHaveBeenCalled();
+    await act(async () => { hidden = false; fireEvent(document, new Event("visibilitychange")); });
+    expect(observe).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Waiting for an answer")).toBeVisible();
+  } finally {
+    cleanup();
+    sessions.disconnect(source);
+  }
+});
+
 it("keeps a shared one-shot reader alive when the final visible card releases its demand", async () => {
   let reply!: (response: Response) => void;
   let signal!: AbortSignal;
@@ -99,13 +118,14 @@ it("lets the original cancellation and its explicit confirmation settle while th
   expect(postSignal.aborted).toBe(false);
   await act(async () => { postReply(Response.json({})); });
   expect(screen.getByText(/Cancellation requested/)).toBeTruthy();
-  act(() => { fireEvent.click(screen.getByText("Refresh status")); });
+  act(() => { fireEvent.click(screen.getByRole("button", { name: "Refresh status" })); });
   await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
   expect(gets).toBe(2);
   expect(fetch).toHaveBeenLastCalledWith(expect.stringContaining("/delegations/child/rounds/round"), expect.anything());
   await act(async () => { confirmReply(Response.json({ ...round, state: "cancelled" })); });
   expect(screen.getByText("cancelled")).toBeTruthy();
-  expect(screen.getByText("Current status refreshed.")).toBeTruthy();
+  expect(screen.queryByText("Current status refreshed.")).toBeNull();
+  expect(screen.queryByText("Refresh status")).toBeNull();
   expect(posts).toBe(1);
   await act(async () => { hidden = false; fireEvent(document, new Event("visibilitychange")); });
   expect(gets).toBe(2);

@@ -68,6 +68,33 @@ def test_unlink_recreate_retires_identity_before_indexing(store, synchronize, sa
     retired(store, original)
 
 
+@pytest.mark.parametrize("same_bytes", [False, True])
+@pytest.mark.parametrize("path_first", [False, True])
+def test_batch_does_not_alias_deleted_id_to_recreated_path(store, same_bytes, path_first):
+    from server.wiki.batch_read import read_many
+    from server.wiki.contracts import ReadRequest
+
+    original = note(store)
+    path = store.path(original["path"])
+    raw = path.read_bytes()
+    path.unlink()
+    path.write_bytes(raw if same_bytes else b"# Replacement\n")
+    selectors = [original["path"], original["id"]]
+    if not path_first:
+        selectors.reverse()
+    result = read_many(store, [ReadRequest(doc=doc) for doc in selectors], 100)
+    items = {item["doc"]: item for item in result["items"]}
+    assert items[original["id"]]["status"] == "not_found"
+    assert "range_id" not in items[original["id"]]
+    retired(store, original)
+    current = store.read(original["path"])
+    assert items[original["path"]]["id"] == current["id"] != original["id"]
+    assert [piece["content"] for piece in result["ranges"]] == [current["content"]]
+    valid = read_many(store, [ReadRequest(doc=current[key]) for key in ("id", "path")], 100)
+    assert {item["range_id"] for item in valid["items"]} == {valid["ranges"][0]["id"]}
+    assert len(valid["ranges"]) == 1
+
+
 @pytest.fixture
 def assigned_store(tmp_path, monkeypatch):
     root = tmp_path / "vault"

@@ -1742,6 +1742,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/wiki/index-errors": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Index Errors */
+        get: operations["index_errors_api_wiki_index_errors_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/wiki/guide": {
         parameters: {
             query?: never;
@@ -4328,6 +4345,7 @@ export interface components {
              * @enum {string}
              */
             body_state: "inline" | "preview";
+            root_text?: components["schemas"]["RootTextRange"] | null;
             /** Detail Ref */
             detail_ref?: string | null;
             /**
@@ -4479,6 +4497,8 @@ export interface components {
             app_id?: string | null;
             /** Input Action */
             input_action?: ("send" | "steer" | "paused" | "queued" | "compact" | "wiki" | "preparing" | "retiring" | "no_target" | "unsupported" | "resume" | "restricted" | "configuration_changed" | "steer_pending_limit" | "steer_retention_limit") | null;
+            /** Input Reason */
+            input_reason?: ("capability_missing" | "route_mismatch" | "assembly_mismatch" | "configuration_changed" | "tools_changed" | "authority_revoked" | "earlier_delegation" | "earlier_background" | "earlier_message" | "earlier_compact") | null;
             /**
              * Can Steer
              * @default false
@@ -4560,6 +4580,13 @@ export interface components {
              * @default 0
              */
             next_message_seq: number;
+            root_text_preview?: components["schemas"]["RootTextPreview"] | null;
+            root_text_commit?: components["schemas"]["RootTextCommit"] | null;
+            /**
+             * Root Text Recheck
+             * @default false
+             */
+            root_text_recheck: boolean;
             /**
              * Messages
              * @default []
@@ -4593,6 +4620,8 @@ export interface components {
             stop_reason?: string | null;
             /** Status Seq */
             status_seq?: number | null;
+            /** Agent Path */
+            agent_path?: string | null;
             /**
              * Name
              * @default
@@ -5654,6 +5683,8 @@ export interface components {
              * @enum {string}
              */
             input_action: "send" | "steer" | "paused" | "queued" | "compact" | "wiki" | "preparing" | "retiring" | "no_target" | "unsupported" | "resume" | "restricted" | "configuration_changed" | "steer_pending_limit" | "steer_retention_limit";
+            /** Input Reason */
+            input_reason?: ("capability_missing" | "route_mismatch" | "assembly_mismatch" | "configuration_changed" | "tools_changed" | "authority_revoked" | "earlier_delegation" | "earlier_background" | "earlier_message" | "earlier_compact") | null;
             /**
              * Revision
              * @default 0
@@ -5668,6 +5699,9 @@ export interface components {
             active_request_id?: string | null;
             /** Active Operation */
             active_operation?: ("message" | "compact") | null;
+            stop_target?: components["schemas"]["StopTarget"] | null;
+            /** Stop Status */
+            stop_status?: ("stopping" | "unconfirmed") | null;
             idle_warning?: components["schemas"]["IdleWarning"] | null;
             activity?: components["schemas"]["AttemptActivity"] | null;
             /**
@@ -6059,6 +6093,8 @@ export interface components {
              * @enum {string}
              */
             current_state: "available" | "unavailable";
+            /** Current Index Pending */
+            current_index_pending?: number | null;
         };
         /** JobControlRequest */
         JobControlRequest: {
@@ -6159,6 +6195,11 @@ export interface components {
             operation: string;
             /** Status */
             status: string;
+            /**
+             * Readback Status
+             * @enum {string}
+             */
+            readback_status: "unknown" | "unverified" | "not_required";
             /** Reason */
             reason: string;
             /** Change Id */
@@ -6919,6 +6960,8 @@ export interface components {
             length: number;
             /** Expected Revision */
             expected_revision?: string | null;
+            /** Expected Text Revision */
+            expected_text_revision?: string | null;
             /** Location */
             location?: string | null;
         };
@@ -7033,6 +7076,43 @@ export interface components {
             dependency_generation: string;
             /** Review Key */
             review_key: string;
+        };
+        /** RootTextCommit */
+        RootTextCommit: {
+            /** Request Id */
+            request_id: string;
+            /** Attempt Id */
+            attempt_id: string;
+            /** Block Seq */
+            block_seq: number;
+            /** Committed Seq */
+            committed_seq: number;
+        };
+        /** RootTextPreview */
+        RootTextPreview: {
+            /** Content */
+            content: string;
+            root_text: components["schemas"]["RootTextRange"];
+        };
+        /**
+         * RootTextRange
+         * @description Safe UTF-8 interval and its delivered prefix, excluding a display ellipsis.
+         */
+        RootTextRange: {
+            /** Request Id */
+            request_id: string;
+            /** Attempt Id */
+            attempt_id: string;
+            /** Block Seq */
+            block_seq: number;
+            /** Start */
+            start: number;
+            /** End */
+            end: number;
+            /** Prefix Bytes */
+            prefix_bytes: number;
+            /** Truncated */
+            truncated: boolean;
         };
         /** RuntimeAttemptContext */
         RuntimeAttemptContext: {
@@ -7901,6 +7981,8 @@ export interface components {
             app_id?: string | null;
             /** Input Action */
             input_action?: ("send" | "steer" | "paused" | "queued" | "compact" | "wiki" | "preparing" | "retiring" | "no_target" | "unsupported" | "resume" | "restricted" | "configuration_changed" | "steer_pending_limit" | "steer_retention_limit") | null;
+            /** Input Reason */
+            input_reason?: ("capability_missing" | "route_mismatch" | "assembly_mismatch" | "configuration_changed" | "tools_changed" | "authority_revoked" | "earlier_delegation" | "earlier_background" | "earlier_message" | "earlier_compact") | null;
             /**
              * Can Steer
              * @default false
@@ -8044,6 +8126,8 @@ export interface components {
             app_id?: string | null;
             /** Input Action */
             input_action?: ("send" | "steer" | "paused" | "queued" | "compact" | "wiki" | "preparing" | "retiring" | "no_target" | "unsupported" | "resume" | "restricted" | "configuration_changed" | "steer_pending_limit" | "steer_retention_limit") | null;
+            /** Input Reason */
+            input_reason?: ("capability_missing" | "route_mismatch" | "assembly_mismatch" | "configuration_changed" | "tools_changed" | "authority_revoked" | "earlier_delegation" | "earlier_background" | "earlier_message" | "earlier_compact") | null;
             /**
              * Can Steer
              * @default false
@@ -8237,6 +8321,12 @@ export interface components {
             location: string;
             /** Resource */
             resource: string;
+            /** Occurrence */
+            occurrence?: string | null;
+            /** Original Location */
+            original_location?: string | null;
+            /** Text Revision */
+            text_revision?: string | null;
         };
         /** StartBgTaskRequest */
         StartBgTaskRequest: {
@@ -8271,6 +8361,20 @@ export interface components {
             purpose: "consultation" | "ticket_review";
             /** Caller Request Id */
             caller_request_id?: string | null;
+        };
+        /** StopTarget */
+        StopTarget: {
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "request" | "claude_host";
+            /** Request Id */
+            request_id: string;
+            /** Attempt Id */
+            attempt_id: string | null;
+            /** Revision */
+            revision: number;
         };
         /**
          * SubagentDefinition
@@ -8335,6 +8439,8 @@ export interface components {
             stop_reason?: string | null;
             /** Status Seq */
             status_seq?: number | null;
+            /** Agent Path */
+            agent_path?: string | null;
             /**
              * Name
              * @default
@@ -12651,6 +12757,39 @@ export interface operations {
             };
         };
     };
+    index_errors_api_wiki_index_errors_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string | null;
+                token?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_guide_api_wiki_guide_get: {
         parameters: {
             query: {
@@ -12731,6 +12870,7 @@ export interface operations {
                 start?: number;
                 length?: number;
                 expected_revision?: string | null;
+                expected_text_revision?: string | null;
                 page?: number | null;
                 view?: "full" | "compact";
                 location?: string | null;

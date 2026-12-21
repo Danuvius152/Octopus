@@ -232,16 +232,27 @@ it("clears the acknowledged version across a service change while the list confi
   await waitFor(() => expect(useSessionStore.getState().applications[0].status).toBe("building"));
 });
 
-it("reports denied reads and retains typed text without claiming it was saved", () => {
+it("keeps retry after consecutive read and write failures on an App draft", () => {
+  const key = 'octopus.text-draft.v1:["draft-account","application","a"]';
+  sessionStorage.setItem(key, "Old App edit");
   const getItem = Storage.prototype.getItem;
-  vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, key) {
+  const denied = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, key) {
     if (key.startsWith("octopus.text-draft.v1:")) throw new DOMException("denied", "SecurityError");
     return getItem.call(this, key);
   });
   render(<ApplicationView onToggleSidebar={() => {}} />); open();
-  expect(screen.getByText(/Text draft could not be saved/)).toBeVisible();
+  expect(screen.getByText(/draft could not be read/i)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Retry draft check" })).toBeVisible();
+  const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new DOMException("full"); });
   edit("still editable");
+  expect(screen.getByText(/could not be saved/i)).toBeVisible();
+  expect(screen.getByText(/draft could not be read/i)).toBeVisible();
+  denied.mockRestore();
+  full.mockRestore();
+  fireEvent.click(screen.getByRole("button", { name: "Retry draft check" }));
   expect(box().value).toBe("still editable");
+  expect(sessionStorage.getItem(key)).toBe("still editable");
+  expect(screen.queryByText(/could not be (read|saved)/i)).toBeNull();
 });
 
 it("clears a saved unopened App on confirmed deletion even before identity arrives", async () => {

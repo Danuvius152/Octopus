@@ -59,6 +59,19 @@ def normalize(value):
     return item
 
 
+def decode_payload(raw: str) -> dict[str, Any]:
+    """Old jobs have no command note. Never synthesize one during recovery."""
+    from .store import WikiError
+
+    try:
+        payload = json.loads(raw)
+        if not isinstance(payload, dict) or not isinstance(payload.get("command_note", ""), str):
+            raise ValueError("invalid job payload or command_note")
+        return payload
+    except (ValueError, TypeError, RecursionError) as error:
+        raise WikiError("Wiki job payload or command_note is malformed; durable evidence retained", 503) from error
+
+
 def parse(raw):
     """Strict JSON array syntax, shared with the finite storage preparation."""
     from .store import WikiError

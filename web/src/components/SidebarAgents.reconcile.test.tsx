@@ -103,6 +103,26 @@ it("merges offline additions while preserving updates and archive events newer t
   expect(screen.getByText("Offline addition")).toBeVisible();
 });
 
+it("an incomplete unpin receipt cannot supersede a full WS update by timestamp", async () => {
+  const original = { ...agent("a", "Old A"), updated_at: "2026-01-01T00:00:00Z" };
+  const updated = { ...original, name: "Current A", updated_at: "2026-01-01T00:00:01Z" };
+  useSessionStore.setState({ agents: [original] });
+  const unpin = deferred<Response>();
+  const fetcher = vi.fn(async (url: string) => {
+    if (url.endsWith("/a/unpin")) return unpin.promise;
+    if (url.endsWith("/api/agents")) return Response.json([original]);
+    return Response.json([]);
+  });
+  vi.stubGlobal("fetch", fetcher);
+  render(<SidebarAgents />);
+  fireEvent.click(await screen.findByLabelText("Unpin Old A from the sidebar"));
+  expect(fetcher).toHaveBeenCalledWith(expect.stringMatching(/\/a\/unpin$/), expect.objectContaining({ method: "POST" }));
+  act(() => handleWsMessage({ type: "agent_updated", agent: updated }));
+  await act(async () => unpin.resolve(Response.json({ id: "a", updated_at: "2026-01-01T00:00:02Z" })));
+  expect(useSessionStore.getState().agents).toEqual([updated]);
+  expect(screen.getByLabelText("Unpin Current A from the sidebar")).toBeInTheDocument();
+});
+
 it("a late pin receipt cannot revive an agent archived during the request", async () => {
   let finish!: (response: Response) => void;
   vi.stubGlobal("fetch", vi.fn((url: string) => {

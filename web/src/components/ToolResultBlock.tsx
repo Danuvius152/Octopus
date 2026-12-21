@@ -58,7 +58,7 @@ export function ToolResultBlock({ message, call, sessionId, onExpand, onExpanded
   }
   const shown = current?.tool_output_message ?? message;
   const presentation = toolResultPresentation(shown);
-  const { parts, errored, savedPath, label, changes, extra, exit } = presentation;
+  const { parts, errored, savedPath, label, changes, extra, visibleExit } = presentation;
   // Keep locally verified status, but give incoming text the same preview
   // that the transcript uses to decide whether there is new output.
   const shared = !expanded && shown !== message ? toolResultPresentation(message) : presentation;
@@ -94,7 +94,7 @@ export function ToolResultBlock({ message, call, sessionId, onExpand, onExpanded
             errored ? "text-destructive" : "text-green-700"
           }`}
           data-tool-result-error={errored || undefined}
-          data-tool-result-exit={exit}
+          data-tool-result-exit={visibleExit}
         >
           {label}
         </span>

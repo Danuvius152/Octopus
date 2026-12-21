@@ -303,6 +303,27 @@ async def test_client_construction_failure_releases_original_wiki_write(sapphire
         app_bridge.reopen(user_id=ctx["owner"])
 
 
+async def test_stale_save_after_move_retains_draft_without_recreating_identity(sapphire_proxy):
+    ctx = sapphire_proxy
+    client, headers = ctx["client"], ctx["headers"]
+    store = app_bridge.registry.store(ctx["owner"])
+    original = store.read("note.md")
+    (ctx["root"] / "note.md").rename(ctx["root"] / "moved.md")
+    store.synchronize()
+    draft = "# Keep my draft"
+    response = await client.post(ctx["base"] + "/api/save?vault=obv", headers=headers,
+                                json={"path": "note.md", "content": draft, "revision": original["revision"]})
+    assert response.status_code == 409
+    changes = await client.get("/api/wiki/history", headers=headers, params={"path": "note.md"})
+    conflict, = changes.json()["items"]
+    assert conflict["status"] == "conflict" and conflict["proposed_content"] == draft
+    assert not (ctx["root"] / "note.md").exists()
+    assert store.read("moved.md")["id"] == original["id"]
+    with store.connect() as db:
+        assert not db.execute("SELECT 1 FROM document_identities WHERE path='note.md'").fetchone()
+    assert not (ctx["state"] / "external-change.json").exists()
+
+
 @pytest.mark.parametrize("vaults", [
     ["obv", "invalid"], ["", "obv", "invalid"],
     ["obv", "", "invalid", ""], ["obv", "obv"], ["", "obv", ""],

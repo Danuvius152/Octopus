@@ -1268,6 +1268,8 @@ async def test_bound_app_token_can_edit_only_its_registered_wiki(
     vault = tmp_path / "vault"
     vault.mkdir()
     (vault / "note.md").write_text("# 主库\n正文")
+    (vault / "condition.html").write_text("<p>Original claim")
+    (vault / "consumer.md").write_text("---\nsources: [{resource: condition.html, location: L1}]\n---\n# Consumer")
     config = await configure(client, vault)
     manager = ApplicationManager()
     manager.bind(session_mgr=wiki_api.session_manager, db=wiki_api.session_manager.db)
@@ -1295,6 +1297,18 @@ async def test_bound_app_token_can_edit_only_its_registered_wiki(
         )
         assert response.status_code == 200, response.text
         app_headers = {"Authorization": f"Bearer {app_scope_token('sapphire')}"}
+        article = (await client.get("/apps/sapphire/wiki/read?doc=consumer.md", headers=app_headers)).json()
+        source = (await client.get("/apps/sapphire/wiki/read?doc=condition.html", headers=app_headers)).json()
+        continued = await client.get("/apps/sapphire/wiki/read", headers=app_headers, params={
+            "doc": source["id"], "start": 9, "expected_revision": source["revision"],
+            "expected_text_revision": source["text_revision"]})
+        assert continued.status_code == 200 and continued.json()["content"] == "claim", continued.text
+        denied = await client.post("/apps/sapphire/wiki/revise", headers=app_headers, json={
+            "operation": "confirm_sources", "reason": "Application cannot attest for the account owner",
+            "doc": article["id"], "expected_revision": article["revision"], "checks": [{
+                "resource": "condition.html", "doc": source["id"], "revision": source["revision"],
+                "text_revision": source["text_revision"], "location": "L1"}]})
+        assert denied.status_code == 403, denied.text
         original = await client.get(
             "/apps/sapphire/wiki/read?doc=note.md", headers=app_headers
         )
@@ -2214,7 +2228,7 @@ async def test_note_move_preserves_identity_ownership_and_source_relations(
         with history.locked():
             paths = ["Library/a.md", "Library/b.md"]
             entry = {
-                "version": 2,
+                "version": 3, "phase": "dispatched",
                 "id": uuid.uuid4().hex,
                 "source_binding_protocol": 1,
                 "before": history.capture_external(paths),

@@ -38,6 +38,7 @@ from .applications import (
 )
 from .config import settings
 from .process_groups import drain_process_pipes, wait_group_exit
+from .service_health import ServiceUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -658,10 +659,15 @@ class BackendSupervisor:
                 return result
             # Withdraw only this waiter. Neither app lock belongs to the
             # request while the supervisor completes the original retirement.
-            try:
-                await self._join_retirement(result)
-            except Exception as exc:
-                raise BackendCapacityError("Application backend retirement unconfirmed") from exc
+            await self._join_for_admission(result)
+
+    async def _join_for_admission(self, task: asyncio.Task[None]) -> None:
+        try:
+            await self._join_retirement(task)
+        except ServiceUnavailable:
+            raise
+        except Exception as exc:
+            raise BackendCapacityError("Application backend retirement unconfirmed") from exc
 
     def _check_admission(self, st: BackendState, control: int) -> None:
         if self._shutting_down or st.app_id in self._blocked_apps:
@@ -716,7 +722,7 @@ class BackendSupervisor:
                         st._operation = None
                     retirement = None
             if retirement is not None:
-                await self._join_retirement(retirement)
+                await self._join_for_admission(retirement)
             else:
                 # Keep same-app admission serialized across LRU selection,
                 # without holding a lifecycle lock while stopping another app.
@@ -1140,9 +1146,15 @@ class BackendSupervisor:
                 continue
             if now - st.last_used < IDLE_TIMEOUT_S:
                 continue
-            task = await self._reclaim(st, "stopping after idle timeout")
-            await self._join_retirement(task)
-            stopped += 1
+            try:
+                task = await self._reclaim(st, "stopping after idle timeout")
+                await self._join_retirement(task)
+            except ServiceUnavailable:
+                raise
+            except Exception:
+                logger.exception("Application %s idle retirement failed", st.app_id)
+            else:
+                stopped += 1
         return stopped
 
     async def _reap_loop(self) -> None:
@@ -1150,7 +1162,7 @@ class BackendSupervisor:
             try:
                 await asyncio.sleep(REAP_INTERVAL_S)
                 await self.reap_idle()
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, ServiceUnavailable):
                 raise
             except Exception:
                 logger.exception("backend reaper iteration failed")

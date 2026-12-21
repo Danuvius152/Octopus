@@ -88,8 +88,7 @@ class Requirement:
     platform_test: str | None = None
 
 
-AGY_MOUNT = frozenset({"tests/test_antigravity_acp_input.py", "tests/test_antigravity_acp_questions.py",
-                       "tests/test_antigravity_steering.py"})
+AGY_MOUNT = frozenset({"tests/test_antigravity_acp_questions.py", "tests/test_ask_mcp.py"})
 FORK = frozenset({"tests/test_fork_helpers.py"})
 PIDFD = {
     "tests/test_agents_api.py", "tests/test_bg_tasks.py", "tests/test_delegation_restart_recording.py",

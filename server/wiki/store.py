@@ -25,14 +25,16 @@ from ..service_health import ServiceHealth
 from . import (
     catalog,
     portable_metadata,
+    protocols,
     search_index,
     source_bindings,
     source_confirmations,
     storage,
     uids,
 )
+from . import extract as extraction_rules
 from . import format as document_format
-from .extract import HTML_BODY_VERSION, SUPPORTED, extract
+from .extract import SUPPORTED, extract
 from .formats import MARKDOWN_QUERY_CONTRACT, MARKDOWN_SQL
 from .line_coordinates import LineCoordinates
 
@@ -96,10 +98,38 @@ class _DocumentRead:
     original_text: str | None
     lines: LineCoordinates
     page_offset: int
+    extraction: str | None
 
 
 def revision(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
+
+
+def check_read_version(document, expected_revision, expected_text_revision, *, start=0, location=None, reuse=False):
+    positioned = start or location is not None or reuse
+    html = document["path"].lower().endswith((".html", ".htm"))
+    if ((html and positioned and (not expected_revision or not expected_text_revision))
+            or (expected_revision is not None and expected_revision != document["revision"])
+            or (expected_text_revision is not None and expected_text_revision != document.get("text_revision"))):
+        raise WikiError("Document changed or version missing; restart at 0 without location or reuse, "
+                        "then select the passage again with expected_revision and expected_text_revision", 409)
+
+
+def read_status(document):
+    if not is_maintainable_text(document["path"]) or document["quality"] == "excluded":
+        return "excluded"
+    if document["quality"] == "error" or not document.get("text_revision"):
+        return "unavailable"
+    return "ok"
+
+
+def extract_for_index(raw: bytes, suffix: str) -> dict:
+    """Unexpected failures lack a reusable extraction version and are retried."""
+    try:
+        return extract(raw, suffix)
+    except Exception as exc:
+        return {"text": "", "pages": [], "quality": "error",
+                "metadata": {"error": f"{type(exc).__name__}: {exc}"}}
 
 
 def stat_revision(stat: os.stat_result) -> str:
@@ -122,6 +152,18 @@ def asset_reason(relative: str) -> str | None:
     return None
 
 
+def document_kind(relative, metadata):
+    if exclusion := asset_reason(relative):
+        metadata["asset_reason"] = exclusion
+        return "asset"
+    metadata.pop("asset_reason", None)
+    kind = metadata.get("kind")
+    if kind in {"source", "concept", "topic", "submission"}:
+        return kind
+    return {"source": "source", "reference": "source", "concept": "concept",
+            "navigation": "topic", "synthesis": "topic"}.get(metadata.get("doc_role", ""), "original")
+
+
 def is_maintainable_text(relative: str) -> bool:
     """Text qualification, independent of navigation class and file existence.
 
@@ -130,7 +172,7 @@ def is_maintainable_text(relative: str) -> bool:
     this predicate grants neither a task assignment nor permission to create.
     """
     path = PurePosixPath(relative)
-    if path.suffix.lower() not in {".md", ".markdown", ".txt", ".html", ".htm"}:
+    if path.suffix.lower() not in extraction_rules.TEXT_SUFFIXES:
         return False
     if not asset_reason(relative):
         return True
@@ -147,6 +189,25 @@ def enumeration_error(error: OSError) -> None:
     raise error
 
 
+def vault_path(root: Path, relative: str) -> Path:
+    logical = PurePosixPath(relative)
+    if (
+        not relative
+        or logical.is_absolute()
+        or "\\" in relative
+        or any(p in {"", ".", "..", ".git"} for p in relative.split("/"))
+    ):
+        raise WikiError("Invalid vault-relative path", 404)
+    target = root.joinpath(*logical.parts)
+    if not target.resolve().is_relative_to(root):
+        raise WikiError("Path escapes vault", 404)
+    for parent in [target, *target.parents]:
+        if parent == root:
+            break
+        if parent.is_symlink():
+            raise WikiError("Symlink access is not supported", 404)
+    return target
+
 def vault_read(function):
     @functools.wraps(function)
     def locked(self, *args, **kwargs):
@@ -157,16 +218,22 @@ def vault_read(function):
         from .events import ObservationUnavailable
         from .history import WikiHistory
 
+        navigation = function.__name__ in {"search", "documents"}
+        catalog_read = navigation or function.__name__ == "index_errors"
         if function.__name__ != "refresh":
             try:
-                self.synchronize()
+                # Navigation may fall back to retained rows, but the failed
+                # watch must first unwind and record its gap in the inbox.
+                with self.events.watching() if navigation else contextlib.nullcontext():
+                    self.synchronize()
             except WikiError as error:
-                if error.status != 503 or function.__name__ not in {"search", "documents"}:
+                if error.status != 503 or not catalog_read or isinstance(error, ObservationUnavailable):
                     raise
         history = WikiHistory(self)
         # Graph reads a live center and read_snapshot repairs its index.
         # Only catalog projections can retain a shared lock after synchronization.
-        with history.locked(shared=function.__name__ in {"search", "documents"}):
+        with history.locked(shared=catalog_read):
+            history.require_settled()
             try:
                 return function(self, *args, **kwargs)
             except ObservationUnavailable:
@@ -227,8 +294,6 @@ class WikiStore:
         if not create and (not self.db_path.is_file() or self.db_path.is_symlink()):
             raise WikiError("Wiki ledger database is missing; retained registration cannot create a replacement", 503)
         if self.db_path.exists() or self.db_path.is_symlink():
-            from . import protocols
-
             binding = protocols.registration_preflight(state.resolve(), health=self.health)
             if binding is not None and binding != {"root": str(self.root), "vault_id": vault_id}:
                 raise WikiError("Wiki ledger root or vault binding changed; durable state retained", 503)
@@ -407,7 +472,7 @@ class WikiStore:
             return self._index_state(error_limit=error_limit)
 
     def _index_state(self, db: sqlite3.Connection | None = None, *, error_limit: int | None = None) -> dict[str, Any]:
-        from .index_state import DOCUMENT_ERROR, summary
+        from .index_state import DOCUMENT_ERROR, document_error, summary
 
         if error_limit is not None and (type(error_limit) is not int or error_limit < 0):
             raise ValueError("Diagnostic sample limit must be a nonnegative integer")
@@ -415,7 +480,7 @@ class WikiStore:
             if not connection.in_transaction:
                 connection.execute("BEGIN")
             state = summary(connection, self.events.needs_reconciliation)
-            diagnostics = state.pop("index_diagnostics")
+            diagnostics = list(state.pop("index_diagnostics").values())
             errors = []
             if state["index_error_count"] > len(diagnostics) and error_limit != 0:
                 query = f"SELECT path,metadata FROM documents WHERE {DOCUMENT_ERROR} ORDER BY id"
@@ -424,7 +489,7 @@ class WikiStore:
                     query += " LIMIT ?"
                 for row in connection.execute(query, parameters):
                     metadata = json.loads(row["metadata"])
-                    errors.append({"path": row["path"], "error": metadata.get("frontmatter_error") or metadata.get("error", "Extraction failed")})
+                    errors.append({"path": row["path"], "error": document_error(metadata)})
             remaining = diagnostics if error_limit is None else diagnostics[:max(0, error_limit - len(errors))]
             errors.extend({"path": "", "error": error} for error in remaining)
         if state["index_error_count"] > len(errors):
@@ -456,20 +521,32 @@ class WikiStore:
             return False
         return True
 
-    def synchronize(self, *, dirty=True, removed_paths=frozenset(), journal_moves=(), source_plans=None) -> None:
+    def synchronize(self, *, dirty=True, removed_paths=frozenset(), journal_moves=(), source_plans=None, external=None) -> None:
         with self.operation():
-            if dirty and not removed_paths and not journal_moves and not source_plans and self.is_idle_clean():
+            if (dirty and not removed_paths and not journal_moves and not source_plans and self.is_idle_clean()
+                    and not protocols.external_pending(self.state)):
                 return
-            self._synchronize(dirty=dirty, removed_paths=removed_paths, journal_moves=journal_moves, source_plans=source_plans)
+            self._synchronize(dirty=dirty, removed_paths=removed_paths, journal_moves=journal_moves,
+                              source_plans=source_plans, external=external)
 
-    def _synchronize(self, *, dirty=True, removed_paths=frozenset(), journal_moves=(), source_plans=None) -> None:
+    def _synchronize(self, *, dirty=True, removed_paths=frozenset(), journal_moves=(), source_plans=None, external=None) -> None:
         """Consume only known changes; full compensation is a background job."""
         if getattr(self._synchronizing, "active", False):
             return
         from .events import ObservationUnavailable
         from .history import WikiHistory
 
-        with WikiHistory(self).locked():
+        history = WikiHistory(self)
+        with history.locked():
+            if getattr(self._local, "shutdown_access", False) and protocols.external_pending(self.state):
+                # Writers have retired. Persist the final kernel observations
+                # for recovery without indexing or acknowledging them.
+                self.events.queued.merge(self.events.drain())
+                return
+            if external is None:
+                history.require_settled()
+            else:
+                history.read_external(expected=external)
             self._idle_clean = False
             self._idle_clean_db_stat = None
             self._synchronizing.active = True
@@ -509,6 +586,13 @@ class WikiStore:
                                 paths.update((Path(directory) / name).relative_to(self.root).as_posix() for name in files if not name.startswith("."))
                         prefix = relative.rstrip("/") + "/"
                         paths.update(row[0] for row in db.execute("SELECT path FROM document_identities WHERE substr(path,1,?)=?", (len(prefix), prefix)))
+                    # The restore transaction owns the destination's first
+                    # projection. Its source declarations may live solely in
+                    # the managed row that is still in the trash binding.
+                    if external and external["version"] == 3 and external["reason"] == "restore":
+                        destination = external["restore_input"]["path"]
+                        if destination not in external["before"]:
+                            paths.discard(destination)
                     # Moves must be discovered before missing identities detach.
                     for relative in sorted(paths):
                         target = self.observed_path(relative)
@@ -521,6 +605,8 @@ class WikiStore:
                         target = self.observed_path(relative)
                         if target is None or not target.is_file() or any(part.startswith(".") for part in PurePosixPath(relative).parts):
                             self.detach_path(db, relative)
+                        elif target.suffix.lower() not in SUPPORTED:
+                            self._remove_projection(db, relative)
                     catalog.finish(db)
                     if self.events.journal is not None:
                         self.events.journal.mark_applied(db, events.receipts)
@@ -551,23 +637,7 @@ class WikiStore:
                 yield db
 
     def path(self, relative: str) -> Path:
-        logical = PurePosixPath(relative)
-        if (
-            not relative
-            or logical.is_absolute()
-            or "\\" in relative
-            or any(p in {"", ".", "..", ".git"} for p in relative.split("/"))
-        ):
-            raise WikiError("Invalid vault-relative path", 404)
-        target = self.root.joinpath(*logical.parts)
-        if not target.resolve().is_relative_to(self.root):
-            raise WikiError("Path escapes vault", 404)
-        for parent in [target, *target.parents]:
-            if parent == self.root:
-                break
-            if parent.is_symlink():
-                raise WikiError("Symlink access is not supported", 404)
-        return target
+        return vault_path(self.root, relative)
 
     def observed_path(self, relative: str) -> Path | None:
         """Unsupported external entries cannot become indexed documents."""
@@ -733,6 +803,14 @@ class WikiStore:
             )
         return doc_id
 
+    @staticmethod
+    def _remove_projection(db, relative):
+        """Losing visibility invalidates pages even when a move keeps the identity."""
+        if not db.execute("DELETE FROM documents WHERE path=?", (relative,)).rowcount:
+            return False
+        db.execute("UPDATE index_state SET epoch=epoch+1 WHERE singleton=1")
+        return True
+
     def detach_path(self, db, relative):
         """Observed deletion ends a binding; historical IDs remain tombstones."""
         from . import origins
@@ -742,10 +820,18 @@ class WikiStore:
             "UPDATE document_identities SET path=NULL,file_key='' WHERE path=?",
             (relative,),
         )
-        if db.execute("DELETE FROM documents WHERE path=?", (relative,)).rowcount:
-            db.execute("UPDATE index_state SET epoch=epoch+1 WHERE singleton=1")
+        if self._remove_projection(db, relative):
             db.execute("UPDATE wiki_edges SET status='missing' WHERE target_doc IN (SELECT id FROM document_identities WHERE path IS NULL)")
         db.execute("DELETE FROM managed_notes WHERE path=?", (relative,))
+
+    @staticmethod
+    def _index_navigation(db, doc_id, metadata, parsed):
+        row = db.execute("SELECT * FROM documents WHERE id=?", (doc_id,)).fetchone()
+        assert row is not None
+        managed = db.execute("SELECT metadata FROM managed_notes WHERE path=?", (row["path"],)).fetchone()
+        catalog.index(db, row, metadata | (json.loads(managed[0]) if managed else {}))
+        search_index.index(db, row, metadata, parsed=parsed)
+        return row
 
     def record_resource_error(
         self, db: sqlite3.Connection, relative: str, error: DocumentTooLarge,
@@ -761,15 +847,24 @@ class WikiStore:
         if (existing is not None and existing["quality"] == "error" and existing["signature"] == signature
                 and existing["metadata"] == json.dumps(metadata, ensure_ascii=False)):
             return existing
-        if existing is not None:
+        # A move invalidates path-derived names even when the new original
+        # cannot be opened. Project only the retained text or an empty stub.
+        if existing is None or not existing["signature"]:
+            parsed = document_format.parse(existing["text"] if existing else "")
+            title = metadata.get("title") or parsed.title(Path(relative).stem)
+            kind = document_kind(relative, metadata)
+            db.execute("""INSERT INTO documents VALUES(?,?,'',?,?,'','[]','error',?,?)
+                ON CONFLICT(id) DO UPDATE SET title=excluded.title,kind=excluded.kind,
+                quality='error',metadata=excluded.metadata,signature=excluded.signature""",
+                       (doc_id, relative, title, kind, json.dumps(metadata, ensure_ascii=False), signature))
+            self._index_navigation(db, doc_id, metadata, parsed)
+            db.execute("UPDATE raw_materials SET path=? WHERE doc_id=?", (relative, doc_id))
+        else:
             db.execute("UPDATE documents SET quality='error',metadata=?,signature=? WHERE id=?",
                        (json.dumps(metadata, ensure_ascii=False), signature, doc_id))
-        else:
-            db.execute("INSERT INTO documents VALUES(?,?,?,?,'original','','[]','error',?,?)",
-                       (doc_id, relative, "", Path(relative).stem, json.dumps(metadata, ensure_ascii=False), signature))
-            row = db.execute("SELECT * FROM documents WHERE id=?", (doc_id,)).fetchone()
-            catalog.index(db, row, metadata)
-            search_index.index(db, row, metadata)
+            db.execute("""INSERT OR IGNORE INTO catalog_dirty SELECT source_doc FROM wiki_edges
+                          WHERE target_doc=? AND relation IN ('markdown_link','wikilink') AND location<>''""",
+                       (doc_id,))
         db.execute("UPDATE index_state SET epoch=epoch+1 WHERE singleton=1")
         if finalize:
             catalog.finish(db)
@@ -823,12 +918,8 @@ class WikiStore:
             and not previous_metadata.get("resource_error")
             and existing["signature"]
             and existing["revision"] == digest
-            and previous_metadata.get("pipeline_version")
-            == "octopus-extract-v3"
-            and previous_metadata.get("format_version") == document_format.VERSION
+            and extraction_rules.current(relative, previous_metadata)
             and previous_metadata.get("metadata_validation_version") == portable_metadata.VERSION
-            and (path.suffix.lower() not in {".html", ".htm"}
-                 or previous_metadata.get("html_body_version") == HTML_BODY_VERSION)
         ):
             from . import materials
 
@@ -846,15 +937,7 @@ class WikiStore:
             return db.execute(
                 "SELECT * FROM documents WHERE id=?", (existing["id"],)
             ).fetchone()
-        try:
-            extracted = prepared["extracted"] if prepared is not None else extract(raw, path.suffix.lower())
-        except Exception as exc:
-            extracted = {
-                "text": "",
-                "pages": [],
-                "quality": "error",
-                "metadata": {"error": f"{type(exc).__name__}: {exc}"},
-            }
+        extracted = prepared["extracted"] if prepared is not None else extract_for_index(raw, path.suffix.lower())
         text = extracted["text"]
         metadata = dict(extracted["metadata"])
         metadata["metadata_validation_version"] = portable_metadata.VERSION
@@ -869,13 +952,6 @@ class WikiStore:
             }
         except (ValueError, TypeError, RecursionError):
             metadata["metadata_error"] = "Invalid octopus-wiki metadata"
-        kind = metadata.get("kind", "original")
-        if kind not in {"original", "source", "concept", "topic", "submission"}:
-            kind = "original"
-        exclusion = asset_reason(relative)
-        if exclusion:
-            kind = "asset"
-            metadata["asset_reason"] = exclusion
         if parsed.error and existing is not None and existing["id"] == doc_id:
             if not previous_metadata.get("frontmatter_error") or previous_metadata.get("frontmatter_retained_from"):
                 for name in ("title", "description", "type", "status", "resource", "uid",
@@ -889,8 +965,7 @@ class WikiStore:
         if parsed.error and metadata.get("frontmatter_retained_from"):
             projection["doc_role"] = metadata.get("doc_role", "unknown")
         metadata |= projection
-        if kind == "original":
-            kind = {"source": "source", "reference": "source", "concept": "concept", "navigation": "topic", "synthesis": "topic"}.get(metadata.get("doc_role", ""), kind)
+        kind = document_kind(relative, metadata)
         uids.observe(db, doc_id, metadata)
         title = metadata.get("title") or parsed.title(path.stem)
         db.execute(
@@ -911,11 +986,7 @@ class WikiStore:
                 signature,
             ),
         )
-        row = db.execute("SELECT * FROM documents WHERE id=?", (doc_id,)).fetchone()
-        assert row is not None
-        managed = db.execute("SELECT metadata FROM managed_notes WHERE path=?", (relative,)).fetchone()
-        catalog.index(db, row, metadata | (json.loads(managed[0]) if managed else {}))
-        search_index.index(db, row, metadata, parsed=parsed)
+        row = self._index_navigation(db, doc_id, metadata, parsed)
         from . import materials
 
         materials.index(db, row, raw)
@@ -963,9 +1034,21 @@ class WikiStore:
                     found.add(relative)
                     stat = path.stat()
                     old = db.execute(
-                        "SELECT d.signature,n.version,p.revision,p.ownership,coalesce(m.regions,''),NOT EXISTS(SELECT 1 FROM search_sections s WHERE s.doc_id=d.id) OR EXISTS(SELECT 1 FROM search_sections s LEFT JOIN search_fts f ON f.rowid=s.id WHERE s.doc_id=d.id AND f.rowid IS NULL),json_extract(d.metadata,'$.format_version'),json_extract(d.metadata,'$.html_body_version'),o.state FROM documents d LEFT JOIN search_documents n ON n.doc_id=d.id LEFT JOIN raw_materials p ON p.doc_id=d.id LEFT JOIN managed_notes m ON m.path=d.path LEFT JOIN material_origins o ON o.doc_id=d.id WHERE d.path=?", (relative,)
+                        """SELECT d.signature,n.version,p.revision,p.ownership,coalesce(m.regions,''),
+                        NOT EXISTS(SELECT 1 FROM search_sections s WHERE s.doc_id=d.id) OR EXISTS(
+                            SELECT 1 FROM search_sections s LEFT JOIN search_fts f ON f.rowid=s.id
+                            WHERE s.doc_id=d.id AND f.rowid IS NULL),
+                        json_extract(d.metadata,'$.format_version'),json_extract(d.metadata,'$.html_body_version'),
+                        o.state,json_extract(d.metadata,'$.pipeline_version') FROM documents d
+                        LEFT JOIN search_documents n ON n.doc_id=d.id LEFT JOIN raw_materials p ON p.doc_id=d.id
+                        LEFT JOIN managed_notes m ON m.path=d.path LEFT JOIN material_origins o ON o.doc_id=d.id
+                        WHERE d.path=?""", (relative,)
                     ).fetchone()
-                    if relative in queued.written or old is None or old[0] != f"{stat.st_mtime_ns}:{stat.st_size}:v3" or old[1] != search_index.VERSION or old[5] or old[6] != document_format.VERSION or (path.suffix.lower() in {".html", ".htm"} and old[7] != HTML_BODY_VERSION) or (not asset_reason(relative) and (old[2] is None or old[3] != materials.ownership(old[4], old[8]))):
+                    if (relative in queued.written or old is None or old[0] != f"{stat.st_mtime_ns}:{stat.st_size}:v3"
+                            or old[1] != search_index.VERSION or old[5]
+                            or not extraction_rules.current(relative, {"format_version": old[6],
+                                "html_body_version": old[7], "pipeline_version": old[9]})
+                            or (not asset_reason(relative) and (old[2] is None or old[3] != materials.ownership(old[4], old[8])))):
                         self._index(db, relative, finalize=False)
             # Discover moves before detaching missing paths. This also covers
             # missing files when only the durable ledger survived a rebuild.
@@ -973,9 +1056,9 @@ class WikiStore:
                 observed = self.observed_path(row["path"])
                 if observed is None or not observed.is_file() or any(part.startswith(".") for part in PurePosixPath(row["path"]).parts):
                     self.detach_path(db, row["path"])
-            for row in db.execute("SELECT id,path FROM documents").fetchall():
+            for row in db.execute("SELECT path FROM documents").fetchall():
                 if row["path"] not in found:
-                    db.execute("DELETE FROM documents WHERE id=?", (row["id"],))
+                    self._remove_projection(db, row["path"])
             catalog.finish(db)
             db.execute("UPDATE index_state SET checked_at=?,error=NULL WHERE singleton=1", (datetime.now(UTC).isoformat(),))
             if self.events.journal is not None:
@@ -1020,6 +1103,7 @@ class WikiStore:
     def indexed_metadata(self, row, *, db=None):
         """Navigation metadata only; current evidence is read separately."""
         native = json.loads(row["metadata"])
+        native.pop("html_anchors", None)
         if "managed_metadata" in row.keys():
             supplied = json.loads(row["managed_metadata"] or "{}")
         else:
@@ -1034,6 +1118,7 @@ class WikiStore:
 
     def public(self, row: sqlite3.Row, *, raw: bytes | None = None, db: sqlite3.Connection | None = None) -> dict[str, Any]:
         metadata = json.loads(row["metadata"])
+        metadata.pop("html_anchors", None)
         from .sections import managed_metadata
 
         if metadata.get("resource_error"):
@@ -1082,9 +1167,9 @@ class WikiStore:
                             original["path"] = source["path"]
                 if ref.get("resource_error"):
                     ref["status"], current = "version_unknown", None
-                else:
+                elif current != ref["current_revision"]:
                     ref["status"] = source_confirmations.status(ref["status"], ref.get("revision"), current,
-                        ref if "confirmed_revision" in ref else None)
+                        ref if "confirmed_revision" in ref else None, path=ref.get("path"))
                 ref["current_revision"] = current
                 if source_confirmations.is_stale(ref):
                     stale = True
@@ -1206,6 +1291,12 @@ class WikiStore:
         return result
 
     @vault_read
+    def index_errors(self, user_id, *, limit=100, cursor=None):
+        from .index_state import error_page
+
+        return error_page(self, user_id, limit, cursor)
+
+    @vault_read
     def graph(self, doc, offset=0, limit=100, cursor=None, *, model_response=False):
         if offset < 0 or not 1 <= limit <= 100:
             raise WikiError("Invalid graph pagination", 422)
@@ -1219,12 +1310,14 @@ class WikiStore:
         start: int = 0,
         length: int = 16000,
         expected_revision: str | None = None,
+        expected_text_revision: str | None = None,
         page: int | None = None,
         location: str | None = None,
         index_error_limit: int | None = None,
     ) -> dict[str, Any]:
         snapshot = self.read_snapshot(
             doc, start=start, length=length, expected_revision=expected_revision, page=page, location=location,
+            expected_text_revision=expected_text_revision,
             index_error_limit=index_error_limit,
         )
         return dict(snapshot.document)
@@ -1237,6 +1330,7 @@ class WikiStore:
         start: int = 0,
         length: int = 16000,
         expected_revision: str | None = None,
+        expected_text_revision: str | None = None,
         page: int | None = None,
         location: str | None = None,
         index_error_limit: int | None = None,
@@ -1258,12 +1352,14 @@ class WikiStore:
                 raise WikiError("Document not found", 404)
             raw = b"" if file.suffix.lower() == ".pdf" else read_document_bytes(file, label=relative)
             row = self._index(db, relative, raw=raw)
-            if json.loads(row["metadata"]).get("resource_error"):
+            metadata = json.loads(row["metadata"])
+            if metadata.get("resource_error"):
                 raise DocumentTooLarge(relative)
             if identity is not None and row["id"] != identity["id"]:
                 raise WikiError("Document identity changed during read", 409)
-            if expected_revision and expected_revision != row["revision"]:
-                raise WikiError("Document changed; read the current revision", 409)
+            version = self.text_version(row, metadata)
+            check_read_version(version, expected_revision, expected_text_revision, start=start, location=location)
+            document = self.public(row, raw=raw, db=db) | version
             text = row["text"]
             page_end = len(text)
             page_offset = 0
@@ -1275,7 +1371,10 @@ class WikiStore:
                 page_offset = selected["start"]
                 start += selected["start"]
                 page_end = selected["end"]
-            if location is not None:
+            if location is not None and read_status(document) != "ok":
+                start = end = page_end = 0
+                location = None
+            elif location is not None:
                 from .reading import window
 
                 start, end, page_end = window(text, start, length, location)
@@ -1283,7 +1382,7 @@ class WikiStore:
                 start = min(start, page_end)
                 end = min(page_end, start + length)
             lines = LineCoordinates(text)
-            document = self.public(row, raw=raw, db=db) | {
+            document |= {
                 "content": text[start:end],
                 "page": page,
                 "start": start - page_offset,
@@ -1298,7 +1397,17 @@ class WikiStore:
                 original_text = raw.decode("utf-8")
             except UnicodeError:
                 original_text = None
-            return _DocumentRead(MappingProxyType(document), raw, text, original_text, lines, page_offset)
+            return _DocumentRead(MappingProxyType(document), raw, text, original_text, lines, page_offset,
+                                 source_confirmations.extraction(relative, metadata))
+
+    def text_version(self, row, metadata):
+        """Bind positions to the indexed extraction, before managed metadata is merged."""
+        version = {key: row[key] for key in ("id", "path", "revision")}
+        if row["quality"] not in {"error", "excluded"}:
+            inputs = [self.vault_id, self.registration_generation, *version.values(),
+                      *extraction_rules.versions(row["path"], metadata)]
+            version["text_revision"] = revision(json.dumps(inputs).encode())
+        return version
 
     def resolve_identity(self, doc, *, db=None):
         with self.connect() if db is None else contextlib.nullcontext(db) as connection:

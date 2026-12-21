@@ -1,10 +1,11 @@
 """Credential masking for detailed local logs and bounded UI diagnostics."""
 
+import json
 import re
 import traceback
 from array import array
 from bisect import bisect_right
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from heapq import merge
 from itertools import accumulate
@@ -15,27 +16,66 @@ SENSITIVE_NAMES = (
     "access token", "refresh token", "id token", "auth token", "bearer token",
     "password", "client secret", "secret", "token",
 )
-_SENSITIVE_FIELDS = {name.replace(" ", "") for name in SENSITIVE_NAMES}
+KEY_PREFIXES = ("sk-", "ghp_", "github_pat_")
+AUTH_SCHEMES = ("basic", "bearer")
+_NORMAL_NAMES = {name.replace(" ", "") for name in SENSITIVE_NAMES}
 
-_SECRET_NAMES = r"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret|token)"
-_AUTH_SCHEMES = ("basic", "bearer")
-_AUTH_SCHEME = "(?:" + "|".join(_AUTH_SCHEMES) + ")"
+_BOUNDARY = r"(?<![A-Za-z0-9])"
+_SEP = r"[-_ \t]{0,4}"
+COOKIE_HEADER_NAME = rf"{_BOUNDARY}(?:set{_SEP})?cookie\b"
+AUTHORIZATION_HEADER_NAME = rf"{_BOUNDARY}(?:proxy{_SEP})?authorization\b"
+_SECRET_NAMES = (
+    rf"(?:api{_SEP}key|{_BOUNDARY}(?:access{_SEP}token|refresh{_SEP}token|id{_SEP}token|"
+    rf"auth{_SEP}token|bearer{_SEP}token|client{_SEP}secret|password|secret|token))"
+)
+_AUTH_SCHEME = "(?:" + "|".join(AUTH_SCHEMES) + ")"
+SENSITIVE_FIELD_PATTERN = rf"(?:{AUTHORIZATION_HEADER_NAME}|{COOKIE_HEADER_NAME}|{_SECRET_NAMES})"
+_SENSITIVE_HEADER = re.compile(rf"{SENSITIVE_FIELD_PATTERN}\Z", re.I)
+_AUTH_HEADER = re.compile(rf"{AUTHORIZATION_HEADER_NAME}\Z", re.I)
+
+# Fast C-level prefilter: every free-text pattern below contains at least one
+# of these literal triggers. Ordinary logs without secrets skip all heavier scans.
+MAYBE_SENSITIVE = re.compile(
+    rf"api{_SEP}key|authorization|cookie|token|password|secret|bearer|://|"
+    + "|".join(map(re.escape, KEY_PREFIXES)),
+    re.I,
+)
+
 _SECRETS = re.compile(
-    r"(?i)(authorization[\s\"']*[:=][\s\"']*(?:" + _AUTH_SCHEME + r"\s+)?|"
-    + _SECRET_NAMES + r"[\s\"']*[:=][\s\"']*(?:bearer\s+)?)(\[redacted\]|[^\s\"'&,}\]]+)"
+    rf"""(?i)({AUTHORIZATION_HEADER_NAME}[\s"']*[:=][\s"']*(?:{_AUTH_SCHEME}\s+)?|"""
+    rf"""{_SECRET_NAMES}[\s"']*[:=][\s"']*(?:bearer\s+)?)(\[redacted\]|[^\s"'&,}}\]]+)"""
 )
 _BEARER = re.compile(r"(?i)\bbearer\s+(\[redacted\]|[A-Za-z0-9._~+/=-]+)")
-_KEY = re.compile(r"\b(?:sk-|ghp_|github_pat_)[A-Za-z0-9_-]{8,}")
-COOKIE_HEADER_NAME = r"\b(?:set[-_ ]?)?cookie\b"
-_SENSITIVE_HEADER = re.compile(rf"(?:authorization|{COOKIE_HEADER_NAME}|{_SECRET_NAMES})$", re.I)
+_KEY = re.compile(r"\b(?:" + "|".join(map(re.escape, KEY_PREFIXES)) + r")[A-Za-z0-9_-]{8,}")
 COOKIE_HEADER_VALUE = r"[^\r\n]*"
 _COOKIE_VALUE = re.compile(COOKIE_HEADER_VALUE)
+
+# The first colon separates user and password. Leaving it in both
+# character classes makes a missing @ repeatedly rescan the authority.
+URL_USERINFO_PATTERN = r"(https?://)[^\s/@:]*:[^\s/@]*@"
+_URL_AUTH = re.compile(URL_USERINFO_PATTERN, re.I)
+# Until a URL authority closes, its text may still become userinfo. Retaining
+# only a fixed suffix would publish a long password before its trailing @.
+_OPEN_URL_AUTHORITY = re.compile(r"https?://[^\s/@]*$", re.I)
+
+_AUTH_SCHEME_OR_PREFIX = rf"(?:\[redacted\]|{_AUTH_SCHEME}(?:\s|\Z)|b(?:a(?:s(?:i)?)?|e(?:a(?:r(?:e)?)?)?)\Z)"
+_HEADER_NAME = rf"(?:{COOKIE_HEADER_NAME}|{AUTHORIZATION_HEADER_NAME})"
+_VENDOR = r"[\w.+-]{0,64}"
+_PAIR_LABEL = rf"{_VENDOR}{SENSITIVE_FIELD_PATTERN}"
+# Start draining a quoted value as soon as its header label is known.
+_PAIR_START = (
+    rf"""(?P<pair>(?P<array>\[\s*(?P<aq>\\"|["']){_PAIR_LABEL}(?P=aq))"""
+    rf"""|(?P<oq>\\"|["'])(?:name|key)(?P=oq)\s*:\s*(?P=oq){_PAIR_LABEL}(?P=oq)\s*,\s*(?P=oq)value(?P=oq))"""
+    r"""\s*(?P<pair_sep>(?(array),|:))\s*(?P<pair_quote>\\"|["'])"""
+)
 _DELIMITED_FIELD = re.compile(
-    rf"""(?i)(?:(?P<quoted_name>(?P<key_quote>["']){COOKIE_HEADER_NAME}(?P=key_quote))[ \t\r\n]*"""
-    rf"""|(?P<line_name>{COOKIE_HEADER_NAME})[ \t]*)(?P<separator>[:=]|\Z)"""
-    rf"""|(?:(?P<field>(?P<auth>authorization)["']?|{_SECRET_NAMES}["']?)\s*(?P<operator>[:=])\s*"""
+    rf"""(?i){_PAIR_START}|(?:(?P<quoted_name>(?P<key_quote>["']){_VENDOR}{_HEADER_NAME}(?P=key_quote))[ \t\r\n]*"""
+    rf"""|(?P<line_name>{COOKIE_HEADER_NAME}|{AUTHORIZATION_HEADER_NAME}"""
+    rf"""(?=[ \t]*[:=][ \t]*(?!{_AUTH_SCHEME_OR_PREFIX})[^\s"']))[ \t]*)(?P<separator>[:=]|\Z)"""
+    rf"""|(?:(?P<field>(?P<auth>{AUTHORIZATION_HEADER_NAME})["']?|{_SECRET_NAMES}["']?)\s*(?P<operator>[:=])\s*"""
     rf"""(?(auth)(?:{_AUTH_SCHEME}\s+)?)|(?P<bearer>\bbearer)(?P<gap>\s)\s*)(?P<quote>\\"|["'])"""
 )
+
 _QUOTE_BOUNDARY = {quote: re.compile(rf"[{quote}\\]") for quote in "\"'"}
 _NESTED_BOUNDARY = re.compile(r"""[\\'"\r\n]""")
 _HORIZONTAL_SPACE = re.compile(r"[ \t]*")
@@ -44,11 +84,53 @@ _JSON_VALUE_START = re.compile(r'[\[{:,\r\n][ \t\r\n]*(?:"|\Z)')
 _JSON_BOUNDARY = re.compile(r'["\\\r\n]')
 _ESCAPED_SPACE = re.compile(r"\\(?:[trnf]|u[0-9a-fA-F]{4})")
 _PARTIAL_DELIMITER = re.compile(r"""(?:\\(?:u[0-9a-fA-F]{0,3}|")?|')\Z""")
-_JsonState = Literal["outside", "value", "string", "escaped"]
+_OPEN_SECRET_FIELD = re.compile(
+    rf"""(?i)(?P<name>{AUTHORIZATION_HEADER_NAME}|{_SECRET_NAMES}|\bbearer)"""
+    r"""[\s"']*(?:(?P<separator>[:=])[\s"']*)?$"""
+)
+JsonStringState = Literal["outside", "value", "string", "escaped"]
 
 
-def _json_state(text: str, state: _JsonState, start: int, stop: int) -> _JsonState:
+def credential_literals(*values: str) -> tuple[str, ...]:
+    """Include the forms a peer can echo in a rendered argument, JSON record or exception."""
+    return tuple(dict.fromkeys(
+        literal for value in values if value
+        for literal in (value, repr(value)[1:-1], json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1])
+    ))
+
+
+def sensitive_name(name: str) -> bool:
+    """Identify sensitive structured fields and vendor-prefixed headers."""
+    cleaned = name.strip()
+    if not cleaned:
+        return False
+    normalized = re.sub(r"[-_\s]+", "", cleaned).casefold()
+    return (
+        normalized in _NORMAL_NAMES
+        or normalized.endswith("apikey")
+        or _SENSITIVE_HEADER.search(cleaned) is not None
+    )
+
+
+def header_secrets(headers: str) -> Iterator[str]:
+    """Recognize credentials even if the peer later prints just the header value."""
+    for line in headers.splitlines():
+        name, _, value = line.partition(":")
+        value = value.strip()
+        if value and sensitive_name(name):
+            yield value
+            if match := re.fullmatch(r"(\S+)\s+(.+)", value):
+                if _AUTH_HEADER.search(name.strip()) or match[1].lower() in AUTH_SCHEMES:
+                    yield match[2]
+
+
+def json_string_state(text: str, state: JsonStringState, start: int, stop: int) -> JsonStringState:
     """Track only string boundaries in embedded JSON, without retaining its contents."""
+    if state in ("outside", "value") and '"' not in text[start:stop]:
+        trimmed = text[start:stop].rstrip(" \t")
+        if not trimmed:
+            return state
+        return "value" if trimmed[-1] in "[{:,\r\n" else "outside"
     while start < stop:
         if state == "outside":
             opening = _JSON_VALUE_START.search(text, start, stop)
@@ -78,7 +160,7 @@ def _json_state(text: str, state: _JsonState, start: int, stop: int) -> _JsonSta
     return state
 
 
-def _field_view(text: str, initial: _JsonState) -> str:
+def _field_view(text: str, initial: JsonStringState) -> str:
     """Recognize JSON whitespace at raw offsets. Quoting and output use the original text."""
     if "\\" not in text:
         return text
@@ -87,26 +169,13 @@ def _field_view(text: str, initial: _JsonState) -> str:
 
     def space(match: re.Match[str]) -> str:
         nonlocal state, scanned
-        state = _json_state(text, state, scanned, match.start())
+        state = json_string_state(text, state, scanned, match.start())
         scanned = match.start()
         if state != "string" or (match[0][1] == "u" and not chr(int(match[0][2:], 16)).isspace()):
             return match[0]
         return " " * len(match[0])
 
     return _ESCAPED_SPACE.sub(space, text)
-
-
-# The first colon separates user and password. Leaving it in both
-# character classes makes a missing @ repeatedly rescan the authority.
-URL_USERINFO_PATTERN = r"(https?://)[^\s/@:]*:[^\s/@]*@"
-_URL_AUTH = re.compile(URL_USERINFO_PATTERN, re.I)
-# Until a URL authority closes, its text may still become userinfo. Retaining
-# only a fixed suffix would publish a long password before its trailing @.
-_OPEN_URL_AUTHORITY = re.compile(r"https?://[^\s/@]*$", re.I)
-_OPEN_SECRET_FIELD = re.compile(
-    r"(?i)(?P<name>authorization|" + _SECRET_NAMES + r"|\bbearer)"
-    r"[\s\"']*(?:(?P<separator>[:=])[\s\"']*)?$"
-)
 
 
 @dataclass
@@ -118,11 +187,18 @@ class _DelimitedField:
     separator: str
     quote: str | None = None
     embedded: bool = False
+    pair: bool = False
     backslashes: int = 0
 
     @property
     def encoded(self) -> bool:
         return self.embedded or self.quote == '\\"'
+
+    @property
+    def output_quote(self) -> str:
+        # A serialized pair needs its string delimiters. In prose the
+        # enclosing JSON string already supplies the display boundary.
+        return "" if self.encoded and not self.pair else self.quote or ""
 
     def consume(self, text: str, start: int = 0) -> int | None:
         spaces = _JSON_SPACE if self.structured else _HORIZONTAL_SPACE
@@ -154,6 +230,9 @@ class _DelimitedField:
         boundaries = _NESTED_BOUNDARY if self.encoded else _QUOTE_BOUNDARY[self.quote]
         while boundary := boundaries.search(text, start):
             if boundary.start() != start:
+                if self.embedded and not self.quote and self.backslashes % 2 == 1 and text[start] in "rn":
+                    self.backslashes = 0
+                    return start - 1
                 self.backslashes = 0
             start = boundary.end()
             char = boundary[0]
@@ -168,26 +247,33 @@ class _DelimitedField:
             if char == self.quote[-1:] and slashes % 2 == 0:
                 return boundary.end()
         if start < len(text):
+            if self.embedded and not self.quote and self.backslashes % 2 == 1 and text[start] in "rn":
+                self.backslashes = 0
+                return start - 1
             self.backslashes = 0
         return None
 
     def redacted(self) -> str:
         if not self.separator:
             return self.name + " "
-        quote = "" if self.encoded else self.quote or ""
+        quote = self.output_quote
         separator = self.separator.rstrip() + " "
         return f"{self.name}{separator}{quote}[redacted]{quote}"
 
 
-def _delimited_fields(text: str, view: str, initial: _JsonState) -> Iterator[tuple[int, int | None, _DelimitedField]]:
+def _delimited_fields(text: str, view: str, initial: JsonStringState) -> Iterator[tuple[int, int | None, _DelimitedField]]:
     """A label inside a quoted value or cookie cannot start another field."""
     start = scanned = 0
     state = initial
     while match := _DELIMITED_FIELD.search(view, start):
-        if match["quote"]:
-            state = _json_state(text, state, scanned, match.start("quote"))
-            scanned = match.start("quote")
-            embedded = state == "string"
+        position = match.start("quote") if match["quote"] else match.start()
+        state = json_string_state(text, state, scanned, position)
+        scanned = position
+        embedded = state == "string"
+        if match["pair"]:
+            field = _DelimitedField(match["pair"], True, match["pair_sep"], match["pair_quote"],
+                                    embedded=embedded, pair=True)
+        elif match["quote"]:
             if embedded and (match["quote"] == '"' or match["bearer"] and text.startswith('"', match.end())):
                 # A trailing scheme or lone apostrophe carries no value.
                 start = match.end()
@@ -196,11 +282,15 @@ def _delimited_fields(text: str, view: str, initial: _JsonState) -> Iterator[tup
                                     match["operator"] or match["gap"], match["quote"], embedded=embedded)
         else:
             name = match["quoted_name"] or match["line_name"]
-            state = _json_state(text, state, scanned, match.start())
-            scanned = match.start()
             field = _DelimitedField(name, match["quoted_name"] is not None, match["separator"],
-                                    embedded=state == "string")
+                                    embedded=embedded)
         end = field.consume(text, match.end())
+        if match["array"] and end is not None:
+            gap = _JSON_SPACE.match(text, end)
+            assert gap is not None
+            if text.startswith(",", gap.end()):
+                start = match.end()
+                continue
         yield match.start(), end, field
         if end is None:
             return
@@ -243,7 +333,7 @@ class DiagnosticStream:
         # A completed match can extend into the lookbehind needed by the
         # next read. Its raw suffix is for recognition only.
         self._published = 0
-        self._json: _JsonState = "value"
+        self._json: JsonStringState = "value"
         self._pending_delimiter = ""
         self._continuation: re.Pattern[str] | _DelimitedField | None = None
         self._field_phase: _FieldPhase | None = None
@@ -262,29 +352,18 @@ class DiagnosticStream:
             return _diagnostic_text(text, self.secrets, self._json)
         # Match on both sides of the boundary, then emit only the new text.
         masked = next(_mask_fragments([text], self.secrets, display=False, cursor=self._published, initial=self._json))
-        return _diagnostic_text(masked, (), _json_state(text, self._json, 0, self._published))
+        return _diagnostic_text(masked, (), json_string_state(text, self._json, 0, self._published))
 
-    def feed(self, text: str, *, final: bool = False) -> list[str]:
-        output: list[str] = []
-        # Never commit a long field prefix while the read ends halfway
-        # through a JSON-encoded delimiter. One following character also
-        # distinguishes a lone trailing quote from a credential opener.
-        # The longest incomplete escape is a backslash, u and three digits.
-        text, self._pending_delimiter = self._pending_delimiter + text, ""
-        if not final and (partial := _PARTIAL_DELIMITER.search(text, max(0, len(text) - 5))):
-            text, self._pending_delimiter = text[:partial.start()], partial[0]
-            if not text:
-                return output
+    def _consume_pending(self, text: str, output: list[str], *, final: bool) -> str | None:
+        """Advance an in-progress cross-chunk credential value. Return remaining text or None if still waiting."""
         if self._field_phase == "json_bearer":
-            # Retain ordinary JSON whitespace as it arrives. Only an actual
-            # value following the scheme needs a replacement.
             gap = _HORIZONTAL_SPACE.match(_field_view(text, self._json))
             assert gap is not None
             if gap.end():
                 output.append(text[:gap.end()])
                 text = text[gap.end():]
             if not text:
-                return output
+                return None
             self._field_phase = None
             if not text.startswith(('"', "'\"", '\\""')):
                 output.append("[redacted]")
@@ -295,25 +374,30 @@ class DiagnosticStream:
             if self._field_phase in ("separator", "auth_separator"):
                 view = re.sub(r"^[\s\"']*", "", view)
                 if not view:
-                    return []
+                    return None
                 if view[0] in ":=":
                     self._field_phase = "scheme" if self._field_phase == "auth_separator" else "bearer_scheme"
                     view = view[1:].lstrip()
                 else:
                     self._field_phase = None
             if self._field_phase in ("scheme", "bearer_scheme"):
-                # A scheme can be split at any character, even after a long gap.
-                schemes = _AUTH_SCHEMES if self._field_phase == "scheme" else ("bearer",)
+                schemes = AUTH_SCHEMES if self._field_phase == "scheme" else ("bearer",)
                 if not final and any(scheme.startswith(view.lower()) for scheme in schemes):
                     self._buffer = view
-                    return []
+                    return None
                 if (prefix := re.match(_AUTH_SCHEME + r"\s+", view, re.I)) and prefix[0].strip().lower() in schemes:
                     view = view[prefix.end():]
-                self._field_phase = "value"
+                    self._field_phase = "value"
+                elif self._field_phase == "scheme":
+                    # Non-Basic/Bearer authorization scheme (e.g. Token, Digest): mask until line/JSON end.
+                    self._continuation = _DelimitedField("", False, ":", embedded=self._json == "string")
+                    self._field_phase = None
+                else:
+                    self._field_phase = "value"
             text = text[len(text) - len(view):]
             if self._field_phase == "value":
                 if not text:
-                    return output
+                    return None
                 if text[0] == '"' and self._json == "string":
                     self._continuation = None
                 elif text.startswith('\\"'):
@@ -329,7 +413,7 @@ class DiagnosticStream:
             field = self._continuation
             end = field.consume(text)
             if end is None and not final:
-                return output
+                return None
             if field.name:
                 output.append(diagnostic_text(field.redacted(), secrets=self.secrets))
             text = text[end:] if end is not None else ""
@@ -337,13 +421,87 @@ class DiagnosticStream:
         elif self._continuation is not None:
             consumed = self._continuation.match(_field_view(text, self._json))
             assert consumed is not None
-            # Even discarded text can end halfway through a JSON escape.
-            self._json = _json_state(text, self._json, 0, consumed.end())
+            self._json = json_string_state(text, self._json, 0, consumed.end())
             text = text[consumed.end():]
             if not text and not final:
-                return output
+                return None
             self._continuation = None
-        self._buffer += text
+        return text
+
+    def _collect_spans(self, *, final: bool) -> tuple[list[_StreamSpan], str, str]:
+        buf = self._buffer
+        size = len(buf)
+        spans: list[_StreamSpan] = []
+        for secret in self.secrets:
+            start = buf.find(secret)
+            while start >= 0:
+                spans.append((start, start + len(secret), None, None))
+                start = buf.find(secret, start + 1)
+        known_spans = len(spans)
+        view = _field_view(buf, self._json)
+        for match in _OPEN_SECRET_FIELD.finditer(view):
+            phase: _FieldPhase
+            if _AUTH_HEADER.search(match["name"]):
+                phase = "scheme" if match["separator"] else "auth_separator"
+            elif match["name"].lower() == "bearer":
+                if (match[0].rstrip().endswith('"')
+                        and json_string_state(buf, self._json, 0, match.start()) == "string"):
+                    continue
+                phase = "value"
+            else:
+                phase = "bearer_scheme" if match["separator"] else "separator"
+            spans.append((match.start(), size, None, phase))
+        pending_scheme = ""
+        for pattern, group, token_chars in (
+            (_SECRETS, 0, r"[^\s\"'&,}\]]*"),
+            (_BEARER, 0, r"[A-Za-z0-9._~+/=-]*"),
+            (_KEY, 0, r"[A-Za-z0-9_-]*"),
+            (_URL_AUTH, 0, ""),
+            (_OPEN_URL_AUTHORITY, 0, r"[^\s/@]*"),
+        ):
+            target = view if pattern in (_SECRETS, _BEARER) else buf
+            for match in pattern.finditer(target):
+                start, end = match.span(group)
+                if pattern is _SECRETS:
+                    head = match[1].split(":", 1)[0].split("=", 1)[0].strip(" \t\"'")
+                    auth = bool(_AUTH_HEADER.search(head))
+                    schemes = AUTH_SCHEMES if auth else ("bearer",)
+                    if end == size and any(s.startswith(match[2].lower()) for s in schemes):
+                        pending_scheme = match[2]
+                        spans.append((start, size, None, "scheme" if auth else "bearer_scheme"))
+                        continue
+                    if match[2].lower() in schemes and view[end:].isspace():
+                        spans.append((start, size, None, "value"))
+                        continue
+                spans.append((start, end, re.compile(token_chars) if end == size and token_chars else None, None))
+        fields = [
+            (start, end if end is not None else size, field if end is None else None, None)
+            for start, end, field in _delimited_fields(buf, view, self._json)
+            if not final or field.separator
+        ]
+        if fields:
+            starts = [field_span[0] for field_span in fields]
+            public_spans = []
+            for span in spans[known_spans:]:
+                index = bisect_right(starts, span[0]) - 1
+                if index < 0 or span[0] >= fields[index][1]:
+                    public_spans.append(span)
+            spans[known_spans:] = public_spans
+            spans.extend(fields)
+        return _merge_stream_spans(spans), pending_scheme, view
+
+    def feed(self, text: str, *, final: bool = False) -> list[str]:
+        output: list[str] = []
+        # Hold back at most 5 trailing bytes if the read ends mid-escape or on a lone quote.
+        text, self._pending_delimiter = self._pending_delimiter + text, ""
+        if not final and (partial := _PARTIAL_DELIMITER.search(text, max(0, len(text) - 5))):
+            text, self._pending_delimiter = text[:partial.start()], partial[0]
+            if not text:
+                return output
+        remaining = self._consume_pending(text, output, final=final)
+        if remaining is None:
+            return output
+        self._buffer += remaining
         while self._buffer:
             size = len(self._buffer)
             if not final and size <= self._keep:
@@ -352,61 +510,22 @@ class DiagnosticStream:
             newline = self._buffer.rfind("\n", 0, cut)
             if newline >= 0:
                 cut = newline + 1
-            spans: list[_StreamSpan] = []
-            for secret in self.secrets:
-                start = self._buffer.find(secret)
-                while start >= 0:
-                    spans.append((start, start + len(secret), None, None))
-                    start = self._buffer.find(secret, start + 1)
-            known_spans = len(spans)
-            view = _field_view(self._buffer, self._json)
-            for match in _OPEN_SECRET_FIELD.finditer(view):
-                phase: _FieldPhase
-                if match["name"].lower() == "authorization":
-                    phase = "scheme" if match["separator"] else "auth_separator"
-                elif match["name"].lower() == "bearer":
-                    if (match[0].rstrip().endswith('"')
-                            and _json_state(self._buffer, self._json, 0, match.start()) == "string"):
-                        continue
-                    phase = "value"
-                else:
-                    phase = "bearer_scheme" if match["separator"] else "separator"
-                spans.append((match.start(), size, None, phase))
-            pending_scheme = ""
-            for pattern, group, token_chars in (
-                (_SECRETS, 0, r"[^\s\"'&,}\]]*"),
-                (_BEARER, 0, r"[A-Za-z0-9._~+/=-]*"),
-                (_KEY, 0, r"[A-Za-z0-9_-]*"),
-                (_URL_AUTH, 0, ""),
-                (_OPEN_URL_AUTHORITY, 0, r"[^\s/@]*"),
+            # Fast path: when no registered secret or trigger keyword exists in the buffer,
+            # emit the safe prefix directly without running pattern scans twice.
+            if (
+                not any(secret in self._buffer for secret in self.secrets)
+                and MAYBE_SENSITIVE.search(self._buffer) is None
             ):
-                for match in pattern.finditer(view if pattern in (_SECRETS, _BEARER) else self._buffer):
-                    start, end = match.span(group)
-                    if pattern is _SECRETS:
-                        auth = match[1].lower().startswith("authorization")
-                        schemes = _AUTH_SCHEMES if auth else ("bearer",)
-                        # A literal can overlap the label before the scheme
-                        # is complete. Let the normal value reader decide.
-                        if end == size and any(s.startswith(match[2].lower()) for s in schemes):
-                            pending_scheme = match[2]
-                            spans.append((start, size, None, "scheme" if auth else "bearer_scheme"))
-                            continue
-                        if match[2].lower() in schemes and view[end:].isspace():
-                            spans.append((start, size, None, "value"))
-                            continue
-                    spans.append((start, end, re.compile(token_chars) if end == size and token_chars else None, None))
-            fields = [(start, end if end is not None else size, field if end is None else None, None)
-                      for start, end, field in _delimited_fields(self._buffer, view, self._json) if not final or field.separator]
-            if fields:
-                starts = [field_span[0] for field_span in fields]
-                public_spans = []
-                for span in spans[known_spans:]:
-                    index = bisect_right(starts, span[0]) - 1
-                    if index < 0 or span[0] >= fields[index][1]:
-                        public_spans.append(span)
-                spans[known_spans:] = public_spans
-                spans.extend(fields)
-            spans = _merge_stream_spans(spans)
+                discard = cut if final else min(cut, size - self._keep)
+                if not discard:
+                    break
+                if cut > self._published:
+                    output.append(self._buffer[self._published:cut])
+                self._json = json_string_state(self._buffer, self._json, 0, discard)
+                self._published = max(self._published, cut) - discard
+                self._buffer = self._buffer[discard:]
+                continue
+            spans, pending_scheme, view = self._collect_spans(final=final)
             if final and spans and (spans[-1][2] is not None or spans[-1][3] is not None):
                 start, _, continuation, _ = spans[-1]
                 replacement = (diagnostic_text(continuation.redacted(), secrets=self.secrets)
@@ -429,26 +548,33 @@ class DiagnosticStream:
                     self._continuation = continuing
                     self._field_phase = field_phase
                     self._published = 0
-                    if isinstance(continuing, _DelimitedField):
-                        self._json = "string" if continuing.embedded else "outside"
-                    else:
-                        self._json = _json_state(self._buffer, self._json, 0, size)
+                    self._json = (("string" if continuing.embedded else "outside")
+                                  if isinstance(continuing, _DelimitedField)
+                                  else json_string_state(self._buffer, self._json, 0, size))
                     self._buffer = pending_scheme if field_phase in ("scheme", "bearer_scheme") else ""
                     break
                 else:
                     cut = end
-            if rendered := self._render(cut):
-                output.append(rendered)
-            # Never discard the overlap window to finish a chain of matches.
-            # Even a chain spanning arbitrarily many reads keeps at most _keep.
             discard = cut if final else min(cut, size - self._keep)
-            self._json = _json_state(self._buffer, self._json, 0, discard)
+            if not discard:
+                break
+            if cut > self._published:
+                if not spans:
+                    output.append(self._buffer[self._published:cut])
+                elif rendered := self._render(cut):
+                    output.append(rendered)
+            self._json = json_string_state(self._buffer, self._json, 0, discard)
             self._published = max(self._published, cut) - discard
             self._buffer = self._buffer[discard:]
         return output
 
 
-def _mask_delimited_fields(text: str, initial: _JsonState) -> str:
+def diagnostic_text(text: str, *, secrets: tuple[str, ...] = ()) -> str:
+    """Mask credential values without shortening or flattening local detail."""
+    return _diagnostic_text(text, secrets, "value")
+
+
+def _mask_delimited_fields(text: str, initial: JsonStringState) -> str:
     chunks: list[str] = []
     cursor = 0
     for start, end, field in _delimited_fields(text, _field_view(text, initial), initial):
@@ -459,28 +585,10 @@ def _mask_delimited_fields(text: str, initial: _JsonState) -> str:
     return "".join((*chunks, text[cursor:])) if chunks else text
 
 
-def header_secrets(headers: str) -> Iterator[str]:
-    """Recognize credentials even if the peer later prints just the header value."""
-    for line in headers.splitlines():
-        name, _, value = line.partition(":")
-        value = value.strip()
-        if value and _SENSITIVE_HEADER.search(name.strip()):
-            yield value
-            if match := re.fullmatch(r"(?i)(?:bearer|basic)\s+(.+)", value):
-                yield match[1]
-
-
-def diagnostic_text(text: str, *, secrets: tuple[str, ...] = ()) -> str:
-    """Mask credential values without shortening or flattening local detail."""
-    return _diagnostic_text(text, secrets, "value")
-
-
-def _diagnostic_text(text: str, secrets: tuple[str, ...], initial: _JsonState) -> str:
-    value = text
-    if any(secret and secret in text for secret in secrets):
-        value = next(_mask_fragments([text], secrets, display=False, initial=initial))
+def _mask_patterns(value: str, initial: JsonStringState) -> str:
+    if MAYBE_SENSITIVE.search(value) is None:
+        return value
     value = _mask_delimited_fields(value, initial)
-    # Normalize the Bearer separator before display cleanup removes controls.
     for pattern, group, replacement in ((_SECRETS, 2, "[redacted]"), (_BEARER, 0, "Bearer [redacted]")):
         view = _field_view(value, initial)
         parts: list[str] = []
@@ -494,29 +602,75 @@ def _diagnostic_text(text: str, secrets: tuple[str, ...], initial: _JsonState) -
     return _URL_AUTH.sub(r"\1[redacted]@", value)
 
 
+def _diagnostic_text(text: str, secrets: tuple[str, ...], initial: JsonStringState) -> str:
+    has_secret = any(secret and secret in text for secret in secrets)
+    if not has_secret and MAYBE_SENSITIVE.search(text) is None:
+        return text
+    value = next(_mask_fragments([text], secrets, display=False, initial=initial)) if has_secret else text
+    return _mask_patterns(value, initial)
+
+
 def diagnostic_data(value: Any, *, secrets: tuple[str, ...], omit: str | None = None) -> Any:
     """Copy provider JSON without changing the event used for classification."""
-    def sensitive(name: str) -> bool:
-        return re.sub(r"[-_\s]", "", name).casefold() in _SENSITIVE_FIELDS
-
     def copy(item: Any) -> Any:
         if isinstance(item, str):
             return diagnostic_text(item, secrets=secrets)
         if isinstance(item, list):
-            if len(item) == 2 and isinstance(item[0], str) and sensitive(item[0]):
+            if len(item) == 2 and isinstance(item[0], str) and sensitive_name(item[0]):
                 return [copy(item[0]), "[redacted]"]
             return [copy(child) for child in item]
         if isinstance(item, dict):
-            name = item.get("name")
-            header = isinstance(name, str) and sensitive(name)
+            header = any(
+                isinstance(name, str) and sensitive_name(name)
+                for name in (item.get("name"), item.get("key"))
+            )
             return {
-                diagnostic_text(key, secrets=secrets): "[redacted]" if sensitive(key) or (header and key == "value")
-                else copy(child)
+                diagnostic_text(key, secrets=secrets): (
+                    "[redacted]" if sensitive_name(key) or (header and key == "value") else copy(child)
+                )
                 for key, child in item.items() if key != omit
             }
         return item
 
     return copy(value)
+
+
+def diagnostic_content(data: dict[str, Any]) -> dict[str, Any]:
+    """Project saved diagnostics for both transcript reads and submission receipts."""
+    fields = ("message", "code", "provider_code", "error_details", "error")
+    safe = {**data, **{key: diagnostic_data(data[key], secrets=()) for key in fields if key in data}}
+    compact = data.get("compact")
+    if isinstance(compact, dict) and isinstance(compact.get("reason"), str):
+        safe["compact"] = {**compact, "reason": diagnostic_text(compact["reason"])}
+    return safe
+
+
+def history_diagnostics(row: Mapping[str, Any], *, encoded: bool = False) -> Mapping[str, Any]:
+    """Filter only outward diagnostic copies. Keep input, answer and replay identities intact."""
+    if row.get("type") not in ("result", "recovery", "error"):
+        return row
+    result = dict(row)
+    for column in ("content", "tool_input"):
+        original = row.get(column)
+        if original is None:
+            continue
+        try:
+            data = json.loads(original) if encoded else original
+        except (ValueError, RecursionError):
+            result[column] = diagnostic_text(original)
+            continue
+        safe: dict[str, Any] | str
+        if column == "content" and isinstance(data, dict):
+            safe = diagnostic_content(data)
+        elif column == "tool_input" and isinstance(data, dict) and "provider_error" in data:
+            safe = {**data, "provider_error": diagnostic_data(data["provider_error"], secrets=())}
+        elif column == "content" and isinstance(data, str):
+            safe = diagnostic_text(data)
+        else:
+            continue
+        if safe != data:
+            result[column] = json.dumps(safe) if encoded else safe
+    return result
 
 
 def exception_diagnostic(error: BaseException, *, secrets: tuple[str, ...] = ()) -> str:
@@ -533,8 +687,10 @@ def _clean_field(text: str) -> str:
     return _CONTROLS.sub("", text).strip()
 
 
-def _pattern_spans(text: str, initial: _JsonState) -> Iterator[tuple[int, int]]:
+def _pattern_spans(text: str, initial: JsonStringState) -> Iterator[tuple[int, int]]:
     """Locate values while the labels and separators are still intact."""
+    if MAYBE_SENSITIVE.search(text) is None:
+        return
     view = _field_view(text, initial)
 
     def values(start: int, stop: int) -> Iterator[tuple[int, int]]:
@@ -550,28 +706,23 @@ def _pattern_spans(text: str, initial: _JsonState) -> Iterator[tuple[int, int]]:
         if not field.separator:
             break
         yield from values(cursor, start)
-        left = view.index(field.separator, start) + 1
+        left = view.index(field.separator, start + len(field.name)) + 1
         if field.separator.isspace():
             while left < len(view) and view[left].isspace():
                 left += 1
         cursor = right = end if end is not None else len(text)
-        if field.quote and not field.encoded:
-            left = text.index(field.quote, left) + 1
-            if end is not None:
-                right -= 1
+        if quote := field.output_quote:
+            left = text.index(quote, left) + len(quote)
+            if end is not None and text.endswith(quote, left, end):
+                right -= len(quote)
         yield left, right
     yield from values(cursor, len(text))
 
 
 def _secret_spans(
-    fields: list[str], secrets: tuple[str, ...], *, clean: bool, patterns: bool, initial: _JsonState,
+    fields: list[str], secrets: tuple[str, ...], *, clean: bool, patterns: bool, initial: JsonStringState,
 ) -> Iterator[tuple[_Position, _Position]]:
-    """Map matches back to the original fields before making any replacements.
-
-    Field boundaries can split a value anywhere, including at its own newline.
-    Ignore those separators in the search view only. Preserve raw delimiters
-    outside matches for the subsequent header and Bearer rules.
-    """
+    """Map matches back to the original fields before making any replacements."""
     hidden = _CONTROLS if patterns else _CONTROLS_AND_NEWLINES
     separator = "\n" if patterns else ""
     view = [hidden.sub("", s).strip() for s in fields] if clean else fields
@@ -610,7 +761,7 @@ def _secret_spans(
 
 
 def _mask_fragments(fields: list[str], secrets: tuple[str, ...], *, display: bool, cursor: int = 0,
-                    initial: _JsonState = "value") -> Iterator[str]:
+                    initial: JsonStringState = "value") -> Iterator[str]:
     """An exact value can overlap a label, or a pattern can match only a prefix."""
     spans = merge(*(_secret_spans(fields, secrets, clean=clean, patterns=patterns, initial=initial)
                     for clean in ([False, True] if display else [False]) for patterns in (False, True)))

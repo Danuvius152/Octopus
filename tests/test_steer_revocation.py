@@ -34,7 +34,7 @@ from tests.callback_api import start_callback_api
 from tests.claude_runtime import SID, inject, inputs
 from tests.claude_runtime import claude_runtime as claude_runtime
 from tests.connector_runtime import metrics as metrics
-from tests.native_app_server import active_root, until
+from tests.native_app_server import active_root, until, wait_until
 from tests.native_app_server import native_runtime as native_runtime
 from tests.session_runtime import wait_dispatch_idle
 
@@ -653,6 +653,9 @@ async def test_claude_agent_assembly_change_during_silent_turn(claude_runtime, t
         await resume.wait()
         return await resolve(*args)
 
+    async def steer_ready():
+        return manager.dispatch_snapshot(session.id)["input_action"] == "steer"
+
     if during_preparation:
         monkeypatch.setattr(manager, "_resolve_credential", after_capture)
     async with (
@@ -664,7 +667,7 @@ async def test_claude_agent_assembly_change_during_silent_turn(claude_runtime, t
             if during_preparation:
                 await asyncio.wait_for(captured.wait(), 3)
             else:
-                await until(lambda: manager.dispatch_snapshot(session.id)["input_action"] == "steer")
+                await wait_until(steer_ready)
             assert (await http.patch(agent_path, json={"name": "Renamed"})).status_code == 200
             before = (await http.get(path)).json()
             assert before["input_action"] == ("preparing" if during_preparation else "steer")

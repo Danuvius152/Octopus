@@ -653,6 +653,9 @@ class AcpSteerContract(BaseModel):
     recipe: str = Field(pattern=r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 
 
+ACP_CONFIGURATION_CONTRACT = AcpSteerContract(protocol="acp-v1", recipe="agy-configuration-v2")
+
+
 class AcpInputGroup(VersionOneRecord):
     """The original writer's possible writes, retained independently of its exit proof."""
 
@@ -661,7 +664,7 @@ class AcpInputGroup(VersionOneRecord):
     connection_generation: NativeId
     rpc_id: NativeId
     contract: AcpSteerContract
-    coverage: Literal["covered", "invalidated"]
+    coverage: Literal["covered", "configuration_covered", "invalidated"]
     agent_name: str | None = Field(default=None, min_length=1, max_length=96)
     agent_version: str | None = Field(default=None, min_length=1, max_length=96)
     steer_writes: dict[NativeId, Annotated[int, Field(ge=1, le=MAX_ACP_STEER_WRITE_ORDER)]] = Field(
@@ -673,6 +676,15 @@ class AcpInputGroup(VersionOneRecord):
         if len(set(self.steer_writes.values())) != len(self.steer_writes):
             raise ValueError("ACP input group must identify distinct writes")
         return self
+
+    @property
+    def has_resume_coverage(self) -> bool:
+        # Keep unrecognized contracts readable as history without using
+        # agreement among their members as proof of a known guarantee.
+        if self.contract == ACP_CONFIGURATION_CONTRACT:
+            return self.coverage == "configuration_covered"
+        return (self.contract.protocol == "acp-v1" and self.coverage == "covered"
+                and self.contract.recipe in {"agy-1.5.29-linux-x86_64-bg-new", "agy-negotiated-v1"})
 
 
 class AcpResumeExit(VersionOneRecord):

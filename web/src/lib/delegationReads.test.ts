@@ -166,7 +166,7 @@ it("pauses a failing exact read after three attempts despite successful lists", 
   try {
     await vi.advanceTimersByTimeAsync(20000);
     expect(fetch).toHaveBeenCalledTimes(6);
-    expect(status).toHaveBeenLastCalledWith(true);
+    expect(status).toHaveBeenLastCalledWith(expect.stringContaining("HTTP 503"));
     expect(useSessionStore.getState().delegations.parent).toContainEqual(round());
   } finally { observer.cancel(); }
 });
@@ -235,7 +235,7 @@ it("replaces an aborted ordinary flight while a forced read keeps the coordinato
     expect(calls).toBe(4);
     await vi.advanceTimersByTimeAsync(2000);
     expect(calls).toBe(5); // One network failure + one network failure; abort is not a third failure.
-    expect(status).not.toHaveBeenCalledWith(true);
+    expect(status).not.toHaveBeenCalledWith(expect.any(String));
     held.get(5)!.resolve(Response.json([round("original", "completed")]));
     await vi.advanceTimersByTimeAsync(0);
     expect(useSessionStore.getState().delegations.parent[0].state).toBe("completed");
@@ -271,7 +271,7 @@ it("retires an exhausted observation before its aborted confirmation settles", a
   const previous = watchDelegation("parent", round(), status);
   await vi.advanceTimersByTimeAsync(4000);
   expect(calls).toBe(3);
-  expect(status).toHaveBeenLastCalledWith(true);
+  expect(status).toHaveBeenLastCalledWith(expect.stringContaining("HTTP 503"));
   const confirmation = refreshDelegations("parent");
   previous.cancel(); confirmation.cancel();
   const next = watchDelegation("parent", round(), () => {});

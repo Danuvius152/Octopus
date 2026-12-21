@@ -21,12 +21,19 @@ import {
   type SessionInfo,
 } from "../stores/sessionStore";
 
-const agent = (o: Partial<Agent> = {}) =>
+const agent = (o: Partial<Agent> = {}): Agent =>
   ({
     id: "ag1",
     name: "Octo",
     description: "",
     avatar: "🐙",
+    system_prompt: "",
+    mcp_servers: [],
+    tool_allow: "",
+    tool_deny: "",
+    subagents: [],
+    active_session_count: 0,
+    pinned: true,
     backend: "claude-code",
     credential_id: null,
     is_system: true,
@@ -34,7 +41,7 @@ const agent = (o: Partial<Agent> = {}) =>
     created_at: "2026-01-01T00:00:00Z",
     updated_at: "2026-01-01T00:00:00Z",
     ...o,
-  }) as Agent;
+  });
 
 const session = (o: Partial<SessionInfo> = {}) =>
   ({

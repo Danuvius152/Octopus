@@ -69,6 +69,26 @@ async def finish(client, result):
     raise AssertionError("The bounded synthetic recovery did not reach its durable receipt")
 
 
+async def test_recovery_keeps_an_undecodable_html_as_one_stable_error(uncertain):
+    client, root, _, _, _ = uncertain
+    bad = root / "Library/bad.html"
+    bad.write_bytes(b"\xff")
+    result = await plan(client)
+    await approve(client, result)
+    assert (await finish(client, result))["phase"] == "complete"
+    owner = (await wiki_api.session_manager.db.get_system_agent())["user_id"]
+    current = registry.store(owner)
+    state = current.index_state()
+    assert state["index_status"] == "partial" and state["index_error_count"] == 1
+    assert state["index_errors"][0]["path"] == "Library/bad.html"
+    failed = current.read("Library/bad.html")
+    assert failed["quality"] == "error" and failed["index_epoch"] == state["index_epoch"]
+    assert bad.read_bytes() == b"\xff"
+    bad.write_text("<p>Recovered</p>")
+    assert current.read(failed["id"])["content"] == "Recovered"
+    assert current.index_state()["index_status"] == "ready"
+
+
 async def test_inspection_and_evidence_export_work_without_constructing_the_uncertain_store(uncertain):
     client, root, store, original, _ = uncertain
     before = sql(store, "SELECT * FROM filesystem_state")

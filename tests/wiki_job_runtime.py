@@ -228,12 +228,12 @@ async def process(jobs, job, curator):
 
 
 def sapphire_delete(history, path):
+    """Model a Sapphire Git sync removing text in a vault with no trash service."""
     with history.locked():
         before = history.capture_external([path])
         journal = history.state / "external-change.json"
         entry = {"version": 2, "source_binding_protocol": 1, "id": uuid.uuid4().hex,
-                 "before": before, "paths": [path], "actor": "human", "reason": "delete",
-                 "trash_root": str(history.state / "trash")}
+                 "before": before, "paths": [path], "actor": "human", "reason": "git"}
         atomic(journal, json.dumps(entry).encode())
         history.store.path(path).unlink()
         history.finish_external(entry)

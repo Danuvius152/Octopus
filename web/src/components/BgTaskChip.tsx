@@ -24,11 +24,11 @@ import {
 
 import { bgTaskPreviewText, useSessionStore, type BgTask } from "../stores/sessionStore";
 import { cn } from "../lib/utils";
-import { confirmAuxiliaryTask, observeBgTaskCard, observeBgTaskOutput, observeSessionAuxiliary } from "../lib/hydrateSession";
+import { observeBgTaskCard, observeBgTaskOutput, observeSessionAuxiliary } from "../lib/hydrateSession";
 import { bgTaskOutputLine, cachedBgTaskOutput } from "../lib/bgTaskOutput";
 import { useTaskControl } from "../hooks/useTaskControl";
 import { TranscriptOutputLayout } from "./chatOutputVisibility";
-import { TaskControlFeedback } from "./TaskControlFeedback";
+import { TaskControlFeedback, TaskRefreshButton } from "./TaskControlFeedback";
 import { bgTaskCardClass, bgTaskOutputClass, bgTaskStopDescription, bgTaskSummaryClass, bgTaskSummaryDetails } from "./bgTaskSummary";
 
 interface Props {
@@ -69,7 +69,13 @@ export function BgTaskChip({ sessionId, taskId }: Props) {
   const task = useSessionStore((s) =>
     (s.bgTasks[sessionId] || []).find((t) => t.id === taskId)
   );
-  const failed = useSessionStore((s) => s.bgTaskReadFailures[sessionId]?.includes(taskId) ?? false);
+  const failure = useSessionStore((s) => s.bgTaskReadFailures[sessionId]?.get(taskId));
+  const control = useTaskControl(sessionId, JSON.stringify([taskId, task?.started_at]), (s) =>
+    !!s.bgTasks[sessionId]?.some((row) => row.id === taskId && row.started_at === task?.started_at && !isRunning(row)));
+  const recheck = control.cancellation || control.controlError;
+  const refresh = (recheck || failure) && <TaskRefreshButton control={control}
+    label={recheck ? "Refresh status" : "Retry task summary"}
+    onRefresh={() => void control.refresh(() => observeSessionAuxiliary(sessionId, taskId))} />;
 
   useEffect(() => observeBgTaskCard(sessionId, taskId), [sessionId, taskId, token, account, generation]);
 
@@ -77,19 +83,32 @@ export function BgTaskChip({ sessionId, taskId }: Props) {
     return (
       <div className={cn(bgTaskCardClass, "border-border bg-muted/40 text-muted-foreground")}>
         <div className="flex h-8 items-center gap-2 px-2.5 text-xs">
-          {failed ? <IconExclamationCircle size={12} /> : <IconLoader2 size={12} className="animate-spin" />}
-          <span>{failed ? "Background task" : `Loading bg task ${taskId}…`}</span>
+          {failure ? <IconExclamationCircle size={12} /> : <IconLoader2 size={12} className="animate-spin" />}
+          <span className="flex-1 truncate">{failure ? "Background task" : `Loading bg task ${taskId}…`}</span>
+          {refresh}
         </div>
-        <SummaryLine sessionId={sessionId} taskId={taskId} failed={failed} />
+        <SummaryLine taskId={taskId} failure={failure} />
       </div>
     );
   }
-  return <BgTaskCard key={JSON.stringify([account, generation, sessionId, taskId, task.started_at])} task={task} failed={failed} />;
+  return <BgTaskCard key={JSON.stringify([account, generation, sessionId, taskId, task.started_at])}
+    task={task} failure={failure} control={control} refresh={refresh} />;
 }
 
-function SummaryLine({ task, sessionId, taskId, failed }: Props & { task?: BgTask; failed: boolean }) {
+function SummaryFailure({ message }: { message: string }) {
+  const [expanded, setExpanded] = useState(false);
+  return <div role="alert" className="min-w-1/2 flex-1">
+    <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}
+      className="flex min-h-6 w-full items-center gap-1 text-left hover:text-foreground">
+      {expanded ? <IconChevronDown size={12} className="shrink-0" /> : <IconChevronRight size={12} className="shrink-0" />}
+      <span className={expanded ? "min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]" : "truncate"}>{message}</span>
+    </button>
+  </div>;
+}
+
+function SummaryLine({ task, taskId, failure }: { task?: BgTask; taskId: string; failure?: string }) {
   const preview = task?.output_preview;
-  const output = failed ? "" : bgTaskOutputLine(preview);
+  const output = failure ? "" : bgTaskOutputLine(preview);
   const text = preview === undefined ? "Output preview not read" :
     output || (task?.has_output ? "Output available" : "No saved output");
   const onOutputLayout = useContext(TranscriptOutputLayout);
@@ -97,24 +116,24 @@ function SummaryLine({ task, sessionId, taskId, failed }: Props & { task?: BgTas
     if (output) onOutputLayout?.();
   }, [onOutputLayout, output, taskId]);
   return (
-    <div className={bgTaskSummaryClass}>
-      {failed ? <span role="alert" className="shrink-0">Could not read summary</span> :
+    <div className={cn(bgTaskSummaryClass, failure && "h-auto min-h-7")}>
+      {failure ? <SummaryFailure key={failure} message={failure} /> :
         <span className={bgTaskOutputClass} title={text} data-bg-output={output ? taskId : undefined}>{text}</span>}
-      {failed && <button type="button" className="shrink-0 underline" aria-label="Retry task summary"
-        onClick={() => confirmAuxiliaryTask(sessionId, taskId, "card")}>Retry</button>}
-      {bgTaskSummaryDetails(task, failed).map(({ key, className, title, text }) =>
+      {bgTaskSummaryDetails(task, !!failure).map(({ key, className, title, text }) =>
         <span key={key} className={className} title={title}>{text}</span>)}
     </div>
   );
 }
 
-function BgTaskCard({ task, failed }: { task: BgTask; failed: boolean }) {
+function BgTaskCard({ task, failure, control, refresh }: {
+  task: BgTask; failure?: string; control: ReturnType<typeof useTaskControl>; refresh: React.ReactNode;
+}) {
   const sessionId = task.session_id, taskId = task.id;
   const [expanded, setExpanded] = useState(false);
-  const control = useTaskControl(sessionId, taskId);
   const running = isRunning(task);
 
-  const cancel = () => control.cancel(`${window.location.origin}/api/sessions/${encodeURIComponent(sessionId)}/bg-tasks/${encodeURIComponent(taskId)}/cancel`);
+  const cancel = () => control.cancel(
+    `${window.location.origin}/api/sessions/${encodeURIComponent(sessionId)}/bg-tasks/${encodeURIComponent(taskId)}/cancel`, { taskId });
 
   const headerStyle: Record<BgTask["status"], string> = {
     pending: "border-border bg-muted/40",
@@ -169,6 +188,7 @@ function BgTaskCard({ task, failed }: { task: BgTask; failed: boolean }) {
             exit {task.exit_code}
           </span>
         )}
+        {refresh}
         {running && (
           <button
             type="button"
@@ -182,7 +202,7 @@ function BgTaskCard({ task, failed }: { task: BgTask; failed: boolean }) {
           </button>
         )}
       </div>
-      <TaskControlFeedback control={control} onRefresh={() => { void control.refresh(() => observeSessionAuxiliary(sessionId, taskId)); }} />
+      <TaskControlFeedback control={control} summaryOwnsReadError />
       {expanded && stopReason && (
         <div className="border-t border-border/60 px-3 py-1 text-[11px] text-muted-foreground">
           {stopReason}
@@ -195,7 +215,7 @@ function BgTaskCard({ task, failed }: { task: BgTask; failed: boolean }) {
           {task.delivery_error && <div>{task.delivery_error}</div>}
         </div>
       )}
-      {(!expanded || failed) && <SummaryLine task={expanded ? undefined : task} sessionId={sessionId} taskId={taskId} failed={failed} />}
+      {(!expanded || failure) && <SummaryLine task={expanded ? undefined : task} taskId={taskId} failure={failure} />}
       {expanded && (
         <div className="border-t border-border/60 bg-card/60 px-3 py-2 space-y-2">
           <div className="text-[11px] text-muted-foreground">

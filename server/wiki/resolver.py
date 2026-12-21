@@ -2,9 +2,11 @@
 
 import json
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 
 from . import format
-from .links import AnchorProjection, anchor_status, note_name
+from .extract import TEXT_SUFFIXES
+from .links import AnchorProjection, HTMLAnchors, anchor_status, note_name
 from .references import candidate_keys
 
 
@@ -28,13 +30,26 @@ class TargetDocuments:
             self.rows[target] = self.db.execute("SELECT id,path,revision FROM documents WHERE id=?", (target,)).fetchone()
         return self.rows[target]
 
-    def anchors(self, row, *, parsed=None):
+    def remember_parse(self, row, parsed):
+        # HTML fragments belong to original attributes, never to the text
+        # parsed for outgoing references. Load them only on demand.
+        key = row["id"], row["revision"]
+        if key not in self.projections and not row["path"].lower().endswith((".html", ".htm")):
+            self.projections[key] = None if row["quality"] == "error" else AnchorProjection.from_parsed(parsed)
+
+    def anchors(self, row):
         key = row["id"], row["revision"]
         if key not in self.projections:
-            if parsed is None:
-                text = row["text"] if "text" in row.keys() else self.db.execute("SELECT text FROM documents WHERE id=?", (row["id"],)).fetchone()[0]
-                parsed = format.parse(text)
-            self.projections[key] = AnchorProjection.from_parsed(parsed)
+            html = row["path"].lower().endswith((".html", ".htm"))
+            field = "json_extract(metadata,'$.html_anchors.names')" if html else "text"
+            quality, value = self.db.execute(f"SELECT quality,{field} FROM documents WHERE id=?",
+                                             (row["id"],)).fetchone()
+            if quality == "error" or value is None:
+                self.projections[key] = None
+            elif html:
+                self.projections[key] = HTMLAnchors(frozenset(json.loads(value)))
+            else:
+                self.projections[key] = AnchorProjection.from_parsed(format.parse(value))
         return self.projections[key]
 
 
@@ -109,9 +124,14 @@ def resolve(db, reference, parent, *, source_doc=None, overlay=None, check_ancho
     if current is None:
         return Resolution(target, "missing", keys)
     if check_anchor and reference.fragment and reference.relation in {"wikilink", "markdown_link"}:
+        if PurePosixPath(current["path"]).suffix.lower() not in TEXT_SUFFIXES:
+            return Resolution(target, "missing_anchor", keys)
         # Candidate facts belong to that candidate, never the indexed directory.
-        status = (anchor_status(current["text"], reference.fragment) if target == overlay_id
-                  else documents.anchors(current).status(reference.fragment))
+        if target == overlay_id:
+            status = anchor_status(current["text"], reference.fragment)
+        else:
+            anchors = documents.anchors(current)
+            status = "version_unknown" if anchors is None else anchors.status(reference.fragment)
         if status != "resolved":
             return Resolution(target, status, keys)
     return Resolution(target, "resolved", keys)

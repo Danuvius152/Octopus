@@ -97,6 +97,8 @@ def management(store, path, text, *, replaced=()):
     metadata = json.loads(row["metadata"])
     for field in replaced:
         metadata.pop(field, None)
+    if "sources" in replaced:
+        metadata.pop("source_ownership", None)
     return dict(row) | {"regions": json.dumps(regions, ensure_ascii=False), "metadata": json.dumps(metadata, ensure_ascii=False), "base_hash": revision(base.encode()), "rendered_revision": revision(text.encode())}
 
 

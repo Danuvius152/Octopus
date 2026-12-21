@@ -175,9 +175,18 @@ it("distinguishes saved content awaiting indexing from completed work", () => {
     effects: { recorded: 1, applied: 1, index_pending: 1 },
   })]);
   render(<WikiJobCards sessionId="original" />);
-  expect(screen.getByText(/Content saved; indexing remains pending/)).toBeTruthy();
+  expect(screen.getByText(/Indexing is unconfirmed for one or more saved versions/)).toBeTruthy();
   expect(screen.getByText(/Needs review/)).toBeTruthy();
   expect(screen.getByText("Task details")).toBeTruthy();
+});
+
+it("keeps earlier index failures visible after a verified successor settles cancellation", () => {
+  useSessionStore.getState().mergeWikiJobs("original", [wikiJob({
+    status: "cancelled", settlement_phase: "confirmed", effects: { recorded: 2, applied: 2, index_pending: 1 },
+  })]);
+  render(<WikiJobCards sessionId="original" />);
+  expect(screen.getByText(/Indexing is unconfirmed for one or more saved versions/)).toBeTruthy();
+  expect(screen.queryByText(/will be recovered|Retry is blocked/)).toBeNull();
 });
 
 it("cancels the displayed task and refreshes its persistent result without a message POST", async () => {

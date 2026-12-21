@@ -13,8 +13,8 @@ test("native root and helper items stay separate through completion, reconnect a
   const identity = (thread: string, item: string | null): RuntimeMetadata => ({ request_id: "request", attempt_id: "attempt",
     native: { thread_id: thread, turn_id: "turn", item_id: item, root_thread_id: "root", root_turn_id: "turn" } });
   let helper: SubagentRun = { card_id: "helper-round", task_id: "helper", native_thread_id: "helper", native_turn_id: "turn",
-    parent_thread_id: "root", runtime_metadata: identity("helper", null), name: "/root/reviewer", status: "running",
-    description: "Reviewing", summary: "", prompt: "", steps: [] };
+    parent_thread_id: "root", runtime_metadata: identity("helper", null), name: "reviewer", status: "running",
+    description: "/root/reviewer", summary: "", prompt: "", steps: [] };
   const messages: Message[] = [{ role: "assistant", type: "text", seq: 1, content: "Root progress",
     runtime_metadata: identity("root", "initial") }];
   let socket: WebSocketRoute;
@@ -86,7 +86,7 @@ test("native root and helper items stay separate through completion, reconnect a
   // The status row is outside this window: the existing snapshot supplies its
   // anchor, without manufacturing a stored message or executable work.
   await expect(card).toHaveCount(1);
-  await expect(card.locator(".subagent-name")).toHaveText("/root/reviewer");
+  await expect(card.locator(".subagent-name")).toHaveText("reviewer");
   await card.locator(".subagent-summary-row").click();
   await expect(card.getByText(/No saved reference/)).toBeVisible();
   expect(detailReads).toEqual([]);
@@ -153,7 +153,9 @@ test("native root and helper items stay separate through completion, reconnect a
   send({ type: "status", status: "idle" });
   await expect(page.locator('[data-testid="streaming-text"]')).toHaveCount(0);
   await expect(card).toHaveClass(/subagent-completed/);
-  await expect(card.locator(".subagent-description")).toHaveText("Reviewing");
+  await expect(card.getByText("/root/reviewer", { exact: true })).toBeVisible();
+  await expect(card.getByText("Original task")).toHaveCount(0);
+  await expect(card.locator(".subagent-step")).toHaveCount(0);
   await expect(card.locator(".subagent-status")).toHaveText("helper finished");
   await expect(card.locator(".subagent-summary-row")).toHaveAttribute("aria-expanded", "true");
   const savedDetails = card.getByRole("region", { name: "Saved helper details" });

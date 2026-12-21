@@ -137,7 +137,7 @@ async def _prepare_uncertain_reservation(http, root, evidence_file, also_unstart
             blob = history_module.WikiHistory(jobs.store).blobs / proposal_digest
             assert hashlib.sha256(blob.read_bytes()).hexdigest() == proposal_digest
             evidence_file.write_text(json.dumps({
-                "job": job, "before": before, "receipt": receipts[0], "proposal_digest": proposal_digest,
+                "job": jobs.get(job["id"]), "before": before, "receipt": receipts[0], "proposal_digest": proposal_digest,
                 "state": str(jobs.store.state),
             }))
             raise OSError("injected failure after the durable prepare")
@@ -179,7 +179,10 @@ async def _check_uncertain_reservation(http, root, evidence_file, also_unstarted
     assert retried.status_code == 409, retried.text
     retained = jobs.get(job["id"])
     assert retained["status"] == "cancelled" and retained["settlement_phase"] == "attention"
-    assert retained["items"][0]["status"] == "attention"
+    assert retained["items"][0]["status"] == "unknown"
+    assert retained["attempt"] == job["attempt"]
+    if also_unstarted:
+        assert reservations(jobs, job["id"])[job["items"][1]["reservation_id"]]["state"] == "released"
     after = reservations(jobs, job["id"])[item["reservation_id"]]
     assert (after["document_id"], after["change_id"]) == (before["document_id"], before["change_id"])
     assert not (root / item["path"]).exists()

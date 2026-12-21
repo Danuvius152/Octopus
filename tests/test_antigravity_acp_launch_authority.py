@@ -6,6 +6,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import threading
 from contextlib import closing
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from server.config import settings
 from server.database import Database
 from server.harness import (
     antigravity_acp,
+    antigravity_execution,
 )
 from server.harness import harness as harness_module
 from server.harness import run as run_module
@@ -370,6 +372,34 @@ async def test_antigravity_cold_resume_reports_source_when_runtime_refuses_a_con
         assert (await client.get(f"/api/sessions/{sid}")).json()["claude_session_id"] == NATIVE_SESSION
         evidence, = (await db.get_client_submission(sid, "refused"))["native_inputs"]
         assert evidence["thread_id"] == NATIVE_SESSION and evidence["state"] == "not_sent"
+
+
+async def test_acp_rejects_fifo_substitution_before_reading_the_executable(acp_installation, monkeypatch):
+    boot, _, work, agent_id = acp_installation
+    selected = antigravity_execution._executable
+    binary = Path(settings.antigravity_cli_binary)
+    fifo = work / "replacement"
+    os.mkfifo(fifo)
+    readers = []
+
+    def replace_after_stat(path):
+        result = selected(path)
+        if not readers:
+            readers.append(threading.current_thread())
+            fifo.replace(binary)
+        return result
+
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        monkeypatch.setattr(antigravity_execution, "_executable", replace_after_stat)
+        # Keep an incorrect blocking open/read from hanging the test process.
+        with closing(os.fdopen(os.open(fifo, os.O_RDWR | os.O_NONBLOCK), "wb", buffering=0)) as writer:
+            writer.write(b"x")
+            terminal = (await _turn(address, sid, "fifo", "Must stay unsent"))[-1]["content"]
+            assert os.read(writer.fileno(), 1) == b"x"
+        assert terminal["provider_code"] == "executable_changed", terminal
+        assert not _wire(work)
+        assert readers and readers[0] is not threading.main_thread()
 
 
 async def test_acp_launch_rejects_a_new_binary_selected_after_argv_resolution(acp_installation, monkeypatch):

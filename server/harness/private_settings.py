@@ -13,14 +13,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
-    from .managed_process import ManagedProcesses
     from .profile import PreparedExecutable
 
 
 class PrivateLaunchSettings(Protocol):
     async def prepare(self, *, deadline: float | None,
-                      track_retirement: Callable[[asyncio.Future[None]], None],
-                      processes: ManagedProcesses | None) -> None: ...
+                      read: Callable[[Callable[[], Any]], Awaitable[Any]]) -> None: ...
     def materialize(self, argv: list[str], *, working_dir: str, executable: PreparedExecutable | None = None) -> list[str]: ...
     def confirm_launch(self, process: asyncio.subprocess.Process,
                        admit: Callable[[Callable[[], None]], Awaitable[None]]) -> Coroutine[Any, Any, None] | None: ...
@@ -34,8 +32,7 @@ class PrivateSettings:
     _directory: Path | None = field(default=None, init=False, repr=False)
 
     async def prepare(self, *, deadline: float | None,
-                      track_retirement: Callable[[asyncio.Future[None]], None],
-                      processes: ManagedProcesses | None) -> None:
+                      read: Callable[[Callable[[], Any]], Awaitable[Any]]) -> None:
         """The supplied settings need no host reads before launch."""
 
     def confirm_launch(self, process: asyncio.subprocess.Process,

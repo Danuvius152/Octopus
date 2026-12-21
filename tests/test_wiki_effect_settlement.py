@@ -31,7 +31,8 @@ async def test_applied_output_with_failed_terminal_stays_attention_on_reentry(jo
     assert item["worker_request"]["terminal"]["status"] != "success"
     assert finished["receipts"][0]["details"]["execution"]["request_id"] == item["worker_request"]["request_id"]
     output = jobs.store.path(item["output"]).read_bytes()
-    again = await process(jobs, jobs.retry(job["id"]), manager)
+    again = await jobs.verify(job["id"], manager)
+    assert again["attempt"] == finished["attempt"]
     assert again["status"] == "completed_with_attention"
     assert manager.turns == 1
     assert jobs.store.path(item["output"]).read_bytes() == output
@@ -51,6 +52,46 @@ async def test_creation_cannot_borrow_a_receipt_without_its_original_execution(j
     jobs.settle_item(job["id"], item)
     assert item["status"] == "attention"
     assert jobs.store.path("Library/new.md").is_file()
+
+
+async def test_verify_repairs_index_for_applied_revision_of_bound_creation(jobs, client):
+    job = jobs.maintain("updated-creation", "", "Create and refine", [], None, [], "human",
+                        creation={"purpose": "requested_knowledge_page", "paths": ["Library/new.md"]})
+    item = job["items"][0]
+    async with assigned(job, jobs.registration, client=client) as (headers, _):
+        published = await publish(client, headers, item["path"], item["reservation_id"])
+        assert published.status_code == 200, published.text
+        raw = (await client.get("/api/wiki/blocks", headers=headers, params={"doc": item["path"]})).json()
+        last = raw["blocks"][-1]
+        position = len(last["content"])
+        updated = await client.post("/api/wiki/revise", headers=headers, json={
+            "doc": raw["id"], "expected_revision": raw["revision"], "operation": "patch",
+            "reason": "Add the scope condition", "edits": [{
+                "locator": last["locator"], "expected_block_hash": last["sha256"],
+                "start": position, "end": position, "expected_text": "",
+                "replacement": "\n\nOnly under condition A.\n", "kind": "addition",
+            }],
+        })
+        assert updated.status_code == 200, updated.text
+    with jobs.store.connect() as db:
+        assert db.execute("UPDATE job_publications SET indexed=0 WHERE change_id=?",
+                          (updated.json()["change_id"],)).rowcount == 1
+    item["status"] = "attention"
+    original = jobs.update(job["id"], status="failed", items=[item], session_id=None)
+    manager = Curator(jobs)
+    result = await jobs.verify(job["id"], manager)
+    assert result["items"][0]["status"] == "done", result["items"]
+    assert result["items"][0]["receipt_id"] == updated.json()["receipt_id"]
+    assert result["receipts"] == original["receipts"] and manager.turns == 0
+    response = await client.get(f"/api/wiki/jobs/{job['id']}/details", headers=client.headers)
+    assert response.status_code == 200, response.text
+    outputs = response.json()["outputs"]
+    exact = next(output for output in outputs if output["receipt_id"] == updated.json()["receipt_id"])
+    assert exact["readback_status"] == "unverified"
+    assert exact["details"]["readback"]["revision"] == updated.json()["revision"]
+    with jobs.store.connect() as db:
+        assert db.execute("SELECT indexed FROM job_publications WHERE change_id=?",
+                          (updated.json()["change_id"],)).fetchone()[0] == 1
 
 
 async def test_creation_with_changed_source_stays_attention_on_completion_and_verify(jobs, client):

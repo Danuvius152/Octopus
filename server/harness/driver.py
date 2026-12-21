@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from ..mcp_identity import McpInputBinding
     from ..runtime_records import AcpAnswerSource, AcpInputGroup, AcpResumeExit
     from ..submission_models import AcpHistoryInstallation, AcpNativeInputEvidence
-    from .driver_host import NativeReply, NativeRequest
+    from .driver_host import NativeReply, NativeRequest, ObservationBinding
     from .events import HarnessEvent, NativeQuestionRef, QuestionCleanupTarget
 
 MAX_PENDING_STEERS = 8
@@ -135,6 +135,16 @@ class RunDriver(ABC):
 
     async def send_input(self, io: DriverHost, text: str, *, input_id: str | None = None) -> str:
         raise RuntimeError(f"{self.profile.backend} does not take input on stdin")
+
+    @property
+    def can_reuse_connection(self) -> bool:
+        """Whether protocol state permits another turn on this connection."""
+        return True
+
+    @property
+    def held_work(self) -> tuple[ObservationBinding, object] | None:
+        """Original source and lifetime of unfinished work on a retained connection."""
+        return None
 
     @property
     def active_turn(self) -> ActiveTurnRef | None:
@@ -303,6 +313,10 @@ class RunDriver(ABC):
 
     def retirement_events(self, reason: str, *, reconcile: bool = False) -> list[Any]:
         return []
+
+    def stream_events(self, event: HarnessEvent) -> Iterable[HarnessEvent]:
+        """Project one admitted fact at its position in the original consumer's stream."""
+        return (event,)
 
     def release_output(self) -> None:
         """The original consumer has finished its finite collection."""

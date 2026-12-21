@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Hashable, Iterable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from ..session_operations import SteeringReason, SteeringStage
 from ..submission_models import AcpHistoryInstallation, NativeInputEvidence
 from .events import HarnessEvent, NativeFramePosition, NativeQuestionRef
 
@@ -120,6 +122,10 @@ class DriverHost(Protocol):
     def protocol_stream_intact(self) -> bool: ...
 
     def steering_changed(self) -> None: ...
+
+    def record_steering_failure(self, reason: SteeringReason) -> None: ...
+
+    def steering_check(self, stage: SteeringStage) -> AbstractContextManager[None]: ...
 
     @property
     def has_completion_owner(self) -> bool: ...

@@ -1,6 +1,7 @@
 import { accountToken, enterAccountCredentials } from "./current-account";
 import { expect, test, type Page } from "./test";
 import { systemAgentId } from "./system-agent";
+import { deferred } from "../src/test-support/deferred";
 
 const API = "http://localhost:8765/api";
 const headers = { get Authorization() { return `Bearer ${accountToken()}`; } };
@@ -64,6 +65,114 @@ test("shared chat text survives refresh, while clearing, sending, deletion and s
   } finally {
     for (const row of rows) await request.delete(`${API}/sessions/${row.id}`, { headers }).catch(() => {});
   }
+});
+
+test("a previously allowed stored input stays blocked while a replacement credential is checked", async ({ page, request, account }) => {
+  if (!account) throw new Error("Expected a test account");
+  const response = await request.post(`${API}/sessions`, { headers, data: {
+    agent_id: await systemAgentId(request, `${API}/sessions`, headers), name: "Recheck stored input",
+  } });
+  expect(response.ok()).toBeTruthy();
+  const row = await response.json();
+  const release = deferred<void>();
+  const replacementRead = deferred<void>();
+  let sends = 0;
+  try {
+    await page.routeWebSocket(/\/ws(?:\?|$)/, socket => {
+      const server = socket.connectToServer();
+      socket.onMessage(message => {
+        if (JSON.parse(String(message)).type === "send_message") sends++;
+        else server.send(message);
+      });
+    });
+    await page.route(`**/api/sessions/${row.id}/submission?client_id=stored-input`, async route => {
+      const replacement = route.request().headers().authorization === headers.Authorization;
+      if (replacement) {
+        replacementRead.resolve();
+        await release.promise;
+      }
+      await route.fulfill({ json: {
+        session_id: row.id, client_request_id: "stored-input", request_id: "original", accepted: true, operation: "message",
+        execution: { state: "withdrawn", delivery_state: "none", recoverable_input: !replacement },
+      } });
+    });
+    await page.goto("/");
+    await enterAccountCredentials(page);
+    await select(page, row.name);
+    await page.evaluate(({ owner, sessionId }) => {
+      sessionStorage.setItem("octopus.text-draft.v1:" + JSON.stringify([owner, "chat-snapshot", "shared"]), JSON.stringify({
+        text: "Stored input", recovery: { sessionId, clientId: "stored-input", requiredFiles: 0, opening: false }, openings: [],
+      }));
+    }, { owner: account.user_id, sessionId: row.id });
+    await page.reload();
+    await select(page, row.name);
+    const send = page.getByRole("button", { name: "Send message" });
+    await expect(page.getByText(/Recovered draft/)).toBeVisible();
+    await expect(send).toBeEnabled();
+    // Use the same isolated account's other bearer, keeping this tab's snapshot.
+    await page.evaluate(token => localStorage.setItem("octopus_token", token), accountToken());
+    await page.reload();
+    await select(page, row.name);
+    await replacementRead.promise;
+    await expect(page.getByText(/Checking the original input/)).toBeVisible();
+    await expect(send).toBeDisabled();
+    await page.locator(".chat-input-bar textarea").press("Enter");
+    release.resolve();
+    await expect(page.getByText(/This draft is read-only/)).toBeVisible();
+    await expect(page.locator(".chat-input-bar textarea")).toHaveValue("Stored input");
+    expect(sends).toBe(0);
+  } finally {
+    release.resolve();
+    await request.delete(`${API}/sessions/${row.id}`, { headers });
+  }
+});
+
+test("discarding damaged tab data saves new edits without sending, closing or uploading", async ({ page, request }) => {
+  const writes: string[] = [];
+  await page.routeWebSocket(/\/ws(?:\?|$)/, socket => {
+    const server = socket.connectToServer();
+    socket.onMessage(message => {
+      if (JSON.parse(String(message)).type === "send_message") writes.push("send");
+      else server.send(message);
+    });
+  });
+  await page.route("**/api/sessions/*/**", route => {
+    const req = route.request();
+    if (req.method() === "POST" && /\/(attachments|submission)(\/|$)/.test(new URL(req.url()).pathname)) {
+      writes.push(req.url());
+      return route.abort();
+    }
+    return route.continue();
+  });
+  const response = await request.post(`${API}/sessions`, { headers, data: {
+    agent_id: await systemAgentId(request, `${API}/sessions`, headers), name: "Damaged draft",
+  } });
+  expect(response.ok()).toBeTruthy();
+  const row = await response.json();
+  try {
+    await page.goto("/"); await enterAccountCredentials(page); await select(page, row.name);
+    const input = page.locator(".chat-input-bar textarea");
+    await input.fill("Stale local draft");
+    await page.evaluate(() => {
+      const key = Object.keys(sessionStorage).find(key => key.endsWith(',"chat","shared"]'));
+      if (!key) throw new Error("Missing shared draft");
+      sessionStorage.setItem(key.replace(',"chat",', ',"chat-snapshot",'), "{");
+    });
+    await page.reload(); await select(page, row.name);
+    await expect(input).toHaveValue("");
+    await expect(page.getByText("Stale local draft", { exact: true })).toBeVisible();
+    await input.fill("Keep this edit");
+    await page.getByTestId("attachment-file-input").setInputFiles({
+      name: "new.txt", mimeType: "text/plain", buffer: Buffer.from("new"),
+    });
+    page.once("dialog", dialog => dialog.accept());
+    await page.getByRole("button", { name: "Discard damaged data" }).click();
+    await expect(page.getByRole("button", { name: "Upload new.txt" })).toBeEnabled();
+    await page.reload(); await select(page, row.name);
+    await expect(input).toHaveValue("Keep this edit");
+    await expect(page.getByRole("button", { name: "Discard damaged data" })).toHaveCount(0);
+    expect(writes).toEqual([]);
+  } finally { await request.delete(`${API}/sessions/${row.id}`, { headers }).catch(() => {}); }
 });
 
 test("refresh after unknown compact never restores its command or replays its POST, even after storage refusal", async ({ page, request }) => {

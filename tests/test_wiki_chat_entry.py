@@ -16,6 +16,7 @@ from server.deps import get_session_manager
 from server.harness import get_harness
 from server.routers.ws import router
 from server.sessions import SessionManager
+from server.wiki.store import WikiStore
 from tests import cli_gate, conftest
 from tests.accounts import create_account
 from tests.callback_api import start_callback_api
@@ -65,9 +66,75 @@ class TestRegisteredChat:
                         'source_manifest_sha256': hashlib.sha256(manifest).hexdigest(),
                         'questions': [{'id': 'chat-registered', 'question': 'Read the source'}],
                         'profile': {'model': 'gpt-6.1-sol', 'reasoning_effort': 'max', 'service_tier': 'default'}}
+        registration["background"] = request.node.name == "test_chat_waits_for_linked_background_answer"
         path = tmp_path / 'registration.json'
         path.write_text(json.dumps(registration))
         monkeypatch.setattr(request.config.option, 'wiki_chat_registration', str(path))
+
+    async def test_chat_waits_for_linked_background_answer(self, ordinary_chat_probe, controlled_query_cli):
+        probe, _ = ordinary_chat_probe
+        await controlled_query_cli.check_return(probe)
+
+    @pytest.mark.parametrize("cancel", [False, True])
+    async def test_confirmed_input_tracks_carrier(self, ordinary_chat_probe, controlled_query_cli, monkeypatch, cancel):
+        from server.routers import ws
+
+        probe, _ = ordinary_chat_probe
+        submit = ws.submit_client_operation
+        carriers = []
+
+        async def inline(manager, sid, request):
+            # A real Owner runs the carrier. Seed the same confirmed delivery
+            # link a steerable backend would write for the original input.
+            result = await submit(manager, sid, request.model_copy(update={"client_request_id": "carrier"}))
+            actual = result["request_id"]
+            carriers.append(actual)
+            await controlled_query_cli.confirm_input(manager, sid, actual, "inline", request.client_request_id)
+            return dict(result, request_id="inline", client_request_id=request.client_request_id)
+
+        monkeypatch.setattr(ws, "submit_client_operation", inline)
+        if cancel:
+            controlled_query_cli.script.write_text("import time\ntime.sleep(30)\n")
+        call = asyncio.create_task(probe.ask("Question"))
+        try:
+            async with asyncio.timeout(5):
+                if cancel:
+                    await controlled_query_cli.spawned.wait()
+                    while probe.last_request_id is None:
+                        await asyncio.sleep(.01)
+                    call.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await call
+                    assert not probe.cleanup_failures
+                    assert all(process.returncode is not None for process in controlled_query_cli.processes)
+                else:
+                    assert await call == "Controlled source answer"
+                    assert probe.answer_ref["request_id"] == carriers[0]
+                assert probe.last_request_id == "inline"
+        finally:
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+            if carriers:
+                await probe.manager.cancel_request(probe.last_session_id, carriers[0])
+
+    async def test_lost_submission_frame_reconciles_by_original_client_id(self, ordinary_chat_probe, monkeypatch):
+        from websockets.asyncio.client import ClientConnection
+
+        probe, _ = ordinary_chat_probe
+        recv = ClientConnection.recv
+        dropped = []
+
+        async def omit_ack(socket, *args, **kwargs):
+            while True:
+                raw = await recv(socket, *args, **kwargs)
+                event = json.loads(raw)
+                if event.get("type") != "submission":
+                    return raw
+                dropped.append(event["request_id"])
+
+        monkeypatch.setattr(ClientConnection, "recv", omit_ack)
+        assert await asyncio.wait_for(probe.ask("Question"), 5) == "Controlled source answer"
+        assert dropped == [probe.last_request_id] and not probe.input_context["submission_notification"]
 
     async def test_profile_and_selected_login_reach_real_websocket_execution(self, ordinary_chat_probe):
         probe, registration = ordinary_chat_probe
@@ -120,7 +187,7 @@ def test_knowledge_execution_does_not_pay_for_an_unrecorded_default_cli_probe(mo
 
 
 @pytest.mark.parametrize("outcome", ["success", "failed", "rejected"])
-async def test_raw_question_real_websocket_identity_and_terminal_control(tmp_path, monkeypatch, outcome):
+async def test_raw_question_real_websocket_identity_and_terminal_control(tmp_path, monkeypatch, request, outcome):
     monkeypatch.setattr(settings, "auth_token", "ephemeral-wiki-chat-host")
     monkeypatch.setattr(settings, "agents_dir", str(tmp_path / "agents"))
     db = Database(":memory:")
@@ -158,6 +225,8 @@ async def test_raw_question_real_websocket_identity_and_terminal_control(tmp_pat
             await asyncio.sleep(0.01)
             await manager._broadcast({"type": "result", "session_id": session_id, "request_id": "stale-request",
                                       "terminal": True, "content": {"status": "success", "request_id": "stale-request"}})
+            await manager._broadcast({"type": "assistant_text", "session_id": session_id,
+                                      "request_id": receipt.request_id, "content": "Only under controlled conditions."})
             answer_ready.write_text("Produce the original request's actual result")
 
         if receipt.accepted:
@@ -170,7 +239,9 @@ async def test_raw_question_real_websocket_identity_and_terminal_control(tmp_pat
     question = "为什么最大值和最小值都要保留？"
     try:
         if outcome == "success":
-            assert await asyncio.wait_for(probe.ask(question), 5) == "A source-dependent answer."
+            answer = await asyncio.wait_for(probe.ask(question), 5)
+            assert any(event.get("content") == "Only under controlled conditions." for event in probe.last_events)
+            assert answer == "A source-dependent answer."
             assert probe.last_request_id == submitted[0]["receipt"].request_id
             assert probe.last_events[-1]["content"]["request_id"] == probe.last_request_id
         else:
@@ -203,6 +274,8 @@ async def test_raw_question_real_websocket_identity_and_terminal_control(tmp_pat
             source_root.mkdir()
             (source_root / "note.md").write_text("An unchanged source.\n")
             probe.root = source_root
+            probe.store = WikiStore(source_root, tmp_path / "state", "1" * 32, create=True)
+            request.addfinalizer(probe.store.close)
             for number, failure in enumerate([RuntimeError("create failed"), asyncio.CancelledError()]):
                 async def fail_creation(*args, error=failure, **kwargs):
                     raise error

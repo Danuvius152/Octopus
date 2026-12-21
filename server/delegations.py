@@ -104,6 +104,7 @@ from .sessions.submission import (
     receipt_for_input,
 )
 from .submission_models import SubmissionConflict
+from .wiki.tasks import SplitWikiCommand, confirm_selection
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -551,6 +552,17 @@ class DelegationManager:
         receipt = observed_input_receipt(row, child)
         return receipt if receipt.accepted else None
 
+    async def _child_admitted(self, rec: DelegationRunState, parent: Session, receipt: SubmissionReceipt) -> None:
+        """The direct and recovered receipts converge here, after any setup rollback is ruled out."""
+        assert self.session_mgr is not None and receipt.accepted
+        self._watch_completion(rec.delegation_id, rec.work_id, receipt)
+        # A fast completion may already be visible. Invalidate the list without
+        # publishing a stale running snapshot or making admission await a browser.
+        await self.session_mgr._publish_lifecycle({
+            "type": "delegation_started", "session_id": rec.parent_session_id,
+            "delegation_id": rec.delegation_id, "work_id": rec.work_id,
+        }, user_id=parent.user_id, returning=True)
+
     async def _submit_child(
         self, rec: DelegationRunState, child: Session, prompt: str,
         *, parent: Session, scope: McpScope | None,
@@ -966,7 +978,7 @@ class DelegationManager:
             await self.db.require_application_session_writable(parent_session_id)
         except ApplicationDeleting as error:
             raise DelegationError(str(error), status_code=409) from error
-        owned_context = derive(caller, request)
+        owned_context = await self._derive_request(caller, request)
         parent_work_id = caller.work_id
         self._require_parent_admission(parent, scope, parent_work_id)
         review_ticket_id = None
@@ -1162,7 +1174,7 @@ class DelegationManager:
             if receipt is None:
                 await abandon_setup()
             else:
-                self._watch_completion(child.id, rec.work_id, receipt)
+                await self._child_admitted(rec, parent, receipt)
 
         try:
             receipt = await self._submit_child(rec, child, composed, parent=parent, scope=scope,
@@ -1180,7 +1192,7 @@ class DelegationManager:
         if not receipt.accepted:
             await abandon_setup("Child request suppressed: admission is closed", return_terminal=True)
         else:
-            self._watch_completion(child.id, rec.work_id, receipt)
+            await self._child_admitted(rec, parent, receipt)
             if self.session_mgr.get_session(child.id) is child and not self.session_mgr.session_deleting(child.id):
                 await self.session_mgr._publish_lifecycle({
                     "type": "session_created", "session_id": child.id,
@@ -1388,7 +1400,7 @@ class DelegationManager:
             await self.db.require_application_session_writable(parent_session_id)
         except ApplicationDeleting as error:
             raise DelegationError(str(error), status_code=409) from error
-        owned_context = derive(caller, request)
+        owned_context = await self._derive_request(caller, request)
         parent_work_id = caller.work_id
         self._require_parent_admission(parent, scope, parent_work_id)
         previous = self._records.get(delegation_id)
@@ -1485,7 +1497,7 @@ class DelegationManager:
                 admission = "refused"
                 await rollback_setup()
             else:
-                self._watch_completion(delegation_id, rec.work_id, receipt)
+                await self._child_admitted(rec, parent, receipt)
                 close_previous()
 
         try:
@@ -1530,7 +1542,7 @@ class DelegationManager:
                 recording.finish_admission()
                 await self._inject_terminal(rec)
             else:
-                self._watch_completion(delegation_id, rec.work_id, receipt)
+                await self._child_admitted(rec, parent, receipt)
         except (DelegationError, DatabaseBusy) as error:
             if admission in {"not_submitted", "refused"}:
                 try:
@@ -1800,10 +1812,21 @@ class DelegationManager:
                 self._start_terminal_return(rec)
 
     @staticmethod
+    async def _derive_request(caller: AdmittedRequest, request: str) -> OwnedTaskContext:
+        try:
+            owned = derive(caller, request)
+            await confirm_selection(request, owned.execution)
+            return owned
+        except SplitWikiCommand as exc:
+            raise DelegationError(str(exc), status_code=422) from exc
+
+    @staticmethod
     def _capture_caller(parent: Session, scope: McpScope | None, request: str,
                         expected_request_id: str | None) -> AdmittedRequest:
         try:
             caller = capture(parent, scope, prompt=request)
+        except SplitWikiCommand as exc:
+            raise DelegationError(str(exc), status_code=422) from exc
         except ValueError as exc:
             raise DelegationError(str(exc), status_code=409) from exc
         if expected_request_id is not None and caller.reference.request_id != expected_request_id:

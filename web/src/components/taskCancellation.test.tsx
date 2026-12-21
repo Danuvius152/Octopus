@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { refreshDelegations } from "../lib/delegationReads";
+import { sessions } from "../lib/sessionList";
+import { deferred } from "../test-support/deferred";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { BgTaskChip } from "./BgTaskChip";
 import { AgentDelegationRequestCard } from "./AgentDelegationRequestCard";
@@ -33,30 +35,146 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
-it.each(kinds)("%s shows an unknown network result and confirms through a read without repeating cancel", async (kind) => {
-  let completed = false;
-  const fetcher = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
-    if (init?.method === "POST") throw new TypeError("Connection lost after the server may have cancelled");
-    const path = String(url);
-    if (path.includes("/bg-task-summaries")) return Response.json({ ...background, status: completed ? "cancelled" : "running" });
-    if (path.endsWith("/delegations/child/rounds/task")) return Response.json({ ...delegation, state: completed ? "cancelled" : "running" });
-    return Response.json([delegation]);
-  });
+const refreshButton = () => screen.getByRole("button", { name: "Refresh status" });
+const accepted = (kind: Kind) => kind === "background" ? { cancelled: true, task_id: background.id }
+  : { ...delegation, state: "cancelled" };
+
+it.each([
+  [{ cancelled: false, task_id: "task" }, "No cancellation signal was sent."],
+  [{ cancelled: true, task_id: "different" }, "Cancellation result is unconfirmed."],
+  [{ task_id: "task" }, "Cancellation result is unconfirmed."],
+] as const)("does not infer BG cancellation from HTTP success alone (%j)", async (receipt, message) => {
+  const fetcher = vi.fn().mockResolvedValueOnce(Response.json(receipt))
+    .mockResolvedValueOnce(Response.json(background));
   vi.stubGlobal("fetch", fetcher);
+  render(card("background"));
+  await act(async () => fireEvent.click(cancelButton("background")));
+  expect(screen.getByRole("alert")).toHaveTextContent(message);
+  expect(screen.queryByText("Cancellation requested.")).toBeNull();
+  await act(async () => fireEvent.click(refreshButton()));
+  expect(fetcher.mock.calls[1][0]).toMatch(/\/s1\/bg-task-summaries\/task$/);
+  expect(state("background")).toBe("running");
+  expect(screen.getByRole("alert")).toHaveTextContent(message);
+  expect(refreshButton()).toBeEnabled();
+});
+
+for (const kind of kinds) {
+  it.each(["accepted", "unknown"])(`${kind} rechecks an %s cancellation twice without resending it`, async (result) => {
+    const reads: string[] = [], posts: string[] = [], automatic: string[] = [];
+    const final = result === "accepted" ? "completed" : "cancelled";
+    const active = kind === "background" && result === "unknown" ? "pending" : "running";
+    if (active === "pending") useSessionStore.setState({ bgTasks: { s1: [{ ...background, status: "pending" }] } });
+    vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(url)).pathname;
+      if (init?.method === "POST") {
+        posts.push(path);
+        if (result === "unknown") throw new TypeError("Connection lost");
+        return Response.json(accepted(kind));
+      }
+      if (path.endsWith("/delegations")) {
+        automatic.push(path);
+        return Response.json([delegation]);
+      }
+      reads.push(path);
+      const status = reads.length === 1 ? active : final;
+      return Response.json(kind === "background" ? { ...background, status } : { ...delegation, state: status });
+    }));
+    const view = render(card(kind));
+    await act(async () => fireEvent.click(cancelButton(kind)));
+    const feedback = result === "accepted" ? "Cancellation requested." : "Cancellation result is unconfirmed.";
+    expect(screen.getByRole(result === "accepted" ? "status" : "alert")).toHaveTextContent(feedback);
+    expect(state(kind)).toBe(active);
+    const button = refreshButton();
+    await act(async () => {
+      fireEvent.click(button);
+      fireEvent.click(button);
+    });
+    view.rerender(card(kind));
+    expect(state(kind)).toBe(active);
+    expect(screen.getByText(feedback)).toBeTruthy();
+    expect(refreshButton()).toBeEnabled();
+    expect(refreshButton().textContent).toBe("");
+    await act(async () => fireEvent.click(refreshButton()));
+    expect(state(kind)).toBe(final);
+    expect(screen.queryByText(feedback)).toBeNull();
+    expect(screen.queryByText("Current status refreshed.")).toBeNull();
+    expect(screen.queryByText("Refresh status")).toBeNull();
+    expect(screen.queryAllByRole("button", { name: "Refresh status" })).toHaveLength(kind === "delegation" ? 1 : 0);
+    const base = "/api/sessions/s1/";
+    const exact = base + (kind === "background" ? "bg-task-summaries/task" : "delegations/child/rounds/task");
+    expect(reads).toEqual([exact, exact]);
+    expect(automatic).toEqual(kind === "background" ? [] : [base + "delegations"]);
+    expect(posts).toEqual([base + (kind === "background" ? "bg-tasks/task" : "delegations/child") + "/cancel"]);
+  });
+}
+
+it.each(kinds)("%s keeps one confirmation action across HTTP failures and a successful retry", async (kind) => {
+  let reads = 0;
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    if (url.endsWith("/delegations")) return Response.json([delegation]);
+    if (init?.method === "POST") return Response.json({ detail: "Round changed" }, { status: 409 });
+    if (++reads === 1) return Response.json({ detail: "Try later" }, { status: 503 });
+    return Response.json(kind === "background" ? background : delegation);
+  }));
   render(card(kind));
-  fireEvent.click(cancelButton(kind));
-  expect(await screen.findByRole("alert")).toHaveTextContent("result is unconfirmed");
-  expect(state(kind)).toBe("running");
-  completed = true;
-  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Refresh status" })));
-  expect(state(kind)).toBe("cancelled");
-  expect(fetcher.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  await act(async () => fireEvent.click(cancelButton(kind)));
+  expect(screen.getByRole("alert")).toHaveTextContent("HTTP 409). Round changed");
+  await act(async () => fireEvent.click(refreshButton()));
+  expect(screen.getByText(/HTTP 503/)).toHaveTextContent("Try later");
+  expect(screen.queryByRole("button", { name: "Retry task summary" })).toBeNull();
+  await act(async () => fireEvent.click(refreshButton()));
+  expect(screen.queryByText(/Try later/)).toBeNull();
+  expect(screen.getByRole("alert")).toHaveTextContent("Round changed");
+  expect(reads).toBe(2);
+});
+
+it.each(kinds)("%s retires settled feedback even on a same-render round trip", async (kind) => {
+  vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) =>
+    Response.json(init?.method === "POST" ? accepted(kind) : [delegation])));
+  render(card(kind));
+  await act(async () => fireEvent.click(cancelButton(kind)));
+  expect(refreshButton()).toBeEnabled();
+  act(() => {
+    useSessionStore.getState().openManage("monitor");
+    useSessionStore.getState().showChat();
+  });
+  expect(screen.queryByText(/Cancellation requested/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "Refresh status" })).toBeNull();
+});
+
+it("does not break sharing of an exact read when a former view's cancellation settles", async () => {
+  const post = deferred<Response>(), read = deferred<Response>();
+  let exact = 0;
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    if (init?.method === "POST") return post.promise;
+    if (url.endsWith("/delegations")) return Response.json([delegation]);
+    exact++;
+    return read.promise;
+  }));
+  render(card("delegation"));
+  fireEvent.click(cancelButton("delegation"));
+  act(() => {
+    useSessionStore.getState().openManage("monitor");
+    useSessionStore.getState().showChat();
+  });
+  const first = refreshDelegations("s1", delegation);
+  await act(async () => post.resolve(Response.json({})));
+  const second = refreshDelegations("s1", delegation);
+  await act(async () => {
+    read.resolve(Response.json(delegation));
+    await Promise.all([first.done, second.done]);
+  });
+  expect(exact).toBe(1);
+  expect(screen.queryByText(/Cancellation requested/)).toBeNull();
 });
 
 it.each(kinds)("%s suppresses duplicate clicks and keeps a newer terminal after cancel fails", async (kind) => {
   let reply!: (response: Response) => void;
-  const fetcher = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => init?.method === "POST"
-    ? new Promise<Response>((resolve) => { reply = resolve; }) : Response.json([delegation]));
+  const fetcher = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === "POST") return new Promise<Response>((resolve) => { reply = resolve; });
+    if (String(url).endsWith("/delegations")) return Response.json([delegation]);
+    return Response.json(kind === "background" ? { ...background, status: "completed" } : { ...delegation, state: "completed" });
+  });
   vi.stubGlobal("fetch", fetcher);
   render(card(kind));
   fireEvent.click(cancelButton(kind));
@@ -71,9 +189,65 @@ it.each(kinds)("%s suppresses duplicate clicks and keeps a newer terminal after 
   expect(state(kind)).toBe("completed");
   expect(screen.getByRole("alert")).toHaveTextContent("Control failed after completion");
   expect(screen.getByText(/Original delivery error/)).toBeTruthy();
+  await act(async () => fireEvent.click(refreshButton()));
+  const exact = kind === "background" ? "/bg-task-summaries/task" : "/delegations/child/rounds/task";
+  expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith(exact))).toHaveLength(1);
+  expect(screen.getByRole("alert")).toHaveTextContent("HTTP 503");
+  expect(state(kind)).toBe("completed");
 });
 
 for (const kind of kinds) {
+  it.each(["POST", "GET"])(`${kind} clears cancellation on a live terminal before a late %s`, async (method) => {
+    const late = deferred<Response>();
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/delegations")) return Response.json([delegation]);
+      return init?.method === "POST" && method === "GET" ? Response.json(accepted(kind)) : late.promise;
+    }));
+    render(card(kind));
+    await act(async () => fireEvent.click(cancelButton(kind)));
+    if (method === "GET") {
+      fireEvent.click(refreshButton());
+      expect(refreshButton()).toBeDisabled();
+    }
+    act(() => {
+      const store = useSessionStore.getState();
+      if (kind === "background") store.upsertBgTask("s1", { ...background, status: "failed" });
+      else store.upsertDelegation("s1", { ...delegation, state: "interrupted" });
+    });
+    await act(async () => late.resolve(Response.json(method === "POST" ? accepted(kind) : kind === "background" ? background : delegation)));
+    expect(state(kind)).toBe(kind === "background" ? "failed" : "interrupted");
+    expect(screen.queryByText(/Cancellation/)).toBeNull();
+    if (kind === "delegation") {
+      expect(refreshButton()).toBeEnabled();
+      act(() => useSessionStore.getState().setDelegations("s1", []));
+      expect(screen.queryByText(/Cancellation/)).toBeNull();
+    } else expect(screen.queryByRole("button", { name: "Refresh status" })).toBeNull();
+  });
+
+  it.each(["connection", "account", "service", "view"])(`${kind} releases a pending GET immediately on %s change`, async (reason) => {
+    const late = deferred<Response>();
+    let signal!: AbortSignal;
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/delegations")) return Response.json([delegation]);
+      if (init?.method === "POST") return Response.json(accepted(kind));
+      signal = init!.signal!;
+      return late.promise;
+    }));
+    render(card(kind));
+    await act(async () => fireEvent.click(cancelButton(kind)));
+    fireEvent.click(refreshButton());
+    act(() => {
+      if (reason === "account") useSessionStore.setState({ accountGeneration: 2 });
+      if (reason === "service") useSessionStore.setState({ dispatchGeneration: "next" });
+      if (reason === "connection") sessions.connect({ socket: {}, accountGeneration: useSessionStore.getState().accountGeneration });
+      if (reason === "view") useSessionStore.getState().openManage("monitor");
+      expect(signal.aborted).toBe(true);
+    });
+    await act(async () => late.resolve(new Response(null, { status: 503 })));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(/Cancellation/)).toBeNull();
+  });
+
   it.each([[200, "unmount"], [503, "unmount"], [200, "selection"], [503, "selection"],
     ...kind === "delegation" ? [[200, "selection with reader"], [503, "selection with reader"]] as const : []] as const)(
     `${kind} retires its control observation after %s / %s while retaining independent readers`, async (status, change) => {
@@ -132,7 +306,7 @@ for (const kind of kinds) {
       expect(screen.queryByRole("alert")).toBeNull();
       fireEvent.click(cancelButton(kind));
       expect(replies).toHaveLength(2);
-      await act(async () => replies[1](Response.json({})));
+      await act(async () => replies[1](Response.json(accepted(kind))));
       await act(async () => replies[0](Response.json({ detail: "Late old error" }, { status: 503 })));
       expect(screen.queryByRole("alert")).toBeNull();
       expect(screen.getByRole("status")).toHaveTextContent("Cancellation requested");

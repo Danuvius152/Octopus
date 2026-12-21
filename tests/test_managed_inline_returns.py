@@ -102,7 +102,10 @@ async def test_background_return_enters_its_original_native_turn(native_runtime,
                       item["tool_input"].get("request_context", {}).get("delivery_id") == delivery_id]
         assert delivered["tool_input"]["request_context"]["source"] == "bg"
 
-        submitted = await submit_client_message(manager, session.id, material, [], "human-update", wiki_mode="auto")
+        # Only the first line selects maintenance. Quote the exact returned
+        # command as material on the human update, which can steer this turn.
+        update = "Consider this output:\n" + material
+        submitted = await submit_client_message(manager, session.id, update, [], "human-update", wiki_mode="auto")
         assert submitted["disposition"] == "steered"
 
         async def human_confirmed():
@@ -112,7 +115,7 @@ async def test_background_return_enters_its_original_native_turn(native_runtime,
         await wait_until(human_confirmed)
         updated = capture(session, scope, prompt="").context
         assert updated.trusted_request == (
-            caller.context.trusted_request + "\n\n人类更新任务正文（保留已有控制与限制）：\n" + material
+            caller.context.trusted_request + "\n\n人类更新任务正文（保留已有控制与限制）：\n" + update
         )
         assert updated.maintenance == caller.context.maintenance and updated.registration == caller.context.registration
         assert tasks.resolve(scope).request == updated.trusted_request and tasks.resolve(scope).knowledge is updated

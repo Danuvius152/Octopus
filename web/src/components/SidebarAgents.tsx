@@ -322,7 +322,7 @@ export function SidebarAgents() {
   const setPinned = async (agent: Agent, pinned: boolean) => {
     await withAgentRequest(async (request) => {
       try {
-        useSessionStore.getState().upsertAgent((await setAgentPinned(token, agent.id, pinned)) as Agent, request);
+        useSessionStore.getState().upsertAgent(await setAgentPinned(token, agent.id, pinned), request);
       } catch {
         await refreshAgents(request, knownAgentScope()).catch(() => {});
       }

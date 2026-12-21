@@ -20,6 +20,10 @@
       },
       {
         "attempt_id": "browser-attempt",
+        "dispatch_order": {
+          "generation": "browser-service",
+          "revision": 3
+        },
         "request_id": "browser-request",
         "session_id": "browser-session",
         "type": "attempt_started"
@@ -298,6 +302,10 @@
       },
       {
         "attempt_id": "browser-attempt",
+        "dispatch_order": {
+          "generation": "browser-service",
+          "revision": 3
+        },
         "request_id": "browser-request",
         "session_id": "browser-session",
         "type": "attempt_started"

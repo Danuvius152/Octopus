@@ -133,15 +133,15 @@ it.each(["command_inline", "command_preview", "command_unavailable"].flatMap((ki
       else handleWsMessage(sample.event);
       const message = useSessionStore.getState().messages["sample-session"].at(-1)!;
       view = render(<MessageBubble sessionId="sample-session" message={message} />);
-      expect(view.container).not.toHaveTextContent("[输出已缩短：");
-      const header = view.container.querySelector<HTMLButtonElement>(".tool-header");
-      if (header) fireEvent.click(header);
     }
     expect(view.container).not.toHaveTextContent("[输出已缩短：");
+    if (kind !== "command_unavailable") {
+      fireEvent.click(view.getByRole("button", { name: /^Result/ }));
+    }
     if (kind !== "command_inline") {
-      // Normal tool expansion already starts the read. Native details and
-      // identity notices expose an explicit saved-record button instead.
-      if (surface === "native" || kind === "command_unavailable") {
+      // Both tool surfaces load on expansion. Only identity notices
+      // need an explicit saved-record read.
+      if (kind === "command_unavailable") {
         fireEvent.click(await view.findByRole("button", { name: "View full message" }));
       }
       await waitFor(() => expect(fetcher).toHaveBeenCalledWith("/api/sessions/sample-session/messages/1?view=browser", expect.anything()));

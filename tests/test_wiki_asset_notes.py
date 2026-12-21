@@ -15,14 +15,14 @@ from server.wiki.history import WikiHistory
 from server.wiki.jobs import WikiJobs, WikiWorker
 from server.wiki.store import WikiError, revision
 from server.wiki.tasks import tasks
-from tests import test_wiki_history as wiki_history
 from tests import wiki_api as wiki_api
 from tests.app_proxy import write_backend
 from tests.submission import receipt_from_events
+from tests.wiki_app import archive
+from tests.wiki_app import sapphire as sapphire
 from tests.wiki_job_runtime import sapphire_delete
 
 client = wiki_api.client
-sapphire = wiki_history.sapphire
 PATHS = [
     "Library/pika_vault/思考随笔/assets/人类与AI共同写作动画/项目说明.md",
     "Library/pika_vault/思考随笔/assets/写作是一种认知编码/项目说明.md",
@@ -138,8 +138,7 @@ class AssetCurator:
                 assert complete.status_code == 200, complete.text
                 assert complete.json()["items"][0]["status"] == "ok"
                 assert complete.json()["ranges"][0]["content"] == ORIGINAL
-                key = (document["id"], document["path"], document["revision"])
-                assert tasks.coverage(task.reads[key], 0) == document["characters"]
+                assert tasks.coverage(tasks.delivered(task, document), 0) == document["characters"]
                 organized = await self.client.post("/api/wiki/organize", json=body, headers=headers)
                 assert organized.status_code == 200, organized.text
                 after_organize = self.jobs.store.path(document["path"]).read_bytes()
@@ -574,6 +573,7 @@ async def test_shutdown_joins_delete_receipt_before_releasing_journal(sapphire, 
 
     mutation = await mutation_bridge.begin(row, "POST", "delete", {"vault": "obv"},
                                            json.dumps({"path": "note.md"}).encode())
+    archive(row, history, "a" * 32)
     monkeypatch.setattr(mutation_bridge, "atomic", delayed_atomic)
     receipt = asyncio.create_task(mutation.receipt({"id": "a" * 32}))
     shutdown = None

@@ -51,6 +51,7 @@ async def main():
         {'id':'viewer','app_dir':str(base/'viewer')},'POST','save',{'vault':'obv'},
         json.dumps({'path':'note.md','content':'# Changed\n','revision':store.read('note.md')['revision']}).encode())
     assert mutation is not None
+    await mutation.confirm_dispatch()
     target.write_bytes(b'# Changed\n')
     fsync=os.fsync
     def unavailable(fd):
@@ -87,6 +88,7 @@ async def main():
         {'id':'viewer','app_dir':str(base/'viewer')},'POST','save',{'vault':'obv'},
         json.dumps({'path':'note.md','content':original.decode(),'revision':store.read('note.md')['revision']}).encode())
     assert mutation is not None
+    await mutation.confirm_dispatch()
     inode=target.stat().st_ino
     if effect=='rewrite':
         target.write_bytes(original)
@@ -187,6 +189,7 @@ async def main():
     mutation=await app_bridge.begin(
         {'id':'viewer','app_dir':str(base/'viewer')},'POST','save',{'vault':'obv'},
         json.dumps({'path':'note.md','content':'# Changed\n','revision':store.read('note.md')['revision']}).encode())
+    await mutation.confirm_dispatch()
     target.write_bytes(b'# Changed\n')
     journal=store.state/'external-change.json'
     fsync=os.fsync

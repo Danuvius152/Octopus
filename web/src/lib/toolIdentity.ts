@@ -1,6 +1,7 @@
 import type { RuntimeMetadata, ToolReceipt } from "../api";
 import type { Message } from "../stores/sessionStore";
-import { projectVersionedToolRows, validVersionedTool, versionedToolOrigin } from "./versionedTool";
+import type { MessageInput } from "./turnOutcome";
+import { projectVersionedToolRows, savedToolRowKey, validVersionedTool, versionedToolOrigin } from "./versionedTool";
 
 export type AttemptIdentity = Pick<RuntimeMetadata, "request_id" | "attempt_id">;
 
@@ -45,7 +46,70 @@ function isUsableReceipt(receipt: ToolReceipt | null | undefined): receipt is Us
 }
 
 function legacyToolKey(identity: RuntimeMetadata): string {
-  return JSON.stringify([identity.request_id, identity.attempt_id, identity.tool_call_id]);
+  const source = identity.native;
+  return JSON.stringify([identity.request_id, identity.attempt_id, identity.tool_call_id,
+    source?.root_thread_id, source?.root_turn_id, source?.thread_id, source?.turn_id, source?.item_id]);
+}
+
+/** A whole-row read must still identify its side of the projected call. */
+export function toolReadKey(row: MessageInput) {
+  const identity = readRuntimeMetadata(row.runtime_metadata);
+  if (identity?.record !== undefined) return savedToolRowKey(row);
+  if (identity?.tool_call_id && (row.type === "tool_use" || row.type === "tool_result")) {
+    return JSON.stringify([row.seq, row.role, row.type, legacyToolKey(identity)]);
+  }
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
+}
+
+export function nativeToolItem(message: Message) {
+  const source = readRuntimeMetadata(message.runtime_metadata)?.native;
+  if (!source?.item_id) return;
+  const input = message.tool_input;
+  let item = record(input?.native_item);
+  if (!item) {
+    let params = input;
+    if (!params && message.type === "tool_result" && message.content?.startsWith("{") &&
+      message.content.length <= 16 * 1024 && message.tool_name) {
+      try { params = record(JSON.parse(message.content)); } catch { return; }
+    }
+    if (params?.threadId !== source.thread_id || params.turnId !== source.turn_id) return;
+    item = record(params.item);
+  }
+  if (item?.id === source.item_id) return item;
+}
+
+function isAssistantAction(message: Message) {
+  const kind = nativeToolItem(message)?.type;
+  return message.tool_name?.startsWith("subagent:") || kind === "collabAgentToolCall" || kind === "subAgentActivity";
+}
+
+/** Join after paging, without changing saved sequence numbers or receipt ownership. */
+export function projectToolRows(messages: Message[]): Message[] {
+  const rows = projectVersionedToolRows(messages);
+  const calls = new Map<string, Message[]>();
+  for (const row of rows) {
+    if (row.type !== "tool_use" && row.type !== "tool_result" || row.seq === undefined || row.identity_unavailable) continue;
+    const identity = readRuntimeMetadata(row.runtime_metadata);
+    if (!identity?.tool_call_id || identity.record !== undefined) continue;
+    const key = legacyToolKey(identity);
+    const members = calls.get(key);
+    if (members) members.push(row);
+    else calls.set(key, [row]);
+  }
+  const paired = new Map<Message, Message>();
+  const hidden = new Set<Message>();
+  for (const members of calls.values()) {
+    const [call, result] = members;
+    if (members.length !== 2 || call.type !== "tool_use" || result.type !== "tool_result" || call.seq! >= result.seq!) continue;
+    // The assistant activity group owns the individual actions and receipts.
+    if (members.some(isAssistantAction)) continue;
+    paired.set(call, { ...call, tool_output_message: result });
+    hidden.add(result);
+  }
+  return paired.size ? rows.flatMap(row => hidden.has(row) ? [] : [paired.get(row) ?? row]) : rows;
 }
 
 const toolResultsByTranscript = new WeakMap<Message[], Map<string, Message>>();

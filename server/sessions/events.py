@@ -86,6 +86,8 @@ class EventsMixin(SessionManagerBase):
             from dataclasses import asdict
             details = asdict(event.subagent)
             details.pop("status_seq", None)  # The saved row already owns its sequence.
+            if event.subagent.agent_path is None:
+                details.pop("agent_path")
             details.pop("summary", None)
             details.pop("prompt", None)
             details.pop("runtime_metadata", None)  # The typed message field owns this source.
@@ -151,7 +153,7 @@ class EventsMixin(SessionManagerBase):
         return None
 
     @staticmethod
-    def _record_subagent(session: Session, update: Any) -> None:
+    def _record_subagent(session: Session, update: Any, *, host: str | None = None) -> None:
         """Merge one sub-agent observation into the session's live map.
 
         Every harness reports sub-agents in partial shapes — a status patch
@@ -166,11 +168,16 @@ class EventsMixin(SessionManagerBase):
         metadata = update.runtime_metadata or {}
         request, attempt = metadata.get("request_id"), metadata.get("attempt_id")
         key = (request, attempt, card or call, None if card else update.task_id) if request and attempt else card or call
-        # ACP descriptions are assignments or labels, never a step log.
+        # Only Claude reports progress in the description. App Server
+        # identifies steps by item, while ACP supplies assignments or labels.
         session._subagents[key] = update.merged_with(session._subagents.get(key),
-                                                     description_is_step=session.backend != "antigravity-cli")
+                                                     description_is_step=session.backend == "claude-code")
+        if host and not card:
+            session._subagent_hosts[key] = host
         while len(session._subagents) > _MAX_SUBAGENTS_PER_SESSION:
-            session._subagents.pop(next(iter(session._subagents)))
+            oldest = next(iter(session._subagents))
+            session._subagents.pop(oldest)
+            session._subagent_hosts.pop(oldest, None)
 
     def _flush_text_deltas(
         self, session_id: str, buf: list[str], metadata: dict[str, Any] | None = None,
@@ -269,7 +276,9 @@ class EventsMixin(SessionManagerBase):
                 "status": u.status,
                 "stop_reason": u.stop_reason,
                 "name": u.name,
+                **({"agent_path": u.agent_path} if u.agent_path else {}),
                 "description": u.description,
+                **({"steps": u.steps} if u.native_thread_id else {}),
                 "prompt": u.prompt,
                 "summary": u.summary,
                 "tokens": u.tokens,

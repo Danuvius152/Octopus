@@ -19,6 +19,7 @@ from server.wiki.maintenance_state import status
 from server.wiki.registry import registry
 from server.wiki.store import WikiStore, revision
 from tests import wiki_api as wiki_api
+from tests.wiki_cost_probe import check_http_limit
 from tests.wiki_job_runtime import active_worker
 
 pytestmark = pytest.mark.wiki_perf
@@ -405,9 +406,13 @@ async def test_http_views_worker_reads_and_concurrency(client, tmp_path, cost_pr
             async def request():
                 began = perf_counter()
                 response = await client.get("/api/wiki/read", params={"doc": target, "length": 100, "view": "compact"})
-                return {"wall_ms": (perf_counter() - began) * 1000, "status": response.status_code,
-                        "content": response.json().get("content")}
-            return await asyncio.gather(*(request() for _ in range(parallel)))
+                return (perf_counter() - began) * 1000, response
+
+            results = await asyncio.gather(*(request() for _ in range(parallel)))
+            for _, response in results:
+                check_http_limit(response)
+            return [{"wall_ms": elapsed, "status": response.status_code, "content": response.json().get("content")}
+                    for elapsed, response in results]
 
         samples = []
 

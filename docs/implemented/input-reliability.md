@@ -225,6 +225,20 @@ ACP 在途的 `limit` 或 `adopt` 先记录 `ticket_instruction_intent`。文本
 
 ## Browser text drafts
 
+Validate each stored key independently. A read failure can be retried and a
+write failure has its own warning. Let the user copy damaged fragments before
+discarding them. Confirm the account, original bytes and current draft again
+at discard. Preserve valid receipts and newer edits before retiring an old
+key. Discard sends no message, withdrawal or upload. Check recognizable
+pending receipts only under the original session and request.
+
+Attachment recovery checks rejected files, existing bindings and in-flight
+uploads before transferring files to the destination session. A rejected
+file alone can still block the transfer. Re-upload available files only to
+that destination and request missing files again. Late responses must still
+match the account, session, request and draft. Recovery never submits the
+message.
+
 `textDrafts` saves application-change and ordinary chat text in the current tab's `sessionStorage`.
 Its versioned namespace keys contain the confirmed stable `identity.user_id`,
 draft kind and object identity: `application` with App ID, or `chat` with `shared`.
@@ -881,6 +895,13 @@ therefore retain their deduplication and recovery relationships. Execution reads
 the durable operation, not a second queued copy of its body. Public ordinary
 message submission fields keep their existing HTTP shape.
 
+HTTP and WebSocket retries check the original submission ID before applying
+first-line Wiki command rejection. When trimming a boundary BOM changes command
+classification, receipt lookup also recognizes the prior Wiki mode digest over
+the same raw text, attachment order and recovery or handoff identity. This
+compatibility check only returns an existing receipt. New work always goes
+through current knowledge admission.
+
 Review shows the saved text, attachment metadata and the reason an outcome
 is unknown. Restore only fills the composer. The user's send creates a new
 input whose single `recovery_of` link identifies its source; source eligibility
@@ -925,8 +946,12 @@ another item action, including text-only restore, clears that protection.
 Leaving the account or conversation, or unmounting the view, retires its
 pending requests.
 
-**Stop** interrupts the active request
-and pauses dispatch; **Resume processing** explicitly resumes the backlog.
+**Stop** targets the displayed request or [remaining Claude host work](native-subagents.md#work-that-outlives-its-turn).
+SessionOwner checks the live target and admits it once before pausing dispatch,
+sealing input or revoking authority. A legacy command without a target can
+stop only a matching request. A repeated null-attempt interval during retry
+also requires a revision from that interval. **Resume processing** explicitly
+resumes the backlog.
 An unstarted unattended question-solving return instead expires on Stop and
 completes its original receipt, ending that child's bounded opportunity; it
 cannot run on Resume. Ordinary inputs retain the paused-backlog contract.

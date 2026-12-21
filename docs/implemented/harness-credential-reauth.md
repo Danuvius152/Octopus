@@ -83,7 +83,6 @@ has its own source requirements.
 | Backend/path | Attributed evidence | Credential update |
 | --- | --- | --- |
 | Claude | Failed terminal/preparation diagnostics using profile-specific phrases; parser-recognized fatal API retry rejection | Only when the adopted `CredentialUse` still matches the current owned row |
-| Independent Codex exec | Failed attributed diagnostics using its own profile patterns | Adoption must be proven separately; a home path is insufficient |
 | Ordinary Codex App Server | Typed provider-auth failure from the exact bound root terminal | The current adapter cannot derive adoption from a home path; return `auth_failed` and preserve current login |
 | Tool/child/RPC or unbound stderr | Diagnostic only for the main credential | No update |
 

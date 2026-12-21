@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 from functools import partial
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from ..agent_configuration import AgentConfigurationError
 from ..agent_manager import (
@@ -14,6 +14,7 @@ from ..agent_manager import (
 )
 from ..auth import verify_token
 from ..credential_bindings import CredentialBindingError
+from ..db.schedules import ScheduleChangedError
 from ..deps import ScopeUser, SessionMgr
 from ..models import (
     AgentCreate,
@@ -28,6 +29,7 @@ from ..models import (
 )
 from ..sessions.lifecycle import AgentLifecycleConflict
 from .request_validation import SafeInputValidationRoute
+from .schedules import Caller, require_schedule_agent
 
 router = APIRouter(prefix="/api/agents", tags=["agents"])
 
@@ -250,12 +252,11 @@ async def create_agent_session(
 
 
 @router.get("/{agent_id}/schedules", response_model=list[ScheduleInfo])
-async def list_agent_schedules(agent_id: str, user_id: ScopeUser = None, _: str = Depends(verify_token)):
-    if await _get_manager().db.get_agent_identity(agent_id, user_id) is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Agent not found")
-    from .schedules import _get_db, to_schedule_info
+async def list_agent_schedules(agent_id: str, caller: Caller):
+    from .schedules import to_schedule_info
 
-    rows = await _get_db().load_schedules(user_id, agent_id=agent_id)
+    await require_schedule_agent(caller, agent_id)
+    rows = await caller.db.load_schedules(caller.user_id, agent_id=agent_id)
     return [to_schedule_info(r) for r in rows]
 
 
@@ -265,34 +266,13 @@ async def list_agent_schedules(agent_id: str, user_id: ScopeUser = None, _: str 
     status_code=status.HTTP_201_CREATED,
 )
 async def create_agent_schedule(
-    request: Request,
+    caller: Caller,
     session_manager: SessionMgr,
-    agent_id: str, req: CreateAgentScheduleRequest, user_id: ScopeUser = None, _: str = Depends(verify_token)
+    agent_id: str, req: CreateAgentScheduleRequest,
 ):
-    from ..knowledge import derive
-    from .schedules import (
-        create_schedule_for_agent,
-        schedule_edit,
-        to_schedule_info,
-        validate_schedule_target,
-    )
-    edit, human = schedule_edit(request, session_manager, req.prompt, user_id=user_id,
-                            selected=req.wiki_mode, session_id=req.session_id)
-    context = derive(edit, req.prompt, selected=req.wiki_mode).execution
-    if await _get_manager().db.get_agent_identity(agent_id, user_id) is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Agent not found")
+    from .schedules import create_explicit_schedule
 
-    await validate_schedule_target(agent_id, req.session_id)
-    row = await create_schedule_for_agent(
-        agent_id,
-        req.name,
-        req.prompt,
-        interval_seconds=req.interval_seconds,
-        origin_session_id=req.session_id,
-        knowledge_context=context,
-        requesting=edit,
-    )
-    return to_schedule_info(row)
+    return await create_explicit_schedule(caller, session_manager, agent_id, req)
 
 
 @router.post(
@@ -301,37 +281,44 @@ async def create_agent_schedule(
     status_code=status.HTTP_201_CREATED,
 )
 async def create_agent_schedule_from_text(
-    request: Request,
+    caller: Caller,
     session_manager: SessionMgr,
-    agent_id: str, req: ScheduleFromTextRequest, user_id: ScopeUser = None, _: str = Depends(verify_token)
+    agent_id: str, req: ScheduleFromTextRequest,
 ):
     """Natural-language schedule creation. Parses `text` (rigid `<interval>
     <prompt>` fast-path, else a one-shot AI parse on the agent's own harness)
     into a recurrence + prompt, then creates the schedule. Parse failures
     surface as 422 with a user-facing detail."""
-    from ..harness import get_harness
-    from ..knowledge import derive
+    from ..harness import HarnessOneshotError, get_harness
     from ..schedule_ai import ScheduleParseError, parse_schedule_text
+    from ..wiki.tasks import SplitWikiCommand, confirm_selection
     from .schedules import (
         create_schedule_for_agent,
+        schedule_context,
         schedule_edit,
         to_schedule_info,
         validate_schedule_target,
     )
-    edit, human = schedule_edit(request, session_manager, req.text, user_id=user_id,
-                            selected=req.wiki_mode, session_id=req.session_id)
-    db = _get_manager().db
-    if await db.get_agent_identity(agent_id, user_id) is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Agent not found")
+    user_id = caller.user_id
+    edit = schedule_edit(caller, session_manager, req.text, selected=req.wiki_mode, session_id=req.session_id)
+    try:
+        if req.wiki_mode != "read":
+            await confirm_selection(req.text, edit.context)
+    except SplitWikiCommand as exc:
+        raise HTTPException(422, str(exc)) from exc
+    db = caller.db
+    await require_schedule_agent(caller, agent_id)
 
     # A rejected relationship must not launch even a one-shot parse.
     await validate_schedule_target(agent_id, req.session_id)
+
     async def run_parser(ctx):
         agent = await db.get_live_agent_configuration(agent_id, user_id)
         if agent is None:
             raise HTTPException(409, "Agent is unavailable for schedule parsing")
         backend, cred_id = agent["backend"], agent["credential_id"]
         harness = get_harness(backend)
+        caller.check_live()
         try:
             credential = await session_manager.resolve_credential_by_id(
                 cred_id, backend=backend, context=f"schedule-parse agent {agent_id}",
@@ -339,18 +326,39 @@ async def create_agent_schedule_from_text(
             )
         except ValueError as error:
             raise ScheduleParseError(str(error)) from error
-        return await harness.run_oneshot(replace(
-            ctx, credential=credential, model=agent["model"] or None,
-            reasoning_effort=agent["reasoning_effort"] or None, service_tier=agent["service_tier"] or None,
-            authorize_spawn=partial(db.require_run_authority, user_id, cred_id, backend),
-        ))
+
+        async def authorize_spawn() -> None:
+            owner = await db.get_viewer_run_user(
+                user_id, cred_id, backend, token_hash=caller.token_hash, credential_use=None,
+            )
+            if owner is None:
+                raise ScheduleChangedError("Schedule authorization expired")
+            caller.check_live()
+
+        caller.check_live()
+        try:
+            return await harness.run_oneshot(replace(
+                ctx, credential=credential, model=agent["model"] or None,
+                reasoning_effort=agent["reasoning_effort"] or None, service_tier=agent["service_tier"] or None,
+                authorize_spawn=authorize_spawn,
+            ))
+        except HarnessOneshotError as exc:
+            # The process manager wraps launch refusals. Preserve this edit's
+            # conflict before the text parser translates other model failures.
+            if exc.code == "unauthorized" and isinstance(exc.__cause__, ScheduleChangedError):
+                raise HTTPException(409, str(exc)) from exc
+            raise
+
     try:
+        caller.check_live()
         parsed = await parse_schedule_text(
             req.text,
             timezone=req.timezone,
             now_iso=req.now,
             runner=run_parser,
         )
+    except ScheduleChangedError as exc:
+        raise HTTPException(409, str(exc)) from exc
     except ScheduleParseError as e:
         raise HTTPException(422, str(e))
 
@@ -363,7 +371,7 @@ async def create_agent_schedule_from_text(
         tz=parsed.timezone,
         origin_session_id=req.session_id,
         run_at=parsed.run_at,
-        knowledge_context=derive(edit, parsed.prompt, selected=req.wiki_mode).execution,
-        requesting=edit,
+        knowledge_context=schedule_context(edit, parsed.prompt, req.wiki_mode),
+        requesting=edit, caller=caller,
     )
     return to_schedule_info(row)

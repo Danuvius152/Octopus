@@ -49,6 +49,7 @@ from tests.check_fixtures import (
     run_pre_commit,
     vitest_environment_keys,
 )
+from tests.check_fixtures import check_backend as check_backend
 from tests.check_fixtures import contracts_checkout as contracts_checkout
 from tests.check_fixtures import contracts_template as contracts_template
 from tests.check_fixtures import hook_env as hook_env
@@ -580,7 +581,7 @@ def test_backend_ledger_rules_and_invalidation_seams(pytest_checkout, tmp_path, 
         if outcomes:
             files = outcomes.pop(0)
         selection = {name: runner.FileSelection(snapshot.files[name], [name + "::test_ok"]) for name in files}
-        return runner.NativeBackendResult(selection, {}, can_reuse_files=True)
+        return runner.NativeBackendResult(selection, {}, can_reuse_files=True, streams_complete=True)
 
     monkeypatch.setattr(runner, "run_native_backend", fake_native)
     gate = make_backend_gate(root)
@@ -1495,8 +1496,114 @@ def test_backend_plan_does_not_collect_or_create_a_ledger(pytest_checkout, tmp_p
     plan = backend_plan(root, env)
     assert plan["targets"] == ["tests/"] and plan["nodes"] is None
     assert plan["reused_files"] == [] and plan["reason"] == "no usable backend ledger"
+    assert plan["ledger_head"] is plan["recorded_passes"] is plan["shared_inputs_match"] is None
+    assert plan["reusable_count"] == 0 and plan["latest_failure"] is None
     assert not marker.exists() and not (root / ".git/octopus-check").exists()
     assert (index.stat().st_ino, index.stat().st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+
+
+def test_backend_plan_distinguishes_the_active_passes_from_a_later_blocker(pytest_checkout, tmp_path):
+    root, env = pytest_checkout
+    source = root / "tests/test_gate.py"
+    source.write_text("def test_ok(): pass\n")
+    git(root, env, "add", "tests")
+    commit_fixture(root, env)
+    first, _ = backend_check(root, env, tmp_path / "first")
+    assert first.returncode == 0, first.stdout + first.stderr
+    ledger = root / ".git/octopus-check/backend.json"
+    head = json.loads(ledger.read_bytes())["head"]
+    assert head
+    source.write_text("import subprocess, sys\ndef test_child():\n"
+                      "    subprocess.run([sys.executable, '-c', 'pass', 'PRIVATE_ARG'], cwd='.', check=True)\n"
+                      "    assert False\n")
+    git(root, env, "add", "tests")
+    commit_fixture(root, env)
+    changed = {**env, "PYTHONHASHSEED": "41"}
+    for label in ("failure", "retry"):
+        output = tmp_path / label
+        result, row = backend_check(root, changed, output)
+        assert result.returncode == 1 and row["reuse_blocker"] == "unknown write scope"
+
+    def artifacts():
+        return {p: (p.stat().st_mtime_ns, p.read_bytes())
+                for p in [ledger, root / ".git/index", *output.rglob("*")] if p.is_file()}
+
+    before = artifacts()
+    plan = backend_plan(root, changed)
+    assert plan["ledger_head"] == head and plan["recorded_passes"] == 1
+    assert plan["shared_inputs_match"] is False and plan["reusable_count"] == 0
+    assert plan["latest_failure"] == {
+        "report": row["report"], "reuse_blocker": "unknown write scope", "write_reasons": ["command mismatch"],
+    }
+    assert "PRIVATE_ARG" not in json.dumps(plan)
+    assert backend_plan(root, env)["latest_failure"] is None
+    assert artifacts() == before
+    for name in ("pytest-execution-worker-events.jsonl", "pytest-execution-timing.jsonl", "pytest-execution-failures.jsonl"):
+        stream = output / name
+        original = stream.read_bytes()
+        stream.unlink()
+        assert backend_plan(root, changed)["latest_failure"] is None
+        if "worker-events" in name:
+            foreign = (tmp_path / "failure" / name).read_bytes()
+            assert original and original != foreign
+            stream.write_bytes(foreign)
+            assert backend_plan(root, changed)["latest_failure"] is None
+            events = [json.loads(line) for line in original.splitlines()]
+            events[0]["skipped_collectors"] = [["tests/test_gate.py", ["tests/test_gate.py", 1, "skip"]]]
+            stream.write_text("".join(json.dumps(event) + "\n" for event in events))
+            assert backend_plan(root, changed)["latest_failure"] is None
+        stream.write_bytes(original + b"{}\n")
+        assert backend_plan(root, changed)["latest_failure"] is None
+        stream.write_bytes(original)
+        assert backend_plan(root, changed)["latest_failure"] == plan["latest_failure"]
+    damaged = json.loads((output / "results.json").read_bytes())
+    damaged["gates"][0]["reuse_blocker"] = "teardown failed"
+    (output / "results.json").write_text(json.dumps(damaged))
+    assert backend_plan(root, changed)["latest_failure"] is None
+    (output / "results.json").write_text("{}")
+    assert backend_plan(root, changed)["latest_failure"] is None
+
+
+def test_backend_plan_uses_dispatch_order_and_forgets_a_blocker_after_a_crash(
+    pytest_checkout, tmp_path, check_backend, monkeypatch,
+):
+    root, _ = pytest_checkout
+    mode = tmp_path / "mode"
+    (root / "tests/test_gate.py").write_text(f"""
+import os
+from pathlib import Path
+mode = Path({str(mode)!r})
+def test_first():
+    assert mode.read_text() != 'first'
+def test_second():
+    if mode.read_text() == 'crash':
+        os._exit(7)
+    assert mode.read_text() != 'second'
+""")
+    lock = runner.ledger_lock
+
+    def let_other_writer_go_first(path, caller):
+        # The outer runner has published its start time but not acquired
+        # backend.lock. Let the newer runner execute and settle first.
+        monkeypatch.setattr(runner, "ledger_lock", lock)
+        mode.write_text("first")
+        old = check_backend("first", 1)
+        assert old["failed_nodes"] == ["tests/test_gate.py::test_first"]
+        mode.write_text("second")
+        return lock(path, caller)
+
+    monkeypatch.setattr(runner, "ledger_lock", let_other_writer_go_first)
+    new = check_backend("second", 1)
+    assert new["failed_nodes"] == ["tests/test_gate.py::test_second"]
+    gate = make_backend_gate(root)
+    before = runner.backend_plan(gate)
+    assert before["latest_failure"]["report"] == new["report"]
+    mode.write_text("crash")
+    row = check_backend("crash", 1)
+    assert "workers did not finish normally" in row["evidence_error"]
+    after = runner.backend_plan(gate)
+    assert after["latest_failure"] is None
+    assert after["targets"] == before["targets"] and after["gaps"] == before["gaps"]
 
 
 def test_backend_plan_leaves_split_index_untouched(pytest_checkout, tmp_path):
@@ -1567,8 +1674,17 @@ def test_index_time_collision_rechecks_equal_size_edit(vitest_checkout, tmp_path
         assert list(execution["phases"]) == [f"{name}::test_two"]
 
 
-def test_cancel_backend_plan_retires_filter_and_removes_probes(pytest_checkout, tmp_path):
+@pytest.mark.parametrize("entry", ["plan", "delivery"])
+def test_cancel_backend_plan_retires_filter_and_removes_probes(pytest_checkout, tmp_path, entry):
     root, env = pytest_checkout
+    command = ["./scripts/check.sh", "--gate", "pytest", "--plan"]
+    if entry == "delivery":
+        (root / "tests/test_peer.py").write_text("def test_peer(): pass\n")
+        cold, _ = backend_check(root, env, tmp_path / "cold", "--release")
+        assert cold.returncode == 1
+        # Verification samples the live tree before consuming the supplied receipts.
+        command = [".venv/bin/python", "-B", "-X", "pycache_prefix=/dev/null", "-m", "scripts.backend_delivery",
+                   str(tmp_path / "cold/results.json"), "plan.json", "supplement/results.json"]
     ready = tmp_path / "filter-pid"
     cache = tmp_path / "cache"
     observed = tmp_path / "filter-observed"
@@ -1586,7 +1702,7 @@ signal.pause()
     git(root, env, "config", "filter.slow.clean", "exec " + shlex.join([sys.executable, str(handler)]))
     (root / ".git/info/attributes").write_text("tests/test_gate.py filter=slow\n")
     (root / "tests/test_gate.py").write_text("def test_changed(): pass\n")
-    with subprocess.Popen(["./scripts/check.sh", "--gate", "pytest", "--plan"], cwd=root,
+    with subprocess.Popen(command, cwd=root,
                           env={**env, "XDG_CACHE_HOME": str(cache)}, start_new_session=True) as process:
         try:
             deadline = time.monotonic() + 10
@@ -1702,6 +1818,9 @@ def test_backend_plan_explains_mixed_gaps_before_staged_execution(pytest_checkou
     git(root, env, "add", "tests")
     plan = backend_plan(root, env)
     assert plan["targets"] == [b, a] and plan["reused_files"] == [c]
+    assert plan["recorded_passes"] == 2 and plan["reusable_count"] == 1
+    assert plan["shared_inputs_match"] is True
+    assert plan["latest_failure"] == {"report": failed["report"], "reuse_blocker": None, "write_reasons": []}
     assert plan["gaps"]["failures"] == [a] and plan["changed_paths"]["selection"] == [b]
     assert plan["nodes"] is None and "collection" in plan["pending_checks"]
     result, second = backend_check(root, env, tmp_path / "second", staged=True)
@@ -1844,7 +1963,7 @@ def test_staged_finalization_rejects_late_index_and_attribute_changes(pytest_che
         row["evidence"].read(Path(row["report"]))
         name = "tests/test_gate.py"
         selection = {name: runner.FileSelection(snapshot.files[name], [name + "::test_staged"])}
-        return runner.NativeBackendResult(selection, {}, can_reuse_files=True)
+        return runner.NativeBackendResult(selection, {}, can_reuse_files=True, streams_complete=True)
 
     monkeypatch.setattr(runner, "run_native_backend", fake_native)
     gate = make_backend_gate(root)

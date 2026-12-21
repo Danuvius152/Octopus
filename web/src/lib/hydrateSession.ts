@@ -1,13 +1,16 @@
 import { accountFetch as fetch } from "./accountFetch";
+import { TaskHttpError, taskHttpError } from "./taskHttpError";
 import { bgTaskOutputOwner } from "./bgTaskOutput";
 import { bgTaskPreviewText, captureStreamingRead, useSessionStore, type SessionInfo, type StreamingReadBasis } from "../stores/sessionStore";
 import { applyTranscript } from "./transcript";
-import { readDispatchState } from "./sessionDispatch";
+import { readActiveAttempt, readDispatchState } from "./sessionDispatch";
 import { isSelectedChat, sessions, type SessionObservation } from "./sessionList";
 import { observeDelegations } from "./delegationReads";
 import { qualifyPairedSnapshot, SessionSnapshotFlights, type DetailGeneration, type DetailPair, type SnapshotStart } from "./sessionSnapshotFlights";
 import { SnapshotReads, TaskSnapshotReads } from "./snapshotReads";
 import { decodeWsEvent } from "./wsEvents";
+import { isRootCommit, isRootPreview } from "./rootText";
+import { readAttemptIdentity, sameAttempt } from "./toolIdentity";
 import type { BgTaskResponse } from "../api";
 import type { BgTask, PendingQuestion, SubagentRun } from "../stores/sessionStore";
 
@@ -17,6 +20,9 @@ const API = window.location.origin;
 const DETAIL_ONLY_FIELDS = [
   "messages",
   "thinking_previews",
+  "root_text_preview",
+  "root_text_commit",
+  "root_text_recheck",
   "active_attempt",
   "dispatch_state",
   "context_state",
@@ -59,7 +65,7 @@ export async function hydrateSession(sessionId: string): Promise<void> {
 const detailReads = new SnapshotReads();
 type Detail = Record<string, unknown>;
 type DetailResult = { data: Detail } & NonNullable<ReturnType<typeof applySessionSnapshot>>;
-type SessionReadPurpose = "complete" | "detail" | "metadata";
+type SessionReadPurpose = "complete" | "detail" | "metadata" | "root";
 interface DetailSnapshot {
   response: Promise<Detail>;
   finish: () => void;
@@ -75,7 +81,7 @@ function issueDetail(sessionId: string, purpose: SessionReadPurpose, start: Snap
   const metadata = purpose === "metadata";
   const read = metadata ? undefined : detailReads.begin(sessionId);
   const streamingBasis = metadata ? undefined : captureStreamingRead(sessionId);
-  if (!metadata) useSessionStore.getState().setTranscriptReadError(sessionId, null, start);
+  if (!metadata && purpose !== "root") useSessionStore.getState().setTranscriptReadError(sessionId, null, start);
   const response: Promise<Detail> = fetch(`${API}/api/sessions/${encodeURIComponent(sessionId)}${metadata ? "/info" : "?view=browser"}`, {
     headers: { Authorization: `Bearer ${start.token}` }, signal,
   }).then(async (res) => {
@@ -124,7 +130,7 @@ export function observeSession(sessionId: string, purpose: SessionReadPurpose = 
 function readSession(sessionId: string, purpose: SessionReadPurpose, share: boolean,
   executionConfirmations?: SessionSnapshotFlights<DetailSnapshot>): SessionRead {
   const start = useSessionStore.getState();
-  const lease = (executionConfirmations ?? detailFlights).acquire(sessionId, purpose, start, share,
+  const lease = (executionConfirmations ?? detailFlights).acquire(sessionId, purpose === "root" ? "complete" : purpose, start, share,
     (original, signal) => issueDetail(sessionId, purpose, start, original, signal));
   const { observation, snapshot, original } = lease;
   let confirmation: SessionRead | undefined;
@@ -139,7 +145,7 @@ function readSession(sessionId: string, purpose: SessionReadPurpose, share: bool
       if (purpose !== "metadata" && detail && start.activeSessionId === sessionId && useSessionStore.getState().activeSessionId === sessionId && typeof detail.agent_id === "string") {
         useSessionStore.getState().setActiveAgentId(detail.agent_id);
       }
-      if (result?.needsExecutionConfirmation && !executionConfirmations && lease.active()) {
+      if (purpose !== "root" && result?.needsExecutionConfirmation && !executionConfirmations && lease.active()) {
         // Keep safe history now. One fresh read confirms a target whose live
         // baseline moved. Each original consumer independently owns its lease.
         confirmation = readSession(sessionId, "detail", true, snapshot.confirmations());
@@ -147,7 +153,7 @@ function readSession(sessionId: string, purpose: SessionReadPurpose, share: bool
       }
       return detail;
     } catch (error) {
-      if (lease.active() && sessions.current(observation) && sessions.current(original)) {
+      if (purpose !== "root" && lease.active() && sessions.current(observation) && sessions.current(original)) {
         snapshot.reportFailure(error);
       }
       throw error;
@@ -169,6 +175,18 @@ function readSession(sessionId: string, purpose: SessionReadPurpose, share: bool
 
 export async function loadSessionSnapshot(sessionId: string) {
   return observeSession(sessionId, "detail").done;
+}
+
+/** Share any opening/reconnect already reading this view. A failed read
+ * leaves the visible omission and the saved row's manual action intact. */
+export function recoverRootText(sessionId: string) {
+  const start = useSessionStore.getState();
+  if (!start.token || !isSelectedChat(sessionId, start)) return;
+  const read = readSession(sessionId, "root", true);
+  const unsubscribe = useSessionStore.subscribe(state => {
+    if (!isSelectedChat(sessionId, state)) read.cancel();
+  });
+  void read.done.catch(() => {}).finally(unsubscribe);
 }
 
 /** Background cards merge against the live records observed before fetch. */
@@ -248,7 +266,7 @@ function reconcileBgTaskCards(sessionId: string, taskIds: Iterable<string> | und
   const covered = currentBgTaskWindow(sessionId)?.covered;
   for (const taskId of taskIds) {
     const confirmed = covered ? covered.has(taskId) : state.bgTasks[sessionId]?.some((task) => task.id === taskId);
-    if (!confirmed && !state.bgTaskReadFailures[sessionId]?.includes(taskId)) {
+    if (!confirmed && !state.bgTaskReadFailures[sessionId]?.has(taskId)) {
       confirmAuxiliaryTask(sessionId, taskId, "card");
     }
   }
@@ -319,7 +337,15 @@ export function confirmAuxiliaryTask(sessionId: string, taskId: string, source: 
     resumeIfIdle: () => { if (!read) void run(); },
     finish,
   };
+  // Chat stays mounted behind other pages. Only a demand still owned
+  // exclusively by its cards retires with that view.
+  const unsubscribe = source === "card" ? useSessionStore.subscribe((next, previous) => {
+    if (!demand.independent && (next.mainView !== previous.mainView ||
+        next.activeSessionId !== previous.activeSessionId || next.connected !== previous.connected ||
+        !sessions.current(lifetime.observation))) finish();
+  }) : undefined;
   function finish() {
+    unsubscribe?.();
     if (taskConfirmations.get(key) === demand) taskConfirmations.delete(key);
     read?.cancel();
     lifetime.finish();
@@ -380,7 +406,7 @@ function issueAuxiliarySnapshot(sessionId: string, target: AuxiliaryTarget, star
   const response: Promise<AuxiliaryResult> = fetch(`${API}/api/sessions/${encodeURIComponent(sessionId)}/${path}${suffix}`, {
     headers: { Authorization: `Bearer ${start.token}` }, signal,
   }).then(async (res) => {
-    if (!res.ok) throw new Error(`Could not refresh ${label} (HTTP ${res.status}).`);
+    if (!res.ok) throw await taskHttpError(res, taskId && !outputTask ? "Could not read summary" : `Could not refresh ${label}`);
     const data: unknown = await res.json();
     if (taskId && (!data || typeof data !== "object" || !("id" in data) || data.id !== taskId ||
         !("session_id" in data) || data.session_id !== sessionId)) {
@@ -407,7 +433,9 @@ function issueAuxiliarySnapshot(sessionId: string, target: AuxiliaryTarget, star
     const store = useSessionStore.getState();
     if (taskId && !outputTask && taskOutcome.claim(taskId)) {
       currentBgTaskWindow(sessionId)?.covered.add(taskId);
-      store.setAuxiliaryTaskFailure(sessionId, taskId, "error" in result);
+      store.setAuxiliaryTaskFailure(sessionId, taskId, "error" in result
+        ? result.error instanceof TaskHttpError ? result.error.message : "Could not read summary"
+        : undefined);
     }
     if ("error" in result) {
       if (ownsError) store.setSessionAuxiliaryError(sessionId, `Could not refresh ${label}.`);
@@ -440,7 +468,7 @@ function issueAuxiliarySnapshot(sessionId: string, target: AuxiliaryTarget, star
     const failures = store.bgTaskReadFailures[sessionId];
     const rows = result.rows as BgTask[];
     for (const task of rows) {
-      if (taskOutcome.claim(task.id) && failures?.includes(task.id)) store.setAuxiliaryTaskFailure(sessionId, task.id, false);
+      if (taskOutcome.claim(task.id) && failures?.has(task.id)) store.setAuxiliaryTaskFailure(sessionId, task.id, undefined);
     }
     const basis = start.bgTasks[sessionId] ?? [];
     store.setBgTasks(sessionId, rows, basis, taskRead.claim);
@@ -502,12 +530,15 @@ export async function loadSessionSnapshots(sessionId: string, options?: { fresh?
   return observeSession(sessionId, "complete", options).done;
 }
 
-/** One queue-state path for selection, archived viewing and reconnect. */
-function applyDispatchSnapshot(
+/** One queue-state and history path for selection, archived viewing and reconnect. */
+function applyDispatchAndTranscript(
   sessionId: string, detail: Record<string, unknown>, start: SnapshotStart, advanceOnly: boolean,
-): { needsExecutionConfirmation: boolean } | null {
+  streamingBasis?: StreamingReadBasis,
+): { needsExecutionConfirmation: boolean; transcriptApplied: boolean } | null {
   const store = useSessionStore.getState();
   if (start.accountGeneration !== store.accountGeneration) return null;
+  let transcriptApplied: boolean | undefined;
+  let needsExecutionConfirmation = false;
   if (detail && detail.dispatch_state) {
     const snapshot = readDispatchState(detail.dispatch_state);
     const raw = detail.dispatch_state as { generation?: unknown };
@@ -518,7 +549,17 @@ function applyDispatchSnapshot(
     }
     if (start.dispatchGeneration !== store.dispatchGeneration && snapshot.generation !== store.dispatchGeneration) return null;
     // Older successes can fill history/task output without replacing controls.
-    if (!advanceOnly) return { needsExecutionConfirmation: !store.applyExecutionSnapshot(sessionId, detail, start) };
+    if (!advanceOnly) {
+      // The same response can save the visible block and replace its attempt.
+      // Let history take the latest prefix and selection before retirement.
+      // A service restart must instead discard all live previews first.
+      const root = store.streamingText[sessionId]?.root_text;
+      const active = root && readActiveAttempt(detail.active_attempt, snapshot);
+      if (root && active && !sameAttempt(root, active) && snapshot.generation === store.dispatchGeneration) {
+        transcriptApplied = applyTranscript(sessionId, detail, streamingBasis);
+      }
+      needsExecutionConfirmation = !store.applyExecutionSnapshot(sessionId, detail, start);
+    }
   } else {
     if (start.dispatchGeneration !== store.dispatchGeneration) return null;
     if (!detail || detail.archived !== true) {
@@ -527,18 +568,26 @@ function applyDispatchSnapshot(
     }
     store.setDispatchUnavailable(sessionId, false, start);
   }
-  return { needsExecutionConfirmation: false };
+  return { needsExecutionConfirmation, transcriptApplied: transcriptApplied ?? applyTranscript(sessionId, detail, streamingBasis) };
 }
+
 /** Reject a retired service before any part of its detail can be rehydrated. */
 export function applySessionSnapshot(
   sessionId: string, detail: Record<string, unknown>, start = useSessionStore.getState(),
   advanceOnly = false, streamingBasis?: StreamingReadBasis,
 ): { needsExecutionConfirmation: boolean } | null {
   if (typeof detail.id === "string" && detail.id !== sessionId) return null;
-  const applied = applyDispatchSnapshot(sessionId, detail, start, advanceOnly);
+  const applied = applyDispatchAndTranscript(sessionId, detail, start, advanceOnly, streamingBasis);
   if (!applied) return null;
-  advanceOnly ||= applied.needsExecutionConfirmation;
-  const transcriptApplied = applyTranscript(sessionId, detail, streamingBasis);
+  const { needsExecutionConfirmation, transcriptApplied } = applied;
+  advanceOnly ||= needsExecutionConfirmation;
+  if (transcriptApplied) {
+    const candidate = detail.root_text_preview;
+    const preview = isRootPreview(candidate) && sameAttempt(candidate.root_text, readAttemptIdentity(detail.active_attempt))
+      ? candidate : undefined;
+    const commit = detail.root_text_recheck !== true && isRootCommit(detail.root_text_commit) ? detail.root_text_commit : undefined;
+    if (preview || commit) useSessionStore.getState().mergeRootText(sessionId, preview, true, commit);
+  }
   if (transcriptApplied && Array.isArray(detail.thinking_previews)) {
     for (const candidate of detail.thinking_previews) {
       if (!candidate || typeof candidate !== "object") continue;
@@ -581,5 +630,5 @@ export function applySessionSnapshot(
   }
   if (!advanceOnly) store.setPendingQuestions(sessionId, [...pending.values()]);
   store.setSubagents(sessionId, (detail.subagents as SubagentRun[]) || [], start.subagents[sessionId] || {}, advanceOnly);
-  return applied;
+  return { needsExecutionConfirmation };
 }

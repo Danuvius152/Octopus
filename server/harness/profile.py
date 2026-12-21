@@ -175,6 +175,7 @@ class ModelDiscoveryIdentity(Protocol):
 class PreparedExecutable:
     path: str
     revision: tuple[int, int, int, int, int]
+    interpreter: tuple[str, tuple[int, int, int, int, int]] | None = None
 
 
 @dataclass(frozen=True)

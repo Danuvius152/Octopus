@@ -10,6 +10,7 @@ import pytest
 from server.config import settings
 from server.db.schema import CURRENT_VERSION
 from server.harness.codex_app_server import AppServerDriver
+from server.harness.codex_rpc import RPC_TIMEOUT as NATIVE_RPC_TIMEOUT
 from server.routers.sessions import get_session, get_submission_status, submit_input
 from server.sessions import SessionManager
 from server.sessions.client_submissions import submit_client_message
@@ -413,11 +414,29 @@ async def test_write_before_failure_keeps_old_sample_and_has_no_native_effect(na
     assert len(starts) == 2 and not (tmp_path / "native-compacts.jsonl").exists()
 
 
+async def start_and_wait_for_compacting(manager, session_id, client_request_id):
+    """Wait for the published activity without spinning during the native idle budget."""
+    compacting = asyncio.Event()
+
+    async def observe(event):
+        if (event["type"] == "context_state" and event.get("session_id") == session_id
+                and (event.get("context_state") or {}).get("activity") == "compacting"):
+            compacting.set()
+
+    manager.on_broadcast("observe-compacting", observe)
+    try:
+        receipt = await manager.start_compact(session_id, client_request_id=client_request_id)
+        await asyncio.wait_for(compacting.wait(), 3)
+        return receipt
+    finally:
+        manager.remove_broadcast("observe-compacting")
+
+
 @pytest.mark.parametrize("finish", ["success", "failure", "stop_tail"])
-async def test_effect_survives_failure_or_stop_and_app_only_observes_business_work(native_runtime, tmp_path, finish):
+async def test_effect_survives_failure_or_stop_and_app_only_observes_business_work(native_runtime, tmp_path, monkeypatch, finish):
     from server.applications import ApplicationManager
 
-    manager, database, session, mode, _, events = native_runtime
+    manager, database, session, mode, _, _ = native_runtime
     await submit_client_message(manager, session.id, "Create native history", [], "before", wiki_mode=None)
     await wait_dispatch_idle(manager, session.id)
     await database.save_application(app_id="original-app", name="App", app_dir=str(tmp_path), entrypoint="index.html",
@@ -426,8 +445,10 @@ async def test_effect_survives_failure_or_stop_and_app_only_observes_business_wo
     apps.bind(manager, database)
     original_app = await database.get_application("original-app")
     mode[0] = "compact_stop_tail" if finish == "stop_tail" else "compact_control"
-    receipt = await manager.start_compact(session.id, client_request_id="compact-original")
-    await until(lambda: any(event["type"] == "context_state" and event.get("context_state", {}).get("activity") == "compacting" for event in events))
+    # Exercise the original terminal after a real compact start. The fixture's
+    # short lost-ACK timer can expire while SQLite is committing start proof.
+    monkeypatch.setattr("server.harness.codex_rpc.RPC_TIMEOUT", NATIVE_RPC_TIMEOUT)
+    receipt = await start_and_wait_for_compacting(manager, session.id, "compact-original")
     assert (await database.get_application("original-app"))["status"] == "ready"
     boundary = {"method": "item/completed", "params": {"threadId": ROOT, "turnId": "compact-turn",
         "item": {"id": "compact-item", "type": "contextCompaction"}}}
@@ -444,8 +465,11 @@ async def test_effect_survives_failure_or_stop_and_app_only_observes_business_wo
         completion = await asyncio.wait_for(receipt.wait(), 4)
         assert completion.operation == "compact" and completion.recording_state == "committed"
         assert completion.outcome.status == {"success": "success", "failure": "failed", "stop_tail": "interrupted"}[finish]
+        if finish == "failure":
+            assert completion.outcome.native_status == "failed"
         assert completion.outcome.compact.effect == "applied" and completion.outcome.final_answer is None
         assert completion.outcome.compact.item_ids == ["compact-item"]
+        assert len((tmp_path / "native-compacts.jsonl").read_text().splitlines()) == 1
         assert completion.outcome.recovery == {"transient": 0, "idle": 0, "stale_session": 0, "premature_exit": 0}
         assert (await database.read_session_result(session.id, receipt.request_id)).reply_text() == ""
         await wait_dispatch_idle(manager, session.id)
@@ -611,12 +635,11 @@ async def test_storage_verifier_rejects_withdrawn_compact_that_already_executed(
 
 
 async def test_ordinary_input_during_compact_queues_instead_of_steering(native_runtime, tmp_path):
-    manager, _, session, mode, _, events = native_runtime
+    manager, _, session, mode, _, _ = native_runtime
     await submit_client_message(manager, session.id, "Create native history", [], "before", wiki_mode=None)
     await wait_dispatch_idle(manager, session.id)
     mode[0] = "compact_control"
-    receipt = await manager.start_compact(session.id, client_request_id="compact-original")
-    await until(lambda: any(event["type"] == "context_state" and event.get("context_state", {}).get("activity") == "compacting" for event in events))
+    receipt = await start_and_wait_for_compacting(manager, session.id, "compact-original")
     queued = await submit_client_message(manager, session.id, "Continue after compact", [], "after", wiki_mode=None)
     assert queued["accepted"] and queued["disposition"] != "steered"
     assert manager.dispatch_snapshot(session.id)["items"][0]["request_id"] == queued["request_id"]
@@ -719,7 +742,7 @@ async def test_lost_ack_cannot_interrupt_a_proven_root_after_the_rpc_timeout(nat
 async def test_late_compact_terminal_keeps_expired_budget_and_applied_effect(native_runtime, tmp_path, monkeypatch, deadline, native_status):
     from server.config import settings
 
-    manager, database, session, mode, _, events = native_runtime
+    manager, database, session, mode, _, _ = native_runtime
     await submit_client_message(manager, session.id, "Create native history", [], "before", wiki_mode=None)
     await wait_dispatch_idle(manager, session.id)
     mode[0] = "compact_control"
@@ -727,8 +750,7 @@ async def test_late_compact_terminal_keeps_expired_budget_and_applied_effect(nat
     monkeypatch.setattr(settings, "turn_max_seconds", limit if deadline == "overall" else 0)
     monkeypatch.setattr(settings, "turn_idle_timeout_seconds", limit if deadline == "idle" else 0)
     monkeypatch.setattr(settings, "turn_idle_max_retries", 2)
-    receipt = await manager.start_compact(session.id, client_request_id="late-compact")
-    await until(lambda: any(event["type"] == "context_state" and event.get("context_state", {}).get("activity") == "compacting" for event in events))
+    receipt = await start_and_wait_for_compacting(manager, session.id, "late-compact")
     entered, release = asyncio.Event(), asyncio.Event()
     update = database.update_session_field
 

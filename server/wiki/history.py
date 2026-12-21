@@ -11,7 +11,7 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import job_items, origins, source_bindings
+from . import app_trash, job_items, origins, protocols, source_bindings
 from .storage import file_effect
 from .store import (
     DocumentTooLarge,
@@ -21,6 +21,7 @@ from .store import (
     read_document_bytes,
     require_document_bytes,
     revision,
+    vault_path,
 )
 
 _owners = threading.local()
@@ -62,6 +63,80 @@ def sync_directory(path: Path) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def decode_external(raw, state, root, vault_id):
+    """Use the same intent protocol for offline inspection and live recovery."""
+    try:
+        entry = json.loads(raw)
+        valid = (isinstance(entry, dict) and type(entry.get("version")) is int and entry["version"] in (2, 3)
+                 and type(entry.get("source_binding_protocol")) is int and entry["source_binding_protocol"] == 1
+                 and all(isinstance(entry.get(key), str) and entry[key] for key in ("id", "actor", "reason"))
+                 and isinstance(entry.get("before"), dict)
+                 and "paths" in entry and (entry["paths"] is None or isinstance(entry["paths"], list)))
+        if not valid:
+            raise ValueError
+        if entry["version"] == 3:
+            if entry.get("phase") not in ("prepared", "sending", "dispatched", "rejected"):
+                raise ValueError
+            if entry["reason"] == "restore":
+                item = entry.get("restore_input")
+                if (not isinstance(item, dict) or not app_trash.valid_id(entry.get("trash_id"))
+                        or not isinstance(entry.get("trash_root"), str) or "restored" not in entry
+                        or not all(isinstance(item.get(key), str) for key in ("hash", "path", "file_key"))
+                        or entry["paths"] != [item["path"]]):
+                    raise ValueError
+            offline = "offline_receipt" in entry or "audit_signature" in entry
+            if offline or entry["reason"] in {"restore", "delete"} and (state / "config.json").exists():
+                registration = protocols.read_registration(state)
+                if (registration["vault_id"] != vault_id or registration["root"] != str(root)
+                        or entry["actor"] != f"app:{registration['app_id']}"
+                        or entry.get("trash_root") != str(root.parent.parent.parent / "trash" / root.parent.name)):
+                    raise ValueError
+                if offline:
+                    app_trash.verify_offline_intent(entry, state, registration)
+        elif "phase" in entry:
+            raise ValueError
+        if entry["reason"] == "delete" and (
+            not isinstance(entry.get("trash_root"), str) or not entry["trash_root"]
+        ):
+            raise ValueError
+        restored = entry.get("restored")
+        if restored is not None:
+            if not isinstance(restored, dict) or not isinstance(restored.get("path"), str):
+                raise ValueError
+            identity = restored.get("document_id")
+            if identity is not None and (not isinstance(identity, str) or not identity):
+                raise ValueError
+            if identity is not None and (
+                not isinstance(entry.get("trash_id"), str) or not entry["trash_id"]
+            ):
+                raise ValueError
+        for relative in (*entry["before"], *(entry["paths"] or []), *([restored["path"]] if restored is not None else [])):
+            if not isinstance(relative, str) or not history_text(relative):
+                raise ValueError
+            vault_path(root, relative)
+        if entry["paths"] is not None and not set(entry["before"]) <= set(entry["paths"]):
+            raise ValueError
+        required = {"hash", "content", "document_id", "management", "origin_state", "source_plan"}
+        for old in entry["before"].values():
+            if entry.get("phase") in ("prepared", "rejected") and (
+                not isinstance(old, dict) or not isinstance(old.get("file_key"), str)
+                or type(old.get("ctime_ns")) is not int
+            ):
+                raise ValueError
+            if (not isinstance(old, dict) or not required <= old.keys()
+                    or not isinstance(old["content"], str)
+                    or not isinstance(old["document_id"], str) or not old["document_id"]
+                    or any(old[key] is not None and not isinstance(old[key], dict)
+                           for key in ("management", "origin_state", "source_plan"))
+                    or revision(base64.b64decode(old["content"], validate=True)) != old["hash"]):
+                raise ValueError
+        if "source_policies" in entry and not isinstance(entry["source_policies"], dict):
+            raise ValueError
+    except (ValueError, TypeError, WikiError):
+        raise WikiError("Unsupported external mutation format; original intent requires settlement", 503) from None
+    return entry
 
 
 class WikiHistory:
@@ -147,6 +222,9 @@ class WikiHistory:
         with self.locked():
             return self._record(*args, **kwargs)
 
+    def _connection(self, transaction):
+        return self.store.connect() if transaction is None else contextlib.nullcontext(transaction)
+
     def _record(
         self,
         path,
@@ -169,9 +247,10 @@ class WikiHistory:
         source_plan=None,
         before_source_plan=None,
         source_transition=None,
+        transaction=None,
     ):
         if change_id:
-            with self.store.connect() as db:
+            with self._connection(transaction) as db:
                 previous_record = db.execute(
                     "SELECT * FROM changes WHERE id=?", (change_id,)
                 ).fetchone()
@@ -195,7 +274,7 @@ class WikiHistory:
             "status": status,
             "created_at": datetime.now(UTC).isoformat(),
         }
-        with self.store.connect() as db:
+        with self._connection(transaction) as db:
             if publication:
                 from . import grants
 
@@ -252,6 +331,12 @@ class WikiHistory:
                 "INSERT INTO change_management VALUES(?,?,?)",
                 (row["id"], json.dumps(before_state), json.dumps(after_state)),
             )
+            if after_state:
+                from . import relations
+
+                if relations.ownership(json.loads(after_state["metadata"])):
+                    # Older writers cannot distinguish native and managed citations.
+                    protocols.advance_registration(db, protocols.SOURCE_OWNERSHIP)
             if origin_builder is not None:
                 if origin_state is not origins.UNCHANGED or before_origin is not origins.UNCHANGED:
                     raise WikiError("Choose a material transition or an explicit recovery state", 409)
@@ -267,7 +352,10 @@ class WikiHistory:
                 origins.apply(db, row["id"])
                 source_bindings.apply(db, row["id"])
             if publication and not publication.get("supporting_navigation") and publication["source_doc"] is not None:
-                first = db.execute("SELECT input_revision FROM job_publications WHERE job_id=? AND source_doc=? ORDER BY rowid LIMIT 1", (publication["job_id"], publication["source_doc"])).fetchone()
+                first = db.execute("""SELECT p.input_revision FROM job_publications p
+                    JOIN changes c ON c.id=p.change_id WHERE p.job_id=? AND p.source_doc=?
+                    AND c.status != 'rejected' ORDER BY p.rowid LIMIT 1""",
+                    (publication["job_id"], publication["source_doc"])).fetchone()
                 db.execute("INSERT INTO job_publications VALUES(?,?,?,?,?,?,0)", (
                     publication["job_id"], publication["source_doc"], first[0] if first else publication["input_revision"],
                     row["id"], path, row["after_hash"],
@@ -314,6 +402,7 @@ class WikiHistory:
                 if entry:
                     state = json.loads(entry[0])
                     if state:
+                        protocols.require_management(db, state)
                         db.execute(
                             "INSERT OR REPLACE INTO managed_notes VALUES(:path,:base_hash,:rendered_revision,:regions,:metadata)",
                             state,
@@ -331,14 +420,32 @@ class WikiHistory:
             with self.locked():
                 return self.recover()
         external = self.state / "external-change.json"
+        guard = self.state / "external-withdrawal.json"
+        if guard.exists() or guard.is_symlink():
+            # A crash during withdrawal must return the same intent to the
+            # normal recovery path, even after the primary name disappeared.
+            if (guard.is_symlink() or not guard.is_file() or external.is_symlink()
+                    or external.exists() and not external.samefile(guard)):
+                raise WikiError("Application withdrawal identity changed; retained for review", 409)
+            with file_effect(self.store.health):
+                if not external.exists():
+                    external.hardlink_to(guard)
+                    sync_directory(self.state)
+                self.read_external()
+                guard.unlink()
+                sync_directory(self.state)
+        # The old reader now sees either the primary journal or a completed
+        # withdrawal. Never lower its admission requirement before this point.
+        with self.store.connect() as db:
+            protocols.set_withdrawal(db, False)
         if external.exists() or external.is_symlink():
             entry = self.read_external()
-            self.finish_external(entry)
-            self.read_external(expected=entry)
-            with file_effect(self.store.health):
-                external.unlink()
-                sync_directory(self.state)
-            self.store.refresh()
+            if entry.get("phase") in ("prepared", "rejected"):
+                if not self.withdraw_external(entry):
+                    raise WikiError("Unsent or rejected application mutation has filesystem changes; journal retained", 409)
+            else:
+                self.settle_external(entry)
+                self.store.refresh()
         with self.store.connect() as db:
             pending = db.execute(
                 "SELECT * FROM changes WHERE status='prepared'"
@@ -355,6 +462,11 @@ class WikiHistory:
                 else "conflict",
             )
 
+    def require_settled(self):
+        """Check under the vault lock before consuming pending filesystem events."""
+        if protocols.external_pending(self.state):
+            raise WikiError("An earlier application mutation needs explicit recovery before another write", 409)
+
     def read_external(self, *, expected=None):
         """Read the current intent under its original vault owner, without repair."""
         journal = self.state / "external-change.json"
@@ -363,49 +475,7 @@ class WikiHistory:
         if not journal.is_file():
             raise WikiError("The original application mutation intent changed; retained without replacement", 409)
         with file_effect(self.store.health):
-            try:
-                entry = json.loads(journal.read_bytes())
-                valid = (isinstance(entry, dict) and type(entry.get("version")) is int and entry["version"] == 2
-                         and type(entry.get("source_binding_protocol")) is int and entry["source_binding_protocol"] == 1
-                         and all(isinstance(entry.get(key), str) and entry[key] for key in ("id", "actor", "reason"))
-                         and isinstance(entry.get("before"), dict)
-                         and "paths" in entry and (entry["paths"] is None or isinstance(entry["paths"], list)))
-                if not valid:
-                    raise ValueError
-                if entry["reason"] == "delete" and (
-                    not isinstance(entry.get("trash_root"), str) or not entry["trash_root"]
-                ):
-                    raise ValueError
-                restored = entry.get("restored")
-                if restored is not None:
-                    if not isinstance(restored, dict) or not isinstance(restored.get("path"), str):
-                        raise ValueError
-                    identity = restored.get("document_id")
-                    if identity is not None and (not isinstance(identity, str) or not identity):
-                        raise ValueError
-                    if identity is not None and (
-                        not isinstance(entry.get("trash_id"), str) or not entry["trash_id"]
-                    ):
-                        raise ValueError
-                for relative in (*entry["before"], *(entry["paths"] or []), *([restored["path"]] if restored is not None else [])):
-                    if not isinstance(relative, str) or not history_text(relative):
-                        raise ValueError
-                    self.store.path(relative)
-                if entry["paths"] is not None and not set(entry["before"]) <= set(entry["paths"]):
-                    raise ValueError
-                required = {"hash", "content", "document_id", "management", "origin_state", "source_plan"}
-                for old in entry["before"].values():
-                    if (not isinstance(old, dict) or not required <= old.keys()
-                            or not isinstance(old["content"], str)
-                            or not isinstance(old["document_id"], str) or not old["document_id"]
-                            or any(old[key] is not None and not isinstance(old[key], dict)
-                                   for key in ("management", "origin_state", "source_plan"))
-                            or revision(base64.b64decode(old["content"], validate=True)) != old["hash"]):
-                        raise ValueError
-                if "source_policies" in entry and not isinstance(entry["source_policies"], dict):
-                    raise ValueError
-            except (ValueError, TypeError, WikiError):
-                raise WikiError("Unsupported external mutation format; original intent requires settlement", 503) from None
+            entry = decode_external(journal.read_bytes(), self.state, self.store.root, self.store.vault_id)
         if expected is not None and entry != expected:
             raise WikiError("The original application mutation intent changed; retained without replacement", 409)
         return entry
@@ -462,7 +532,7 @@ class WikiHistory:
                     )
         if raw is None and management is _UNCHANGED:
             management = None
-        if operation != "save" and before is not None and before == raw:
+        if operation not in {"save", "organize"} and before is not None and before == raw:
             from .operations import record
 
             document = self.store.read(relative, length=1, expected_revision=current)
@@ -477,12 +547,22 @@ class WikiHistory:
         # the durable journal can take time: validate both identity and bytes
         # again before changing the live file. This is not a filesystem CAS;
         # an editor ignoring the lock can still race the final syscall.
+        # Only the live writer can prove it rejected an existing-document
+        # publication before replacement. Recovery cannot infer this from bytes.
+        refused = "rejected" if publication and not publication.get("reservation_id") else "conflict"
+
         def check_target():
             if publication:
                 from . import grants
 
-                with self.store.connect() as db:
-                    grants.check_write(db, self.store, publication, relative, change_id=row["id"])
+                try:
+                    with self.store.connect() as db:
+                        grants.check_write(db, self.store, publication, relative, change_id=row["id"])
+                except grants.NavigationDrift:
+                    # The navigation proof includes the live target and all
+                    # link inputs. A revoked writer must leave preparation intact.
+                    self.status(row["id"], refused)
+                    raise
             live = None
             try:
                 target = self.store.path(relative)
@@ -492,12 +572,12 @@ class WikiHistory:
                     return (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns) if value else None
                 unchanged = target == path and live == before and fingerprint(stat) == fingerprint(identity)
             except DocumentTooLarge:
-                self.status(row["id"], "conflict")
+                self.status(row["id"], refused)
                 raise
             except (OSError, WikiError):
                 unchanged = False
             if not unchanged:
-                self.status(row["id"], "conflict")
+                self.status(row["id"], refused)
                 # Keep the original preimage and proposal, and separately
                 # retain the observed human bytes. Recovery never applies a
                 # conflict, including one whose bytes equal our proposed bytes.
@@ -519,22 +599,33 @@ class WikiHistory:
                     break
         self.status(row["id"], "applied")
         if raw is not None and history_text(relative):
-            with self.store.connect() as db:
-                if publication:
-                    self.store.require_indexed(db, relative)
-                    db.execute("UPDATE job_publications SET indexed=1 WHERE change_id=?", (row["id"],))
-                    if publication.get("reservation_id"):
-                        from . import grants
+            try:
+                with self.store.connect() as db:
+                    if publication:
+                        self.store.require_indexed(db, relative)
+                        db.execute("UPDATE job_publications SET indexed=1 WHERE change_id=?", (row["id"],))
+                        if publication.get("reservation_id"):
+                            from . import grants
 
-                        grants.settle_creation(db, self.store, row["id"])
-                else:
-                    self.store._index(db, relative)
+                            grants.settle_creation(db, self.store, row["id"])
+                    else:
+                        self.store._index(db, relative)
+            except WikiError as error:
+                if publication:
+                    error.response.update(self.applied_result(row, relative, raw), index_complete=False,
+                                          readback_complete=False)
+                raise
         elif raw is None:
             with self.store.connect() as db:
-                db.execute("DELETE FROM documents WHERE path=?", (relative,))
+                # An external replacement can prevent status() from detaching
+                # the path. Retiring its old projection still invalidates pages.
+                self.store._remove_projection(db, relative)
                 from . import catalog
 
                 catalog.finish(db)
+        return self.applied_result(row, relative, raw)
+
+    def applied_result(self, row, relative, raw):
         with self.store.connect() as db:
             receipt = db.execute("SELECT id FROM operation_receipts WHERE change_id=?", (row["id"],)).fetchone()
         from .readback import response
@@ -708,7 +799,7 @@ class WikiHistory:
             with self.store.connect() as db:
                 for change_id in change_ids:
                     db.execute(
-                        "UPDATE change_retention SET resolved_at=? WHERE change_id=? AND EXISTS(SELECT 1 FROM changes WHERE id=? AND status='conflict')",
+                        "UPDATE change_retention SET resolved_at=? WHERE change_id=? AND EXISTS(SELECT 1 FROM changes WHERE id=? AND status IN ('conflict','rejected'))",
                         (datetime.now(UTC).isoformat(), change_id, change_id),
                     )
 
@@ -740,12 +831,19 @@ class WikiHistory:
                 path = self.store.path(relative)
                 if not history_text(relative) or not path.is_file():
                     continue
+                stat = path.stat()
                 raw = read_document_bytes(path, label=relative)
-                identity = self.store.identity(db, relative, path.stat())
+                current = path.stat()
+                if self.store.file_key(current) != self.store.file_key(stat) or current.st_ctime_ns != stat.st_ctime_ns:
+                    raise WikiError("Application preimage changed during capture", 409)
+                identity = self.store.identity(db, relative, stat)
                 owned = db.execute(
                     "SELECT * FROM managed_notes WHERE path=?", (relative,)
                 ).fetchone()
                 result[relative] = {
+                    "file_key": self.store.file_key(stat),
+                    "ctime_ns": stat.st_ctime_ns,
+                    "links": stat.st_nlink,
                     "hash": revision(raw),
                     "content": base64.b64encode(raw).decode(),
                     "document_id": identity,
@@ -755,13 +853,113 @@ class WikiHistory:
                 }
         return result
 
+    def withdraw_external(self, entry):
+        """An unsent or explicitly rejected request cannot own an external edit."""
+        self.read_external(expected=entry)
+        if entry.get("phase") not in ("prepared", "rejected"):
+            raise WikiError("Cannot withdraw an application mutation with possible effects", 409)
+        if not self._unchanged_external(entry):
+            return False
+        journal = self.state / "external-change.json"
+        guard = self.state / "external-withdrawal.json"
+        # Keep a durable second name until we have checked both sides of
+        # retiring the primary name. Editors do not acquire the vault lock.
+        with file_effect(self.store.health):
+            guard.hardlink_to(journal)
+            sync_directory(self.state)
+            self.read_external(expected=entry)
+            if not journal.samefile(guard):
+                raise WikiError("Application intent changed during withdrawal", 409)
+            with self.store.connect() as db:
+                protocols.set_withdrawal(db, True)
+            journal.unlink()
+            sync_directory(self.state)
+            unchanged = self._unchanged_external(entry)
+            if not unchanged:
+                journal.hardlink_to(guard)
+                sync_directory(self.state)
+            guard.unlink()
+            sync_directory(self.state)
+            with self.store.connect() as db:
+                protocols.set_withdrawal(db, False)
+        return unchanged
+
+    def _unchanged_external(self, entry):
+        before = entry["before"]
+        paths = self.text_paths() if entry["paths"] is None else entry["paths"]
+        if not self.store.root.is_dir() or self.store.root.is_symlink() or not before.keys() <= set(paths):
+            return False
+        for relative in paths:
+            path = self.store.path(relative)
+            old = before.get(relative)
+            if old is None:
+                if path.exists():
+                    return False
+                continue
+            if not path.is_file() or file_revision(path) != old["hash"]:
+                return False
+        # Recheck identity after the content pass. An editor can replace the
+        # path even with identical bytes, without taking the vault lock.
+        if entry["paths"] is None and self.text_paths() != paths:
+            return False
+        if entry["reason"] == "restore" and app_trash.snapshot(
+                Path(entry["trash_root"]), entry["trash_id"]) != entry["restore_input"]:
+            return False
+        with self.store.connect() as db:
+            for relative in paths:
+                path = self.store.path(relative)
+                old = before.get(relative)
+                if old is None:
+                    if path.exists():
+                        return False
+                    continue
+                if not path.is_file():
+                    return False
+                stat = path.stat()
+                if self.store.file_key(stat) != old["file_key"] or stat.st_ctime_ns != old["ctime_ns"]:
+                    return False
+                identity = db.execute("SELECT id FROM document_identities WHERE path=?", (relative,)).fetchone()
+                if not identity or identity[0] != old["document_id"]:
+                    return False
+        return True
+
+    def sync_trash(self, directory):
+        with file_effect(self.store.health):
+            for name in ("file", "info.json"):
+                with (directory / name).open("rb") as handle:
+                    os.fsync(handle.fileno())
+            for parent in (directory, directory.parent, directory.parent.parent, directory.parent.parent.parent):
+                sync_directory(parent)
+
+    def settle_external(self, entry):
+        """Only retire evidence after the original transaction and final file check."""
+        with self.locked():
+            self.finish_external(entry)
+            self.read_external(expected=entry)
+            if entry["version"] == 3 and entry["reason"] == "restore":
+                target = entry["restore_input"]["path"]
+                if target not in entry["before"]:
+                    app_trash.verify_destination(self.store, entry)
+            with file_effect(self.store.health):
+                (self.state / "external-change.json").unlink()
+                sync_directory(self.state)
+
     def finish_external(self, entry):
         with self.locked():
             self.read_external(expected=entry)
+            if entry["version"] == 3 and entry["phase"] != "dispatched":
+                raise WikiError("Application dispatch is unconfirmed; journal retained", 409)
+            if entry["version"] == 2 and entry["actor"].startswith("app:"):
+                raise WikiError("Legacy application mutation lacks dispatch evidence; journal retained", 409)
             return self._finish_external(entry)
 
     def _finish_external(self, entry):
         # Recheck claims at consumption as well as at capture boundaries.
+        with self.store.connect() as db:
+            for old in entry["before"].values():
+                protocols.require_management(db, old["management"])
+            if (entry.get("restored") or {}).get("management"):
+                protocols.require_management(db, json.loads(entry["restored"]["management"]))
         before = {
             path: old | {"origin_state": origins.preimage(
                 old["origin_state"], old["document_id"], old["hash"],
@@ -769,7 +967,8 @@ class WikiHistory:
             for path, old in entry["before"].items()
         }
         paths = self.text_paths() if entry["paths"] is None else entry["paths"]
-        after = {
+        transfer = entry["version"] == 3 and entry["reason"] == "restore"
+        after = app_trash.restore_after(self.store, entry) if transfer else {
             # This is settlement of an already accepted external mutation,
             # including pre-policy journals. Preserve its complete original
             # bytes; new captures and structured writes enforce admission.
@@ -779,6 +978,12 @@ class WikiHistory:
         }
         if not self.store.root.is_dir() or self.store.root.is_symlink():
             raise WikiError("Vault root is unavailable; external mutation evidence retained", 503)
+        if entry["reason"] == "delete":
+            app_trash.bind_delete(self, entry, before, after)
+            if entry.get("delete_receipt"):
+                # The terminal transfer ends this document. A successor at
+                # the same path cannot be its after-image, even on replay.
+                after = {}
         # Sapphire owns the file effect; Octopus confirms its durability before
         # publishing applied history or retiring the external intent.
         # A same-byte rewrite still has a file effect. The intent's paths
@@ -854,7 +1059,7 @@ class WikiHistory:
             if prior and prior["source_doc"] != restored["document_id"]:
                 raise source_bindings.unavailable("trash proof belongs to another document")
         self.store.synchronize(
-            dirty=False, removed_paths=set(before) - set(after),
+            dirty=False, removed_paths=set(before) - set(after), external=entry,
             journal_moves=[(old, new, before[old]["document_id"]) for old, new in moves],
             source_plans=policies,
         )
@@ -869,79 +1074,49 @@ class WikiHistory:
                     raise WikiError(
                         f"External move identity changed for {old} -> {new}; journal retained", 409,
                     )
-        if entry["reason"] == "delete":
-            # A crash may precede the HTTP receipt. Recover the app's durable
-            # trash record by original path and verified bytes, not its name.
-            trash_root = Path(entry["trash_root"])
-            for relative, old in before.items():
-                if relative in after:
-                    continue
-                candidates = []
-                for info_file in trash_root.glob("*/info.json"):
-                    if info_file.is_symlink() or info_file.parent.is_symlink():
-                        continue
-                    info = json.loads(info_file.read_text())
-                    archive = info_file.parent / "file"
-                    if (
-                        info.get("path") == relative
-                        and archive.is_file()
-                        and not archive.is_symlink()
-                        and file_revision(archive) == old["hash"]
-                    ):
-                        candidates.append(info_file.parent.name)
-                if len(candidates) == 1:
-                    with self.store.connect() as db:
-                        db.execute(
-                            "INSERT OR REPLACE INTO app_trash(trash_id,path,document_id,management,origin_state,source_plan) VALUES(?,?,?,?,?,?)",
-                            (
-                                candidates[0],
-                                relative,
-                                old["document_id"],
-                                json.dumps(old["management"]),
-                                json.dumps(old.get("origin_state")),
-                                json.dumps(old.get("source_plan")),
-                            ),
-                        )
-        if (
-            restored
-            and restored["path"] not in before
-            and restored["path"] in after
-            and restored.get("document_id")
-        ):
+        target_path = entry["restore_input"]["path"] if transfer else (restored or {}).get("path")
+        if target_path not in before and target_path in after and (transfer or restored.get("document_id")):
             with self.store.connect() as db:
-                identity = db.execute(
-                    "SELECT path FROM document_identities WHERE id=?",
-                    (restored["document_id"],),
-                ).fetchone()
-                if identity is None or identity["path"] not in {None, restored["path"]}:
-                    raise WikiError("Restored document identity changed; journal retained", 409)
-                current = db.execute(
-                    "SELECT id FROM document_identities WHERE path=?",
-                    (restored["path"],),
-                ).fetchone()
-                if current is None or current["id"] != restored["document_id"]:
-                    # Synchronization may have indexed the returned file as a
-                    # new document. Retire that provisional identity and its
-                    # derived rows before reattaching the durable trash ID.
-                    self.store.detach_path(db, restored["path"])
-                db.execute(
-                    "UPDATE document_identities SET path=?,file_key=? WHERE id=?",
-                    (
-                        restored["path"],
-                        self.store.file_key(self.store.path(restored["path"]).stat()),
-                        restored["document_id"],
-                    ),
-                )
-                if restored.get("management"):
-                    managed = json.loads(restored["management"])
-                    if managed:
-                        db.execute(
-                            "INSERT OR REPLACE INTO managed_notes VALUES(:path,:base_hash,:rendered_revision,:regions,:metadata)",
-                            managed,
-                        )
+                db.execute("BEGIN IMMEDIATE")
+                if transfer:
+                    app_trash.verify_destination(self.store, entry)
+                    key = entry["restore_input"]["file_key"]
+                    app_trash.verify_restore_binding(db, entry, True)
+                else:
+                    key = self.store.file_key(self.store.path(target_path).stat())
+                if restored and restored.get("document_id"):
+                    self._attach_restored(db, restored, key)
+                # Restoration has a single commit point for identity, history,
+                # ownership, final indexing and consumption of the trash row.
+                self._record_external_changes(entry, before, after, moves, restored, policies, transaction=db)
                 db.execute(
                     "DELETE FROM app_trash WHERE trash_id=?", (entry["trash_id"],)
                 )
+                if transfer:
+                    self.read_external(expected=entry)
+                    app_trash.verify_destination(self.store, entry)
+            return
+        self._record_external_changes(entry, before, after, moves, restored, policies)
+
+    def _attach_restored(self, db, restored, key):
+        target, doc_id = restored["path"], restored["document_id"]
+        identity = db.execute("SELECT path FROM document_identities WHERE id=?", (doc_id,)).fetchone()
+        if identity is None or identity["path"] not in {None, target}:
+            raise WikiError("Restored document identity changed; journal retained", 409)
+        if identity["path"] != target:
+            # Older recovery may have indexed the destination provisionally.
+            self.store.detach_path(db, target)
+        db.execute("UPDATE document_identities SET path=?,file_key=? WHERE id=?", (target, key, doc_id))
+        if restored.get("management"):
+            managed = json.loads(restored["management"])
+            if managed:
+                protocols.require_management(db, managed)
+                db.execute(
+                    "INSERT OR REPLACE INTO managed_notes VALUES(:path,:base_hash,:rendered_revision,:regions,:metadata)",
+                    managed,
+                )
+
+    def _record_external_changes(self, entry, before, after, moves, restored, policies, *, transaction=None):
         for relative in sorted(set(before) | set(after)):
             previous = before.get(relative)
             raw = after.get(relative)
@@ -979,6 +1154,7 @@ class WikiHistory:
                 entry["actor"],
                 entry["reason"],
                 "applied",
+                management=None if raw is None else _UNCHANGED,
                 before_management=previous["management"] if previous else None,
                 before_origin=previous.get("origin_state") if previous else None,
                 origin_state=origin_state,
@@ -988,13 +1164,24 @@ class WikiHistory:
                 ).hex,
                 before_source_plan={"plan": previous.get("source_plan")} if previous else {"plan": None},
                 source_transition=policies.get(relative, {"mode": "unknown", "context": entry["id"] + ":deleted:" + relative}),
+                transaction=transaction,
             )
             if raw is None and not any(old == relative for old, _ in moves):
-                with self.store.connect() as db:
-                    self.store.detach_path(db, relative)
+                with self._connection(transaction) as db:
+                    # The event stream may have moved a successor here since
+                    # the deletion snapshot. Only the original binding ends.
+                    if db.execute("SELECT 1 FROM document_identities WHERE path=? AND id=?",
+                                  (relative, doc_id)).fetchone():
+                        self.store.detach_path(db, relative)
             elif raw is not None:
-                with self.store.connect() as db:
+                with self._connection(transaction) as db:
                     self.store._index(db, relative, raw=raw)
+                    if entry["version"] == 3 and entry["reason"] == "restore":
+                        app_trash.verify_destination(self.store, entry)
+                        key = entry["restore_input"]["file_key"]
+                        row = db.execute("SELECT id,file_key FROM document_identities WHERE path=?", (relative,)).fetchone()
+                        if not row or row["file_key"] != key or (doc_id and row["id"] != doc_id):
+                            raise app_trash.conflict("final index does not identify the restored file")
 
     def snapshot(self, reason):
         raise WikiError(

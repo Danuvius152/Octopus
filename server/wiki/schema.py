@@ -62,7 +62,7 @@ def validate_filesystem_ledger(db):
 
 def repair_projections(db):
     """Projection owners rebuild only their disposable state, in one transaction."""
-    from . import catalog, format, maintenance_inputs, materials, search_index
+    from . import catalog, extract, format, maintenance_inputs, materials, search_index
 
     maintenance_inputs.prepare_repair(db)
     search_changed = search_index.initialize(db)
@@ -70,11 +70,27 @@ def repair_projections(db):
     catalog_changed = catalog.initialize(db)
     if material_changed or catalog_changed:
         db.execute("UPDATE documents SET signature=''")
+    # Matching file stamps can predate HTML anchor projection or a move
+    # that left an oversized document indexed under its old name.
+    stale_navigation = db.execute("""UPDATE documents SET signature=''
+        WHERE (quality!='error' AND (lower(path) GLOB '*.html' OR lower(path) GLOB '*.htm')
+               AND (json_extract(metadata,'$.html_anchors.version') IS NOT ?
+                    OR json_type(metadata,'$.html_anchors.names') IS NOT 'array'))
+           OR (quality='error' AND (
+               NOT EXISTS(SELECT 1 FROM wiki_lookup_names
+                   WHERE namespace='path' AND key=documents.path AND doc_id=documents.id)
+               OR EXISTS(SELECT 1 FROM wiki_edges WHERE target_doc=documents.id
+                   AND relation IN ('markdown_link','wikilink') AND location<>'' AND status<>'version_unknown')
+           ))""", (extract.HTML_ANCHOR_VERSION,)).rowcount
     # A parser upgrade alone can change body ranges and searchable metadata.
     # Refresh already selects the stale rows even when file signatures match.
-    if search_changed or material_changed or catalog_changed or db.execute(
-        "SELECT 1 FROM documents WHERE json_extract(metadata,'$.format_version') != ? LIMIT 1",
-        (format.VERSION,),
+    if search_changed or material_changed or catalog_changed or stale_navigation or db.execute(
+        """SELECT 1 FROM documents WHERE json_extract(metadata,'$.resource_error') IS NULL AND (
+           json_extract(metadata,'$.format_version') IS NOT ? OR
+           json_extract(metadata,'$.pipeline_version') IS NOT ? OR
+           ((lower(path) GLOB '*.html' OR lower(path) GLOB '*.htm')
+            AND json_extract(metadata,'$.html_body_version') IS NOT ?)) LIMIT 1""",
+        (format.VERSION, extract.PIPELINE_VERSION, extract.HTML_BODY_VERSION),
     ).fetchone():
         db.execute("UPDATE index_state SET checked_at=NULL")
     maintenance_inputs.initialize(db)
@@ -89,7 +105,7 @@ def initialize(store):
         db.execute("BEGIN IMMEDIATE")
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if version == VERSION:
-            protocols.require(db, "registration")
+            protocols.require_store_reader(db)
             protocols.require(db, "maintenance_jobs")
             repair_projections(db)
             return

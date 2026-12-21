@@ -14,7 +14,7 @@
 
 模板化或全篇判断先从0按 next_start 连续读完同一 revision；局部操作只读当前目标原始块及必要上下文。当前任务、同一身份与 revision 下实际已读且仍在上下文的范围可跨指南复用，加载新指南不使已读失效；新任务、版本变化或上下文缺失按当前读取要求补齐。定位卡、snippet、locators 和未返回范围不算已读，提取正文坐标不替代原始块坐标。保留正文措辞、思想、主体、条件、反例、引文和媒体，不用新摘要替换原文，不借拆小补丁绕过保全拒绝。
 
-先合并本批目标及共用来源的必要读取，用 read_many 按 doc/revision/location 批读并合并重叠范围。引用位置直接传 location，按实际 next_start 补齐后再引用，不能提交超出已返回范围的位置。当前上下文仍保留先前正文时可设 reuse_delivered=true，already_delivered/reused_ranges 引用本任务既有返回；上下文缺失则普通读取恢复。加载指南附带的 reading 只提醒已交付范围，不产生新阅读证明或理解保证。
+用 read_many 合并本批目标和共用来源。续读按 next_start，把 revision、text_revision 分别传给 expected_revision、expected_text_revision。HTML/HTM 非零起点、location 或 reuse_delivered 必须带双版本。只知 HTML 位置先从 0 短读取得版本，省略位置和复用。单读 409 或批读项 changed 时从头重新定位。补齐同版引用段后再引用。当前上下文仍保留先前正文时可设 reuse_delivered=true，already_delivered/reused_ranges 引用本任务既有返回。上下文缺失则普通读取恢复。加载指南附带的 reading 只提醒已交付范围，不产生新阅读证明或理解保证。
 
 按需 load_guide：模板化、元数据和原块布局用 article；局部补丁、来源确认或异常恢复用 maintenance；生成缺失 Key note、解释或新页面正文前用 writing；查关联或有检索缺口用 retrieval。只补结构标题、改元数据或确认无变化无需 writing。模块已在当前上下文时直接复用，不重复加载。
 
@@ -24,7 +24,9 @@
 
 写前列齐必要的结构、元数据和出处说明，可兼容时合并操作；必要的分步操作仍按各自当前 revision 原子提交并核实际差异。结束前在终稿 revision 冷读整个当前 job 保留的全部新增、修改和结构移动影响的最终区段及各自所在标题、接缝和必要邻接上下文；冷读后再改正文，就在新终稿重新覆盖这些区段，不只检查最后一个补丁。短结果可一次全文读完，长文按实际块分段并合并重叠范围，无需逐次重读无关原文；一次冷读指覆盖完整，不限工具调用或分页次数。自己的提交文字、旧正文版本、随后查询或导出不代替实际终稿返回。纯元数据后继只有真实连续变更链的正文逐字节相同、且当前元数据已观察时才沿用原正文回读；no_change 不新增写后阅读义务。
 
-操作结果 readback 给出本任务仍存的最终检查义务；required=true 时在指定 revision 用 blocks 读完 block_ids（full_document=true 则读全篇），保留 ids 续读 next_offset/next_start。以当前 readback 的完整范围为准。纯重排即使字词未变仍须检查最终语义；纯来源确认和固定导航链接不新增正文回读，前面已有改动仍按 readback 执行。元数据结果已给实际值且 metadata_complete=true 时据此核对，不重复读未改正文；否则读取当前元数据。无可靠映射时要求全文回读，不能把未知当空义务。
+操作结果 readback 给出本任务仍存的最终检查义务。required=true 时在指定 revision 用 blocks 读完 block_ids（full_document=true 则读全篇），保留 ids 续读 next_offset/next_start。以当前 readback 的完整范围为准。纯重排即使字词未变仍须检查最终语义。纯来源确认和固定导航链接不新增正文回读，前面已有改动仍按 readback 执行。元数据结果已给实际值且 metadata_complete=true 时据此核对，不重复读未改正文，否则读取当前元数据。无可靠映射时要求全文回读，不能把未知当空义务。
+
+写后断线、超时、413、服务端错误或收到短回执时，不重发写入。用 jobs(job_id, view="full") 按原 attempt、请求、receipt_id 和输出版本只读核对，不能以最近一次操作代替。无法唯一确认时保留未知并报告。短回执或丢包后按原输出版本全文回读并核对元数据，jobs 中的原始变更范围不包含全部相邻上下文。旧来源确认只证明当时的核验，当前有效性看最新 source_refs。
 
 ## 完成与恢复
 

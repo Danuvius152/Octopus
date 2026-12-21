@@ -337,6 +337,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command")
 
+    review = subparsers.add_parser("review-wiki-delete", help="Inspect a pending delete on a stopped installation")
+    review.add_argument("user_id", help="Original account ID")
+    review.add_argument("--receipt", type=Path, help="Signed original delete or non-dispatch audit record "
+                        "(host public key /etc/octopus/wiki-delete-audit.pub)")
+
     export_parser = subparsers.add_parser("export-account", help="Export current account data to a portable archive")
     export_parser.add_argument("user_id", help="Original account ID")
     export_parser.add_argument("archive", type=Path, help="New archive path, outside the selected account")
@@ -575,6 +580,16 @@ def main() -> None:
         do_monitor(args)
     elif args.command in {"export-account", "import-account"}:
         do_portability(args)
+    elif args.command == "review-wiki-delete":
+        import sqlite3
+
+        from .wiki.store import WikiError
+        from .wiki.trash_review import reconcile
+
+        try:
+            print(json.dumps(reconcile(args.user_id, args.receipt), ensure_ascii=False))
+        except (OSError, ValueError, RuntimeError, WikiError, sqlite3.Error) as error:
+            parser.error(str(error))
     else:
         parser.print_help()
 

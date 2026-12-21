@@ -5,10 +5,14 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Any
 
+from . import format as document_format
 from .format import heading_role
 
-SUPPORTED = {".md", ".markdown", ".txt", ".html", ".htm", ".pdf"}
-HTML_BODY_VERSION = "html-body-v4"
+TEXT_SUFFIXES = {".md", ".markdown", ".txt", ".html", ".htm"}
+SUPPORTED = TEXT_SUFFIXES | {".pdf"}
+HTML_BODY_VERSION = "html-body-v5"
+HTML_ANCHOR_VERSION = 5
+PIPELINE_VERSION = "octopus-extract-v3"
 
 _HTML_BODY_EXCLUDED = {
     "head",
@@ -207,6 +211,10 @@ class HTMLText(HTMLParser):
             self.parts.append(data)
 
 
+class UnsupportedEncoding(ValueError):
+    """None of the supported decoders can read this byte sequence."""
+
+
 def decode(raw: bytes) -> tuple[str, str]:
     encodings = (
         ["utf-16"]
@@ -218,13 +226,31 @@ def decode(raw: bytes) -> tuple[str, str]:
             return raw.decode(encoding), encoding
         except UnicodeError:
             continue
-    raise ValueError("Unsupported text encoding; original retained")
+    raise UnsupportedEncoding("Unsupported text encoding; original retained")
 
 
-def extract(raw: bytes, suffix: str) -> dict:
+def transient_failure(quality, metadata):
+    """No extraction version certifies the empty text of an interrupted attempt."""
+    return quality == "error" and "pipeline_version" not in metadata and not metadata.get("resource_error")
+
+
+def versions(path, metadata):
+    """Rules that determine text and its addressable passages."""
+    html = metadata.get("html_body_version") if path.lower().endswith((".html", ".htm")) else None
+    return metadata.get("pipeline_version"), metadata.get("format_version"), html
+
+
+def current(path, metadata):
+    return versions(path, metadata) == versions(path, {
+        "pipeline_version": PIPELINE_VERSION, "format_version": document_format.VERSION,
+        "html_body_version": HTML_BODY_VERSION,
+    })
+
+
+def extract(raw: bytes, suffix: str, *, include_anchors: bool = True) -> dict:
     metadata: dict[str, Any] = {
         "extractor": "octopus-text-v3",
-        "pipeline_version": "octopus-extract-v3",
+        "pipeline_version": PIPELINE_VERSION,
         "limitations": "Text extraction does not verify image, table or formula semantics.",
     }
     pages: list[dict] = []
@@ -236,7 +262,15 @@ def extract(raw: bytes, suffix: str) -> dict:
             "metadata": metadata
             | {"exclusion": "PDF content processing is outside the current scope"},
         }
-    text, encoding = decode(raw)
+    try:
+        text, encoding = decode(raw)
+    except UnsupportedEncoding as error:
+        # Indexing and source history must agree on the same undecodable
+        # original, including after an external file effect has committed.
+        metadata["error"] = str(error)
+        if suffix in {".html", ".htm"}:
+            metadata.update(html_body_version=HTML_BODY_VERSION, html_body_readable=False)
+        return {"text": "", "pages": [], "quality": "error", "metadata": metadata}
     metadata["encoding"] = encoding
     if suffix in {".html", ".htm"}:
         body = _parse_html_body(text)
@@ -247,8 +281,11 @@ def extract(raw: bytes, suffix: str) -> dict:
                 "html_media_refs": body.media_refs,
             }
         )
+        if include_anchors:
+            metadata["html_anchors"] = {"version": HTML_ANCHOR_VERSION, "names": sorted(document_format.html_anchors(text))}
         parser = HTMLText()
         parser.feed(text)
+        parser.close()
         text = "".join(parser.parts).strip()
     quality = "text" if text.strip() else "needs_review"
     return {"text": text, "pages": pages, "quality": quality, "metadata": metadata}

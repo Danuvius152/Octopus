@@ -1,6 +1,6 @@
 """Frozen synthetic sources and actual returned ranges define evaluation evidence."""
 
-from tests.wiki_baseline import build_corpus, coverage, questions
+from tests.wiki_baseline import build_corpus, coverage, questions, returned_ranges
 from tests.wiki_query_evidence import source_manifest
 
 
@@ -26,28 +26,23 @@ def test_frozen_corpus_has_two_separate_question_sets_and_reproducible_sources(t
 
 def test_only_actual_same_revision_returned_text_counts_towards_full_reading():
     text = '甲乙😀丁戊己'
-    calls = [
-        {'operation': 'search', 'response': {'items': [{'path': 'note.md', 'snippet': text}]}},
-        {'operation': 'read', 'response': {'path': 'note.md', 'revision': 'old', 'start': 0, 'end': 6, 'content': text}},
-        {'operation': 'read', 'response': {'path': 'note.md', 'revision': 'current', 'start': 0, 'end': 3, 'content': text[:3]}},
-        {'operation': 'read-many', 'body': {'items': [{'doc': 'note.md', 'start': 3, 'length': 3}]},
-         'response': {'documents': [{'id': 'doc', 'path': 'note.md', 'revision': 'current'}],
-                      'ranges': [{'doc': 'doc', 'start': 3, 'end': 4, 'content': '丁'}],
-                      'response_budget_exhausted': True}},
-    ]
-    assert coverage(calls, 'note.md', 'current', text) == {
-        'covered_characters': 4, 'duplicate_characters': 0, 'missing': [[4, 6]], 'complete': False,
-    }
-    calls.append({'operation': 'read', 'response': {
-        'path': 'note.md', 'revision': 'current', 'start': 3, 'end': 6, 'content': text[3:],
-    }})
-    assert coverage(calls, 'note.md', 'current', text) == {
-        'covered_characters': 6, 'duplicate_characters': 1, 'missing': [], 'complete': True,
-    }
-
-
-def test_invalid_content_cannot_grant_a_read_range():
-    trace = [{'operation': 'read', 'response': {
-        'path': 'note.md', 'revision': 'current', 'start': 0, 'end': 3, 'content': 'wrong',
-    }}]
-    assert not coverage(trace, 'note.md', 'current', '原始文')['complete']
+    doc = dict(id="doc", path="note.md", revision="r", text_revision="t", status="ok")
+    single = doc | dict(start=0, end=3, content=text[:3])
+    part = dict(id="range", doc="doc", revision="r", start=3, end=4, content="丁")
+    item = doc | dict(range_id="range", start=3, end=4, status="partial")
+    batch = dict(documents=[doc], ranges=[part], items=[item], response_budget_exhausted=True)
+    calls = [{"operation": "read", "delivered": True, "response": single | change}
+             for change in ({"text_revision": "old"}, {"id": "old"}, {"revision": "old"},
+                            {"content": "wrong"}, {"status": "already_delivered"}, {})]
+    calls.extend([
+        dict(operation="read", response=single),
+        dict(operation="graph", delivered=True, response=single),
+        dict(operation="read-many", delivered=True, response=batch | {"items": [item | {"status": "already_delivered"}]}),
+        dict(operation="read-many", delivered=True, response=batch),
+    ])
+    result = coverage(returned_ranges(calls), doc, text)
+    assert result["covered_characters"] == 4 and result["duplicate_characters"] == 0
+    assert result["missing"] == [[4, 6]] and not result["complete"]
+    calls.append(dict(operation="read", delivered=True, response=doc | dict(start=3, end=6, content=text[3:])))
+    result = coverage(returned_ranges(calls), doc, text)
+    assert result["complete"] and result["covered_characters"] == 6 and result["duplicate_characters"] == 1

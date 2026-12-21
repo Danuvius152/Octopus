@@ -25,7 +25,7 @@ export interface SlashCommand {
 
 export const SLASH_COMMANDS: SlashCommand[] = [
   { name: "/compact", description: "Compact this conversation's native context (no arguments)", Icon: IconBrain },
-  { name: "/wiki", hint: "[maintain] <task>", description: "Optional Wiki command — lookup is always available; maintain sends work to Weber", Icon: IconFile },
+  { name: "/wiki", hint: "[maintain] <task>", description: "Lookup is always available. Maintenance goes to the curator configured for this Wiki.", Icon: IconFile },
   {
     name: "/schedule",
     hint: "[when] [what]",
@@ -116,6 +116,11 @@ interface Props {
   className?: string;
 }
 
+// Keyboard navigation keeps focus in the editor while the list scrolls.
+function revealOption(option: HTMLButtonElement | null) {
+  option?.scrollIntoView?.({ block: "nearest" });
+}
+
 export function SlashCommandMenu({
   commands,
   activeIndex,
@@ -151,13 +156,15 @@ export function SlashCommandMenu({
             key={cmd.name}
             type="button"
             role="option"
+            ref={active ? revealOption : undefined}
             aria-selected={active}
             data-slash-command={cmd.name}
             // Selecting must not steal focus from the textarea — preventing
             // the mousedown default keeps the caret where it was so we can
             // refocus + reposition after the click handler runs.
             onMouseDown={(e) => e.preventDefault()}
-            onMouseEnter={() => onHoverIndex(i)}
+            // Scrolling a selection under a stationary pointer also fires mouseenter.
+            onMouseMove={() => { if (!active) onHoverIndex(i); }}
             onClick={() => onSelect(cmd)}
             className={cn(
               "slash-item flex w-full items-center gap-2.5 border-l-2 px-3.5 py-2 text-left transition-colors",

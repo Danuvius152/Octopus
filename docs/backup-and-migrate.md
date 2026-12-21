@@ -47,7 +47,7 @@ account's exported rows. A configuration error identifies the Agent and field.
 | Pending Agent deletion | Preserve the original archived Agent row and its pending status with any remaining private tree and retirement evidence. Verify the included paths before publication. An explicit retry under the same Agent ID completes cleanup. |
 | Unfinished application deletion | Preserve its phase, original keep-files choice and failure, and collect the remaining code/data. Only `files` with `keep_files=false` permits an already removed code directory; other missing code remains an error. Runtime stays excluded. A retained build status does not resume a writer or block transfer once live writes are retired. Excluded session/BG/delegation history does not restore execution authority. The imported app remains closed; opening the account neither runs it nor resumes file removal. Explicit retry continues the remaining phase. |
 | Account files | Preserve private agent memory and the same account's `agents/shared-memory/`, ordinary workspace files, attachments, research materials, application code/configuration and `.data`; reinstall rebuildable `.runtime` dependencies |
-| Wiki | Preserve registered vault content, sources/proofs, content history, business identities and the durable facts needed for query and maintenance, including a registered external vault within the supported home layout |
+| Wiki | Preserve registered vault content, sources/proofs, content history, business identities, job payloads (including optional command notes), and the durable facts needed for query and maintenance, including a registered external vault within the supported home layout |
 | API configuration | Preserve account-stored endpoints/keys and saved credential associations |
 | Connector installations | Preserve the account's installation IDs, metadata, current encrypted grants and Agent enablement links, together with referenced custom definitions and OAuth client configuration. Reconnect updates those existing records; it adds no collection root. |
 | Chats and native continuity | Exclude old sessions/messages, input receipts and native input evidence, native transcripts/resume state, BG/delegation execution history with diagnostics and BG summaries, and extra external/fork work trees collected solely for old conversations; ordinary files already inside the account's included roots remain included |
@@ -102,11 +102,29 @@ the target through the [Connector lifecycle](implemented/connectors.md#oauth-and
 
 Current archives contain main format 19 and Wiki format 17. GitHub
 installations preserve their canonical numeric identity, display label, original
-installation ID, encrypted grant and Agent links through export/import. The
+installation ID, encrypted grant and Agent links through export/import.
+A pending [GitHub rotation](implemented/connectors.md#github-token-rotation)
+remains blocked on the destination, including after restart. The
 importer rejects an older main marker before creating the target; it does not
 convert `login:id` keys or restore pending OAuth work. A historical installation
 must first complete its authorized source-side publication handoff under the
 [storage contract](implemented/current-storage-format.md#publication-boundary).
+
+The Wiki archive preserves the registered reader protocol and per-occurrence
+source confirmations. A vault with a saved maintenance command note requires a
+reader supporting at least registration configuration version 3. Managed
+source ownership requires version 4. Unsettled external changes block
+transfer. Preserve the original journal and follow the [offline procedure](local-wsl.md#review-wiki-delete).
+Keep the original marker when
+restoring or moving the vault. Import changes the registration generation, invalidating
+old `text_revision` continuations. Confirmations retain their binding, original
+revision and extraction rules across that change. See the
+[reader requirements](implemented/current-storage-format.md#publication-boundary).
+
+A full installation backup retains ACP input groups and their coverage
+evidence. Account export excludes those execution records. Verify the
+reader on a restored copy before rollback, including any saved
+`configuration_covered` records.
 
 Wiki source stability, archive byte integrity and restored local projections
 are checked separately. A PDF with `revision_kind=stat` is an excluded body
@@ -131,7 +149,7 @@ Legacy reports, evidence and failure files under the account tree travel
 as ordinary files. Import restores no job, chat or execution authority.
 A complete installation backup must also include any custom report root,
 links and ownership markers outside the account tree. Keep these with the
-matching source database for the [offline handoff](implemented/current-storage-format.md#publication-boundary).
+matching source database and its [recovery point](implemented/current-storage-format.md#publication-boundary).
 
 ### Record and artifact restoration boundaries
 
@@ -218,6 +236,9 @@ a private file. This bearer is distinct from installation setup proof. The
 command waits for natural idle, closes admission through the service owner,
 stops the unit, and copies stable data under the installation lock. It restores
 the source and confirms readiness before compressing the copy.
+Export checks for an unfinished publication before pausing writers and again
+under the installation lock. If a startup receipt appears during the pause,
+export leaves it intact, unwinds the pause and creates no archive.
 Only an explicit successful receipt for the original request authorizes stopping
 the source; a missing status, another request's marker or partially closed gates
 does not. Lost responses are confirmed against that same receipt. See the

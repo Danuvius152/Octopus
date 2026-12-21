@@ -4,7 +4,9 @@ import asyncio
 import json
 import sqlite3
 import time
+import zipfile
 from contextlib import closing
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import anyio
@@ -12,18 +14,21 @@ import httpx
 import pytest
 
 from server import deps
+from server.config import Settings, settings
 from server.connector_manager import ConnectorManager
 from server.connectors.github import GitHubOAuthProvider
-from server.crypto import master_key
+from server.connectors.grants import grant_stamp
+from server.crypto import decrypt
 from server.database import Database
-from server.db.portability import snapshot_account
 from server.main import app
 from server.mcp_servers.connectors import github
 from server.oauth_providers import OAuthTokenSet
+from server.portability import PATH_SETTINGS, export_account, import_account
 from server.routers import connectors as routes
 from server.users import UserManager
 from tests.accounts import create_account
 from tests.callback_api import start_callback_api
+from tests.connector_runtime import capture_rejected_secret
 from tests.connector_runtime import metrics as metrics
 
 
@@ -59,6 +64,20 @@ class GitHub:
 
     async def row(self):
         return await self.db.get_connector_installation(self.iid, self.owner)
+
+    async def grant(self):
+        row = await self.row()
+        assert row["external_account_id"] == "45"
+        blob = await self.db.get_connector_secret(self.iid)
+        assert blob
+        return blob, grant_stamp(row, blob, None)
+
+    async def assert_blocked(self, original, stamp):
+        assert not self.manager.drain_blockers()
+        assert await self.grant() == (original, stamp)
+        assert await self.db.connector_grant_state(self.iid, self.owner, stamp) == "rotation_unconfirmed"
+        row = await self.row()
+        assert row["last_refresh_error_code"] == "github_rotation_unconfirmed" and not row["needs_reconnect"]
 
     async def reconnect(self, code):
         start = await self.client.post("/api/connectors/oauth/start",
@@ -129,9 +148,19 @@ async def gh(tmp_path, monkeypatch):
             await peer.db.close()
 
 
+HOST_MARKER = "synthetic-host-credential-5f4e7c13"
+
+
 @pytest.fixture
-async def loopback(tmp_path, monkeypatch):
+async def loopback(monkeypatch):
     """Real callback and OAuth sockets. Only GitHub resource HTTP stays in memory."""
+    for field in ("master_key", "github_oauth_client_secret", "gmail_oauth_client_secret"):
+        monkeypatch.setattr(settings, field, HOST_MARKER)
+        monkeypatch.setenv(f"OCTOPUS_{field.upper()}", HOST_MARKER)
+    # Only inherit the private test paths. BaseSettings normally also reads host credentials.
+    source = Settings.model_construct(**{name: getattr(settings, name) for name in PATH_SETTINGS})
+    for name, value in source.model_dump().items():
+        monkeypatch.setattr(settings, name, value)
     monkeypatch.setattr(routes, "_manager", None)
     monkeypatch.setattr(deps, "_user_manager", None)
     for key in ("NO_PROXY", "no_proxy"):
@@ -178,7 +207,8 @@ async def loopback(tmp_path, monkeypatch):
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", dispatch)
     try:
         async with await asyncio.start_server(accept, "127.0.0.1", 0) as server, httpx.AsyncClient(base_url=base) as client:
-            peer = GitHub(tmp_path / "host.db", client, monkeypatch)
+            peer = GitHub(Path(settings.db_path), client, monkeypatch)
+            peer.source = source
             peer.valid, peer.delay, peer.drop = "original", 0, False
             peer.port = server.sockets[0].getsockname()[1]
             monkeypatch.setattr(GitHubOAuthProvider, "token_url", f"http://127.0.0.1:{peer.port}/login/oauth/access_token")
@@ -194,25 +224,42 @@ async def loopback(tmp_path, monkeypatch):
         await asyncio.gather(*pending)
 
 
-async def test_lost_rotation_survives_next_tool_restart_and_account_move(loopback, tmp_path):
+async def test_lost_rotation_survives_next_tool_restart_and_account_move(loopback, tmp_path, monkeypatch):
     gh = loopback
+    original, stamp = await gh.grant()
     gh.drop = True
-    for stage in ("first", "later", "restart", "move"):
-        if stage in {"restart", "move"}:
-            await gh.db.close()
-            if stage == "move":
-                target = tmp_path / "moved.db"
-                with closing(sqlite3.connect(gh.path)) as source:
-                    source.row_factory = sqlite3.Row
-                    snapshot_account(source, target, gh.owner, key=master_key())
-                gh.path = target
-            await gh.open()
+
+    async def check_tool():
         output = await github.list_repos()
+        await gh.assert_blocked(original, stamp)
         assert gh.valid == "refresh-1" and gh.submitted == ["original"] and gh.resources == []
         assert "rotation" in output and "unconfirmed" in output and "reconnect" in output
-        row = await gh.row()
-        assert row["last_refresh_error_code"] == "github_rotation_unconfirmed" and not row["needs_reconnect"]
+
+    await check_tool()
+    await check_tool()
+    await gh.db.close()
+    await gh.open()
+    await check_tool()
+    await gh.db.close()
+
+    archive = tmp_path / "account.zip"
+    export_account(gh.source, gh.owner, archive, home=gh.path.parent)
+    with zipfile.ZipFile(archive) as package:
+        assert all(HOST_MARKER.encode() not in package.read(name) for name in package.namelist())
+    target = import_account(archive, home=tmp_path / "destination")
+    assert HOST_MARKER not in target.model_dump_json()
+    assert HOST_MARKER not in Path(target.master_key_file).read_text()
+    assert HOST_MARKER not in Path(target.db_path + ".import.env").read_text()
+    for name, value in target.model_dump().items():
+        monkeypatch.setattr(settings, name, value)
+    gh.path = Path(target.db_path)
+    await gh.open()
+    await check_tool()
+    await gh.db.close()
+    await gh.open()
+    await check_tool()
     assert (await gh.install("replacement", "other", time.time() + 3600))["id"] == gh.iid
+    assert await gh.db.connector_grant_state(gh.iid, gh.owner, stamp) == "obsolete"
     assert not (await github.list_repos()).startswith("Error:")
     assert gh.resources == ["Bearer replacement"] and gh.submitted == ["original"]
 
@@ -277,6 +324,8 @@ async def test_window_concurrent_waiters_and_two_committed_rotations(gh, monkeyp
     )],
 ])
 async def test_unknown_consumption_blocks_reuse(gh, status, body, hint, caplog):
+    original, stamp = await gh.grant()
+
     async def refresh():
         if body is None:
             return httpx.Response(status, text="raw-private")
@@ -285,17 +334,19 @@ async def test_unknown_consumption_blocks_reuse(gh, status, body, hint, caplog):
     gh.refresh = refresh
     first = await github.list_repos()
     assert hint in first.lower() and "unconfirmed" in first and "reconnect" in first
+    await gh.assert_blocked(original, stamp)
     await gh.db.close()
     await gh.open()
     second = await github.list_repos()
     assert "unconfirmed" in second and gh.submitted == ["original"] and not gh.resources
-    assert not (await gh.row())["needs_reconnect"]
+    await gh.assert_blocked(original, stamp)
     assert "raw-private" not in first + second + caplog.text
 
 
 @pytest.mark.parametrize("failure", [ConnectionRefusedError, TimeoutError])
 async def test_connect_failure_sends_nothing_until_a_new_call(loopback, monkeypatch, failure):
     gh = loopback
+    original, stamp = await gh.grant()
     connect = anyio.connect_tcp
     attempts = []
 
@@ -310,9 +361,13 @@ async def test_connect_failure_sends_nothing_until_a_new_call(loopback, monkeypa
     first = await github.list_repos()
     assert "temporary" in first and "unconfirmed" not in first
     assert attempts == [gh.port] and not gh.submitted and not gh.resources and gh.valid == "original"
+    assert not gh.manager.drain_blockers()
+    assert await gh.grant() == (original, stamp)
+    assert await gh.db.connector_grant_state(gh.iid, gh.owner, stamp) == "current"
     assert (await gh.row())["last_refresh_error_code"] is None
     assert await github.list_repos() == "[]"
     assert attempts == [gh.port, gh.port] and gh.submitted == ["original"] and gh.resources == ["Bearer access-1"]
+    assert not gh.manager.drain_blockers()
 
 
 @pytest.mark.parametrize("failure", [httpx.WriteError, httpx.ReadTimeout, httpx.RemoteProtocolError])
@@ -621,16 +676,24 @@ async def test_untrusted_commit_stops_generation_then_recovers_from_disk(gh, mon
         raise ProcessExit()
 
     monkeypatch.setattr(gh.db.health, "_exit_process", stop)
+    original, stamp = await gh.grant()
     commit = gh.db.conn.commit
+    attempted = None
 
     async def lose_ack():
-        cursor = await gh.db.conn.execute("SELECT last_refresh_error_code FROM connector_installations")
+        nonlocal attempted
+        cursor = await gh.db.conn.execute(
+            "SELECT last_refresh_error_code, secret_encrypted FROM connector_installations "
+            "JOIN connector_installation_secrets ON installation_id=id WHERE id=?", (gh.iid,),
+        )
         async with cursor:
-            reserved = (await cursor.fetchone())[0] == "github_rotation_unconfirmed"
+            marker, encrypted = await cursor.fetchone()
+            reserved = marker == "github_rotation_unconfirmed"
         if cut == "before-send" and reserved:
             await commit()
             raise OSError("lost preparation acknowledgment")
         if gh.submitted and not reserved:
+            attempted = encrypted
             if cut == "after-save":
                 await commit()
             raise OSError("lost authorization acknowledgment")
@@ -645,17 +708,28 @@ async def test_untrusted_commit_stops_generation_then_recovers_from_disk(gh, mon
         with pytest.raises(ProcessExit):
             await gh.manager.get_access_token(gh.iid, gh.owner)
         assert gh.db.health.state == "fatal"
+        assert not gh.manager.drain_blockers()
         with pytest.raises(ServiceUnavailable):
             await gh.manager.get_access_token(gh.iid, gh.owner)
     finally:
         # Simulate process loss, bypassing normal close on untrusted storage.
         await gh.db.conn.close()
         await gh.open()
-    output = await github.list_repos()
     if cut == "after-save":
+        saved, current = await gh.grant()
+        assert saved == attempted and saved != original
+        assert await gh.db.connector_grant_state(gh.iid, gh.owner, stamp) == "obsolete"
+        assert await gh.db.connector_grant_state(gh.iid, gh.owner, current) == "current"
+        assert (await gh.row())["last_refresh_error_code"] is None
+        key = await UserManager(gh.db).data_key_for(gh.owner)
+        tokens = json.loads(decrypt(saved, key))
+        assert (tokens["access_token"], tokens["refresh_token"]) == ("access-1", "refresh-1")
+        assert await github.list_repos() == "[]"
         assert gh.resources == ["Bearer access-1"]
     else:
-        assert "unconfirmed" in output and not gh.resources
+        await gh.assert_blocked(original, stamp)
+        assert "unconfirmed" in await github.list_repos() and not gh.resources
+    assert not gh.manager.drain_blockers()
     assert gh.submitted == ([] if cut == "before-send" else ["original"])
 
 
@@ -688,7 +762,7 @@ async def test_waiter_does_not_deliver_a_superseded_shared_token(gh, monkeypatch
 
 
 @pytest.mark.parametrize("change", ["cancel-one", "cancel-all", "disable", "replace", "delete", "save-failure"])
-async def test_rotation_owner_survives_waiters_and_checks_authority(gh, change):
+async def test_rotation_owner_survives_waiters_and_checks_authority(gh, change, monkeypatch, caplog):
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def refresh():
@@ -709,10 +783,12 @@ async def test_rotation_owner_survives_waiters_and_checks_authority(gh, change):
             with pytest.raises(asyncio.CancelledError):
                 await waiters[1]
             if change == "save-failure":
+                original, stamp = await gh.grant()
                 async with gh.db.transaction() as tx:
                     await tx.execute("CREATE TRIGGER refuse BEFORE UPDATE ON connector_installation_secrets "
                                      "BEGIN SELECT RAISE(ABORT, 'refused'); END")
-            stopping = asyncio.create_task(gh.manager.shutdown())
+                rejected = capture_rejected_secret(monkeypatch, gh.db.conn, gh.iid, original)
+            stopping = asyncio.create_task(gh.db.close() if change == "save-failure" else gh.manager.shutdown())
             await asyncio.sleep(0)
             assert not stopping.done() and gh.manager.drain_blockers()
         elif change == "disable":
@@ -729,8 +805,9 @@ async def test_rotation_owner_survives_waiters_and_checks_authority(gh, change):
         _, result = await asyncio.gather(*waiters, return_exceptions=True)
         if stopping is not None:
             if change == "save-failure":
-                with pytest.raises(RuntimeError, match="during shutdown"):
+                with pytest.raises(RuntimeError, match="connection kept open") as failed:
                     await stopping
+                assert "during shutdown" in str(failed.value.__cause__)
             else:
                 await stopping
     assert gh.submitted == ["original"] and not gh.manager.drain_blockers()
@@ -746,6 +823,10 @@ async def test_rotation_owner_survives_waiters_and_checks_authority(gh, change):
             assert (await gh.manager.get_access_token(gh.iid, gh.owner))["access_token"] == "replacement"
         elif change == "delete":
             assert await gh.row() is None
+        elif change == "save-failure":
+            await gh.assert_blocked(original, stamp)
+            assert len(rejected) == 1 and "sqlite3.IntegrityError: refused" in caplog.text
+            assert all(blob[32:64] not in caplog.text for blob in (original, rejected[0]))
         else:
             assert (await gh.row())["last_refresh_error_code"] == "github_rotation_unconfirmed"
 
@@ -753,6 +834,7 @@ async def test_rotation_owner_survives_waiters_and_checks_authority(gh, change):
 async def test_local_configuration_failure_keeps_next_call_eligible(gh):
     await gh.manager.set_client_creds("github", "cid", "  ")
     assert "configuration" in await github.list_repos()
+    assert not gh.manager.drain_blockers()
     assert not gh.submitted and (await gh.row())["last_refresh_error_code"] is None
     await gh.manager.set_client_creds("github", "cid", "secret")
     assert "unconfirmed" in await github.list_repos()
@@ -796,15 +878,69 @@ async def test_github_rejection_does_not_publish_provider_content(gh, metrics, c
     assert "rejected" in output and f"HTTP {status}" in output and "outcome_unknown" not in output
 
 
-async def test_failed_local_save_preserves_marker_and_reconnect_guidance(gh):
+@pytest.mark.parametrize("reauthorize", [False, True])
+async def test_failed_local_save_respects_current_grant(gh, monkeypatch, caplog, reauthorize):
+    from server.session_manager import session_manager
+
+    old, refresh_token, new, rotated = (word * 24 for word in (
+        "previous-access-", "previous-refresh-", "replacement-access-", "replacement-refresh-",
+    ))
+    assert (await gh.install(old, refresh_token))["id"] == gh.iid
+    original, stamp = await gh.grant()
+
     async def refresh():
-        return httpx.Response(200, json=pair(1))
+        return httpx.Response(200, json={**pair(1), "access_token": new, "refresh_token": rotated})
 
     gh.refresh = refresh
     async with gh.db.transaction() as tx:
-        await tx.execute("CREATE TRIGGER refuse BEFORE UPDATE ON connector_installation_secrets "
-                         "BEGIN SELECT RAISE(ABORT, 'refused'); END")
-    for _ in range(2):
+        await tx.execute("CREATE TRIGGER refuse AFTER UPDATE ON connector_installation_secrets "
+                         "BEGIN SELECT RAISE(ABORT, 'rotation save refused'); END")
+    rejected = capture_rejected_secret(monkeypatch, gh.db.conn, gh.iid, old, refresh_token, new, rotated, original)
+
+    async def check_tool():
         output = await github.list_repos()
         assert "unconfirmed" in output and "reconnect" in output
-    assert gh.submitted == ["original"] and not gh.resources
+        await gh.assert_blocked(original, stamp)
+        assert gh.submitted == [refresh_token] and not gh.resources
+        return output
+
+    if reauthorize:
+        # The installation lock is released before notification and waiter delivery.
+        notifying, resume = asyncio.Event(), asyncio.Event()
+
+        async def pause_notice(message):
+            if not notifying.is_set():
+                notifying.set()
+                await resume.wait()
+
+        session_manager.on_broadcast("failed-save", pause_notice, gh.owner)
+        pending = asyncio.create_task(github.list_repos())
+        try:
+            await asyncio.wait_for(notifying.wait(), 3)
+            assert gh.manager.drain_blockers()
+            assert await gh.db.connector_grant_state(gh.iid, gh.owner, stamp) == "rotation_unconfirmed"
+            async with gh.db.transaction() as tx:
+                await tx.execute("DROP TRIGGER refuse")
+            assert (await gh.reconnect("fresh"))["installation_id"] == gh.iid
+        finally:
+            session_manager.remove_broadcast("failed-save")
+            resume.set()
+            outputs = await pending
+        assert "unknown" in outputs and "reconnect" not in outputs
+        assert not gh.resources and not gh.manager.drain_blockers()
+        assert await gh.db.connector_grant_state(gh.iid, gh.owner, stamp) == "obsolete"
+        assert await github.list_repos() == "[]"
+        assert gh.resources == ["Bearer fresh"] and gh.submitted == [refresh_token]
+    else:
+        outputs = await check_tool()
+        outputs += await check_tool()
+        await gh.db.close()
+        await gh.open()
+        outputs += await check_tool()
+    assert len(rejected) == 1 and rejected[0] != original
+    diagnostic = "\n".join(record.getMessage() for record in caplog.records
+                           if record.name == "server.connector_manager")
+    assert "sqlite3.IntegrityError: rotation save refused" in diagnostic
+    for value in (old, refresh_token, new, rotated, original, rejected[0]):
+        for fragment in (value[:24], value[len(value) // 2:][:24], value[-24:]):
+            assert fragment not in outputs + caplog.text

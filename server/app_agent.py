@@ -513,6 +513,7 @@ class AppAgentManager:
         mgr = self._require_session_mgr()
         app_id = app_row["id"]
 
+        original_message = message
         message = (message or "").strip()
         if not message:
             raise AppAgentError("message is required")
@@ -522,6 +523,15 @@ class AppAgentManager:
                 f"max {MAX_MESSAGE_CHARS})",
                 status_code=413,
             )
+        from .wiki.tasks import SplitWikiCommand, confirm_app_selection, explicit_mode
+
+        registration = None
+        try:
+            mode = explicit_mode(original_message, wiki_mode)
+            if mode == "maintain":
+                registration = await confirm_app_selection(original_message, app_row.get("user_id"))
+        except SplitWikiCommand as exc:
+            raise AppAgentError(str(exc), status_code=422) from exc
         context = (context or "").strip()
         if len(context) > MAX_CONTEXT_CHARS:
             raise AppAgentError(
@@ -543,17 +553,24 @@ class AppAgentManager:
             )
 
         async def admit():
-            from .wiki.tasks import explicit_mode
-            mode = explicit_mode(message, wiki_mode)
             body = self._compose_turn(
                 app_row, message=message, context=context, first_turn=first_turn
             )
-            receipt = await mgr.start_message(
-                session.id, body, source="app", request_id=turn.request_id,
-                trusted_request=message, **({"wiki_mode": mode} if mode else {}),
-            )
-            if not receipt.accepted:
-                raise AppAgentError("This conversation is closed to new turns", status_code=409)
+            try:
+                receipt = await mgr.start_message(
+                    session.id, body, source="app", request_id=turn.request_id,
+                    trusted_request=message, expected_wiki_registration=registration,
+                    **({"wiki_mode": mode} if mode else {}),
+                )
+                if not receipt.accepted:
+                    raise AppAgentError("This conversation is closed to new turns", status_code=409)
+            except (SplitWikiCommand, AppAgentError, AgentConfigurationError, SessionAdmissionClosed):
+                # Keep the turn reserved until its Owner has serialized the
+                # empty-session proof with any competing chat submission.
+                if first_turn:
+                    await mgr.delete_session(session.id, expected_session=session,
+                                             only_empty_application=app_id, only_empty_origin="app")
+                raise
             # Register observation before a cancelled HTTP waiter can leave.
             turn.observer = asyncio.create_task(self._observe_completion(turn, receipt),
                                                name=f"app-reply-{turn.request_id}")
@@ -566,6 +583,8 @@ class AppAgentManager:
                 self._release_turn(turn)
             if isinstance(exc, (asyncio.CancelledError, AppAgentError)):
                 raise
+            if isinstance(exc, SplitWikiCommand):
+                raise AppAgentError(str(exc), status_code=422) from exc
             if isinstance(exc, AgentConfigurationError):
                 raise AppAgentError(str(exc), status_code=409) from exc
             raise AppAgentError(f"could not start the turn: {exc}", status_code=500) from exc

@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from ..attachments import AttachmentUnavailable, validate_message_attachments
 from ..conversation_handoff import HANDOFF_REFUSALS
+from ..diagnostics import diagnostic_content
 from ..execution_inputs import (
     ExecutionHumanInputs,
     confirmed_execution_from_inputs,
@@ -161,7 +162,7 @@ def status_from_row(session_id: str, row: dict[str, Any], *, include_input=True)
                            and permits_input_recovery(row["payload"])
                            and not row["dismissed"] and not row["recovered_by"]}
     if terminal is not None:
-        result["outcome"] = terminal
+        result["outcome"] = diagnostic_content(terminal)
     if row["recovery_of"]:
         result["recovery_of_client_id"] = row["recovery_of"]
     if row["recovered_by"]:
@@ -211,8 +212,6 @@ async def submission_status(manager: SessionManager, session_id: str, client_id:
 
 async def submit_client_operation(manager: SessionManager, session_id: str,
                                   request: ClientSubmissionRequest) -> dict[str, Any]:
-    from ..wiki.tasks import explicit_mode
-
     operation = request.session_operation()
     # An old browser can still ask for its original receipt. An empty
     # precondition rejects only a new admission inside the Owner.
@@ -221,7 +220,7 @@ async def submit_client_operation(manager: SessionManager, session_id: str,
         return await submit_client_compact(manager, session_id, request.client_request_id, expected_backend=expected_backend)
     return await submit_client_message(
         manager, session_id, operation.content, operation.attachment_ids, request.client_request_id,
-        wiki_mode=explicit_mode(operation.content, operation.wiki_mode),
+        wiki_mode=operation.wiki_mode,
         recovery_of_client_id=request.recovery_of_client_id,
         expected_backend=expected_backend,
         handoff_source=request.handoff_source,
@@ -229,7 +228,8 @@ async def submit_client_operation(manager: SessionManager, session_id: str,
 
 
 async def _submit_client_input(manager: SessionManager, session_id: str, client_id: str, digest: str,
-                               admit: Callable[[], Awaitable[SubmissionReceipt]], *, closed_message: str) -> dict[str, Any]:
+                               admit: Callable[[], Awaitable[SubmissionReceipt]], *, closed_message: str,
+                               legacy_digest: str | None = None) -> dict[str, Any]:
     base = {"session_id": session_id, "client_request_id": client_id}
     try:
         database = manager.input_database()
@@ -258,7 +258,8 @@ async def _submit_client_input(manager: SessionManager, session_id: str, client_
                 row = await database.get_client_submission(session_id, client_id, for_display=True)
                 assert row is not None
         closed = row["payload"] is None and row["reason_code"] == HANDOFF_ADMISSION_CLOSED
-        if not closed and row["payload_sha256"] != digest:
+        if (not closed and row["payload_sha256"] != digest
+                and (legacy_digest is None or row["payload_sha256"] != legacy_digest)):
             return {**base, "accepted": False, "code": "submission_conflict",
                     "message": "This submission identity already belongs to different input."}
         status = ClientSubmissionStatus.model_validate(status_from_row(session_id, row))
@@ -285,20 +286,44 @@ async def submit_client_compact(
     )
 
 
+def _prior_wiki_mode(content: str, selected: str | None) -> str | None:
+    """Reproduce only the pre-first-line receipt identity, never an authorization."""
+    if selected in {"read", "maintain"}:
+        return selected
+    words = content.split(maxsplit=2)
+    if words[:1] == ["/wiki维护"]:
+        return "maintain"
+    if words[:1] == ["/wiki"]:
+        return "maintain" if len(words) > 1 and words[1] in {"maintain", "维护"} else "auto"
+    return None
+
+
 async def submit_client_message(manager: SessionManager, session_id: str, content: str, attachment_ids: list[str],
                                 client_id: str, *, wiki_mode: str | None,
                                 expected_backend: str | None = None, recovery_of_client_id: str | None = None,
                                 handoff_source: ConversationHandoffSource | None = None) -> dict[str, Any]:
-    payload: dict[str, Any] = {"content": content, "attachment_ids": attachment_ids, "wiki_mode": wiki_mode}
+    from ..wiki.tasks import SplitWikiCommand, explicit_mode
+
+    try:
+        mode = explicit_mode(content, wiki_mode)
+    except SplitWikiCommand:
+        # Defer refusal to knowledge admission after checking for a saved receipt.
+        mode = _prior_wiki_mode(content, wiki_mode)
+    payload: dict[str, Any] = {"content": content, "attachment_ids": attachment_ids, "wiki_mode": mode}
     if recovery_of_client_id:
         payload["recovery_of_client_id"] = recovery_of_client_id
     if handoff_source:
         payload["handoff_source"] = handoff_source.model_dump()
+    # BOM trimming can also change the classification of a valid command.
+    # Only the prior digest may vary; the raw text, attachments and controls stay fixed.
+    prior = _prior_wiki_mode(content, wiki_mode) if "\ufeff" in content else mode
+    legacy_digest = input_digest(payload | {"wiki_mode": prior}) if prior != mode else None
     return await _submit_client_input(
         manager, session_id, client_id, input_digest(payload),
         partial(manager.start_message, session_id, content, attachment_ids=attachment_ids, steerable=True,
             client_request_id=client_id, recovery_of_client_id=recovery_of_client_id,
-            wiki_mode=wiki_mode, expected_backend=expected_backend, handoff_source=handoff_source),
+            wiki_mode=mode, expected_backend=expected_backend, handoff_source=handoff_source),
+        legacy_digest=legacy_digest,
         closed_message="This conversation is closed to new messages. Your message was not accepted.",
     )
 

@@ -348,6 +348,13 @@ async def test_child_delete_retries_the_original_input_observation_after_a_faile
     monkeypatch.setattr("server.delegations.delegation_manager", current.delegations)
     submissions, observations = [], []
     fail_read = True
+    starts_seen = []
+
+    async def capture_start(event):
+        if event["type"] == "delegation_started":
+            starts_seen.append(event["work_id"])
+
+    current.manager.on_broadcast("recovered start", capture_start)
 
     async def lose_input_receipt(sid, prompt, **kwargs):
         receipt = await submit(sid, prompt, **kwargs)
@@ -379,12 +386,14 @@ async def test_child_delete_retries_the_original_input_observation_after_a_faile
             await current.manager.delete_session(child_id)
         row = await read(child_id, request_id)
         assert row["receipt"]["accepted"] and row["payload"]["work_id"] == rec.work_id
+        assert not starts_seen
         assert await current.database.get_session_binding(child_id) is not None
     finally:
         fail_read = False
         if child_id is not None:
             assert await asyncio.wait_for(current.manager.delete_session(child_id), 3)
     assert len(submissions) == 1 and observations == submissions * 3
+    assert starts_seen == [rec.work_id]
     assert await current.database.get_session_binding(child_id) is None
     await current.delegations.confirm_recording()
     assert not current.delegations.drain_blockers()

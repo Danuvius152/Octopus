@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
 import sys
+import threading
 import time
 from contextlib import asynccontextmanager
 
@@ -12,16 +14,15 @@ import pytest
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
-from server import process_groups
+from scripts.pytest_capabilities import require
 from server.config import settings
 from server.deps import get_session_manager
-from server.harness import Harness, RunConfig, get_harness
+from server.harness import Harness, RunConfig, antigravity_mcp, get_harness
 from server.harness import run as run_module
 from server.harness.antigravity_mcp import AntigravityAskSettings
 from server.harness.events import HarnessDeadlineExceeded, HarnessPreparationError
 from server.harness.profile import McpServerEntry
 from server.mcp_identity import mint
-from server.process_groups import group_has_live_members_after_kill
 from server.routers.questions import router
 from tests.callback_api import start_callback_api
 from tests.harness_profiles import process_profile
@@ -146,7 +147,7 @@ async def test_unknown_authority_and_invalid_responses_remain_tool_errors(served
         assert not manager.get_pending_questions(session.id)
 
 
-@pytest.mark.parametrize("ending", ["stop", "deadline", "authorization", "late_retirement"])
+@pytest.mark.parametrize("ending", ["stop", "deadline", "authorization", "stalled"])
 async def test_native_settings_preparation_does_not_block_other_sessions(served_ask, tmp_path, monkeypatch, ending):
     async with served_ask() as (mcp, manager, session, client):
         asking = asyncio.create_task(mcp.call_tool("user", {"questions": [{"question": "Still available?"}]}))
@@ -170,77 +171,66 @@ async def test_native_settings_preparation_does_not_block_other_sessions(served_
         harness = Harness(profile)
         run = harness.create_run(RunConfig(authorize_spawn=authorize))
         scanner_started = asyncio.get_running_loop().create_future()
-        release_retirement = asyncio.Event()
-        draining = process_groups.drain_process_pipes
+        loop = asyncio.get_running_loop()
+        release = threading.Event()
+        inspect_config = antigravity_mcp.inspect_config
 
-        async def delay_drain(process):
-            if process is await scanner_started:
-                await release_retirement.wait()
-            await draining(process)
+        def blocked_read():
+            loop.call_soon_threadsafe(scanner_started.set_result, threading.current_thread())
+            assert release.wait(10)
+            return inspect_config()
 
-        if ending == "late_retirement":
-            monkeypatch.setattr(process_groups, "drain_process_pipes", delay_drain)
-            monkeypatch.setattr(run_module, "BACKEND_RETIRE_TIMEOUT", 2.6)
-        release = tmp_path / "release"
-        spawn = asyncio.create_subprocess_exec
-        scanner = (
-            "import pathlib, runpy, sys, time\n"
-            "while not pathlib.Path(sys.argv[1]).exists(): time.sleep(.01)\n"
-            "sys.argv[:] = [sys.argv[2]]\n"
-            "runpy.run_path(sys.argv[0], run_name='__main__')\n"
-        )
-
-        async def hold_scanner(*args, **kwargs):
-            assert str(args[-1]).endswith("/_agy_mcp_config.py"), args
-            process = await spawn(sys.executable, "-I", "-c", scanner, str(release), args[-1], **kwargs)
-            scanner_started.set_result(process)
-            return process
-
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", hold_scanner)
+        monkeypatch.setattr(antigravity_mcp, "inspect_config", blocked_read)
         if ending == "deadline":
             run.bind_turn_deadline(time.monotonic() + 2)
+        if ending == "stalled":
+            monkeypatch.setattr(antigravity_mcp, "_SETTINGS_PREPARATION_TIMEOUT", .5)
+            monkeypatch.setattr(run_module, "_NATIVE_COLLECTION_GRACE", .1)
         starting = asyncio.create_task(run.start("Wait for mounted settings", str(tmp_path)))
         try:
-            process = await asyncio.wait_for(scanner_started, 1.5)
+            reader = await asyncio.wait_for(scanner_started, 1.5)
+            assert reader is not threading.main_thread()
             reply = await client.post(f"/api/sessions/{session.id}/questions/{question.question_id}/answer",
                                       json={"answers": [{"text": "Separate session answered"}]})
             assert reply.status_code == 200
             result = await asyncio.wait_for(asking, 1)
             assert not result.isError and "Separate session answered" in result.content[0].text
-            assert process.returncode is None and not settings.materialized
+            assert reader.is_alive() and not settings.materialized
             if ending == "stop":
                 assert await manager.interrupt(session.id)
                 await manager.await_session_execution(session.id, timeout=2)
-                assert process.returncode is None
-                await asyncio.wait_for(run.stop(), 3)
+                stopping = asyncio.create_task(run.stop())
                 with pytest.raises(asyncio.CancelledError):
-                    await starting
+                    await asyncio.wait_for(starting, 3)
+                assert not stopping.done() and reader.is_alive()
+                release.set()
+                await asyncio.wait_for(stopping, 3)
             elif ending == "deadline":
                 with pytest.raises(HarnessDeadlineExceeded):
                     await asyncio.wait_for(starting, 3)
-            elif ending == "late_retirement":
-                async with asyncio.timeout(3):
-                    with pytest.raises(RuntimeError, match="retirement remains unconfirmed"):
-                        await run.stop()
-                assert run.retirement_state == "failed"
-                assert harness.drain_blockers()
-                assert not settings.materialized
-                release_retirement.set()
-                await harness.shutdown(timeout=2)
-                assert not harness.drain_blockers()
-                assert process.returncode is not None and not group_has_live_members_after_kill(process.pid)
+                assert reader.is_alive() and run.retirement_state == "pending"
+                release.set()
+            elif ending == "stalled":
+                with pytest.raises(HarnessPreparationError, match="preparation timed out"):
+                    await asyncio.wait_for(starting, 2)
+                with pytest.raises(RuntimeError, match="reader did not retire"):
+                    await asyncio.wait_for(run.wait_retirement(), 1)
+                assert run.retirement_state == "failed" and reader.is_alive()
+                assert not settings.materialized and run.spawned_at is None
+                release.set()
+                await asyncio.to_thread(reader.join, 2)
+                assert not reader.is_alive() and run.retirement_state == "failed"
                 return
             else:
                 authorized = False
-                release.touch()
+                release.set()
                 with pytest.raises(PermissionError, match="authorization was revoked"):
                     await asyncio.wait_for(starting, 3)
             await asyncio.wait_for(run.stop(), 3)
             assert run.retirement_state == "proven" and not settings.materialized
-            assert process.returncode is not None and not group_has_live_members_after_kill(process.pid)
+            assert not reader.is_alive() and run.spawned_at is None
         finally:
-            release_retirement.set()
-            release.touch()
+            release.set()
             await asyncio.gather(run.stop(), starting, return_exceptions=True)
             if not asking.done():
                 asking.cancel()
@@ -248,7 +238,7 @@ async def test_native_settings_preparation_does_not_block_other_sessions(served_
 
 
 @pytest.mark.parametrize("change", [
-    "config", "state_link", "mount_missing", "none", "migration_missing", "migration_lost", "migration_missing_in_mount",
+    "config", "state_link", "mount_missing", "wrong_view", "none", "migration_missing", "migration_lost", "migration_missing_in_mount",
 ])
 async def test_native_settings_rechecked_before_mount(tmp_path, monkeypatch, change, _hermetic_execution_boundary):
     home = tmp_path / "home"
@@ -265,6 +255,8 @@ async def test_native_settings_rechecked_before_mount(tmp_path, monkeypatch, cha
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
     entered = tmp_path / "mount-started"
     wrapper = tmp_path / "bwrap"
+    if change in {"none", "state_link", "migration_missing_in_mount", "wrong_view"}:
+        require("mount")
     wrapper.write_text(f"""#!{sys.executable}
 import os
 import signal
@@ -272,23 +264,19 @@ import sys
 from pathlib import Path
 
 Path({str(entered)!r}).touch()
+assert signal.getitimer(signal.ITIMER_REAL)[0] == 0
 change = {change!r}
-if change in {{"none", "state_link"}}:
-    assert signal.getitimer(signal.ITIMER_REAL)[0] == 0
-    os.write(1, b"mounted\\n")
-else:
-    # Expose the verified executable at its original path without mounting
-    # the config overlay. Moving the snapshot itself would change its ctime.
-    bind = sys.argv.index("--ro-bind")
-    snapshot, executable = map(Path, sys.argv[bind + 1:bind + 3])
-    assert executable.name == snapshot.name
-    executable.parent.rename(executable.parent.with_name("unmounted"))
-    executable.parent.symlink_to(snapshot.parent, target_is_directory=True)
-    command = sys.argv[sys.argv.index("--") + 1:]
-    if change == "mount_missing":
-        gemini = Path(command[command.index("--gemini-dir") + 1])
-        (gemini / "config/.migrated").touch()
+command = sys.argv[sys.argv.index("--") + 1:]
+if change == "mount_missing":
+    gemini = Path(command[command.index("--gemini-dir") + 1])
+    (gemini / "config/.migrated").touch()
     os.execv(command[0], command)
+overlay = Path(sys.argv[sys.argv.index("--tmp-overlay") - 1])
+if change == "migration_missing_in_mount":
+    (overlay / ".migrated").symlink_to("missing")
+if change == "wrong_view":
+    (overlay / "mcp_config.json").write_text("{{}}")
+os.execv({shutil.which("bwrap")!r}, [{shutil.which("bwrap")!r}, *sys.argv[1:]])
 """)
     wrapper.chmod(0o700)
     private = AntigravityAskSettings(str(wrapper), McpServerEntry("ask", url="http://127.0.0.1/mcp/ask/mcp"), 300)
@@ -322,8 +310,8 @@ else:
             async with asyncio.timeout(5):
                 async for _ in run.stream():
                     pass
-            assert entered.exists()
-        elif change == "mount_missing":
+            assert entered.exists() and started.exists()
+        elif change in {"mount_missing", "wrong_view"}:
             with pytest.raises(HarnessPreparationError, match="private MCP settings in the launch mount"):
                 await run.start("Check settings at mount", str(work))
             assert entered.exists() and not started.exists()

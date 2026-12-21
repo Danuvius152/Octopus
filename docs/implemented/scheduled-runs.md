@@ -76,6 +76,14 @@ an unresolved reference leaves the original records available for a later retry.
 
 ### Definition controls and shutdown
 
+Account controls span the account's Agents. A signed session can only manage
+definitions for its own runtime Agent. A session path must also match the
+signing session. Check scope before parsing natural language, resolving a
+credential or starting a model. Recheck the original work and lease at
+dispatch, then compare ownership and the captured definition in the write
+transaction. Losing authority or racing an edit must leave the scheduler
+and saved definition unchanged. Only the account can cancel a specific fire.
+
 The Runner owns each create, update and deletion before its first database
 wait. The owned task commits the definition with permission, expected-definition and
 [new once admission](schedule-tool.md#the-recurrence-is-stated-not-parsed)

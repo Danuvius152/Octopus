@@ -127,7 +127,9 @@ async def test_invalid_agent_configuration_is_refused_without_a_write(client, fi
     assert "Invalid settings" not in [entry["name"] for entry in (await client.get("/api/agents")).json()]
 
 
-async def test_old_session_report_endpoints_are_unavailable(client):
+async def test_old_session_report_endpoints_are_unavailable(client, monkeypatch):
+    # Exercise API routing independently of the optional catch-all SPA mount.
+    monkeypatch.setattr(app.router, "routes", [r for r in app.routes if r.name != "spa"])
     agent = await _create_agent(client)
     session = await client.post(f"/api/agents/{agent['id']}/sessions", json={"name": "Retained chat"})
     assert session.status_code == 201
@@ -1638,11 +1640,14 @@ async def test_schedule_from_text_ai_cron(client, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_schedule_from_text_parse_error_is_422(client, monkeypatch):
-    from server.harness import get_harness
+@pytest.mark.parametrize("failure", ["invalid_output", "exit_unconfirmed"])
+async def test_schedule_from_text_parse_error_is_422(client, monkeypatch, failure):
+    from server.harness import HarnessOneshotError, get_harness
 
     async def fake_oneshot(ctx):
         await ctx.authorize_spawn()
+        if failure == "exit_unconfirmed":
+            raise HarnessOneshotError("exit_unconfirmed", "private exit diagnostic")
         return "I'm not sure what you mean."
 
     monkeypatch.setattr(get_harness("claude-code"), "run_oneshot", fake_oneshot)
@@ -1655,6 +1660,11 @@ async def test_schedule_from_text_parse_error_is_422(client, monkeypatch):
     )
     assert resp.status_code == 422
     assert isinstance(resp.json()["detail"], str)
+    if failure == "exit_unconfirmed":
+        assert "could not confirm" in resp.json()["detail"]
+        assert "private exit diagnostic" not in resp.text
+    listed = await client.get(f"/api/agents/{agent['id']}/schedules")
+    assert listed.status_code == 200 and listed.json() == []
 
 
 @pytest.mark.asyncio

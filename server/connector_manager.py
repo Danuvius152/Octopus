@@ -21,7 +21,7 @@ from typing import Any, Literal
 
 import httpx
 
-from .aio import complete_cleanup
+from .aio import await_owned_task, complete_cleanup
 from .config import settings
 from .connectors.base import ConnectorBase, ConnectorInstallation
 from .connectors.custom import CustomConnector, resolve_connector
@@ -177,9 +177,9 @@ class ConnectorManager:
         if pending:
             raise TimeoutError(f"{len(pending)} connector token operations have not retired")
         failures = [task.exception() for task in done if not task.cancelled()]
-        unexpected = [error for error in failures if error is not None and not isinstance(error, ConnectorError)]
-        if unexpected:
-            raise RuntimeError("Connector token operation failed during shutdown") from unexpected[0]
+        if any(error is not None and not isinstance(error, ConnectorError) for error in failures):
+            # Only the task's retirement callback can redact the original exception.
+            raise RuntimeError("Connector token operation failed during shutdown")
 
     async def get(self, kind: str) -> ConnectorBase | None:
         """A connector by kind — built-in (code) or custom (DB), else None."""
@@ -577,18 +577,23 @@ class ConnectorManager:
                         self._token_tasks.pop(installation_id)
 
             task.add_done_callback(retired)
+        result: dict[str, Any] | None
         try:
-            result = await asyncio.shield(task)
-        except ConnectorTokenError:
+            result = await await_owned_task(task)
+        except ConnectorError:
             raise
         except Exception:
-            # Keep the original save exception on the owned task for shutdown.
-            # A waiter can report an unresolved grant only on trusted storage.
-            if inst["kind"] == "github" and self.db.health.cause is None:
+            if self.db.health.cause is not None:
+                raise
+            result = None
+        if result is None:
+            # Recheck outside the exception handler so even a failed read
+            # cannot chain the driver's sensitive exception into HTTP logs.
+            if inst["kind"] == "github":
                 current = await self.db.get_connector_installation(installation_id, user_id)
                 if current and current["last_refresh_error_code"] == GITHUB_ROTATION:
-                    raise self._github_grant_error("rotation_unconfirmed") from None
-            raise
+                    raise self._github_grant_error("rotation_unconfirmed")
+            raise ConnectorTokenError("Connector token resolution failed", kind="unknown", code="token_failed")
         if inst["kind"] == "github":
             # Reauthorization/deletion may have committed since the shared
             # task released the installation lock, even for its first waiter.
@@ -654,6 +659,7 @@ class ConnectorManager:
             new.scopes = business_scopes(inst["scopes"])
         secrets.extend(value for value in (new.access_token, new.refresh_token) if value)
         blob = encrypt(_serialize_token_set(new), secret_key)
+        secrets.append(blob)
         if not await self.db.save_github_rotation(
             iid, user, stamp, encrypted=blob, expires_at=_expires_iso(new.expires_at_epoch), scopes=new.scopes,
         ):
@@ -693,6 +699,7 @@ class ConnectorManager:
                 blob = await self.db.get_connector_secret(installation_id)
                 if blob is None:
                     raise ConnectorTokenError("connector secret missing", kind="unavailable", code="secret_missing")
+                secrets.append(blob)
                 ts = _deserialize_token_set(decrypt(blob, secret_key))
                 # Legacy exchanges could persist malformed refresh material.
                 # Treat it as missing before deciding on expiry or client lookup.
@@ -753,6 +760,7 @@ class ConnectorManager:
                     ts = new_ts
                     secrets.extend(value for value in (ts.access_token, ts.refresh_token) if value)
                     blob = encrypt(_serialize_token_set(ts), secret_key)
+                    secrets.append(blob)
                     await self._save_refresh_result(
                         installation_id,
                         secret_encrypted=blob,

@@ -3,12 +3,10 @@
 import asyncio
 import json
 import logging
-import mmap
 import os
 import sqlite3
 import struct
 import subprocess
-import threading
 import time
 from contextlib import asynccontextmanager, closing
 from dataclasses import replace
@@ -20,7 +18,6 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from websockets.asyncio.client import connect
 
-from scripts.pytest_capabilities import require
 from server import fork_helpers, mcp_http
 from server.config import settings
 from server.database import Database
@@ -30,7 +27,6 @@ from server.db.transaction import Transaction
 from server.deps import get_session_manager
 from server.harness import (
     antigravity_acp,
-    antigravity_execution,
     get_harness,
 )
 from server.harness import run as run_module
@@ -43,6 +39,7 @@ from server.mcp_identity import (
     current_scope,
     mcp_input_gate,
     mint,
+    revoke_run,
     scope_is_live,
     verify,
 )
@@ -88,12 +85,11 @@ async def test_acp_steer_admission_projects_native_configuration_updates(
     capture = fork_helpers.capture_git_anchor
     record_input = db.record_native_input
     replace_config = AntigravityDriver._replace_config
-    unchanged = configuration in {"echo", "extension"}
+    unchanged = configuration in {"echo", "extension", "plugin"}
     frame = "Correction after native configuration update"
     (work / "expect-steering-config").touch()
     plugin = work / ".agents/plugins/probe/plugin.json"
     if configuration == "plugin":
-        require("mount")
         plugin.parent.mkdir(parents=True)
         plugin.write_text('{"name":"probe"}')
 
@@ -188,6 +184,101 @@ async def test_acp_steer_admission_projects_native_configuration_updates(
             assert messages["Second correction in original order"]["git_head"] == new_head
 
 
+async def test_acp_checks_binding_once_at_the_final_steer_write(acp_installation, monkeypatch):
+    boot, _, work, agent_id = acp_installation
+    bind = HarnessRun.bind_steering_write
+    checks = []
+
+    def measure_write(run, guard):
+        async def guarded(write):
+            def at_write():
+                verify = run.verify_execution_binding
+
+                def measured(directory):
+                    checks.append(directory)
+                    return verify(directory)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(run, "verify_execution_binding", measured)
+                    write()
+
+            await guard(at_write)
+
+        bind(run, guarded)
+
+    monkeypatch.setattr(HarnessRun, "bind_steering_write", measure_write)
+    async with boot() as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "main", "fixture steer during invocation")
+        await _events(socket, lambda event: event.get("acp_subagent_invocation") or event.get("terminal"))
+        await _send(socket, sid, "correction", "Update the build")
+        result = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+        assert result[-1]["content"]["status"] == "success"
+        assert [row["prompt"] for row in _wire(work) if "prompt" in row] == [
+            "fixture steer during invocation", "Update the build",
+        ]
+        assert checks == [str(work)]
+
+
+@pytest.mark.parametrize("change", ["stop", "revoke", "seal", "directory", "target"])
+async def test_acp_final_steer_write_rejects_a_lost_target(acp_peer, change, monkeypatch):
+    from server.harness import RunConfig
+
+    run = get_harness(BACKEND).create_run(RunConfig(
+        session_id="original", model="fixture", reasoning_effort="low", mcp_servers=[],
+    ))
+    evidence = []
+
+    async def record(item, **kwargs):
+        if item.kind == "steer":
+            evidence.append(item)
+
+    run.bind_tool_context("main", "attempt")
+    run.bind_input_recorder(record)
+    original = acp_peer
+    marker = None
+
+    async def before_write(write):
+        nonlocal original, marker
+        if change == "stop":
+            run.close_admission(stopped=True)
+        elif change == "revoke":
+            revoke_run(run.run_lease_id)
+        elif change == "seal":
+            run.restrict_mcp_input()
+        elif change == "directory":
+            original = acp_peer.rename(acp_peer.with_name("moved"))
+            acp_peer.mkdir()
+        else:
+            current = run.active_input_target
+            replacement = replace(current, connection_generation="another-connection")
+            monkeypatch.setattr(AntigravityDriver, "active_input_target", property(lambda _: replacement))
+        marker = evidence[-1]
+        write()
+
+    run.bind_steering_write(before_write)
+    try:
+        await run.start("fixture steering reservation", str(acp_peer))
+        async with asyncio.timeout(3):
+            while not any("prompt" in row for row in _wire(acp_peer)):
+                await asyncio.sleep(.01)
+        target = run.active_input_target
+        assert target is not None
+        with pytest.raises(SteerNotAccepted):
+            await run.steer("must not be written", input_id="correction", target=target)
+        assert marker is not None and marker.is_send_marker
+        if change == "revoke":
+            assert (run.steering_reason, run.steering_failure_stage) == ("authority_revoked", "write")
+        elif change == "directory":
+            assert (run.steering_reason, run.steering_failure_stage) == ("configuration_changed", "write")
+        assert evidence[-1].state == "rejected"
+        assert evidence[-1].input_id == "correction" and evidence[-1].write_order == 1
+    finally:
+        (original / "release-steering").touch()
+        await run.stop()
+    assert [row["prompt"] for row in _wire(original) if "prompt" in row] == ["fixture steering reservation"]
+
+
 @pytest.mark.parametrize("change", ["deleting", "unbind", "restore", "write-first", "tool-first", "login", "overflow"])
 async def test_acp_steer_rechecks_authority_after_send_intent(
     acp_installation, monkeypatch, change,
@@ -200,7 +291,6 @@ async def test_acp_steer_rechecks_authority_after_send_intent(
     record = db.record_native_input
     intent_recorded = asyncio.Event()
     if change in {"login", "overflow"}:
-        require("mount")
         login = Path.home() / ".gemini/antigravity-cli/antigravity-oauth-token"
         login.parent.mkdir(parents=True)
         login.write_text("synthetic")
@@ -289,6 +379,10 @@ async def test_acp_steer_rechecks_authority_after_send_intent(
                 assert proof["kind"] == "steer" and proof["state"] == "rejected"
                 assert saved["delivery_state"] == "none" and saved["execution_state"] == "pending"
                 assert run.active_input_target is None
+                if change in {"unbind", "restore"}:
+                    assert run.steering_reason == "tools_changed"
+                elif change == "deleting":
+                    assert run.steering_reason == "authority_revoked"
                 assert (await client.get(f"/api/sessions/{sid}")).json()["can_steer"] is False
             else:
                 assert prompts == ["fixture steering reservation", "Update the build"]
@@ -458,7 +552,6 @@ async def test_acp_takeover_keeps_waiting_steers_after_qualification_requeue_com
 
 
 async def test_acp_git_discovery_changes_while_opening_session(acp_installation):
-    require("mount")
     boot, db, work, agent_id = acp_installation
     await db.update_agent(agent_id, mcp_servers=["bg"])
     marker = work.parent / ".git"
@@ -489,108 +582,6 @@ async def test_acp_git_discovery_changes_while_opening_session(acp_installation)
         opening, fresh = [f for f in _wire(work) if "prompt" in f]
         assert fresh["pid"] != opening["pid"] and fresh["prompt"] == "Next instruction"
 
-
-
-async def test_acp_slow_plugin_scan_allows_other_stop_and_budget_fallback(
-    acp_installation, monkeypatch,
-):
-    boot, _, work, agent_id = acp_installation
-    managers = []
-    plugins = work / ".agents/plugins"
-    loop = asyncio.get_running_loop()
-    scanning = loop.create_future()
-    release = threading.Event()
-    scandir = os.scandir
-
-    def slow_scan(path):
-        if path == plugins:
-            worker = threading.current_thread() is not threading.main_thread()
-            loop.call_soon_threadsafe(scanning.set_result, worker)
-            if worker:
-                assert release.wait(6)
-        return scandir(path)
-
-    async with boot(managers.append) as (client, address), connect(address) as socket:
-        manager, = managers
-        first = await _conversation(client, work, agent_id)
-        await _send(socket, first, "original", "fixture steering reservation")
-        await _events(socket, lambda event: event["type"] == "assistant_delta")
-        plugins.mkdir(parents=True)
-        for name in ("one", "two"):
-            (plugins / name).write_text("{}")
-        monkeypatch.setattr(antigravity_execution, "_MAX_CONFIG_MEMBERS", 1)
-        monkeypatch.setattr(os, "scandir", slow_scan)
-        second = await _conversation(client, work, agent_id)
-        try:
-            receipt = await manager.start_message(second, "fixture steering reservation", client_request_id="next")
-            assert await asyncio.wait_for(scanning, 3)
-            assert await asyncio.wait_for(manager.interrupt(first), 3)
-            await manager.await_session_execution(first, timeout=3)
-        finally:
-            release.set()
-        async with asyncio.timeout(5):
-            while len([f for f in _wire(work) if "prompt" in f]) < 2:
-                await asyncio.sleep(.01)
-        assert not (await client.get(f"/api/sessions/{second}")).json()["can_steer"]
-        (work / "release-steering").touch()
-        assert (await _complete(receipt)).outcome.status == "success"
-
-
-
-@pytest.mark.parametrize("before_launch", [True, False])
-async def test_acp_stable_configuration_is_isolated_through_the_write(
-    acp_installation, before_launch,
-):
-    require("mount")
-    boot, db, work, agent_id = acp_installation
-    managers = []
-    source = work / "manifest"
-    (work / "expect-steering-config").touch()
-    source.write_bytes(b"{}")
-    plugin = work / ".agents/plugins/stable/plugin.json"
-    plugin.parent.mkdir(parents=True)
-    plugin.symlink_to(source)
-    native = Path.home() / ".gemini/antigravity-cli"
-    history = native / "conversations"
-    history.mkdir(parents=True)
-    (native / "settings.json").write_text('{"nonempty":true}')
-
-    def writable():
-        with source.open("r+b") as stream:
-            return mmap.mmap(stream.fileno(), 0)
-
-    mapping = writable() if before_launch else None
-    try:
-        async with boot(managers.append) as (client, address), connect(address) as socket:
-            sid = await _conversation(client, work, agent_id)
-            await _send(socket, sid, "opening", "fixture steering reservation")
-            await _events(socket, lambda event: event["type"] == "assistant_delta")
-            pid = next(frame["pid"] for frame in _wire(work) if "prompt" in frame)
-            view = Path(f"/proc/{pid}/root") / source.relative_to("/")
-            if mapping is None:
-                mapping = writable()
-            mapping[:] = b"[]"
-            assert view.read_bytes() == b"{}" and source.read_bytes() == b"[]"
-            assert os.statvfs(view).f_flag & os.ST_RDONLY
-            (native / "runtime.log").write_text("unrelated")
-            (history / "new").touch()
-            receipt = await _steer(managers[0], sid, "amend", "Still on this root")
-            async with asyncio.timeout(4):
-                while not any(f.get("mcp") == "accepted echo control" for f in _wire(work)):
-                    await asyncio.sleep(.01)
-            assert any(f.get("prompt") == "Still on this root" and f["pid"] == pid for f in _wire(work))
-            mapping[:] = b"{}"
-            mapping.close()
-            await _events(socket, lambda event: event["type"] == "status" and event.get("can_steer") is False)
-            (work / "release-steering").touch()
-            assert (await _complete(receipt)).outcome.status == "success"
-            groups = [row["tool_input"]["acp_input_group"] for row in await db.load_messages(sid)
-                      if "acp_input_group" in (row.get("tool_input") or {})]
-            assert [group["coverage"] for group in groups] == ["invalidated"]
-    finally:
-        if mapping is not None:
-            mapping.close()
-        (work / "release-steering").touch()
 
 
 async def test_acp_resumed_connection_rejects_the_previous_input_target_and_token(acp_installation):
@@ -1481,6 +1472,29 @@ async def test_acp_failed_owner_recovers_unwritten_steer_cancellation(
         await _events(socket, lambda event: event.get("dispatch_state") == snapshot)
         assert not any("retained input" in blocker for blocker in manager.drain_blockers())
         assert [frame["prompt"] for frame in _wire(work) if "prompt" in frame] == ["fixture steering tail-continues"]
+
+
+async def test_acp_keeps_first_reason_if_tools_change_after_a_route_mismatch(acp_installation, monkeypatch):
+    boot, db, work, agent_id = acp_installation
+    await db.update_agent(agent_id, mcp_servers=["bg"])
+    monkeypatch.setattr(antigravity_acp, "_mcp_servers", lambda servers: [])
+    managers = []
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "main", "fixture steering reservation")
+        await _events(socket, lambda event: event["type"] == "assistant_delta")
+        try:
+            run = managers[0].get_session(sid)._run.backend
+            assert (run.steering_reason, run.steering_failure_stage) == ("route_mismatch", "negotiation")
+            await db.update_agent(agent_id, mcp_servers=[])
+            async with asyncio.timeout(3):
+                while (detail := (await client.get(f"/api/sessions/{sid}")).json())["input_action"] != "configuration_changed":
+                    await asyncio.sleep(.01)
+            assert not detail["can_steer"] and detail["input_reason"] == "route_mismatch"
+            assert run.steering_failure_stage == "negotiation"
+        finally:
+            (work / "release-steering").touch()
+        await _events(socket, lambda event: event.get("terminal"))
 
 
 async def test_acp_http_admission_uses_only_the_assembled_routes(acp_installation, monkeypatch):
@@ -3079,9 +3093,14 @@ async def test_acp_steer_response_and_http_authorization_settle_the_same_registe
         }[response]
         assert challenge not in caplog.text
         assessment = await db.read_resume_facts(sid, proof=AcpResumeInputProof())
-        # A covered end_turn group can resume without confirming delivery of
-        # its individual unobserved input.
-        assert (assessment.risk is None) == successful, assessment
+        # Successful completion alone cannot cover a change to the MCP
+        # configuration during authorization of a written steering input.
+        if successful and (revoked or two_calls):
+            result, = [row for row in await db.load_messages(sid) if row["type"] == "result"]
+            assert result["tool_input"]["acp_input_group"]["coverage"] == "invalidated"
+            assert assessment.risk == "input_unconfirmed"
+        else:
+            assert (assessment.risk is None) == successful, assessment
         if scenario == "tail-authorization-rejected":
             saved = (await client.get(f"/api/sessions/{sid}/submissions/correction")).json()
             assert saved["request_id"] == correction.request_id
@@ -5291,7 +5310,7 @@ async def test_acp_activity_keeps_its_time_while_the_owner_is_recording(
         async def record_with_gate(session, attempt, event):
             if event.subagent is not None and event.subagent.task_id == "deadline-child" and not recording.is_set():
                 if limited_budget == "identities":
-                    monkeypatch.setattr(attempt.backend._driver._child_tools, "_max_count", 0)
+                    monkeypatch.setattr(attempt.backend._driver._children.tools, "_max_count", 0)
                 recording.set()
                 await resume_recording.wait()
             return await record(session, attempt, event)

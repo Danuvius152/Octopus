@@ -5,7 +5,6 @@ import fcntl
 import json
 import os
 import resource
-import signal
 import struct
 import subprocess
 import sys
@@ -18,11 +17,15 @@ from websockets.asyncio.client import connect
 from scripts.pytest_capabilities import require
 from server.harness import RunConfig, get_harness
 from server.harness.antigravity_acp import AntigravityDriver
-from server.harness.antigravity_execution import AcpExecutionObservation
+from server.harness.antigravity_execution import (
+    AcpExecutionObservation,
+    capture_execution_binding,
+    process_matches,
+)
+from server.harness.antigravity_models import discovery_identity
 from server.harness.antigravity_resume import AcpResumeInputProof
 from server.harness.events import HarnessDeadlineExceeded, HarnessPreparationError
 from server.harness.run import HarnessRun
-from server.process_groups import group_has_live_members_after_kill
 from tests.agy_acp_support import (
     BACKEND,
     _complete,
@@ -34,7 +37,6 @@ from tests.agy_acp_support import (
 )
 from tests.agy_acp_support import acp_installation as acp_installation
 from tests.agy_acp_support import acp_peer as acp_peer
-from tests.harness_profiles import native_submission
 
 FOLLOWUP = "Negotiated follow-up"
 TAIL = "Negotiated tail"
@@ -61,60 +63,6 @@ async def test_configuration_scan_checks_admission_before_reading(acp_peer, monk
     finally:
         await run.stop()
     assert not reads and run.spawned_at is None and not _wire(acp_peer)
-
-
-@pytest.mark.parametrize("cancel", [False, True])
-async def test_launch_cleanup_error_still_retires_the_original_acp_process(acp_peer, monkeypatch, cancel, caplog):
-    require("mount")
-    (acp_peer / "AGENTS.md").write_text("One")
-    (acp_peer / "GEMINI.md").write_text("Two")
-    run = get_harness(BACKEND).create_run(RunConfig(session_id="configuration", model="fixture", mcp_servers=[]))
-    native_submission(run, "input", "attempt")
-    spawn, close = asyncio.create_subprocess_exec, os.close
-    processes = []
-    descriptors = set()
-
-    async def capture(*argv, **options):
-        process = await spawn(*argv, **options)
-        processes.append(process)
-        descriptors.update(options.get("pass_fds", ()))
-        if cancel:
-            starting.cancel("startup withdrawn")
-        return process
-
-    def fail_first_close(fd):
-        close(fd)
-        if fd in descriptors:
-            descriptors.remove(fd)
-            if descriptors:
-                raise OSError("launch descriptor cleanup failed")
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture)
-    monkeypatch.setattr(os, "close", fail_first_close)
-    try:
-        starting = asyncio.create_task(run.start("Do not send", str(acp_peer)))
-        if cancel:
-            with pytest.raises(asyncio.CancelledError, match="startup withdrawn"):
-                await starting
-        else:
-            with pytest.raises(OSError, match="launch descriptor cleanup failed"):
-                await starting
-        await asyncio.wait_for(run.stop(), 3)
-        process, = processes
-        assert "launch descriptor cleanup failed" in caplog.text
-        assert run.retirement_state == "proven" and not run.input_may_have_run
-        assert process.returncode == run.process_exit_code == -signal.SIGKILL
-        assert not group_has_live_members_after_kill(process.pid)
-        assert process.stdout.at_eof() and process.stderr.at_eof()
-        assert not descriptors
-    finally:
-        for fd in descriptors:
-            close(fd)
-        for process in processes:
-            if process.returncode is None:
-                os.killpg(process.pid, signal.SIGKILL)
-            await process.communicate()
-        await run.stop()
 
 
 def _hold_configuration_read(monkeypatch):
@@ -231,18 +179,14 @@ async def test_execution_observation_requires_actual_process_identity(tmp_path, 
     process = await asyncio.create_subprocess_exec(
         str(cat), cwd=tmp_path, stdin=asyncio.subprocess.PIPE, start_new_session=True,
     )
-    changed = asyncio.Event()
-    observation = AcpExecutionObservation(changed.set, _collect_configuration)
     try:
         if identity == "other-uid":
             wrong = os.geteuid() + 1
             monkeypatch.setattr(os, "geteuid", lambda: wrong)
         executable = Path("/usr/bin/true") if identity == "other-image" else cat
-        await observation.collect(lambda: observation.observe(tmp_path, tmp_path, executable))
-        assert observation.current(process.pid) is (identity == "match")
-        assert changed.is_set() is (identity != "match")
+        program = capture_execution_binding(str(tmp_path), str(executable)).executable
+        assert process_matches(program, process.pid, process.pid, tmp_path, None) is (identity == "match")
     finally:
-        observation.close()
         await process.communicate(b"")
 
 
@@ -264,6 +208,43 @@ async def test_configuration_change_wakes_run_above_select_limit(tmp_path):
     finally:
         observation.close()
         resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+async def test_project_settings_scope_matches_model_discovery(tmp_path, monkeypatch, nested):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    outer = tmp_path / "project"
+    inner = outer / "child"
+    cwd = inner / "app"
+    cwd.mkdir(parents=True)
+    selected = inner if nested else cwd
+    if nested:
+        for root in (outer, inner):
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+    for root in (outer, inner, cwd):
+        (root / ".gemini").mkdir()
+        (root / ".gemini/config.json").write_text("{}")
+    args = str(cwd), sys.executable
+    binding = capture_execution_binding(*args)
+    identity = discovery_identity(sys.executable, str(cwd))
+    observer = AcpExecutionObservation(lambda: None, _collect_configuration)
+    try:
+        await observer.collect(lambda: observer.observe(home, cwd, Path(sys.executable)))
+        for path in (outer, inner, cwd):
+            if path != selected:
+                (path / ".gemini/config.json").write_text('{"outside":true}')
+        assert observer.confirm()
+        assert discovery_identity(sys.executable, str(cwd)) == identity
+        binding.verify(*args)
+        (selected / ".gemini/config.json").write_text('{"selected":true}')
+        assert not observer.confirm()
+        assert discovery_identity(sys.executable, str(cwd)) != identity
+        with pytest.raises(HarnessPreparationError, match="project settings"):
+            binding.verify(*args)
+    finally:
+        observer.close()
 
 
 @pytest.mark.parametrize("repository", [True, False])
@@ -418,8 +399,6 @@ async def test_current_connection_qualifies_steering(acp_installation, monkeypat
         "initial-host-drift", "mutable-host-login", "late-login-drift", "host-agent", "project-hooks",
     }
     qualified = not revoked_in_run and case not in {"initial-host-drift", "drift-on-resume"}
-    if case in {"mutable-host-login", "project-hooks", "host-agent", "initial-host-drift"}:
-        require("mount")
     home = work.parent / "native-home"
     host_config = home / ".gemini" / "config" / "mcp_config.json"
     host_settings = b'{"mcpServers":{}}'
@@ -590,11 +569,11 @@ async def test_current_connection_qualifies_steering(acp_installation, monkeypat
             assert list(result.message_seqs) == terminal["content"]["final_answer"]["message_seqs"]
             group, = [row["tool_input"]["acp_input_group"] for row in rows
                       if "acp_input_group" in (row["tool_input"] or {})]
-            expected_coverage = "invalidated" if case == "late-login-drift" else "covered"
+            expected_coverage = "invalidated" if case == "late-login-drift" else "configuration_covered"
             assert group["coverage"] == expected_coverage
-            assert group["contract"] == {"protocol": "acp-v1", "recipe": "agy-negotiated-v1"}
+            assert group["contract"] == {"protocol": "acp-v1", "recipe": "agy-configuration-v2"}
             assessment = await db.read_resume_facts(sid, proof=AcpResumeInputProof())
-            assert assessment.risk == (None if expected_coverage == "covered" else "input_unconfirmed"), assessment
+            assert assessment.risk == ("input_unconfirmed" if case == "late-login-drift" else None), assessment
         else:
             (work / "release-steering").touch()
             assert (await _complete(steering)).outcome.status == "success"

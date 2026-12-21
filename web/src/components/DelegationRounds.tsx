@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { IconSubtask } from "@tabler/icons-react";
 import { useShallow } from "zustand/react/shallow";
-import { observeDelegations } from "../lib/delegationReads";
+import { observeDelegations, onDelegationWindowChange } from "../lib/delegationReads";
+import { sessions } from "../lib/sessionList";
 import { roundKey } from "../lib/delegationState";
 import { useSessionStore } from "../stores/sessionStore";
 import { DelegationRoundCard } from "./AgentDelegationRequestCard";
@@ -22,17 +23,6 @@ function finishedWindowKeys(state: SessionState, sessionId: string) {
   return finished;
 }
 
-// Hydration can start before a delivery, even while the dialog is closed.
-// On entry confirm any excess. While open, only newly finished members
-// need another confirmation, so an unchanged response cannot cause a loop.
-function needsWindowConfirmation(sessionId: string, state: SessionState, previous?: SessionState) {
-  const finished = finishedWindowKeys(state, sessionId);
-  if (finished.size <= finishedLimit) return false;
-  if (!previous) return true;
-  const prior = finishedWindowKeys(previous, sessionId);
-  return [...finished].some((key) => !prior.has(key));
-}
-
 export function DelegationRounds({ sessionId }: { sessionId: string }) {
   return <Dialog>
     <DialogTrigger asChild>
@@ -51,7 +41,9 @@ export function DelegationRounds({ sessionId }: { sessionId: string }) {
 }
 
 function RoundList({ sessionId }: { sessionId: string }) {
-  const scope = useSessionStore(useShallow((s) => [s.accountGeneration, s.token, s.connected, s.dispatchGeneration]));
+  const scope = useSessionStore(useShallow((s) => [s.accountGeneration, s.token, s.connected, s.dispatchGeneration,
+    sessions.connectionGeneration] as const));
+  const [account] = useState(scope[0]);
   const rounds = useSessionStore((s) => s.delegations[sessionId]);
   const members = useSessionStore((s) => s.delegationWindow[sessionId]);
   const rows = useMemo(() => {
@@ -59,26 +51,62 @@ function RoundList({ sessionId }: { sessionId: string }) {
     return (members ?? []).flatMap((key) => cache.get(key) ?? []);
   }, [rounds, members]);
   const [retry, setRetry] = useState(0);
-  const [status, setStatus] = useState<"loading" | "ready" | "failed">("loading");
-  useEffect(() => useSessionStore.subscribe((state, previous) => {
-    if (state.delegations[sessionId] === previous.delegations[sessionId] &&
-        state.delegationWindow[sessionId] === previous.delegationWindow[sessionId]) return;
-    if (needsWindowConfirmation(sessionId, state, previous)) setRetry((count) => count + 1);
-  }), [sessionId]);
+  const [result, setResult] = useState<{ scope: typeof scope; status: "loading" | "ready" | "failed" }>();
+  const status = result?.scope === scope ? result.status : "loading";
 
   useEffect(() => {
+    if (!scope[1] || account !== scope[0]) return;
+    const source = sessions.capture();
     let current = true;
-    const fresh = retry > 0 || needsWindowConfirmation(sessionId, useSessionStore.getState());
-    const read = observeDelegations(sessionId, undefined, { fresh });
-    void read.done.then((result) => {
-      if (current) setStatus(result ? "ready" : "failed");
-    }, () => { if (current) setStatus("failed"); });
-    return () => { current = false; read.cancel(); };
-  }, [sessionId, scope, retry]);
+    let dirty = false;
+    let read: ReturnType<typeof observeDelegations> | undefined;
+    const eligible = () => current && sessions.current(source) && useSessionStore.getState().accountGeneration === account &&
+      useSessionStore.getState().token === scope[1] && useSessionStore.getState().connected === scope[2];
+    const load = async (fresh: boolean) => {
+      if (!eligible()) return;
+      dirty = false;
+      read = observeDelegations(sessionId, undefined, { fresh });
+      const rows = await read.done.catch(() => null);
+      read = undefined;
+      if (!eligible()) return;
+      // An earlier collection may predate the event. Confirm once after the
+      // current read, even when that snapshot missed the new work entirely.
+      if (dirty) void load(true);
+      else setResult({ scope, status: rows ? "ready" : "failed" });
+    };
+    const seen = new Set<string>();
+    const invalidate = (key: string, phase: "started" | "finished") => {
+      const notice = phase + key;
+      if (!eligible() || seen.has(notice)) return;
+      seen.add(notice);
+      if (seen.size > finishedLimit * 2) seen.delete(seen.values().next().value!);
+      if (dirty) return;
+      dirty = true;
+      setResult({ scope, status: "loading" });
+      if (!read) void Promise.resolve().then(() => load(true));
+    };
+    const stopNotices = onDelegationWindowChange((parent, key, phase) => {
+      if (parent !== sessionId || useSessionStore.getState().delegationWindow[sessionId]?.includes(key)) return;
+      invalidate(key, phase);
+    });
+    const unsubscribe = useSessionStore.subscribe((state, previous) => {
+      if (state.delegations[sessionId] === previous.delegations[sessionId] &&
+          state.delegationWindow[sessionId] === previous.delegationWindow[sessionId]) return;
+      const finished = finishedWindowKeys(state, sessionId);
+      if (finished.size <= finishedLimit) return;
+      const prior = finishedWindowKeys(previous, sessionId);
+      for (const key of finished) if (!prior.has(key)) invalidate(key, "finished");
+    });
+    const finished = finishedWindowKeys(useSessionStore.getState(), sessionId);
+    if (finished.size > finishedLimit) for (const key of finished) seen.add("finished" + key);
+    void load(retry > 0 || finished.size > finishedLimit);
+    return () => { current = false; unsubscribe(); stopNotices(); read?.cancel(); };
+  }, [sessionId, scope, retry, account]);
 
+  if (!scope[1] || account !== scope[0]) return null;
   return <>
     <Button variant="outline" size="sm" disabled={status === "loading"} onClick={() => {
-      setStatus("loading");
+      setResult({ scope, status: "loading" });
       setRetry((count) => count + 1);
     }}>{status === "loading" ? "Loading rounds…" : "Refresh rounds"}</Button>
     {status === "failed" && <p role="alert">Could not confirm the current list.</p>}

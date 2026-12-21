@@ -1,10 +1,14 @@
 """Multiplexed handoff preserves necessary facts under disposable preview load."""
 
 import json
+from collections import deque
 
 import pytest
 
 from server.harness import HarnessEvent, get_harness
+from server.harness.codex_items import ItemObservation
+from server.harness.codex_output import CodexNativeOutput
+from server.sessions.events import EventsMixin
 
 
 def event(kind, content, source="root"):
@@ -15,6 +19,96 @@ def assert_accounted(run):
     sizes = [len(json.dumps(value, ensure_ascii=True, default=vars)) for value, _ in run._event_queue]
     assert [size for _, size in run._event_queue] == sizes
     assert run._event_bytes == sum(sizes)
+
+
+async def test_thread_labels_cannot_replay_future_steps_turns_or_roles_into_an_earlier_slot():
+    run = get_harness("codex").create_run()
+    roles = {}
+    output = CodexNativeOutput("request", "attempt", "root", "turn", roles=roles)
+    run._driver._output = output
+
+    async def publish(method, params):
+        for event in output.observe(method, params):
+            await run.emit_event(event)
+
+    try:
+        for turn in ("first", "second", "active"):
+            await publish("turn/started", {"threadId": "child", "turn": {"id": turn}})
+        await publish("turn/completed", {"threadId": "other", "turn": {"id": "second", "status": "completed"}})
+        await publish("item/completed", {"threadId": "root", "turnId": "turn", "item": {
+            "type": "subAgentActivity", "kind": "started", "id": "creation",
+            "agentThreadId": "child", "agentPath": "/root/child"}})
+        await run.emit_event(event("text", "boundary"))
+        progress = output.progress(output.source("child", "active", "step"),
+            ItemObservation("commandExecution"), {"type": "commandExecution"}, None)
+        assert progress is not None
+        await run.emit_event(progress)
+        roles["child", "root"] = "reviewer"
+        for value in output.refresh_role("child", "root"):
+            await run.emit_event(value)
+        await publish("turn/started", {"threadId": "child", "turn": {"id": "new"}})
+        await run.emit_event(event("text", "end"))
+        assert_accounted(run)
+        stream = run.stream()
+        observed = []
+        async for value in stream:
+            if value.content == "end":
+                break
+            card = value.subagent
+            if card and card.agent_path:
+                assert card.task_id == "child" and card.parent_thread_id == "root"
+                observed.append((card.native_turn_id, card.name, card.steps))
+            elif value.content:
+                observed.append(value.content)
+        assert observed == [
+            ("first", "", []), ("second", "", []), "boundary",
+            ("active", "", ["Command"]),
+            ("first", "reviewer", []), ("second", "reviewer", []), ("active", "reviewer", ["Command"]),
+            ("new", "reviewer", []),
+        ]
+        assert not run._event_queue and run._event_bytes == 0
+        await stream.aclose()
+    finally:
+        await run.stop()
+
+
+async def test_frozen_thread_label_bounds_saved_and_live_paths_before_the_root_result():
+    run = get_harness("codex").create_run()
+    output = CodexNativeOutput("request", "attempt", "root", "turn")
+    run._driver._output = output
+    turns = [f"round-{i}" for i in range(257)]
+    original = {}
+    try:
+        for turn in turns:
+            card, = output.observe("turn/completed", {"threadId": "child", "turn": {"id": turn, "status": "completed"}})
+            original[turn] = card.subagent.card_id
+        path = "/root/" + '多😀"\\' * 8192 + "/worker"
+        label, = output.observe("item/completed", {"threadId": "root", "turnId": "turn", "item": {
+            "type": "subAgentActivity", "kind": "started", "id": "creation",
+            "agentThreadId": "child", "agentPath": path}})
+        await run.emit_event(event("text", "Root answer"))
+        await run.emit_event(HarnessEvent(type="result"))
+        # Retirement takes over after the creation receipt, before the
+        # reader has admitted its accompanying observation.
+        run._pending_driver_batch = deque([(label, None)])
+        await run.stop()
+        received = [value async for value in run.stream()]
+        assert received[0].content == "Root answer"
+        assert [value.type for value in received[-2:]] == ["native_completion", "result"]
+        assert run.collection_error is None
+        cards = received[1:-2]
+        assert len(cards) == len(turns)
+        for turn, value in zip(turns, cards, strict=True):
+            saved = EventsMixin._event_to_message_content(value).tool_input
+            live = EventsMixin._event_to_ws_message("session", value)
+            assert live["agent_path"] == saved["agent_path"]
+            for row in (saved, live):
+                assert row["native_turn_id"] == turn and row["card_id"] == original[turn]
+                assert row["status"] == "completed" and row["parent_thread_id"] == "root"
+                assert len(json.dumps(row["agent_path"])) <= 512
+                assert row["agent_path"].startswith("/root/") and row["agent_path"].endswith("/worker")
+    finally:
+        await run.stop()
 
 
 @pytest.mark.parametrize("limit", ["count", "bytes"])

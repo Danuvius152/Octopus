@@ -27,6 +27,7 @@ class ReadRequest(BaseModel):
     start: int = Field(default=0, ge=0)
     length: int = Field(default=16000, ge=1, le=24000)
     expected_revision: str | None = None
+    expected_text_revision: str | None = None
     location: str | None = None
 
 
@@ -125,6 +126,7 @@ class JobCard(JobSnapshot):
     received_at: str
     # This read's authority/availability is independent of the job version.
     current_state: Literal["available", "unavailable"] = "unavailable"
+    current_index_pending: int | None = Field(default=None, ge=0)
 
 
 class JobItemDetail(BaseModel):
@@ -145,6 +147,7 @@ class JobOutputDetail(BaseModel):
     current_revision: str | None
     operation: str
     status: str
+    readback_status: Literal["unknown", "unverified", "not_required"]
     reason: str
     change_id: str | None
     attempt: int | None
@@ -223,6 +226,9 @@ class PatchRevision(RevisionBase):
 
 class SourceCheck(Source):
     resource: str
+    occurrence: str | None = None
+    original_location: str | None = None
+    text_revision: str | None = None
 
 
 class ConfirmRevision(RevisionBase):

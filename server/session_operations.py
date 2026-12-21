@@ -19,6 +19,11 @@ from pydantic import (
 from pydantic_core import PydanticCustomError
 
 OperationKind = Literal["message", "compact"]
+SteeringReason = Literal[
+    "capability_missing", "route_mismatch", "assembly_mismatch",
+    "configuration_changed", "tools_changed", "authority_revoked",
+]
+SteeringStage = Literal["assembly", "negotiation", "active", "write", "settlement"]
 TicketPhase = Literal["ticket", "final_acceptance"]
 TicketSupplementStatus = Literal["adopted", "not_applied"]
 ResumeRisk = Literal["input_unconfirmed", "retirement_unconfirmed", "effects_unconfirmed"]

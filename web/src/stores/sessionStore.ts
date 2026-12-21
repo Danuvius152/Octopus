@@ -13,6 +13,8 @@ import { boundChildTerminal, nativeItemKey, subagentCacheKey, thinkingItemKey } 
 import { readAttemptIdentity, sameAttempt, type AttemptIdentity } from "../lib/toolIdentity";
 import { readContextState, type ContextState } from "../lib/sessionContext";
 import { reconcileVersionedAnswers, validVersionedText } from "../lib/versionedAnswer";
+import { extendRootPrefix, keepRootPrefix, sameBlock, validRootRow,
+  type RootCommit, type RootPreview, type RootRange, type StreamingRoot } from "../lib/rootText";
 import { addSavedToolContext, consistentVersionedTools, mergeSavedToolRows, validVersionedTool } from "../lib/versionedTool";
 import type { ToolPatch, ToolPatchField } from "../lib/toolPatch";
 import type { WsEvent } from "../lib/wsEvents";
@@ -104,11 +106,11 @@ export function streamingTranscriptSource(preview: { content: string }) {
   return { text: facts?.truncated ? preview.content.slice(0, -1) : preview.content, afterSeq: facts?.afterSeq };
 }
 
-function streamingPreview(previous: { content: string } | undefined, chunk: string, budget: number) {
+function streamingPreview(previous: { content: string } | undefined, chunk: string, budget: number, omitted = false) {
   const truncated = previous && streamingFacts.get(previous)?.truncated;
   if (previous && (truncated || !chunk)) return { content: previous.content, truncated: truncated ?? false };
   const value = (previous?.content ?? "") + chunk;
-  if (streamingBytes(value) <= budget) return { content: value, truncated: false };
+  if (!omitted && streamingBytes(value) <= budget) return { content: value, truncated: false };
   let low = 0, high = Math.min(value.length, budget);
   while (low < high) {
     const middle = Math.ceil((low + high) / 2);
@@ -180,6 +182,7 @@ function mergeAgentObservation(agent: Agent, previous: Agent | undefined, reques
 // `content: unknown` because tool_result can carry arbitrary JSON). Leave
 // hand-rolled.
 export interface Message {
+  root_text?: RootRange | null;
   body_state?: "inline" | "preview";
   detail_ref?: string | null;
   identity_unavailable?: boolean;
@@ -213,6 +216,8 @@ export interface Message {
   tool_call_complete?: boolean;
   tool_records?: Message[];
   tool_output_message?: Message;
+  /** Within a mounted transcript, a paged opener can join an existing result reader. */
+  tool_result_anchor?: number;
   /** Display projection of helper entries attached to a visible parent tool. */
   helper_cards?: Message[];
   /** Verified ACP invocation used to display an audit or a dispatched work. */
@@ -252,11 +257,6 @@ export interface StreamingItem {
   content: string;
   runtime_metadata: RuntimeMetadata;
   kind?: "thinking";
-}
-
-interface RootStreamingPreview {
-  content: string;
-  attempt?: AttemptIdentity;
 }
 
 export interface MessagePageBasis {
@@ -482,7 +482,9 @@ interface SessionStore {
   setMessages: (sessionId: string, msgs: MessageInput[]) => void;
   installTranscript: (sessionId: string, snapshot: {
     messages: MessageInput[]; high: number; oldestSeq: number | null; hasMore: boolean;
+    pendingRoot?: RootCommit;
   }, streamingBasis?: StreamingReadBasis) => boolean;
+  rootTextPending: Record<string, RootCommit>;
   // The transcript arrives windowed to the most recent messages
   // (polish-2026-09.md §4 B2): `oldestSeq` is the lowest seq held for a
   // session and the cursor the next page asks from, `hasMoreMessages` whether
@@ -524,7 +526,11 @@ interface SessionStore {
   // Text the model is streaming right now, per session, accumulated from
   // `assistant_delta` frames and dropped the moment the completed block
   // arrives. Never persisted, never part of `messages`.
-  streamingText: Record<string, RootStreamingPreview>;
+  streamingText: Record<string, StreamingRoot>;
+  // At most one displaced, already bounded ACP prefix per history window.
+  // Only a saved row can consume it. It is never another live stream.
+  displacedRoot: Record<string, RootPreview>;
+  mergeRootText: (sessionId: string, fragment: RootPreview | undefined, recovered: boolean, commit?: RootCommit) => boolean;
   streamingItems: Record<string, Record<string, StreamingItem>>;
   appendStreamingText: (sessionId: string, chunk: string, metadata?: RuntimeMetadata, thinkingBlock?: string) => void;
   clearStreamingText: (sessionId: string, attempt?: AttemptIdentity) => void;
@@ -589,8 +595,8 @@ interface SessionStore {
   upsertBgTask: (sessionId: string, task: BgTask, baseline?: BgTask | null, advanceOnly?: boolean) => void;
   applyBgTaskEvent: (event: BgTaskEvent) => void;
   setBgTasks: (sessionId: string, tasks: BgTask[], baseline?: BgTask[], claim?: (id: string) => boolean) => void;
-  bgTaskReadFailures: Record<string, string[]>;
-  setAuxiliaryTaskFailure: (sessionId: string, taskId: string, failed: boolean) => void;
+  bgTaskReadFailures: Record<string, ReadonlyMap<string, string>>;
+  setAuxiliaryTaskFailure: (sessionId: string, taskId: string, message: string | undefined) => void;
   clearAuxiliaryTaskFailures: (sessionId: string) => void;
   sessionAuxiliaryErrors: Record<string, string>;
   setSessionAuxiliaryError: (sessionId: string, error: string | null) => void;
@@ -745,7 +751,7 @@ function dispatchUpdate(s: SessionStore, sessionId: string, snapshot: DispatchSt
     dispatchGeneration: snapshot.generation,
     ...(s.dispatchGeneration !== snapshot.generation ? { bgTaskReadFailures: {} } : {}),
     ...(changed ? { activeAttempts: {}, executionObservations: {}, closedQuestionIds: {}, pendingQuestions: {}, questionSnoozes: {},
-      sessionMembership: {}, sessionAuxiliaryErrors: {}, streamingText: {}, streamingItems: {}, contextStates: {} } : {}),
+      sessionMembership: {}, sessionAuxiliaryErrors: {}, streamingText: {}, streamingItems: {}, displacedRoot: {}, rootTextPending: {}, contextStates: {} } : {}),
     retiredDispatchGenerations: changed ? [...s.retiredDispatchGenerations, s.dispatchGeneration!] : s.retiredDispatchGenerations,
     // Equal revision confirms content and invalidates earlier read failures.
     dispatchStates: { ...(changed ? {} : s.dispatchStates),
@@ -800,6 +806,33 @@ const attemptKey = (identity: AttemptIdentity) => JSON.stringify([identity.reque
 // A saved thinking block stays closed for its active attempt even when paging
 // replaces the transcript. If the index fills, suppress previews for that attempt.
 const thinkingSeals = new WeakMap<ActiveAttempt, { keys: Set<string>; size: number; saturated: boolean }>();
+// ACP commits are ordered. A single maximum also seals blocks paged out of
+// the current window, and expires with the original attempt.
+const rootSeals = new WeakMap<ActiveAttempt, number>();
+
+function sealRoot(active: ActiveAttempt | undefined, block?: RootRange | RootCommit | null) {
+  if (active && block && sameAttempt(active, block)) {
+    rootSeals.set(active, Math.max(block.block_seq, rootSeals.get(active) ?? -1));
+  }
+}
+
+function matchesCommit(commit: RootCommit | undefined, row?: MessageInput) {
+  return !!commit && row?.seq === commit.committed_seq && sameBlock(commit, row.root_text);
+}
+
+function rememberSavedBlocks(attempt: ActiveAttempt | undefined, rows: MessageInput[]) {
+  if (!attempt) return;
+  rememberThinkingSeals(attempt, rows);
+  for (const row of rows) sealRoot(attempt, row.root_text);
+}
+
+// History can precede either form of attempt confirmation (detail or WS).
+// Seed the new owner from those rows once, retaining seals on re-confirmation.
+function confirmedAttempt(attempt: ActiveAttempt, current?: ActiveAttempt, history?: Message[]) {
+  if (current && sameAttempt(attempt, current)) return current;
+  if (history) rememberSavedBlocks(attempt, history);
+  return attempt;
+}
 
 function rememberThinkingSeals(attempt: ActiveAttempt | undefined, rows: MessageInput[]) {
   if (!attempt) return;
@@ -843,12 +876,33 @@ function savedStreamingItem(message: MessageInput): string | undefined {
   if (message.type === "thinking") return thinkingItemKey(message.runtime_metadata, message.tool_input?.thinking_block_id);
 }
 
+// The ordered WS normally delivers the saved row before retiring its preview.
+// Across a disconnect, a terminal, retry or later block can beat that row.
+// Keep just the last unmatched prefix until the row or window is installed.
+function updateRoot(state: SessionStore, sessionId: string, next: StreamingRoot | undefined,
+  rows?: MessageInput[], windowChanged = false) {
+  const live = state.streamingText[sessionId];
+  const previous = state.displacedRoot[sessionId];
+  const saved = (span: RootRange) => rows?.some(row => sameBlock(span, row.root_text));
+  let pending: RootPreview | undefined = previous;
+  if (windowChanged || previous && saved(previous.root_text)) pending = undefined;
+  if (!windowChanged && live?.root_text?.prefix_bytes && !sameBlock(live.root_text, next?.root_text) && !saved(live.root_text)) {
+    pending = { content: live.content, root_text: live.root_text };
+  }
+  return {
+    streamingText: live === next ? state.streamingText : next
+      ? { ...state.streamingText, [sessionId]: next } : dropKey(state.streamingText, sessionId),
+    displacedRoot: previous === pending ? state.displacedRoot : pending
+      ? { ...state.displacedRoot, [sessionId]: pending } : dropKey(state.displacedRoot, sessionId),
+  };
+}
+
 function retainStreamingPreviews(state: SessionStore, sessionId: string, keep: (attempt: AttemptIdentity | undefined) => boolean) {
   const root = state.streamingText[sessionId];
   const items = Object.entries(state.streamingItems[sessionId] ?? {});
   const retained = items.filter(([, item]) => keep(item.runtime_metadata));
   return {
-    streamingText: root && !keep(root.attempt) ? dropKey(state.streamingText, sessionId) : state.streamingText,
+    ...updateRoot(state, sessionId, root && !keep(root.attempt) ? undefined : root),
     streamingItems: retained.length === items.length ? state.streamingItems : retained.length
       ? { ...state.streamingItems, [sessionId]: Object.fromEntries(retained) }
       : dropKey(state.streamingItems, sessionId),
@@ -894,7 +948,12 @@ function sameJsonValue(left: unknown, right: unknown): boolean {
     && keys.every(key => Object.hasOwn(b, key) && sameJsonValue(a[key], b[key]));
 }
 
-function shareTranscript(previous: Message[], messages: MessageInput[]): Message[] {
+function savedMessage(message: MessageInput, old?: Message, live?: StreamingRoot, displaced?: RootPreview) {
+  const row = keepRootPrefix(normalizeMessage(message), old);
+  return keepRootPrefix(row, sameBlock(row.root_text, live?.root_text) ? live : displaced);
+}
+
+function shareTranscript(previous: Message[], messages: MessageInput[], root?: StreamingRoot, displaced?: RootPreview): Message[] {
   const sequenced = new Map(previous.filter(row => typeof row.seq === "number").map(row => [row.seq, row]));
   const occurrences = new Set(previous);
   const rows = messages.map(message => {
@@ -903,7 +962,8 @@ function shareTranscript(previous: Message[], messages: MessageInput[]): Message
     const old = typeof message.seq === "number" ? sequenced.get(message.seq)
       : occurrences.has(message as Message) ? message as Message : undefined;
     if (old && old === message) return old;
-    const normalized = normalizeMessage(message);
+    if (old?.root_text && message.identity_unavailable) return old;
+    const normalized = savedMessage(message, old, root, displaced);
     return old && sameJsonValue(old, normalized) ? old : normalized;
   });
   return rows.length === previous.length && rows.every((row, index) => row === previous[index]) ? previous : rows;
@@ -912,10 +972,12 @@ function shareTranscript(previous: Message[], messages: MessageInput[]): Message
 function replaceTranscript(state: SessionStore, sessionId: string, messages: MessageInput[], window: symbol | undefined,
   preserveStreaming: boolean, streamingBasis?: StreamingReadBasis): Partial<SessionStore> {
   rememberThinkingSeals(state.activeAttempts[sessionId], state.messages[sessionId] ?? []);
-  rememberThinkingSeals(state.activeAttempts[sessionId], messages);
   const root = state.streamingText[sessionId];
-  const keepRoot = root && (preserveStreaming ||
-    (streamingBasis && streamingFacts.get(root)?.arrival !== streamingBasis.root)) &&
+  const active = state.activeAttempts[sessionId];
+  rememberSavedBlocks(active, messages);
+  const keepRoot = root && (root.root_text ? sameAttempt(root.root_text, active) &&
+    root.root_text.block_seq > (active ? rootSeals.get(active) ?? -1 : -1) :
+    preserveStreaming || (streamingBasis && streamingFacts.get(root)?.arrival !== streamingBasis.root)) &&
     !hasTerminalFor(messages, root.attempt);
   const items = state.streamingItems[sessionId];
   const retainedItems = items && (preserveStreaming || streamingBasis) ? Object.entries(items).filter(([key, item]) =>
@@ -925,8 +987,9 @@ function replaceTranscript(state: SessionStore, sessionId: string, messages: Mes
   return {
     ...settledQuestions(state, sessionId, messages),
     messageWindows: { ...state.messageWindows, [sessionId]: window },
-    messages: { ...state.messages, [sessionId]: shareTranscript(state.messages[sessionId] ?? [], messages) },
-    streamingText: keepRoot ? state.streamingText : dropKey(state.streamingText, sessionId),
+    messages: { ...state.messages, [sessionId]: shareTranscript(state.messages[sessionId] ?? [], messages,
+      root, state.displacedRoot[sessionId]) },
+    ...updateRoot(state, sessionId, keepRoot ? root : undefined, messages, window !== state.messageWindows[sessionId]),
     streamingItems: retainedItems.length
       ? { ...state.streamingItems, [sessionId]: Object.fromEntries(retainedItems) }
       : dropKey(state.streamingItems, sessionId),
@@ -968,7 +1031,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   setActiveAttempt: (sessionId, attempt) => set((s) => ({
     ...(attempt ? retainStreamingPreviews(s, sessionId, (owner) => sameAttempt(attempt, owner)) : {}),
     activeAttempts: attempt ? { ...s.activeAttempts,
-      [sessionId]: sameAttempt(attempt, s.activeAttempts[sessionId]) ? s.activeAttempts[sessionId] : attempt,
+      [sessionId]: confirmedAttempt(attempt, s.activeAttempts[sessionId], s.messages[sessionId]),
     } : dropKey(s.activeAttempts, sessionId),
     executionObservations: { ...s.executionObservations, [sessionId]: (s.executionObservations[sessionId] ?? 0) + 1 },
   })),
@@ -1003,7 +1066,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         ? retainStreamingPreviews(s, sessionId, (owner) => !owner || sameAttempt(active, owner)) : {};
       applied = true;
       return { ...patch, ...previews, activeAttempts: active ? { ...attempts,
-        [sessionId]: sameAttempt(active, attempts[sessionId]) ? attempts[sessionId] : active,
+        [sessionId]: confirmedAttempt(active, attempts[sessionId], patch.streamingText ? undefined : s.messages[sessionId]),
       } : dropKey(attempts, sessionId) };
     });
     return applied;
@@ -1084,11 +1147,15 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   }),
   upsertAgent: (agent, request) =>
     set((s) => {
-      if ((request && !agentRequestIsCurrent(request, s)) || !canApplyAgent(agent.id, request)) return s;
+      if (request && !agentRequestIsCurrent(request, s)) return s;
       const current = new Map([...s.agents, ...s.archivedAgents].map((row) => [row.id, row]));
       const previous = current.get(agent.id);
       const version = compareAgentVersion(agent, previous);
       if (version === -1 || (version === 0 && previous && agentsArchivedById.has(previous))) return s;
+      // A queued WS row can precede a newer HTTP receipt. As for reads, only
+      // two complete rows can supersede the protection of an overlapping change.
+      const newer = version === 1 && previous && !agentsArchivedById.has(previous);
+      if (!newer && !canApplyAgent(agent.id, request)) return s;
       recordAgentChanges([agent.id], request);
       current.set(agent.id, request && previous && !agent.archived && agentOrderIsProtected(agent.id, request)
         ? { ...agent, pin_order: previous.pin_order } : agent);
@@ -1218,6 +1285,8 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     closedQuestionIds: dropKey(s.closedQuestionIds, id), pendingForks: dropKey(s.pendingForks, id),
     questionDrafts: Object.fromEntries(Object.entries(s.questionDrafts).filter(([, draft]) => draft.sessionId !== id)),
     streamingText: dropKey(s.streamingText, id),
+    displacedRoot: dropKey(s.displacedRoot, id),
+    rootTextPending: dropKey(s.rootTextPending, id),
     streamingItems: dropKey(s.streamingItems, id),
     subagents: dropKey(s.subagents, id), dispatchStates: dropKey(s.dispatchStates, id),
     contextStates: dropKey(s.contextStates, id),
@@ -1235,43 +1304,51 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   lastAppliedSeq: {},
 
   messages: {},
+  rootTextPending: {},
   addMessage: (sessionId, msg) => {
     let consumers = NO_TEXT_CONSUMERS;
     let added = false;
     set((s) => {
-      if (!validVersionedTool(msg)) return s;
+      if (!validVersionedTool(msg) || !validRootRow(msg, sessionId)) return s;
       const current = s.messages[sessionId] || [];
       if (msg.runtime_metadata?.record && ["tool_use", "tool_result", "tool_patch"].includes(msg.type) &&
           !consistentVersionedTools(current, msg)) return s;
-      if (typeof msg.seq === "number" && current.some((message) => message.seq === msg.seq)) return s;
+      const duplicate = typeof msg.seq === "number" ? current.findIndex((message) => message.seq === msg.seq) : -1;
+      const old = current[duplicate];
+      if (old && !(msg.root_text && old.identity_unavailable && !msg.identity_unavailable &&
+          (!old.root_text || sameBlock(old.root_text, msg.root_text)))) return s;
       const messages = [...current];
-      const normalized = normalizeMessage(msg);
+      if (duplicate >= 0) messages.splice(duplicate, 1);
+      const root = s.streamingText[sessionId];
+      const normalized = savedMessage(msg, old, root, s.displacedRoot[sessionId]);
       if (msg.type === "result" && !reconcileVersionedAnswers(messages, [normalized])) return s;
       insertMessage(messages, normalized);
+      if (duplicate >= 0 && !reconcileVersionedAnswers(messages)) return s;
       rememberThinkingSeals(s.activeAttempts[sessionId], [msg]);
+      sealRoot(s.activeAttempts[sessionId], msg.root_text);
       added = true;
-      if (msg.role === "assistant" && msg.type === "text" && typeof msg.content === "string" && msg.content.length > 0) {
+      if (duplicate < 0 && msg.role === "assistant" && msg.type === "text" && typeof msg.content === "string" && msg.content.length > 0) {
         consumers = textConsumers(sessionId, s.accountGeneration);
       }
       const identity = readAttemptIdentity(msg);
       const itemKey = savedStreamingItem(msg);
-      const root = s.streamingText[sessionId];
       // A completed assistant text block supersedes whatever was streaming:
       // drop the buffer in the same update that appends the real message, so
       // the UI never paints both for a frame.
-      const streaming =
-        (!itemKey && msg.type === "text" && msg.role === "assistant" && root &&
-          (!identity || sameAttempt(identity, root.attempt))) ||
-        (msg.type === "result" && sameAttempt(identity, root?.attempt))
-          ? dropKey(s.streamingText, sessionId)
-          : s.streamingText;
+      const closesRoot =
+        (!itemKey && (msg.type === "text" || msg.root_text) && msg.role === "assistant" && root &&
+          (root.root_text ? !!msg.root_text && sameAttempt(msg.root_text, root.root_text) &&
+            msg.root_text.block_seq >= root.root_text.block_seq : !identity || sameAttempt(identity, root.attempt))) ||
+        (msg.type === "result" && sameAttempt(identity, root?.attempt));
       return {
         ...settledQuestions(s, sessionId, [msg]),
         messages: {
           ...s.messages,
           [sessionId]: messages,
         },
-        streamingText: streaming,
+        ...updateRoot(s, sessionId, closesRoot ? undefined : root, [msg]),
+        ...(matchesCommit(s.rootTextPending[sessionId], msg) &&
+          { rootTextPending: dropKey(s.rootTextPending, sessionId) }),
         streamingItems: itemKey ? {
           ...s.streamingItems, [sessionId]: dropKey(s.streamingItems[sessionId] || {}, itemKey),
         } : msg.type === "result" && identity ? { ...s.streamingItems, [sessionId]: Object.fromEntries(
@@ -1307,6 +1384,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
           continuous ? s.messageWindows[sessionId] ?? Symbol() : Symbol(), false),
         // Preserve the rejection watermark while withdrawing installation proof.
         ...(!continuous ? { oldestSeq: dropKey(s.oldestSeq, sessionId),
+          rootTextPending: dropKey(s.rootTextPending, sessionId),
           hasMoreMessages: { ...s.hasMoreMessages, [sessionId]: false } } : {}),
       };
     }),
@@ -1314,7 +1392,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     let applied = false;
     set((s) => {
       if (snapshot.high < (s.lastAppliedSeq[sessionId] ?? -1) ||
-          !snapshot.messages.every((row) => validVersionedText(row) && validVersionedTool(row))) return s;
+          !snapshot.messages.every((row) => validVersionedText(row) && validVersionedTool(row) && validRootRow(row, sessionId))) return s;
       const previous = s.messages[sessionId] ?? [];
       const oldest = snapshot.oldestSeq;
       const currentOldest = s.oldestSeq[sessionId];
@@ -1337,6 +1415,11 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         !rows.some((message) => typeof message.seq === "number") && hasTranscriptBaseline(s, sessionId) &&
         s.lastAppliedSeq[sessionId] === snapshot.high && currentOldest === nextOldest && s.hasMoreMessages[sessionId] === hasMore;
       const continuous = equivalentEmpty || hasTranscriptBaseline(s, sessionId) && continuousTranscript(previous, rows);
+      // An equal-watermark snapshot may have completed before the missed
+      // commit. Only its own saved row proves that this gap was filled.
+      const pending = continuous ? s.rootTextPending[sessionId] : undefined;
+      const missing = snapshot.pendingRoot && (!pending || snapshot.pendingRoot.committed_seq > pending.committed_seq)
+        ? snapshot.pendingRoot : pending;
       const liveHigh = Math.max(-1, ...previous.map((message) => message.seq ?? -1));
       applied = true;
       return {
@@ -1345,6 +1428,8 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         oldestSeq: { ...s.oldestSeq, [sessionId]: nextOldest },
         hasMoreMessages: { ...s.hasMoreMessages, [sessionId]: hasMore },
         lastAppliedSeq: { ...s.lastAppliedSeq, [sessionId]: snapshot.high },
+        rootTextPending: missing && !matchesCommit(missing, sequenced.get(missing.committed_seq))
+          ? { ...s.rootTextPending, [sessionId]: missing } : dropKey(s.rootTextPending, sessionId),
         transcriptReadErrors: dropKey(s.transcriptReadErrors, sessionId),
       };
     });
@@ -1367,7 +1452,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
           new Set(msgs.map((message) => message.seq)).size !== msgs.length) {
         result = { state: "failed", error: "Invalid history page sequence." }; return cur;
       }
-      if (!msgs.every((row) => validVersionedText(row) && validVersionedTool(row))) {
+      if (!msgs.every((row) => validVersionedText(row) && validVersionedTool(row) && validRootRow(row, sessionId))) {
         result = { state: "failed", error: "Invalid versioned record in history page." }; return cur;
       }
       const page = msgs.filter((message) => message.seq! < basis.beforeSeq).sort((a, b) => a.seq! - b.seq!);
@@ -1390,8 +1475,11 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         if (!consistentVersionedTools(merged)) {
           result = { state: "failed", error: "History page contradicts a saved tool call." }; return cur;
         }
-        messages = shareTranscript(previous, merged);
+        messages = shareTranscript(previous, merged, cur.streamingText[sessionId], cur.displacedRoot[sessionId]);
       }
+      const root = cur.streamingText[sessionId];
+      const closed = hasTerminalFor(page, root?.attempt) || fresh.some(row => sameBlock(row.root_text, root?.root_text));
+      rememberSavedBlocks(cur.activeAttempts[sessionId], fresh);
       result = { state: "merged", added: fresh.length };
       return {
       ...settledQuestions(cur, sessionId, fresh),
@@ -1403,7 +1491,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         ...cur.oldestSeq,
         [sessionId]: page[0]?.seq ?? cur.oldestSeq[sessionId],
       },
-      streamingText: hasTerminalFor(page, cur.streamingText[sessionId]?.attempt) ? dropKey(cur.streamingText, sessionId) : cur.streamingText,
+      ...updateRoot(cur, sessionId, closed ? undefined : root, fresh),
       streamingItems: { ...cur.streamingItems, [sessionId]: Object.fromEntries(
         Object.entries(cur.streamingItems[sessionId] || {}).filter(([key, item]) =>
           !hasTerminalFor(page, item.runtime_metadata) && !page.some((message) =>
@@ -1418,7 +1506,56 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   // completed block that follows is the real message, and this is only what
   // lets the UI paint before it arrives.
   streamingText: {},
+  displacedRoot: {},
   streamingItems: {},
+  mergeRootText: (sessionId, fragment, recovered, commit) => {
+    let requestGap = false;
+    let consumers = NO_TEXT_CONSUMERS;
+    set((s) => {
+      const active = s.activeAttempts[sessionId];
+      if (!active) return s;
+      sealRoot(active, commit);
+      const sealed = rootSeals.get(active) ?? -1;
+      const root = s.streamingText[sessionId];
+      const previous = sameAttempt(active, root?.root_text) ? root : undefined;
+      const current = previous?.root_text;
+      const messages = s.messages[sessionId] ?? [];
+      if (!fragment || !sameAttempt(active, fragment.root_text) || fragment.root_text.block_seq <= sealed ||
+          (current && current.block_seq > fragment.root_text.block_seq) ||
+          streamingAdmission(messages).terminals.has(attemptKey(active))) {
+        return current && current.block_seq <= sealed ? updateRoot(s, sessionId, undefined) : s;
+      }
+      const span = fragment.root_text;
+      const old = sameBlock(current, span) ? previous : undefined;
+      // Once the browser's own JSON limit wins, another preview read cannot
+      // recover more. Keep tracking the source boundary without re-encoding.
+      if (old?.capped && old.root_text) {
+        if (span.end <= old.root_text.end) return s;
+        const preview = { ...old, root_text: { ...old.root_text, end: span.end } };
+        streamingFacts.set(preview, { truncated: true, arrival: Symbol(), afterSeq: streamingFacts.get(old)?.afterSeq });
+        return updateRoot(s, sessionId, preview);
+      }
+      const received = old?.root_text?.prefix_bytes ?? 0;
+      const prefix = old ? streamingTranscriptSource(old).text : "";
+      const next = extendRootPrefix(prefix, received, fragment);
+      const end = Math.max(old?.root_text?.end ?? 0, span.end);
+      if (next === prefix && end === old?.root_text?.end) return s;
+      const size = next === prefix ? received : utf8Encoder.encode(next).length;
+      const { content, truncated } = streamingPreview(undefined, next, 64 * 1024, size < end);
+      const kept = truncated ? utf8Encoder.encode(content.slice(0, -1)).length : size;
+      requestGap = !recovered && size < end && !old?.requestedGap && s.activeSessionId === sessionId;
+      const preview = { content, attempt: active, recovered, capped: kept < size,
+        requestedGap: truncated && (requestGap || old?.requestedGap),
+        root_text: { ...span, start: 0, end, prefix_bytes: kept, truncated } };
+      const afterSeq = old ? streamingFacts.get(old)?.afterSeq :
+        messages.reduce((high, message) => Math.max(high, message.seq ?? -1), s.lastAppliedSeq[sessionId] ?? -1);
+      streamingFacts.set(preview, { truncated, arrival: Symbol(), afterSeq });
+      if (!recovered && kept > received) consumers = textConsumers(sessionId, s.accountGeneration);
+      return updateRoot(s, sessionId, preview);
+    });
+    notifyAcceptedText(consumers);
+    return requestGap;
+  },
   appendStreamingText: (sessionId, chunk, metadata, thinkingBlock) => {
     let consumers = NO_TEXT_CONSUMERS;
     set((s) => {
@@ -1489,15 +1626,13 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         : messages.reduce((high, message) => Math.max(high, message.seq ?? -1), s.lastAppliedSeq[sessionId] ?? -1);
       streamingFacts.set(preview, { truncated, arrival: Symbol(), afterSeq });
       if (preview === previous) return s;
-      return {
-        streamingText: { ...s.streamingText, [sessionId]: preview },
-      };
+      return updateRoot(s, sessionId, preview);
     });
     notifyAcceptedText(consumers);
   },
   clearStreamingText: (sessionId, attempt) => set((s) => {
     const previews = attempt ? retainStreamingPreviews(s, sessionId, (owner) => !sameAttempt(attempt, owner)) : {
-      streamingText: dropKey(s.streamingText, sessionId),
+      ...updateRoot(s, sessionId, undefined),
       streamingItems: dropKey(s.streamingItems, sessionId),
     };
     return previews.streamingText === s.streamingText && previews.streamingItems === s.streamingItems ? s : previews;
@@ -1513,12 +1648,11 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       if (prev?.status_seq != null && run.status_seq != null && prev.status_seq > run.status_seq) return s;
       // Each update is partial by design — a status patch carries no name, a
       // summary carries no counters — so the merge keeps whatever this one
-      // doesn't restate. The step trail is built here rather than sent: the
-      // wire carries the step a run is *on*, and three busy sub-agents would
-      // otherwise repeat their whole history every second.
+      // doesn't restate. Only Claude describes a current step in text.
+      // App Server already counted distinct items of the bound turn.
       const steps = run.acp_subagent_invocation || run.runtime_metadata?.record?.source.kind === "acp" ? [] : run.steps?.length
         ? run.steps
-        : appendStep(prev?.steps, run.description);
+        : run.runtime_metadata?.native || run.native_thread_id ? prev?.steps ?? [] : appendStep(prev?.steps, run.description);
       const updated = { ...prev, ...prune(run), steps };
       const record = run.runtime_metadata?.record;
       if (record?.observation) {
@@ -1608,7 +1742,8 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
           && (card.current_state === "unavailable" || card.state_version === previous.state_version)) {
         // Permissions/registration can change without changing the job. A
         // retained summary may be older than facts this browser already read.
-        values.set(key, { ...previous, current_state: card.current_state });
+        values.set(key, { ...previous, current_state: card.current_state,
+          current_index_pending: card.current_state === "available" ? card.current_index_pending : null });
         changed = true;
       }
       if (dirty[key] && card.state_version >= dirty[key].state_version) {
@@ -1718,12 +1853,13 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   bgTasks: {},
   bgTaskReadFailures: {},
-  setAuxiliaryTaskFailure: (sessionId, taskId, failed) => set((s) => {
+  setAuxiliaryTaskFailure: (sessionId, taskId, message) => set((s) => {
     const failures = s.bgTaskReadFailures;
-    const ids = failures[sessionId] ?? [];
-    if (ids.includes(taskId) === failed) return s;
-    const remaining = failed ? [...ids, taskId] : ids.filter(id => id !== taskId);
-    return { bgTaskReadFailures: remaining.length ? { ...failures, [sessionId]: remaining } : dropKey(failures, sessionId) };
+    if (failures[sessionId]?.get(taskId) === message) return s;
+    const remaining = new Map(failures[sessionId]);
+    if (message === undefined) remaining.delete(taskId);
+    else remaining.set(taskId, message);
+    return { bgTaskReadFailures: remaining.size ? { ...failures, [sessionId]: remaining } : dropKey(failures, sessionId) };
   }),
   clearAuxiliaryTaskFailures: (sessionId) => set((s) => s.bgTaskReadFailures[sessionId]
     ? { bgTaskReadFailures: dropKey(s.bgTaskReadFailures, sessionId) } : s),
@@ -1819,7 +1955,8 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     const updated = { ...round };
     delegationUpdates.set(updated, Symbol());
     const current = s.delegations[parentSessionId] || [];
-    const found = current.some((item) => item.delegation_id === round.delegation_id && item.work_id === round.work_id);
+    const found = current.find((item) => item.delegation_id === round.delegation_id && item.work_id === round.work_id);
+    if (found && found.state !== "running" && round.state === "running") return s;
     return { delegations: { ...s.delegations, [parentSessionId]: found ? current.map((item) =>
       item.delegation_id === round.delegation_id && item.work_id === round.work_id ? updated : item)
       : [updated, ...current].sort(newestRoundFirst) } };

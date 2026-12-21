@@ -1,5 +1,5 @@
 import { sessions } from "./sessionList";
-import { textDrafts, type OpeningReceipt, type TextDraft } from "./textDrafts";
+import { textDrafts, type DraftReceipt, type TextDraft } from "./textDrafts";
 import { useSessionStore } from "../stores/sessionStore";
 
 export const chatDraft = () => textDrafts.get("chat", "shared");
@@ -16,14 +16,14 @@ export function prefillChatDraft(record: TextDraft, id: string | null, prompt: s
   if (!id || !prompt || !useSessionStore.getState().identity?.user_id || draft.restorePending || prefill.handled) return;
   prefill.handled = true;
   if (draft.version === prefill.version && !chatDraftOccupied(draft) &&
-      !Object.values(draft.openingReceipts).some(receipt => receipt.sessionId === id || receipt.originalDraft || receipt.editedHere)) record.edit(prompt);
+      !Object.values(draft.draftReceipts).some(receipt => receipt.sessionId === id || receipt.originalDraft || receipt.editedHere)) record.edit(prompt);
 }
 
-export function rememberChatOpening(record: TextDraft, receipt: OpeningReceipt) {
+export function rememberChatSubmission(record: TextDraft, receipt: DraftReceipt) {
   // A file-only send uses this selection's prefill opportunity even if
   // the receipt settles before identity and no text version was edited.
   if (prefill?.record === record && prefill.id === receipt.sessionId) prefill.handled = true;
-  record.rememberOpening(receipt);
+  record.rememberSubmission(receipt);
 }
 
 // Deletion remains effective while ChatView is absent. Keep the shared record

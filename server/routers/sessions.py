@@ -14,6 +14,7 @@ from ..browser_messages import (
     native_view,
     page_view,
     record_view,
+    saved_root_block,
     session_view,
     tool_history_view,
 )
@@ -490,21 +491,33 @@ async def get_session(
     s = session_manager.get_session(session_id, user_id)
     if s is not None:
         assert session_manager.db is not None
-        messages_raw = await session_manager.db.load_messages(
-            s.id, limit=MESSAGE_WINDOW, newest_first=True, tool_context=tool_context, acp_invocations=acp_invocations,
-            include_terminal_identity=view == "browser",
-        )
-        if session_manager.get_session(session_id, user_id) is not s:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Session not found")
-        messages = [history_message(row) for row in messages_raw]
-        message_count, _next_sequence, duplicates = await session_manager.db.message_sequence_state(s.id)
-        if duplicates:
-            # Sequence-keyed clients cannot represent these rows faithfully.
-            # Keep them available through the storage-id-preserving export.
-            messages = []
-        oldest = messages[0].seq if messages else None
-        context_state, context_pending = await session_manager.context_snapshot(s)
-        has_inputs = bool(message_count or await session_manager.db.session_has_inputs(s.id))
+        stream = s._run.root_text if view == "browser" else None
+        # Owner updates the immutable commit boundary synchronously after
+        # append. No lock spans a history read or waits for an in-flight write.
+        for read in range(2):
+            before = (stream.block, stream.committed) if stream else (None, None)
+            messages_raw = await session_manager.db.load_messages(
+                s.id, limit=MESSAGE_WINDOW, newest_first=True, tool_context=tool_context, acp_invocations=acp_invocations,
+                include_terminal_identity=view == "browser",
+            )
+            if session_manager.get_session(session_id, user_id) is not s:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, "Session not found")
+            message_count, _next_sequence, duplicates = await session_manager.db.message_sequence_state(s.id)
+            # Ambiguous sequences remain available only through the export.
+            messages = [] if duplicates else [history_message(row) for row in messages_raw]
+            oldest = messages[0].seq if messages else None
+            context_state, context_pending = await session_manager.context_snapshot(s)
+            has_inputs = bool(message_count or await session_manager.db.session_has_inputs(s.id))
+            has_more = await session_manager.db.has_messages_before(s.id, oldest)
+            if session_manager.get_session(session_id, user_id) is not s:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, "Session not found")
+            recheck = stream is not None and not duplicates and stream.missed_commit(before, messages)
+            if not recheck or read:
+                break
+            if tool_context is not None:
+                tool_context.clear()
+            if acp_invocations is not None:
+                acp_invocations.clear()
         thinking = [preview for preview in s._run.thinking_previews.values() if s._run.request is not None
                     and preview.runtime_metadata.request_id == s._run.request.request_id
                     and preview.runtime_metadata.attempt_id == s._run.question_attempt_id]
@@ -532,13 +545,23 @@ async def get_session(
             ],
             subagents=[SubagentRun(**asdict(u)) for u in s._subagents.values()],
             oldest_loaded_seq=oldest,
-            has_more_messages=await session_manager.db.has_messages_before(s.id, oldest),
+            has_more_messages=has_more,
             # The allocator may include an unsaved terminal reservation, or
             # advance while this snapshot is loading. A dedup watermark must
             # describe these exact rows, never the in-memory allocator.
             next_message_seq=max((m.seq for m in messages if m.seq is not None), default=-1) + 1,
         )
-        return session_view(detail, tool_context, acp_invocations=acp_invocations) if view == "browser" else detail
+        if stream is None:
+            return detail
+        # A reader can already see SQLite's row while its writer still awaits
+        # the return from append_message. Only the same block seals a preview.
+        block = stream.block
+        preview_open = (block is not None and s._run.request is not None
+                        and block.request_id == s._run.request.request_id and block.attempt_id == s._run.question_attempt_id
+                        and not any(saved_root_block(row) == block for row in messages))
+        return session_view(detail, tool_context, acp_invocations=acp_invocations,
+                            root_text_preview=stream.snapshot() if preview_open else None,
+                            root_text_commit=stream.committed, root_text_recheck=recheck)
 
     # Archived session: not in memory; read history straight from DB.
     archived_detail = await session_manager.load_archived_session_detail(

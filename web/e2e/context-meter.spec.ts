@@ -95,6 +95,50 @@ for (const [width, colorScheme] of [[1280, "light"], [390, "dark"]] as const) {
       await page.reload();
       await open();
       await expect(page.getByRole("button", { name: "Context remaining: —", exact: true })).toContainText("Awaiting update");
+      if (width < 768) {
+        socket!.send(JSON.stringify({ type: "dispatch_state", session_id: session.id, dispatch_state: {
+          ...dispatch, revision: 2, active_request_id: "original", active_operation: "message", input_action: "unsupported",
+          stop_target: { kind: "request", request_id: "original", attempt_id: null, revision: 2 },
+        } }));
+        socket!.send(JSON.stringify({ type: "status", session_id: session.id, status: "running" }));
+        const stop = page.getByRole("button", { name: "Stop", exact: true });
+        await expect(stop).toBeVisible();
+        const info = page.getByRole("button", { name: "Send action details" });
+        for (const narrow of [320, 720]) {
+          await page.setViewportSize({ width: narrow, height: 844 });
+          await info.tap();
+          const tooltip = page.getByRole("tooltip");
+          await expect(tooltip).toHaveText("Queue because this setup does not support additions to a running turn.");
+          await expect(tooltip).toBeInViewport({ ratio: 1 });
+          await expect(stop).toBeInViewport({ ratio: 1 });
+          await expect(page.getByRole("button", { name: "Queue message" })).toBeInViewport({ ratio: 1 });
+          await expect(page.getByRole("button", { name: "Context remaining: —" })).toContainText("Awaiting update");
+          await page.keyboard.press("Escape");
+          await expect(tooltip).toHaveCount(0);
+        }
+        await page.setViewportSize({ width: 720, height: 320 });
+        await page.mouse.move(0, 0);
+        const input = page.locator(".chat-input-bar textarea");
+        await input.fill("/");
+        const menu = page.getByRole("listbox", { name: "Slash commands" });
+        await info.tap();
+        const hint = page.getByRole("tooltip");
+        await expect(hint).toHaveText("Queue because this setup does not support additions to a running turn.");
+        await expect(hint).toBeInViewport({ ratio: 1 });
+        await expect(menu).toBeInViewport({ ratio: 1 });
+        await expect(input).toHaveValue("/");
+        await page.keyboard.press("Escape");
+        await expect(hint).toHaveCount(0);
+        await menu.getByRole("option").first().hover();
+        await input.press("ArrowUp");
+        const last = menu.getByRole("option").last();
+        await expect(last).toHaveAttribute("aria-selected", "true");
+        await expect(last.getByText("/reset", { exact: true })).toBeInViewport({ ratio: 1 });
+        await expect(input).toHaveValue("/");
+        await input.press("Enter");
+        await expect(input).toHaveValue("/reset ");
+        await expect(stop).toBeVisible();
+      }
       expect(writes).toEqual([]);
     });
   });

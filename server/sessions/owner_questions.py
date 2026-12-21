@@ -473,6 +473,9 @@ class OwnerQuestions:
         session = self.owner.session
         if session._run.question_attempt_id == attempt_id:
             session._run.question_attempt_id = None
+            # A stopped reader can still commit its finite tail. Retain its
+            # identity and offsets only until that reader finishes.
+            session._run.root_text.prefix.clear()
             session._run.question_clock = None
             if session._dispatch_projection and "activity" in session._dispatch_projection:
                 self.owner.manager._dispatch_event(session, observation="activity")

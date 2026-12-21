@@ -1124,7 +1124,15 @@ def test_value(value, teardown):
     if entry in ("release", "staged"):
         row = check_backend("lost-other", 1, dist="worksteal", release=entry == "release", staged=entry == "staged")
         assert row["returncode"] == 0 and node in row["evidence_error"]
-        assert json.loads(snapshot.read_text()) == observed and ledger.read_bytes() == before
+        # The missing node invalidates only the other environment's latest
+        # explanation. All coverage and retest obligations must survive.
+        expected = json.loads(before)
+        [other] = [group for key, group in expected["failed"].items() if key != saved["shared_key"]]
+        [latest] = other["latest"]
+        assert latest[0] == b and latest[3] == other["entries"][0]["report"]
+        latest[2:] = [latest[2] + 1, None]
+        assert json.loads(snapshot.read_text()) == observed
+        assert json.loads(ledger.read_bytes()) == expected
     if entry == "other-pass":
         for mode in ("fresh", "release"):
             row = check_backend(mode, 1, dist="worksteal", fresh=mode == "fresh", release=mode == "release")
@@ -1220,6 +1228,67 @@ def test_value(value): pass
     marker.unlink()
     assert runner.run_checks(root, [gate], tmp_path / "restored") == 0
     assert json.loads(ledger.read_text())["passed"] == original["passed"]
+
+
+@pytest.mark.parametrize("lose_timing", [False, True])
+def test_shrinking_retest_distinguishes_diagnostic_failure_from_lost_timing(
+    pytest_checkout, tmp_path, check_backend, monkeypatch, lose_timing, capfd,
+):
+    root, _ = pytest_checkout
+    pending, removed, neighbor = "tests/test_gate.py", "tests/test_other.py", "tests/test_neighbor.py"
+    ready = tmp_path / "ready"
+    (root / pending).write_text(f"from pathlib import Path\ndef test_retry(): assert Path({str(ready)!r}).exists()\n")
+    for name in (removed, neighbor):
+        (root / name).write_text("def test_ok(): pass\n")
+    if lose_timing:
+        with (root / "scripts/pytest_worker/sitecustomize.py").open("a") as startup:
+            startup.write(f"""
+open_path = Path.open
+def break_stream(self, mode='r', *args, **kwargs):
+    if self.name == 'pytest-execution-timing.jsonl' and mode == 'xb' and Path({str(ready)!r}).exists():
+        raise OSError('fixture timing write failure')
+    return open_path(self, mode, *args, **kwargs)
+Path.open = break_stream
+""")
+    first = check_backend("first", 1)
+    assert first["failed_files"] == [pending]
+    ready.touch()
+    (root / removed).write_text("import pytest\n@pytest.mark.real\ndef test_live(): assert False\n")
+    ledger = root / ".git/octopus-check/backend.json"
+    replace = os.replace
+    rejected = False
+
+    def reject_diagnostic_once(source, target):
+        nonlocal rejected
+        if target == ledger and not rejected:
+            proposed = json.loads(Path(source).read_bytes())
+            [group] = proposed["failed"].values()
+            if group["latest"][0][-1] is None:
+                # The mandatory revocation already succeeded.
+                assert list(json.loads(ledger.read_bytes())["passed"]) == [neighbor]
+                rejected = True
+                raise OSError("fixture diagnostic write failure")
+        return replace(source, target)
+
+    monkeypatch.setattr(os, "replace", reject_diagnostic_once)
+    row = check_backend("retry", int(lose_timing))
+    assert rejected and "fixture diagnostic write failure" in row["cache_warning"]
+    assert row["cache_warning"] in capfd.readouterr().err
+    output = tmp_path / "retry"
+    supplement = json.loads((output / "pytest-execution.json").read_bytes())
+    assert supplement["targets"] == sorted([pending, removed])
+    assert supplement["phases"][pending + "::test_retry"][1]["outcome"] == "passed"
+    rebuild = output / "pytest-rebuild-execution.json"
+    if lose_timing:
+        assert "timing is incomplete" in row["cache_warning"]
+        assert "incomplete evidence" in row["evidence_error"] and not rebuild.exists()
+        assert pending in active_failures(json.loads(ledger.read_bytes()))
+    else:
+        assert not row["evidence_error"] and row["execution_context"] == str(rebuild)
+        full = json.loads(rebuild.read_bytes())
+        assert full["targets"] == ["tests/"]
+        assert set(full["phases"]) == {pending + "::test_retry", neighbor + "::test_ok"}
+        assert check_backend("recovered", 0)["action"] == "reuse"
 
 
 def test_backend_rebuild_rejects_empty_full_selection(pytest_checkout, tmp_path, monkeypatch):

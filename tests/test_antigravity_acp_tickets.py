@@ -1161,6 +1161,86 @@ async def test_acp_human_steers_before_a_background_result_but_cannot_overtake_i
         assert len(prompts) == 4 and "Managed background output" in prompts[2] and prompts[3] == "Following human input"
 
 
+@pytest.mark.parametrize("resume", [False, True], ids=["new", "resume"])
+@pytest.mark.parametrize("ending", ["ordered", "revoked", "paused"])
+async def test_acp_returns_follow_admission_even_when_the_target_closes(
+    acp_installation, managed_acp_peer, monkeypatch, resume, ending,
+):
+    boot, db, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        url = f"/api/sessions/{sid}"
+        if resume:
+            assert (await _turn(address, sid, "first", "Create history"))[-1]["content"]["status"] == "success"
+        offset = len(_wire(work))
+        background = bg_tasks.bg_task_manager
+        deliver = background._deliver_cb
+        release = asyncio.Event()
+
+        async def wait_for_delegation(record):
+            (work / "background-finished").touch()
+            await release.wait()
+            return await deliver(record)
+
+        monkeypatch.setattr(background, "_deliver_cb", wait_for_delegation)
+        async with connect(address) as socket:
+            try:
+                await _send(socket, sid, "root", "fixture steering managed-pair")
+                prefix = await _events(socket, lambda frame: frame["type"] == "assistant_delta"
+                                       and frame.get("session_id") == sid)
+                assert (work / "background-finished").exists()
+                task, = (await client.get(f"{url}/bg-tasks")).json()
+                review, = (await client.get(f"{url}/delegations")).json()
+                delegated = f"{url}/submissions/delegation:agent-terminal:{review['work_id']}"
+                finished = f"{url}/submissions/bg:bg:{task['id']}"
+                first = await _retained_input(client, delegated)
+                assert (await client.get(finished)).status_code == 404
+                release.set()
+                second = await _retained_input(client, finished)
+                backlog = [first["request_id"], second["request_id"]]
+                assert first["disposition"] == second["disposition"] == "accepted"
+                if ending == "revoked":
+                    await db.update_agent(agent_id, mcp_servers=[])
+                detail = (await client.get(url)).json()
+                state = detail["dispatch_state"]
+                assert state["input_action"] == "queued", state
+                assert detail["input_reason"] == state["input_reason"] == "earlier_delegation"
+                assert [item["request_id"] for item in state["items"]] == backlog
+                if ending == "paused":
+                    await _stop(socket, sid, prefix)
+                    await _events(socket, lambda frame: frame.get("terminal") and frame.get("session_id") == sid)
+                await _send(socket, sid, "correction", "Human correction")
+                correction = (await _events(socket, lambda event: event["type"] == "submission"
+                                             and event.get("client_request_id") == "correction"))[-1]
+                assert correction["disposition"] == "accepted"
+                if ending == "paused":
+                    await _events(socket, lambda frame: frame.get("terminal")
+                                  and frame.get("request_id") == correction["request_id"])
+                    paused = (await client.get(url)).json()["dispatch_state"]
+                    assert paused["paused"] and [i["request_id"] for i in paused["items"]] == backlog
+                    assert (await client.post(f"{url}/dispatch/resume")).is_success
+                else:
+                    state = (await client.get(url)).json()["dispatch_state"]
+                    assert [i["request_id"] for i in state["items"]] == [*backlog, correction["request_id"]]
+            finally:
+                release.set()
+                (work / "release-steering").touch()
+            for link, receipt in ((delegated, first), (finished, second), (f"{url}/submissions/correction", correction)):
+                async with asyncio.timeout(10):
+                    while (stored := (await client.get(link)).json())["execution"]["state"] != "done":
+                        await asyncio.sleep(.01)
+                assert stored["execution"]["execution_owner_request_id"] == receipt["request_id"]
+            wire = _wire(work)[offset:]
+            turns = [f for f in wire if "prompt" in f and "Fixture paired review" not in f["prompt"]]
+            assert next(f["method"] for f in wire if f.get("method") in {"session/new", "session/resume"}) == (
+                "session/resume" if resume else "session/new"
+            )
+            assert len(turns) == len({frame["pid"] for frame in turns}) == 4
+            tail = [f["prompt"] for f in turns[1:]]
+            assert tail.pop(0 if ending == "paused" else -1) == "Human correction"
+            assert "Paired review finished" in tail[0] and "Managed background output" in tail[1]
+
+
 async def test_acp_stop_keeps_background_paused_through_a_human_correction(acp_installation, managed_acp_peer):
     boot, _, work, agent_id = acp_installation
     async with boot() as (client, address):
@@ -1522,10 +1602,12 @@ async def test_antigravity_steering_gate_uses_ordinary_dispatch(acp_installation
             preview = (await _events(socket, lambda event: event["type"] == "status"
                                      and event.get("input_action") == "configuration_changed"))[-1]
             assert not preview["can_steer"]
+            assert preview["input_reason"] == "configuration_changed"
             followup = await managers[0].start_message(sid, "Ordinary followup", client_request_id="followup", steerable=True)
             assert followup.disposition == "accepted"
             queued = (await _events(socket, lambda event: event["type"] == "status" and event.get("input_action") == "queued"))[-1]
             assert not queued["can_steer"] and queued["revision"] == managers[0].dispatch_snapshot(sid)["revision"]
+            assert queued["input_reason"] == "earlier_message"
             assert queued["revision"] > preview["revision"]
             assert [frame["prompt"] for frame in _wire(work) if "prompt" in frame] == ["fixture steering reservation"]
             (work / "release-steering").touch()
@@ -1534,6 +1616,8 @@ async def test_antigravity_steering_gate_uses_ordinary_dispatch(acp_installation
         assert row["execution_owner"] == followup.request_id and row["native_inputs"][0]["kind"] == "start"
         assert [event.detail["steering_qualification"] for event in samples
                 if event.kind == "antigravity_attempt"] == ["configuration_changed", "configuration_changed"]
+        assert [(event.detail["steering_reason"], event.detail["steering_failure_stage"]) for event in samples
+                if event.kind == "antigravity_attempt"] == [("configuration_changed", "negotiation")] * 2
 
 
 @pytest.mark.parametrize("answer", ["overlapping", "group", "wrong-tail", "text", "empty"])

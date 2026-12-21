@@ -54,4 +54,4 @@ def revise(user_id, body, *, caller):
     from .revise import revise as apply_revision
 
     with _authorized(user_id, caller) as (curation, task, actor):
-        return apply_revision(curation, body, actor, task)
+        return apply_revision(curation, body, actor, task, owner=caller.scope is None and caller.app_binding is None)

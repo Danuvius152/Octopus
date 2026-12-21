@@ -22,6 +22,46 @@ async def setup_note(client, tmp_path, text):
     return root, await wiki_tests.configure(client, root)
 
 
+async def test_empty_delivery_requires_readable_text_even_for_zero_length(client, tmp_path):
+    from server.wiki.registry import registry
+    from server.wiki.store import WikiError
+
+    root, config = await setup_note(client, tmp_path, "# Assigned")
+    (root / "empty.txt").write_bytes(b"")
+    (root / "bad.txt").write_bytes(b"\xff")
+    (root / "asset.pdf").write_bytes(b"%PDF")
+    (root / "warning.md").write_text("---\ntitle: [\n---\nReadable")
+    async with active_worker(config, ["Library/note.md"], client=client) as worker:
+        store = registry.store(worker.task.user_id)
+        empty = store.read("empty.txt")
+        with pytest.raises(WikiError, match="full current note"):
+            tasks.require_read(worker.task, store, "empty.txt", empty["revision"])
+        for name, expected in [("bad.txt", "unavailable"), ("asset.pdf", "excluded")]:
+            response = await client.get("/api/wiki/read", headers=worker.headers, params={"doc": name, "view": "compact"})
+            assert response.json()["status"] == expected and response.json()["error"]
+            params = {"doc": name, "location": "L1"}
+            conflict = await client.get("/api/wiki/read", headers=worker.headers,
+                                        params=params | {"expected_revision": "old"})
+            assert conflict.status_code == 409
+            located = await client.get("/api/wiki/read", headers=worker.headers, params=params)
+            assert located.status_code == 200, located.text
+            assert located.json()["status"] == expected and located.json()["error"] == response.json()["error"]
+            with pytest.raises(WikiError, match="full current note"):
+                tasks.require_read(worker.task, store, name, response.json()["revision"])
+        pdf = await client.get("/api/wiki/read", params={"doc": "asset.pdf", "location": "L1"})
+        assert pdf.status_code == 200 and pdf.json()["quality"] == "excluded"
+        assert pdf.json()["content"] == "" and pdf.json()["pages"] == []
+        assert not worker.task.reads
+        batch = await client.post("/api/wiki/read-many", headers=worker.headers, json={
+            "items": [{"doc": "empty.txt"}, {"doc": "bad.txt", "location": "L1"},
+                      {"doc": "asset.pdf", "location": "L1"}, {"doc": "warning.md"}]})
+        assert [item["status"] for item in batch.json()["items"]] == ["ok", "unavailable", "excluded", "ok"]
+        assert len(worker.task.reads) == 2
+        for document in batch.json()["documents"]:
+            tasks.require_read(worker.task, store, document["path"], document["revision"])
+        assert store.read("warning.md")["metadata"]["frontmatter_error"]
+
+
 async def test_measured_bytes_match_actual_fastmcp_dict_conversion():
     payload = {"content": '中文😀\r\n\\"\x00', "items": [{"end": 10}], "response_bytes": 123}
     mcp = FastMCP("read-sizing")

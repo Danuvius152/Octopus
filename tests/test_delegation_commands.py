@@ -350,6 +350,13 @@ async def test_child_owner_decides_input_already_in_mailbox_when_parent_archives
     original_receipts = []
     observed_requests = []
     observe_input = delegations._observe_child_input
+    notices = []
+
+    async def capture_start(event):
+        if event["type"] == "delegation_started":
+            notices.append(event)
+
+    manager.on_broadcast("round start", capture_start, user_id=parent.user_id)
 
     async def hold_child_input(session_id, client_id, digest, request_id, **kwargs):
         if session_id != parent.id and kwargs["payload"]["source"] == "delegation":
@@ -383,6 +390,7 @@ async def test_child_owner_decides_input_already_in_mailbox_when_parent_archives
         child = manager.get_session(child_id)
         candidate = delegations.get_delegation(child_id)
         assert await manager.db.get_submission_for_request(child_id, request_id) is None
+        assert not notices
         await manager.archive_session(parent.id, replace=False)
         assert manager.get_session(parent.id) is None
     finally:
@@ -392,6 +400,7 @@ async def test_child_owner_decides_input_already_in_mailbox_when_parent_archives
     assert submissions == [(child_id, request_id)]
     assert observed_requests == ([] if handoff == "ack" else submissions)
     if handoff == "owner-failure":
+        assert not notices
         assert response.status_code == 409 and "original child input" in response.text, response.text
         assert manager.session_owner_failed(child_id) and manager.get_session(child_id) is child
         assert not original_receipts and starts.empty()
@@ -416,6 +425,8 @@ async def test_child_owner_decides_input_already_in_mailbox_when_parent_archives
     assert receipt.accepted and receipt.request_id == request_id
     committed = await manager.db.get_submission_for_request(child_id, request_id)
     assert committed is not None and committed["payload"]["work_id"] == current.work_id
+    assert notices == [{"type": "delegation_started", "session_id": parent.id,
+                        "delegation_id": child_id, "work_id": current.work_id}]
     assert current.state == "completed" and response.json()["work_id"] == current.work_id
     returned = await manager.source_receipt("delegation", f"agent-terminal:{current.work_id}", session_id=parent.id)
     assert returned is not None and returned[1].accepted

@@ -29,6 +29,23 @@ function NativeView({ anchorSeq, commits }: { anchorSeq: number; commits: string
   return <div ref={element}><NativeSubagentDetails sessionId="s" anchorSeq={anchorSeq} /></div>;
 }
 
+test("reconnect between render and subscription loads details and keeps a 503 retry usable", async () => {
+  useSessionStore.getState().setConnected(false);
+  const fetch = vi.fn().mockResolvedValueOnce(new Response(null, { status: 503 }))
+    .mockResolvedValueOnce(respond(page("Saved after retry")));
+  vi.stubGlobal("fetch", fetch);
+  function Reconnect() {
+    useLayoutEffect(() => { useSessionStore.getState().setConnected(true); }, []);
+    return <NativeSubagentDetails sessionId="s" anchorSeq={1} />;
+  }
+  await act(async () => { render(<Reconnect />); });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole("alert")).toHaveTextContent("503");
+  fireEvent.click(screen.getByRole("button", { name: "Refresh details" }));
+  expect(await screen.findByText("Saved after retry")).toBeVisible();
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
 test.each(["success", "failure", "loading"])("hides an old native reader's %s on the first new-anchor render", async (state) => {
   const responses: ((response: Response) => void)[] = [];
   vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => { responses.push(resolve); })));
@@ -94,7 +111,9 @@ test("a paged ACP tool shows complementary output once in saved helper details",
     messages: [result],
   })));
   render(<NativeSubagentDetails sessionId="s" anchorSeq={1} />);
-  expect(await screen.findByText(/Saved read output/)).toHaveTextContent("file:///once.txt");
+  fireEvent.click(await screen.findByRole("button", { name: /Result.*Saved read output/ }));
+  expect(await screen.findByText(/Saved read output/)).toBeVisible();
+  expect(screen.getByRole("region", { name: "Saved helper details" })).toHaveTextContent("file:///once.txt");
   expect(screen.getAllByText(/file:\/\/\/once\.txt/)).toHaveLength(1);
 });
 
@@ -220,6 +239,37 @@ test("reconnect keeps a selected live addition while waiting for its saved page"
   await act(async () => current.resolve(respond({ ...data, messages: [...data.messages, row], next_after_seq: 11 })));
   expect(screen.getByText("New detail").firstChild).toBe(selected);
   expect(document.getSelection()?.toString()).toBe("New");
+});
+
+test("a live settlement paired above a later row remains expanded across a shorter reconnect page", async () => {
+  const identity = { request_id: "r", attempt_id: "a", native: {
+    thread_id: "child", turn_id: "turn", root_thread_id: "root", root_turn_id: "root-turn",
+  } };
+  const runtime_metadata = { ...identity, tool_call_id: "read", native: { ...identity.native, item_id: "file" } };
+  const anchor = { role: "assistant" as const, type: "text", seq: 1, content: "Anchor", runtime_metadata: identity };
+  useSessionStore.setState({ messages: { s: [anchor] } });
+  const first = { ...page("", 1, 3), child: { ...page("").child, runtime_metadata: identity }, messages: [
+    { role: "assistant", type: "tool_use", tool_name: "Read", seq: 2, runtime_metadata },
+    { ...anchor, seq: 3, content: "Later row" },
+  ] };
+  const output = { role: "tool" as const, type: "tool_result", seq: 11, content: "Selected output", runtime_metadata };
+  const fetch = vi.fn().mockResolvedValueOnce(respond(first)).mockResolvedValueOnce(respond({ ...first, has_more: true }))
+    .mockResolvedValueOnce(respond({ ...first, messages: [output], next_after_seq: 11 }));
+  vi.stubGlobal("fetch", fetch);
+  render(<NativeSubagentDetails sessionId="s" anchorSeq={1} owner={nativeWorkKey(identity, "child", "turn")} requireNativeReference />);
+  await screen.findByText("Later row");
+  act(() => useSessionStore.getState().addMessage("s", output));
+  fireEvent.click(screen.getByRole("button", { name: /Selected output/ }));
+  const original = screen.getByText("Selected output");
+  act(() => {
+    useSessionStore.getState().setConnected(false);
+    useSessionStore.getState().setConnected(true);
+  });
+  const more = await screen.findByRole("button", { name: "More saved items" });
+  expect(original.isConnected).toBe(true);
+  await act(async () => fireEvent.click(more));
+  expect(fetch.mock.calls[2][0]).toContain("after_seq=3");
+  expect(screen.getByText("Selected output")).toBe(original);
 });
 
 test("reconnect keeps the selected 51st item beyond the refreshed first page without advancing its cursor", async () => {
@@ -393,9 +443,11 @@ test("a stopped helper's saved tool keeps capture counts after refresh", async (
   }));
   vi.stubGlobal("fetch", fetch);
   render(<NativeSubagentDetails sessionId="s" anchorSeq={1} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Read" }));
   expect(await screen.findByText(/Saved head/)).toHaveTextContent("Saved tail");
   expect(screen.getByText(/Saved head/)).toHaveTextContent("980 of 1000 characters omitted");
   fireEvent.click(screen.getByRole("button", { name: "Refresh details" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Read" }));
   expect(await screen.findByText(/Saved head/)).toHaveTextContent("980 of 1000 characters omitted");
   expect(fetch).toHaveBeenCalledTimes(2);
 });
@@ -492,6 +544,38 @@ test.each(["open", "closed"])("keeps saved ACP state ahead of an older live cach
   if (phase === "closed") expect(screen.getByText(/Local transcript supplement is unavailable/)).toBeVisible();
 });
 
+test("saved pages pair concurrent calls and keep long command and result bodies folded", async () => {
+  const command = "echo " + "x".repeat(500) + "\necho original-end";
+  const opening = (seq: number, tool_call_id: string, command: string) => ({
+    role: "assistant", type: "tool_use", seq, tool_name: "Bash", tool_input: { command },
+    runtime_metadata: { request_id: "request", attempt_id: "attempt", tool_call_id },
+  });
+  const result = (seq: number, tool_call_id: string, content: string) => ({
+    role: "tool", type: "tool_result", seq, content,
+    runtime_metadata: { request_id: "request", attempt_id: "attempt", tool_call_id },
+  });
+  const output = "first output " + "z".repeat(500) + " original-tail";
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(respond({ ...page("", 1, 3), has_more: true,
+    messages: [opening(2, "a", command), opening(3, "b", "echo second")] }))
+    .mockResolvedValueOnce(respond({ ...page("", 1, 6), messages: [
+      result(4, "b", "second output"), result(5, "a", output), result(6, "orphan", "standalone"),
+    ] })));
+  render(<NativeSubagentDetails sessionId="s" anchorSeq={1} />);
+  fireEvent.click(await screen.findByRole("button", { name: "More saved items" }));
+  await screen.findByText("standalone");
+  const buttons = screen.getAllByRole("button").slice(1);
+  expect(buttons).toHaveLength(5);
+  for (const [index, text] of ["Bash", "first output", "echo second", "second output", "standalone"].entries()) {
+    expect(buttons[index]).toHaveTextContent(text);
+  }
+  expect(screen.queryByText(/original-end|original-tail/)).toBeNull();
+  fireEvent.click(buttons[0]);
+  fireEvent.click(buttons[1]);
+  for (const body of [command, output]) {
+    expect(screen.getByText((_, element) => element?.tagName === "PRE" && element.textContent === body)).toBeVisible();
+  }
+});
+
 test("saved helper tool calls show arguments without raw audit data", async () => {
   const parameters = { pattern: "original input", id: "business-id", nullable: null, request_context: { request_id: "business-request" } };
   const input = { ...parameters, native_item: { type: "mcpToolCall", id: "native-audit-id", arguments: parameters } };
@@ -500,6 +584,7 @@ test("saved helper tool calls show arguments without raw audit data", async () =
       native: { thread_id: "child", turn_id: "turn", root_thread_id: "root", root_turn_id: "turn", item_id: "native-audit-id" } } }] }));
   vi.stubGlobal("fetch", fetch);
   render(<NativeSubagentDetails sessionId="s" anchorSeq={1} />);
+  fireEvent.click(await screen.findByRole("button", { name: /mcp__wiki__search/ }));
   const primary = await screen.findByText(/"pattern": "original input"/, { selector: ".tool-detail" });
   expect(primary.textContent).toBe(JSON.stringify(parameters, null, 2));
   expect(screen.queryByText("Raw tool data", { exact: true })).not.toBeInTheDocument();
@@ -527,10 +612,10 @@ test("folded child result and patch open the original saved sequences", async ()
   vi.stubGlobal("fetch", fetch);
   render(<NativeSubagentDetails sessionId="s" anchorSeq={1} />);
   expect(await screen.findByText(/Inspect file/)).toBeVisible();
-  const [resultButton, patchButton] = screen.getAllByRole("button", { name: "View full message" });
-  fireEvent.click(resultButton);
+  fireEvent.click(screen.getByRole("button", { name: /Result.*Saved result preview/ }));
   expect(await screen.findByText("Complete result for this child")).toBeVisible();
-  fireEvent.click(patchButton);
+  fireEvent.click(screen.getByRole("button", { name: /Inspect file/ }));
+  fireEvent.click(screen.getByRole("button", { name: "View full message" }));
   expect(await screen.findByText(/Full saved patch data/, { selector: ".tool-detail" })).toBeVisible();
   expect(fetch.mock.calls.slice(1).map(([url]) => url)).toEqual([
     "/api/sessions/s/messages/3?view=browser", "/api/sessions/s/messages/4?view=browser",
@@ -655,6 +740,7 @@ test("the first work page folds saved snapshot updates for its visible calls", a
     child: { ...first.child, runtime_metadata }, messages: [result, late], next_after_seq: 9, has_more: false }));
   vi.stubGlobal("fetch", fetch);
   render(<NativeSubagentDetails sessionId="s" anchorSeq={1} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Inspect" }));
   expect(await screen.findByText(/"latest": false/)).toBeVisible();
   expect(screen.getByText("Saved settlement")).toBeVisible();
   expect(screen.queryByText(/"earlier": true/)).toBeNull();
@@ -683,6 +769,7 @@ test("a saved child page advances its cursor without hiding a known same-sequenc
   expect(await screen.findByText("First page")).toBeVisible();
   act(() => handleWsMessage({ ...next, session_id: "s", body_state: undefined, detail_ref: undefined, tool_patch_omitted: undefined,
     content: { ...next.content, raw_input: { kept: false } } }));
+  fireEvent.click(screen.getByRole("button", { name: "Updated" }));
   expect(screen.getByText(/"kept": false/)).toBeVisible();
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "More saved items" })));
   expect(fetch.mock.calls[1][0]).toContain("after_seq=51");
@@ -952,7 +1039,7 @@ test("detail pagination keeps tool use and result sharing a native item and neve
   render(<NativeSubagentDetails sessionId="s" anchorSeq={1} />);
   fireEvent.click(await screen.findByText("More saved items"));
   expect(await screen.findByText("Command output")).toBeInTheDocument();
-  expect(screen.getByText("tool_use · Bash")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /Bash\s*true/ })).toBeInTheDocument();
   expect(fetch.mock.calls[1][0]).toContain("after_seq=4");
   expect(useSessionStore.getState().lastAppliedSeq.s).toBe(10);
 });

@@ -188,6 +188,7 @@ function holdNativeScroll(scroller: Locator) {
 
 interface ChatSnapshot {
   messages: MessageInput[];
+  root_text_preview?: { content: string; root_text: NonNullable<Message["root_text"]> };
   active_attempt?: { request_id: string; attempt_id: string } | null;
   next_message_seq: number;
   oldest_loaded_seq: number | null;
@@ -261,8 +262,237 @@ async function openChat(page: Page, history: number | ChatSnapshot = 40, pending
     snapshot = next;
     socket.close({ code: 1012, reason: "Read a replacement transcript window" });
   };
-  return { scroller, gap, send, output, session, replaceOnReconnect };
+  return { scroller, gap, send, output, session, replaceOnReconnect, updateSnapshot: (next: ChatSnapshot) => { snapshot = next; } };
 }
+
+const acpAttempt = { request_id: "request", attempt_id: "attempt" };
+const acpRoot = { kind: "acp" as const, session_id: "parent", root_session_id: "parent", input_group_id: "input" };
+const acpMetadata: RuntimeMetadata = { ...acpAttempt, record: { version: 1, source: acpRoot } };
+function rootPart(content: string, block_seq: number, start = 0, missing = 0) {
+  const prefix_bytes = Buffer.byteLength(content);
+  return { content: content + (missing ? "…" : ""), root_text: { ...acpAttempt, block_seq,
+    start, end: start + prefix_bytes + missing, prefix_bytes, truncated: !!missing } };
+}
+function rootRow(seq: number, part: ReturnType<typeof rootPart>): Message {
+  return { role: "assistant", type: "text", seq, ...part, tool_input: { root_block_seq: part.root_text.block_seq },
+    runtime_metadata: { ...acpAttempt, record: { version: 1, source: acpRoot, text_purpose: "progress" } },
+    body_state: part.root_text.truncated ? "preview" : "inline",
+    detail_ref: part.root_text.truncated ? `/api/sessions/follow-output/messages/${seq}` : null };
+}
+const rootFrame = (part: ReturnType<typeof rootPart>) =>
+  ({ ...acpAttempt, type: "assistant_delta", runtime_metadata: acpMetadata, ...part });
+
+test("AGY root restores on reload and return, reads one gap and keeps the longer prefix until manual expansion", async ({ page }) => {
+  const base = { messages: [], next_message_seq: 0, oldest_loaded_seq: null, has_more_messages: false };
+  const initial = { ...base, root_text_preview: rootPart("中🎋", 0) };
+  let details = 0, exact = 0;
+  page.on("request", request => {
+    if (request.url().endsWith("/api/sessions/follow-output?view=browser")) details++;
+  });
+  const { scroller, session, send, updateSnapshot, replaceOnReconnect } = await openChat(page, initial, [], { backend: "antigravity-cli" });
+  const live = scroller.locator(".msg-streaming-text");
+  const reopen = async () => {
+    await page.reload();
+    await page.locator(".agent-item", { hasText: "Octo" }).click();
+    await page.locator(".session-item", { hasText: session.name }).click();
+  };
+  await expect(live).toHaveText("中🎋");
+  await reopen();
+  await expect(live).toHaveText("中🎋");
+  await page.getByRole("button", { name: /^Schedules/ }).click();
+  await expect(scroller).toBeHidden();
+  updateSnapshot({ ...base, root_text_preview: rootPart("中🎋中🎋", 0) });
+  await page.locator(".session-item", { hasText: session.name }).click();
+  await expect(live).toHaveText("中🎋中🎋");
+  const beforeGap = details;
+  const missing = rootFrame(rootPart("尾", 0, 17));
+  updateSnapshot({ ...base, root_text_preview: rootPart("中🎋中🎋…", 0, 0, 3) });
+  send(missing);
+  send(missing);
+  await expect(live).toHaveText("中🎋中🎋……");
+  expect(details - beforeGap).toBe(1);
+  const full = "中🎋中🎋…尾声";
+  const row = rootRow(0, rootPart("中🎋", 0, 0, Buffer.byteLength(full) - 7));
+  await mockChatGet(page, row.detail_ref + "?view=browser", async route => {
+    exact++;
+    await route.fulfill({ json: { role: row.role, type: row.type, seq: row.seq, content: full,
+      runtime_metadata: row.runtime_metadata, tool_input: row.tool_input } });
+  });
+  send({ ...row, ...acpAttempt, type: "assistant_text" });
+  await expect(live).toHaveCount(0);
+  await expect(scroller.getByText("中🎋中🎋……", { exact: true })).toBeVisible();
+  expect(exact).toBe(0);
+  await scroller.getByRole("button", { name: "View full message" }).click();
+  await expect(scroller.getByText(full, { exact: true })).toBeVisible();
+  const committed = { ...base, messages: [row], next_message_seq: 1, oldest_loaded_seq: 0 };
+  replaceOnReconnect(committed);
+  await expect.poll(() => details).toBe(beforeGap + 2);
+  await expect(page.locator(".conn-status.on")).toBeVisible();
+  await expect(scroller.getByText(full, { exact: true })).toBeVisible();
+  await reopen();
+  await expect(scroller.getByText("中🎋…", { exact: true })).toBeVisible();
+  expect(exact).toBe(1);
+  await expect(scroller.getByRole("button", { name: "View full message" })).toBeVisible();
+});
+
+test("AGY root keeps one readable row when a saved block exceeds the identity budget", async ({ page }) => {
+  const { scroller, send, replaceOnReconnect } = await openChat(page, {
+    messages: [], next_message_seq: 0, oldest_loaded_seq: null, has_more_messages: false,
+    root_text_preview: rootPart("Verified ", 0),
+  }, [], { backend: "antigravity-cli" });
+  const prefix = "Verified 中🎋";
+  const detail_ref = "/api/sessions/follow-output/messages/0";
+  const root_text = rootPart("", 0, 0, Buffer.byteLength(prefix)).root_text;
+  const props = { seq: 0, detail_ref, identity_unavailable: true, root_text };
+  const row: Message = { ...props, type: "notice", role: "assistant", body_state: "preview", content: "Unavailable" };
+  let reads = 0;
+  await mockChatGet(page, detail_ref + "?view=browser", async route => {
+    reads++;
+    const full = rootRow(0, rootPart(prefix, 0));
+    await route.fulfill({ json: { seq: 0, role: "assistant", type: "text", content: prefix,
+      runtime_metadata: full.runtime_metadata, tool_input: full.tool_input } });
+  });
+  const live = scroller.locator(".msg-streaming-text");
+  await expect(live).toHaveText("Verified");
+  send(rootFrame(rootPart(prefix, 0)));
+  await expect(live).toHaveText(prefix);
+  send({ ...props, type: "browser_unavailable", message: "Unavailable" });
+  await expect(live).toHaveCount(0);
+  await expect(scroller.getByText(prefix, { exact: true })).toHaveCount(1);
+  await expect(scroller.getByText("Unavailable")).toHaveCount(0);
+  expect(reads).toBe(0);
+  await scroller.getByRole("button", { name: "View full message" }).click();
+  await expect(scroller.getByRole("button", { name: "Show preview" })).toBeVisible();
+  await expect(scroller.getByText(prefix, { exact: true })).toHaveCount(1);
+  const reloaded = page.waitForResponse(response => response.url().endsWith("/follow-output?view=browser"));
+  replaceOnReconnect({ messages: [row], next_message_seq: 1, oldest_loaded_seq: 0, has_more_messages: false });
+  await reloaded;
+  await expect(page.locator(".conn-status.on")).toBeVisible();
+  await expect(scroller.getByText(prefix, { exact: true })).toHaveCount(1);
+  await expect(scroller.getByRole("button", { name: "Show preview" })).toBeVisible();
+  expect(reads).toBe(1);
+});
+
+test("AGY root keeps Refresh history after a late snapshot until the missing row is installed", async ({ page }) => {
+  const first = rootRow(0, rootPart("First", 0));
+  const second = rootRow(1, rootPart("Second", 1));
+  const base = { messages: [first], next_message_seq: 1, oldest_loaded_seq: 0, has_more_messages: false };
+  const missing = { ...base, root_text_commit: { ...acpAttempt, block_seq: 1, committed_seq: 1 }, root_text_recheck: true };
+  const { scroller, updateSnapshot } = await openChat(page, missing, [], { backend: "antigravity-cli" });
+  const retry = page.getByRole("button", { name: "Refresh history" });
+  await expect(retry).toBeVisible();
+  const requests: Route[] = [];
+  await mockChatGet(page, "/api/sessions/follow-output?view=browser", async route => { requests.push(route); });
+  await retry.click();
+  await retry.click();
+  await expect.poll(() => requests.length).toBe(2);
+  await requests[1].fulfill({ json: { id: "follow-output", ...missing, ...dispatchFor(missing) } });
+  await requests[0].fulfill({ json: { id: "follow-output", ...base, ...dispatchFor(base) } });
+  await observeFrames(scroller);
+  await expect(retry).toBeVisible();
+  const saved = { ...base, messages: [first, second], next_message_seq: 2 };
+  updateSnapshot(saved);
+  await retry.click();
+  await expect.poll(() => requests.length).toBe(3);
+  await requests[2].fallback();
+  await expect(scroller.getByText("Second", { exact: true })).toBeVisible();
+  await expect(retry).toHaveCount(0);
+});
+
+function rootHistory(): Message[] {
+  return Array.from({ length: 4 }, (_, index) => ({
+    role: "assistant", type: "text", seq: index + 1, content: `Saved row ${index + 1}`,
+  }));
+}
+
+for (const { kind, wsFirst } of ["saved", "degraded"].flatMap(kind => [{ kind, wsFirst: false }, { kind, wsFirst: true }])) {
+  const scenario = wsFirst ? `keeps the ${kind} prefix when WS starts a retry before the reconnect GET`
+    : `transfers the prefix and selection to a ${kind} row when reconnect starts a retry`;
+  test(`AGY root ${scenario}`, async ({ page }) => {
+    const { scroller, send, replaceOnReconnect } = await openChat(page, 4, [], { backend: "antigravity-cli" });
+    const prefix = "Verified first 中🎋";
+    const full = prefix + "尾";
+    const live = scroller.locator(".msg-streaming-text");
+    send(rootFrame(rootPart(prefix, 0)));
+    await expect(live).toHaveText(prefix);
+    await expect(live).toBeInViewport({ ratio: 1 });
+    if (!wsFirst) await selectLiveWords(live, /Verified first/);
+
+    const row = rootRow(5, rootPart("Verified", 0, 0, Buffer.byteLength(full) - 8));
+    const saved: Message = kind === "saved" ? row : {
+      seq: 5, role: "assistant", type: "notice", body_state: "preview", content: "Unavailable",
+      root_text: { ...row.root_text!, prefix_bytes: 0 }, identity_unavailable: true, detail_ref: row.detail_ref,
+    };
+    let reads = 0;
+    await mockChatGet(page, row.detail_ref + "?view=browser", async route => {
+      reads++;
+      await route.fulfill({ json: { role: row.role, type: row.type, seq: row.seq, content: full,
+        runtime_metadata: row.runtime_metadata, tool_input: row.tool_input } });
+    });
+    const retry = { ...acpAttempt, attempt_id: "retry" };
+    const next = rootPart("Retry output", 0);
+    const history = { messages: [...rootHistory(), saved], next_message_seq: 6, oldest_loaded_seq: 1, has_more_messages: false };
+    const requests: Route[] = [];
+    if (wsFirst) {
+      await mockChatGet(page, "/api/sessions/follow-output?view=browser", async route => {
+        requests.push(route);
+        if (requests.length > 1) await route.fallback();
+      });
+      // The confirmation has no preview. Only the new socket can supply retry output.
+      replaceOnReconnect({ ...history, active_attempt: retry });
+      await expect.poll(() => requests.length).toBe(1);
+      send({ type: "attempt_started", ...retry });
+      send({ ...rootFrame(next), ...retry, runtime_metadata: { ...acpMetadata, ...retry },
+        root_text: { ...next.root_text, ...retry } });
+      await expect(live).toHaveText(next.content);
+      await requests[0].fulfill({ json: { id: "follow-output", ...history, ...dispatchFor(history) } });
+      await expect.poll(() => requests.length).toBe(2);
+    } else {
+      replaceOnReconnect({ ...history, active_attempt: retry, root_text_preview: { ...next, root_text: { ...next.root_text, ...retry } } });
+    }
+    await expect(live).toHaveText(next.content);
+    const prior = scroller.locator('[data-message-key="message:5"]');
+    await expect(prior.getByText(prefix + "…", { exact: true })).toBeVisible();
+    await expect(scroller.getByText(/Verified first/)).toHaveCount(1);
+    if (!wsFirst) {
+      await expect.poll(() => prior.evaluate(element => {
+        const selection = window.getSelection();
+        return selection && element.contains(selection.anchorNode) ? selection.toString() : "";
+      })).toBe("Verified first");
+    }
+    await expect(page.getByRole("button", { name: "Jump to latest", exact: true })).toHaveCount(0);
+    expect(reads).toBe(0);
+    await prior.getByRole("button", { name: "View full message" }).click();
+    await expect(prior.getByText(full, { exact: true })).toBeVisible();
+    await expect(live).toHaveText(next.content);
+    expect(reads).toBe(1);
+    if (wsFirst) expect(requests).toHaveLength(2);
+  });
+}
+
+test("AGY root transfers the selection to the same block when reconnect brings two identical rows", async ({ page }) => {
+  const prefix = rootHistory();
+  const first = rootRow(5, rootPart("Same text twice", 0));
+  const second = rootRow(6, rootPart("Same text twice", 1));
+  const { scroller, send, replaceOnReconnect } = await openChat(page, {
+    messages: prefix, next_message_seq: 5, oldest_loaded_seq: 1, has_more_messages: false,
+    root_text_preview: rootPart("Same text ", 1),
+  }, [], { backend: "antigravity-cli" });
+  const live = scroller.locator(".msg-streaming-text");
+  await expect(live).toHaveText("Same text");
+  send(rootFrame(rootPart("twice", 1, 10)));
+  send(rootFrame(rootPart("twice", 1, 10)));
+  await expect(live).toHaveText("Same text twice");
+  await expect(live).toBeInViewport({ ratio: 1 });
+  await selectLiveWords(live, /text twice/);
+  replaceOnReconnect({ messages: [...prefix, first, second], next_message_seq: 7, oldest_loaded_seq: 1, has_more_messages: false });
+  await expect(scroller.getByText("Same text twice", { exact: true })).toHaveCount(2);
+  await expect(live).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => window.getSelection()?.anchorNode?.parentElement
+    ?.closest("[data-message-key]")?.getAttribute("data-message-key"))).toBe("message:6");
+  expect(await page.evaluate(() => window.getSelection()?.toString())).toBe("text twice");
+  await expect(page.getByRole("button", { name: "Jump to latest", exact: true })).toHaveCount(0);
+});
 
 async function mockHistoryPages(page: Page) {
   const pages: Route[] = [];
@@ -725,6 +955,48 @@ test(`a history prepend keeps the selected assistant activity open at its readin
   await observeFrames(scroller);
   expect(Math.abs((await top()) - before)).toBeLessThanOrEqual(2);
   expect(await node.evaluate(text => text.isConnected && document.getSelection()?.toString())).toBe("Waiting");
+});
+}
+
+for (const named of [true, false]) {
+test(`a history prepend keeps the selected tool result when its opener arrives (named=${named})`, async ({ page }) => {
+  const pages = await mockHistoryPages(page);
+  const row = (seq: number): Message => ({ role: "assistant", type: "text", seq, content: `Tail ${seq}` });
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", tool_call_id: "read" };
+  const detail_ref = "/api/sessions/follow-output/messages/200";
+  const result: Message = { role: "tool", type: "tool_result", seq: 200, runtime_metadata,
+    tool_name: named ? "Read" : undefined, content: "Result preview", body_state: "preview", detail_ref };
+  const { scroller } = await openChat(page, {
+    messages: [result, ...Array.from({ length: 59 }, (_, i) => row(i + 201))],
+    next_message_seq: 260, oldest_loaded_seq: 200, has_more_messages: true,
+  });
+  await mockChatGet(page, detail_ref + "?view=browser", route => route.fulfill({ json: {
+    ...result, body_state: "inline", content: "Selected full result",
+  } }));
+  await expect(scroller.getByText("Tail 259")).toBeInViewport();
+  await scroller.press("Home");
+  await expect.poll(() => pages.length).toBe(1);
+  await scroller.getByRole("button", { name: /Result preview/ }).click();
+  const detail = scroller.locator(".tool-detail").filter({ hasText: "Selected full result" });
+  await expect(detail).toBeInViewport();
+  await observeFrames(scroller);
+  const node = await detail.evaluateHandle(element => {
+    const text = document.createTreeWalker(element, NodeFilter.SHOW_TEXT).nextNode()!;
+    document.getSelection()!.setBaseAndExtent(text, 0, text, 8);
+    return text;
+  });
+  const top = () => detail.evaluate(element => element.getBoundingClientRect().top);
+  const before = await top();
+  const opener: Message = { role: "assistant", type: "tool_use", seq: 199,
+    tool_name: "Read", tool_input: { path: "/notes" }, runtime_metadata };
+  await pages[0].fulfill({ json: { messages: [...Array.from({ length: 199 }, (_, i) => row(i)), opener],
+    oldest_loaded_seq: 0, has_more_messages: false } });
+  const paired = scroller.locator("[data-message-key]").filter({ has: page.getByRole("button", { name: /Read.*notes/ }) });
+  await expect(paired.locator(".msg-tool-result button[aria-expanded=true]")).toHaveCount(1);
+  await expect.poll(async () => Math.abs((await top()) - before)).toBeLessThanOrEqual(2);
+  await observeFrames(scroller);
+  expect(Math.abs((await top()) - before)).toBeLessThanOrEqual(2);
+  expect(await node.evaluate(text => text.isConnected && document.getSelection()?.toString())).toBe("Selected");
 });
 }
 
@@ -1812,6 +2084,122 @@ test(`a new saved ${kind} outside the mounted rows offers a return`, async ({ pa
     });
     expect(paint.equals(await clipped.screenshot())).toBe(true);
   }
+});
+}
+
+for (const width of [320, 720]) {
+test(`folded tools keep one line and selectable original arguments in chat and helper details at ${width}px`, async ({ page }) => {
+  const command = "echo " + "a".repeat(450) + "\necho original-end";
+  const path = "/working/" + "folder/".repeat(80) + "saved-end";
+  const custom = "mcp__" + "custom".repeat(42);
+  const fileInput = (threadId: string) => ({ threadId, turnId: "turn", item: {
+    id: "change", type: "fileChange", status: "inProgress",
+    changes: [{ path, kind: { type: "add" }, diff: "file contents" }],
+  } });
+  const calls = (seq: number, thread: string): Message[] => [
+    { role: "assistant", type: "tool_use", seq, tool_name: "Bash", tool_input: { command },
+      runtime_metadata: { ...identity(thread, "command"), tool_call_id: "command" } },
+    { role: "assistant", type: "tool_use", seq: seq + 1, tool_name: custom, tool_input: { file_path: path },
+      runtime_metadata: { ...identity(thread, "path"), tool_call_id: "path" } },
+    { role: "assistant", type: "tool_use", seq: seq + 2, tool_name: "fileChange", tool_input: fileInput(thread),
+      runtime_metadata: { ...identity(thread, "change"), tool_call_id: "change" } },
+  ];
+  const messages: Message[] = [...calls(1, "root"), { role: "system", type: "native_subagent", seq: 4,
+    runtime_metadata: helper.runtime_metadata, tool_input: helper }, ...calls(5, "helper")];
+  const { scroller } = await openChat(page, { messages, next_message_seq: 8, oldest_loaded_seq: 1, has_more_messages: false });
+  await mockChatGet(page, "/api/sessions/follow-output/native-details/4?view=browser", route => route.fulfill({ json: {
+    anchor_seq: 4, child: helper, availability: "available", messages: calls(5, "helper"), next_after_seq: 7, has_more: false,
+  } }));
+  await page.setViewportSize({ width, height: 850 });
+  const verify = async (parent: Locator, thread: string) => {
+    const bash = parent.getByRole("button", { name: /^Bash/ });
+    const file = parent.getByRole("button", { name: /^mcp__custom/ });
+    const change = parent.getByRole("button", { name: /^fileChange/ });
+    await expect(bash).toBeVisible();
+    await expect(file).toBeVisible();
+    await expect(parent.getByText(/original-end|saved-end/)).toHaveCount(0);
+    await expect(change.locator("code")).toHaveText(path.slice(0, 120));
+    for (const button of [bash, file, change]) {
+      const geometry = await button.evaluate(element => {
+        const name = element.querySelector<HTMLElement>(".tool-name")!;
+        const preview = element.querySelector("code")!;
+        const lines = (node: HTMLElement) => Math.round(node.clientHeight / parseFloat(getComputedStyle(node).lineHeight));
+        return { icons: [...element.querySelectorAll("svg")].map(icon => icon.getBoundingClientRect().width),
+          lines: [lines(name), lines(preview)], nameClipped: name.scrollWidth > name.clientWidth,
+          clipped: preview.scrollWidth > preview.clientWidth, overflow: element.scrollWidth > element.clientWidth };
+      });
+      expect(geometry).toEqual({ icons: [14, 14], lines: [1, 1], nameClipped: button === file, clipped: true, overflow: false });
+    }
+    await bash.click();
+    const body = parent.locator("pre").filter({ hasText: "original-end" });
+    await expect(body).toBeVisible();
+    expect(await body.evaluate(element => {
+      const selection = window.getSelection()!;
+      selection.selectAllChildren(element);
+      const original = selection.toString();
+      selection.removeAllRanges();
+      return { original, wrapped: element.scrollHeight > 3 * parseFloat(getComputedStyle(element).lineHeight),
+        overflow: element.scrollWidth > element.clientWidth };
+    })).toEqual({ original: command, wrapped: true, overflow: false });
+    await bash.click();
+    await file.click();
+    const args = parent.locator("pre").filter({ hasText: "saved-end" });
+    await expect(args).toHaveText(JSON.stringify({ file_path: path }, null, 2));
+    expect(await args.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+    await file.click();
+    await change.click();
+    await expect(args).toHaveText(JSON.stringify(fileInput(thread), null, 2));
+    expect(await args.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+    await change.click();
+    expect(await scroller.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  };
+  await verify(scroller, "root");
+  await scroller.locator(".subagent-card").getByRole("button").click();
+  await verify(scroller.getByRole("region", { name: "Saved helper details" }), "helper");
+});
+}
+
+for (const mounted of [true, false]) {
+test(`a successful zero exit alone offers no return for a ${mounted ? "mounted" : "virtual"} command`, async ({ page }) => {
+  const { scroller, gap, send } = await openChat(page, 4);
+  if (mounted) {
+    const last = scroller.getByText("Saved row 4", { exact: true });
+    const slack = await last.evaluate(element => {
+      window.getSelection()!.selectAllChildren(element);
+      const row = element.closest("[data-message-key]")!;
+      return element.closest(".chat-messages")!.getBoundingClientRect().bottom - row.getBoundingClientRect().bottom;
+    });
+    const viewport = page.viewportSize()!;
+    await page.setViewportSize({ ...viewport, height: viewport.height - Math.floor(slack) });
+  } else {
+    const reference = "/api/sessions/follow-output/messages/5";
+    await mockChatGet(page, `${reference}?view=browser`, route => route.fulfill({ json: {
+      role: "assistant", type: "text", seq: 5, content: "Reading earlier output.\n\n".repeat(55),
+    } }));
+    send({ type: "assistant_text", seq: 5, content: "Preview", body_state: "preview", detail_ref: reference });
+    await scroller.getByRole("button", { name: "View full message" }).click();
+    await expect.poll(gap).toBeGreaterThan(500);
+  }
+  const call = { tool_use_id: "command", runtime_metadata: { request_id: "request", attempt_id: "attempt",
+    tool_call_id: "cmd", record: { version: 1, source: { kind: "acp", root_session_id: "root", session_id: "root" } } } };
+  let seq = mounted ? 5 : 6;
+  send({ ...call, type: "tool_use", tool: "run_command", input: { CommandLine: "true" }, seq: seq++ });
+  const patch = (exit_code: number) => send({ ...call, type: "tool_patch", seq: seq++,
+    content: { mode: "update", raw_output: { exit_code } } });
+  patch(0);
+  send({ ...call, type: "tool_result", tool: "run_command", seq: seq++, output: "", is_error: false,
+    tool_input: { acp_output: "raw_output", _acp: { version: 1, status: "completed" } } });
+  const jump = page.getByRole("button", { name: "Jump to latest", exact: true });
+  const result = scroller.locator(".msg-tool-result");
+  await observeFrames(scroller);
+  await expect(result).toHaveCount(mounted ? 1 : 0);
+  if (mounted) await expect(result).not.toContainText("Exit 0");
+  await expect(jump).toHaveCount(0);
+  patch(7);
+  await expect(jump).toBeVisible();
+  await jump.click();
+  await expect(result).toContainText("Exit 7");
+  await expect(result).toBeInViewport();
 });
 }
 
@@ -3275,6 +3663,27 @@ test("scrolling inside tool output preserves main chat following", async ({ page
   send({ type: "assistant_delta", content: output("After inner scroll") });
   await expect(scroller.getByTestId("streaming-text")).toContainText("After inner scroll line 12");
   await expect.poll(gap).toBeLessThanOrEqual(2);
+});
+
+test("an upward scroll just before expansion keeps the reading row above the growing result", async ({ page }) => {
+  const { scroller, send, gap } = await openChat(page);
+  send({ type: "tool_result", seq: 41, output: "Reading\n".repeat(100) });
+  const header = scroller.locator(".msg-tool-result .tool-header");
+  await expect(header).toBeInViewport({ ratio: 1 });
+  await expect.poll(gap).toBeLessThanOrEqual(2);
+  // Deliver movement and activation within one rendering update. The
+  // list measures the taller row while its direction is still upward.
+  const parked = await header.evaluate(button => new Promise<number>(resolve => {
+    requestAnimationFrame(() => {
+      const viewport = button.closest<HTMLElement>(".chat-messages")!;
+      viewport.scrollTop -= 32;
+      resolve(viewport.scrollTop);
+      (button as HTMLButtonElement).click();
+    });
+  }));
+  await expect(scroller.locator(".tool-detail")).toBeVisible();
+  await observeScrollPosition(scroller, parked);
+  await expect(scroller.getByText("Saved row 40", { exact: true })).toBeInViewport();
 });
 
 test("saved ACP edit reads only its change and keeps manual expansion out of Jump to latest", async ({ page }) => {

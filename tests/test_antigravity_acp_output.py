@@ -1343,11 +1343,16 @@ async def test_interrupted_acp_output_does_not_publish_pending_credential_prefix
                 await _send(socket, sid, "partial", prompt)
                 first_delta = "assistant_thinking_delta" if thinking else "assistant_delta"
                 frames = await _events(socket, lambda event: event["type"] == first_delta)
+                if not thinking:
+                    snapshot = (await client.get(f"/api/sessions/{sid}?view=browser")).json()
+                    assert snapshot["root_text_preview"]["content"] == "Visible before interruption "
+                    assert (work / "fixture-prefix").read_text() not in json.dumps(snapshot)
                 await _stop(socket, sid, frames)
                 frames += await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
         else:
             frames = await _turn(address, sid, "partial", prompt)
         assert frames[-1]["content"]["status"] == ("interrupted" if boundary == "Stop" else "failed")
+        assert (await client.get(f"/api/sessions/{sid}?view=browser")).json()["root_text_preview"] is None
         prefix = (work / "fixture-prefix").read_text()
         saved = await db.load_messages(sid)
         for surface in (frames, saved):
@@ -1409,7 +1414,6 @@ async def test_acp_text_retains_original_segments_when_secret_prefix_does_not_ma
 
 async def test_acp_uses_latest_model_snapshot_after_native_id_commit(acp_installation, monkeypatch):
     boot, db, work, agent_id = acp_installation
-    (work / "config-drift").touch()
     original = db.record_native_input
 
     async def record(session, request, evidence, **kwargs):
@@ -1422,6 +1426,7 @@ async def test_acp_uses_latest_model_snapshot_after_native_id_commit(acp_install
     monkeypatch.setattr(db, "record_native_input", record)
     async with boot(mcp=False) as (client, address):
         sid = await _conversation(client, work, agent_id, model="fixture")
+        (work / "config-drift").touch()
         terminal = (await _turn(address, sid, "configured", "Use the selected model"))[-1]
         assert terminal["content"]["status"] == "success", terminal
         assert [event["model"] for event in _wire(work) if "prompt" in event] == ["fixture"]

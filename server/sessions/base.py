@@ -50,6 +50,7 @@ from ..session_operations import ConversationHandoffSource, OperationKind
 from .fork_directory import ForkDirectoryError, require_saved_copy
 from .observation import RequestObservation
 from .restoration import RestoreOperation
+from .root_text import RootTextStream
 from .runtime_types import SessionAdmissionClosed
 from .submission import (
     RequestCompletion,
@@ -409,10 +410,13 @@ class ActiveRun:
     backend: HarnessRun | None = field(default=None, repr=False)
     # The reaper's clock only applies while a finished process is held.
     held_since: float | None = None
+    # A later claim can end before it ever binds this host.
+    held_settlement: _Settlement | None = field(default=None, repr=False)
     retirements: dict[int, BackendRetirement] = field(default_factory=dict, repr=False)
     # Question admission closes before the settlement loses its last attempt.
     question_attempt_id: str | None = None
     thinking_previews: dict[str | None, ThinkingPreview] = field(default_factory=dict, repr=False)
+    root_text: RootTextStream = field(default_factory=RootTextStream, repr=False)
     question_clock: AttemptClock | None = field(default=None, repr=False)
     idle_warning: IdleWarning | None = None
     knowledge_context: KnowledgeContext | None = None
@@ -474,6 +478,7 @@ class Session:
     # the Task / collab tool call already in the transcript, so this exists
     # to keep a card alive across a browser reload, not across a restart.
     _subagents: dict[str | tuple[str, str, str, str | None], Any] = field(default_factory=dict, repr=False)
+    _subagent_hosts: dict[str | tuple[str, str, str, str | None], str] = field(default_factory=dict, repr=False)
     # Session tree-rewind / fork (session-rewind.md §4). All NULL/False
     # on non-fork sessions. fork_metadata / fork_revert_record hold raw JSON
     # strings (parsed lazily); fork_status drives crash recovery.
@@ -700,7 +705,7 @@ class SessionManagerBase:
                         defer_legacy_cards: bool = False) -> list[dict[str, Any]]:
         raise NotImplementedError  # provided by a mixin
 
-    def _interrupt_legacy_subagents(self, session: Session, reason: str) -> list[dict[str, Any]]:
+    def _interrupt_legacy_subagents(self, session: Session, reason: str, *, host: str | None = None) -> list[dict[str, Any]]:
         raise NotImplementedError  # provided by a mixin
 
     async def _load_agent(self, session: Session) -> dict[str, Any] | None:
@@ -747,7 +752,7 @@ class SessionManagerBase:
         raise NotImplementedError  # provided by a mixin
 
     @staticmethod
-    def _record_subagent(session: Session, update: Any) -> None:
+    def _record_subagent(session: Session, update: Any, *, host: str | None = None) -> None:
         raise NotImplementedError  # provided by a mixin
 
     async def _recover_incomplete_forks(self) -> None:

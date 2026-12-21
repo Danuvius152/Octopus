@@ -10,6 +10,24 @@ const identity = (thread: string) => ({ request_id: "r", attempt_id: "a", native
   thread_id: thread, turn_id: "t", item_id: "same", root_thread_id: "root", root_turn_id: "t",
 } });
 
+test("prepending older calls pairs only unambiguous results of the same attempt and native item", () => {
+  const opening = (seq: number, call: string): Message => ({ role: "assistant", type: "tool_use", seq,
+    tool_name: "Bash", tool_use_id: "provider", runtime_metadata: { ...identity("root"), tool_call_id: call } });
+  const result = (seq: number, call: string): Message => ({ ...opening(seq, call), role: "tool", type: "tool_result",
+    content: `output-${seq}` });
+  const otherAttempt = result(7, "one");
+  otherAttempt.runtime_metadata!.attempt_id = "retry";
+  const otherItem = result(8, "two");
+  otherItem.runtime_metadata!.native!.item_id = "other";
+  const page = [result(5, "two"), result(6, "one"), otherAttempt, otherItem, result(9, "ambiguous"), result(10, "missing")];
+  expect(nativeChatMessages(page)).toEqual(page);
+  const older = [opening(1, "one"), opening(2, "two"), opening(3, "ambiguous"), opening(4, "ambiguous")];
+  expect(nativeChatMessages([...older, ...page])).toEqual([
+    { ...older[0], tool_output_message: page[1] }, { ...older[1], tool_output_message: page[0] },
+    ...older.slice(2), ...page.slice(2),
+  ]);
+});
+
 test("a current ACP observation replaces the previous foreground state and its reason", () => {
   const session = "child-state";
   const send = (seq: number, status: "cancelled" | "running", name: string, description: string) => handleWsMessage({

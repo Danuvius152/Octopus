@@ -143,8 +143,11 @@ def collect(history, now=None):
             for row in rows:
                 retained_sides = set()
                 recent = timestamp(row["created_at"]) >= ordinary_cutoff
+                # A known pre-write refusal changes effect certainty only.
+                # Its proposed bytes never became a historical version.
+                conflict = row["status"] in {"conflict", "rejected"}
                 unresolved = (
-                    row["status"] == "conflict"
+                    conflict
                     and not row["resolved_at"]
                     and timestamp(row["created_at"]) >= conflict_cutoff
                 )
@@ -160,7 +163,7 @@ def collect(history, now=None):
                     if (
                         recent
                         and history_text(row["path"])
-                        and (row["status"] != "conflict" or side == "before")
+                        and (not conflict or side == "before")
                     ):
                         seen = versions.setdefault(row["document_id"], set())
                         if (
@@ -175,7 +178,7 @@ def collect(history, now=None):
                     # Resolved proposals lose their special 90-day protection.
                     # The real before version still follows ordinary retention.
                     if (
-                        row["status"] == "conflict"
+                        conflict
                         and row["resolved_at"]
                         and side == "after"
                         and not safe
@@ -209,7 +212,7 @@ def collect(history, now=None):
                 # identity and qualification. Resolution ends special retention,
                 # but must not turn a structured candidate into an ordinary
                 # path-based restore while its bytes remain available.
-                if row["status"] == "conflict" and not unresolved and not safe and not retained_sides:
+                if conflict and not unresolved and not safe and not retained_sides:
                     expired_proposals += db.execute(
                         "DELETE FROM change_proposals WHERE change_id=?", (row["id"],)
                     ).rowcount

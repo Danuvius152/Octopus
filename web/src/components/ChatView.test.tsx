@@ -13,7 +13,7 @@ import { antigravityCatalogFixture } from "../test-support/backendCatalog";
 import { handleWsMessage } from "../hooks/useWebSocket";
 import { applySessionSnapshot } from "../lib/hydrateSession";
 
-const commandCases = commandCasesData as { message: string; mode: "auto" | "maintain" | null }[];
+const commandCases = commandCasesData;
 
 const session = {
   id: "wiki-session", name: "Wiki chat", working_dir: "/tmp",
@@ -377,6 +377,7 @@ it("shows pause independently while a correction runs, including an empty pendin
   useSessionStore.setState({ sessions: [{ ...session, status: "running" }] });
   useSessionStore.getState().applyDispatchState(session.id, {
     generation: "service-ui", revision: 1, paused: true, active_request_id: "correction", active_operation: "message" as const, items: [],
+    stop_target: { kind: "request", request_id: "correction", attempt_id: null, revision: 1 },
   });
   const sendMessage = vi.fn();
   render(<ChatView sendMessage={sendMessage} interrupt={vi.fn()}
@@ -394,7 +395,7 @@ it("shows the current attempt's idle warning in the heading and preserves a late
   const warning = { attempt_id: request.attempt_id, after_seconds: 300, idle_seconds: 303,
     idle_limit_seconds: 1800, idle_policy_source: "profile", in_flight: "Tool · inspect" };
   const dispatch = { generation: "service-ui", revision: 1, paused: false, active_request_id: request.request_id,
-    active_operation: "message", items: [], idle_warning: warning };
+    active_operation: "message", items: [], stop_target: { ...request, kind: "request", revision: 1 }, idle_warning: warning };
   const activity = { attempt_id: request.attempt_id, idle_limit_seconds: 1800, idle_policy_source: "profile",
     warning_seconds: 300, overall_limit_seconds: 0, coverage: "root", unconfirmed_calls: 2,
     last_activity_scope: "root", last_activity_at: "2026-12-15T12:30:00+00:00" };
@@ -692,23 +693,123 @@ it("keeps a withdrawn receipt read-only when the server does not allow input rec
 });
 
 describe("shared Wiki without a composer switch", () => {
+  it("explains the current action without sending an empty or edited draft", () => {
+    const { input, send, sendMessage } = setup();
+    const details = screen.getByRole("button", { name: "Send action details" });
+    expect(input).toHaveAttribute("placeholder", "Send a message…");
+    expect(send).toBeDisabled();
+    act(() => details.focus());
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Send message");
+    fireEvent.keyDown(details, { key: "Escape" });
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    act(() => {
+      input.focus();
+      useSessionStore.setState({ sessions: [{ ...session, backend: "antigravity-cli", status: "running" }] });
+      handleWsMessage({ type: "dispatch_state", session_id: session.id, dispatch_state: {
+        generation: "service", revision: 1, active_request_id: "original", active_operation: "message",
+        items: [], paused: false,
+      } });
+    });
+    expect(send).toHaveAccessibleName("Queue message");
+    expect(send).toBeDisabled();
+    expect(send).toHaveAttribute("title", "Queue message");
+    expect(screen.queryByText("Queue behind earlier work.")).toBeNull();
+    act(() => details.focus());
+    expect(screen.getByRole("tooltip")).toHaveTextContent(/^Queue message$/);
+    act(() => input.focus());
+    const draft = "  same draft\n  second line";
+    fireEvent.change(input, { target: { value: draft } });
+    expect(send).toBeEnabled();
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    fireEvent.click(details);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(/^Queue message$/);
+    expect(input).toHaveValue(draft);
+    expect(sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("explains active compaction on legacy snapshots until a newer dispatch decision arrives", () => {
+    const { input, send, sendMessage } = setup();
+    const legacy = { generation: "service", revision: 1, active_request_id: "compact-original",
+      active_operation: "compact", paused: false, items: [] };
+    act(() => {
+      useSessionStore.setState({ sessions: [{ ...session, status: "running" }] });
+      handleWsMessage({ type: "dispatch_state", session_id: session.id, dispatch_state: legacy });
+    });
+    expect(screen.getByText("Compacting native context…")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+    expect(input.getAttribute("placeholder")).not.toContain("Esc");
+    expect(send).toHaveAccessibleName("Queue message");
+    expect(send).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Send action details" }));
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Queue until compaction finishes.");
+    expect(send).toHaveAttribute("title", "Queue until compaction finishes.");
+    act(() => {
+      handleWsMessage({ type: "dispatch_state", session_id: session.id,
+        dispatch_state: { ...legacy, revision: 2, input_action: "retiring" } });
+      handleWsMessage({ type: "dispatch_state", session_id: session.id, dispatch_state: legacy });
+    });
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Queue until the current turn finishes.");
+    expect(send).toHaveAttribute("title", "Queue until the current turn finishes.");
+    expect(sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("updates the queue reason without changing the action or replacing a newer draft", () => {
+    const { input, send, sendMessage } = setup();
+    const queued = { generation: "service", revision: 2, active_request_id: "original",
+      active_operation: "message", items: [], paused: false, input_action: "queued",
+      input_reason: "earlier_background" } as const;
+    const emit = (dispatch_state: object) => handleWsMessage({ type: "dispatch_state", session_id: session.id, dispatch_state });
+    act(() => emit(queued));
+    expect(send).toHaveAttribute("title", "Queue behind an earlier background result.");
+    fireEvent.change(input, { target: { value: "New edit" } });
+    act(() => send.focus());
+    act(() => {
+      emit({ ...queued, revision: 3, input_reason: "earlier_compact" });
+      emit(queued);
+    });
+    expect(send).toHaveAccessibleName("Queue message");
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Queue behind pending compaction.");
+    expect(send).toHaveAccessibleDescription("Queue behind pending compaction.");
+    act(() => emit({ ...queued, revision: 4, input_reason: undefined }));
+    expect(send).toHaveAttribute("title", "Queue behind earlier work.");
+    expect(input).toHaveValue("New edit");
+    expect(sendMessage).not.toHaveBeenCalled();
+  });
+
   it("follows the latest dispatch decision and only overlays draft restrictions", () => {
-    const { input } = setup();
+    const { input, send, sendMessage } = setup();
+    const glyph = () => send.querySelector("svg")!.innerHTML;
+    const normal = glyph();
     const snapshot = { generation: "service", revision: 4, active_request_id: "original",
+      stop_target: { kind: "request", request_id: "original", attempt_id: "first-attempt", revision: 3 },
       active_operation: "message", items: [], paused: true, input_action: "steer" } as const;
     act(() => {
       useSessionStore.setState({ sessions: [{ ...session, status: "running", can_steer: false }] });
       handleWsMessage({ type: "dispatch_state", session_id: session.id, dispatch_state: { ...snapshot, items: [] } });
     });
     const readStart = useSessionStore.getState();
-    expect(input).toHaveAttribute("placeholder", expect.stringMatching(/running turn/i));
+    expect(input).toHaveAttribute("placeholder", "Send to the running turn…");
+    expect(send).toHaveAccessibleName("Send to running turn");
+    expect(send).toHaveAttribute("title", "Send to the running turn");
+    const steering = glyph();
+    expect(steering).not.toBe(normal);
+    expect(screen.queryByText("Send to the running turn")).toBeNull();
     expect(screen.queryByText(/Your next message takes priority/)).toBeNull();
     fireEvent.change(input, { target: { value: "/MODEL settings" } });
     expect(screen.getByRole("button", { name: "Open model settings" })).toHaveAttribute("title", "Open model settings");
-    for (const { message, mode } of commandCases) {
+    for (const { message, mode, verifyPath } of commandCases) {
       fireEvent.change(input, { target: { value: message } });
-      expect(screen.getByRole("button", { name: mode === "maintain" ? "Queue message" : "Send to running turn" })).toBeVisible();
+      if (mode === "rewrite" && !verifyPath) {
+        expect(send).toHaveAttribute("title", expect.stringMatching(/first line/));
+        continue;
+      }
+      expect(screen.getByRole("button", { name: mode === "maintain" || mode === "rewrite" ? "Queue message" : "Send to running turn" })).toBeVisible();
+      expect(screen.queryByText("Queue as a separate Wiki request.")).toBeNull();
     }
+    const draft = "  Keep this text";
+    fireEvent.change(input, { target: { value: draft } });
+    act(() => send.focus());
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Send to the running turn");
     for (const [revision, input_action, reason] of [
       [5, "configuration_changed", /running configuration changed/i],
       [6, "steer_pending_limit", /eight/i], [7, "steer_retention_limit", /256/],
@@ -716,7 +817,9 @@ describe("shared Wiki without a composer switch", () => {
       act(() => handleWsMessage({ type: "dispatch_state", session_id: session.id,
         dispatch_state: { ...snapshot, items: [], revision, input_action } }));
       expect(screen.getByRole("button", { name: "Queue message" })).toHaveAttribute("title", expect.stringMatching(reason));
-      expect(screen.getByText(reason, { selector: ".chat-input-bar p" })).toBeVisible();
+      expect(screen.getByRole("tooltip")).toHaveTextContent(reason);
+      expect(send).toHaveAccessibleDescription(reason);
+      expect(new Set([normal, steering, glyph()]).size).toBe(3);
     }
     act(() => {
       handleWsMessage({ type: "status", session_id: session.id, status: "running",
@@ -725,12 +828,21 @@ describe("shared Wiki without a composer switch", () => {
         active_attempt: { request_id: "original", attempt_id: "first-attempt" } }, readStart);
     });
     expect(screen.getByRole("button", { name: "Queue message" }).title).toMatch(/256/);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(/256/);
+    expect(input).toHaveValue(draft);
+    act(() => input.focus());
+    expect(screen.queryByText(/256 inputs/)).toBeNull();
+    fireEvent.change(input, { target: { value: "" } });
+    expect(input).toHaveAttribute("placeholder", "Send to queue, or press Esc to interrupt…");
+    expect(send).toBeDisabled();
+    expect(sendMessage).not.toHaveBeenCalled();
     act(() => handleWsMessage({ type: "dispatch_state", session_id: session.id, dispatch_state: {
-      ...snapshot, revision: 8, input_action: "queued", active_request_id: null, active_operation: null,
+      ...snapshot, revision: 8, input_action: "queued", active_request_id: null, active_operation: null, stop_target: null,
       items: [{ request_id: "earlier", operation: "message", source: "human", summary: "Earlier", priority: true }],
     } }));
     expect(screen.queryByText(/Your next message takes priority/)).toBeNull();
     expect(screen.getByRole("button", { name: "Queue message" }).title).toMatch(/behind earlier work/);
+    expect(input).toHaveAttribute("placeholder", "Send to queue…");
   });
 
   it("shows why a steering input was queued under its original request", () => {
@@ -950,13 +1062,39 @@ describe("shared Wiki without a composer switch", () => {
     expect(sendMessage).toHaveBeenCalledWith(session.id, "What does /compact do?", undefined, undefined, expect.any(String), undefined, session.backend);
   });
 
-  it.each(["请结合共享知识解释这个问题", ...commandCases.map(({ message }) => message)])(
+  it.each(commandCases.filter(c => c.verifyPath))(
+    "keeps the draft until the server confirms a possible literal path: $message", async ({ message, mode }) => {
+      let reply!: (value: { accepted: boolean; message: string }) => void;
+      const { input, send } = setup(() => new Promise<{ accepted: boolean; message: string }>(resolve => { reply = resolve; }));
+      fireEvent.change(input, { target: { value: message } });
+      fireEvent.click(send);
+      const original = message.replaceAll("\r\n", "\n");
+      expect(input).toHaveValue(original);
+      const accepted = mode === "maintain";
+      await act(async () => reply({ accepted, message: accepted ? "" : "Use the first line" }));
+      expect(input).toHaveValue(accepted ? "" : original);
+      if (!accepted) expect(screen.getByRole("alert")).toHaveTextContent(/first line/);
+    },
+  );
+
+  it.each(commandCases.filter(c => c.mode === "rewrite" && !c.verifyPath))(
+    "keeps split Wiki commands in the editor before submission: $message", ({ message }) => {
+      const { input, send, sendMessage } = setup();
+      fireEvent.change(input, { target: { value: message } });
+      fireEvent.click(send);
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(input).toHaveValue(message.replaceAll("\r\n", "\n"));
+      expect(screen.getByRole("alert")).toHaveTextContent(/first line/);
+    },
+  );
+
+  it.each(["请结合共享知识解释这个问题", ...commandCases.filter(c => c.mode !== "rewrite" && !c.verifyPath).map(({ message }) => message)])(
     "sends the original request without an implicit Wiki mode: %s", (message) => {
       const { input, send, sendMessage } = setup();
       expect(screen.queryByRole("button", { name: "Use local Wiki for this message" })).not.toBeInTheDocument();
       fireEvent.change(input, { target: { value: message } });
       fireEvent.click(send);
-      expect(sendMessage).toHaveBeenLastCalledWith(session.id, message.trim(), undefined, undefined, expect.any(String), undefined, session.backend);
+      expect(sendMessage).toHaveBeenLastCalledWith(session.id, message.trim().replaceAll("\r\n", "\n"), undefined, undefined, expect.any(String), undefined, session.backend);
       expect(input).toHaveValue("");
     },
   );
@@ -1044,7 +1182,7 @@ describe("session-owned attachment drafts", () => {
     expect(send).toHaveAttribute("title", "Usage: /compact (no arguments).");
     fireEvent.change(input, { target: { value: "/compact" } });
     expect(send).toHaveAttribute("title", "Queue compaction.");
-    expect(screen.getByText("Queue compaction.")).toBeVisible();
+    expect(screen.queryByText("Queue compaction.")).toBeNull();
     expect(send).not.toBeDisabled();
     fireEvent.click(send);
     await waitFor(() => expect(input).toHaveValue(""));
@@ -1053,7 +1191,8 @@ describe("session-owned attachment drafts", () => {
     expect(screen.getByText("evidence.txt")).toBeVisible();
     if (phase === "uploading") await complete(0, "keep-file");
     fireEvent.change(input, { target: { value: "Read preserved file" } });
-    expect(screen.getByText("Queue attachments for a separate turn.")).toBeVisible();
+    expect(send).toHaveAttribute("title", "Queue attachments for a separate turn.");
+    expect(screen.queryByText("Queue attachments for a separate turn.")).toBeNull();
     fireEvent.click(send);
     expect(sendMessage).toHaveBeenCalledWith(session.id, "Read preserved file", ["keep-file"], undefined, expect.any(String), undefined, session.backend);
   });

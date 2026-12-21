@@ -46,6 +46,12 @@ class TaskWiki(FastMCP):
 
 mcp = TaskWiki("octopus-wiki")
 
+_CONTENT_WRITES = {"organize", "revise", "publish", "restructure"}
+_UNCONFIRMED = {
+    "effect": "unknown",
+    "hint": "Do not repeat the write. Inspect jobs(job_id, view='full') for the original attempt, request, receipt and output revision. Report ambiguity if no unique match exists.",
+}
+
 
 def call(method: str, path: str, *, params=None, body=None) -> dict:
     def request() -> httpx.Response:
@@ -55,9 +61,32 @@ def call(method: str, path: str, *, params=None, body=None) -> dict:
     if method == "GET" or path == "read-many":
         response = request()
     else:
-        with _host.observe_write() as observe:
-            response = observe(request())
-    result = response.json()
+        try:
+            with _host.observe_write() as observe:
+                response = observe(request())
+        except httpx.HTTPError:
+            if path not in _CONTENT_WRITES:
+                raise
+            return _UNCONFIRMED | {"error": "Write response unavailable"}
+    writing = method == "POST" and path in _CONTENT_WRITES
+    try:
+        result = response.json()
+    except ValueError:
+        if not writing:
+            raise
+        result = None
+    if method == "POST" and isinstance(result, dict) and result.get("receipt_id") and result.get("job_id"):
+        from ..wiki.model_response import write_response
+
+        if response.is_error:
+            result.update(error=result.pop("detail", "Verify the original operation"), status=response.status_code)
+        return write_response(result)
+    if writing and (not isinstance(result, dict) or response.status_code == 413
+                    or _host.write_response_is_unknown(response.status_code)):
+        from ..mcp_identity import note_call_effect
+
+        note_call_effect("unknown")
+        return _UNCONFIRMED | {"status": response.status_code, "error": "Write response unavailable or unconfirmed"}
     if response.is_error:
         return {"error": result.get("detail", result), "status": response.status_code,
                 **{key: result[key] for key in ("code", "hint", "response_limit_bytes", "existing_job") if key in result}}
@@ -80,8 +109,9 @@ def search(
 
     Discover unknown locations; read a known path/id/uid directly instead.
     Read several known targets or ranges together with read_many().
-    section/sections give revision-bound positions for read(); snippets are not
-    reading evidence. compact is default; full adds metadata within the same
+    section/sections locate revision-bound windows (up to two in compact).
+    Read the relevant passages with adjacent exceptions, table headers and notes.
+    Snippets are navigation only. full adds metadata within the same
     byte limit. lexical requires all term groups, not necessarily a phrase.
     lexical_partial marks a zero-result relaxation into body-supported concepts;
     match_explanation describes the constraints. Inspect index status/errors
@@ -97,12 +127,18 @@ def search(
 def read_many(items: list[ReadRequest], budget_chars: int = 24000, view: ReadView = "compact", reuse_delivered: bool = False) -> dict:
     """Read requested current passages once, merging overlaps; no model is called.
 
-    Batch already known targets/ranges and provide expected_revision. Reuse
-    current text still in this caller's context and request the missing ranges.
-    items report status and reference actual content in ranges by range_id and
-    start/end. budget_chars counts unique Unicode characters; the complete MCP
+    Pass revision as expected_revision and text_revision as expected_text_revision
+    on continuation. HTML/HTM requires both for start>0, location or reuse_delivered.
+    For a known HTML location first read from 0 without location or reuse.
+    On changed restart that item from 0 and relocate. range_id is local to this result.
+    Reuse current text still in this caller's context and request the missing ranges.
+    Use read_many(items=[{"doc": "note.md", "start": 7, "length": 19}]) for
+    [7,26). Match items[].range_id to ranges[].id and use actual start/end
+    within merged text. budget_chars counts unique Unicode characters; the complete MCP
     envelope is separately capped at 32768 UTF-8 bytes in both views. Follow
-    next_start for partial/budget results; unseen ranges never count as read.
+    each item's next_start while the target has gaps, even on ok: retained
+    [3,6) can split [0,10) into [0,3) now and [6,10) next. Follow next_start
+    for partial and budget_exhausted items too. Unseen ranges never count as read.
     full adds metadata; oversized metadata needs compact or fewer documents.
     location reads a cited heading, block or lines directly. Set reuse_delivered
     only while this task's previous text is still in context; already_delivered
@@ -125,16 +161,20 @@ def read(
     location: str | None = None,
     source_cursor: str | None = None,
     source_limit: int = 8,
+    expected_text_revision: str | None = None,
 ) -> dict:
     """Read one current document slice, not the vault; no model is called.
 
     Use a known path/id/uid directly; batch multiple known ranges in read_many().
-    start/length are Unicode character offsets. Keep revision and follow
+    Pass revision as expected_revision and text_revision as expected_text_revision.
+    HTML/HTM requires both for start>0 or location. First read from 0 without
+    location to obtain versions. On status 409 restart from 0 and relocate.
+    start/length are Unicode character offsets. Follow
     next_start; only returned content counts as read. Both views cap the full
     MCP envelope at 32768 UTF-8 bytes, independently of requested characters.
     full adds metadata; oversized metadata requires compact.
     location selects cited lines/heading/block; follow next_start within that
-    location. sources includes bounded current dependency facts; source_cursor
+    location. sources lists registered dependencies, not every inline link; source_cursor
     continues only those facts and never grants a body read. Long display labels
     are clipped independently; omitted source facts include recovery pointers to
     the current original declaration, never a substitute reading proof.
@@ -150,9 +190,23 @@ def read(
 def info(view: ReadView = "compact") -> dict:
     """Get vault identity, curator, current scope and compact health; no vault summary.
 
-    Explicit view=full returns complete diagnostics instead of error samples.
+    Start with info() when coverage matters. Compare index_error_count with
+    len(index_errors); index_errors_truncated may only mean clipped wording.
+    Use index_errors() for omitted rows or if info(view="full") exceeds the limit.
     """
     return call("GET", "info", params={"view": view})
+
+
+@mcp.tool()
+def index_errors(limit: int = 100, cursor: str | None = None) -> dict:
+    """List read-only index errors, including vault and non-Markdown errors.
+
+    Start at index_errors(), not after the samples. Pass next_cursor as cursor
+    until null. On 409 discard all pages and restart. If unstable, oversized
+    or coverage_unknown, report uncertain coverage. document_too_large limits
+    the original file; a shorter read cannot recover it.
+    """
+    return call("GET", "index-errors", params={k: v for k, v in locals().items() if v is not None})
 
 
 @mcp.tool()
@@ -194,7 +248,11 @@ def list_documents(
 
 @mcp.tool()
 def graph(doc: str, offset: int = 0, limit: int = 100, cursor: str | None = None) -> dict:
-    """Read outgoing and reverse relations from the index without changing notes."""
+    """Locate a missing reference with graph(doc=path_or_id).
+
+    Check edges from/to against nodes, page with the same doc and cursor=next_cursor
+    if needed, then read the target. Edges alone provide no body evidence.
+    """
     return call("GET", "graph", params={key: value for key, value in locals().items() if value is not None})
 
 
@@ -447,7 +505,9 @@ def revise(request: Revision) -> dict:
     Current task, assignment, revision, block hash, original words and actual
     read coverage are required. Prior human edits do not bar maintenance.
     Patch cannot replace a whole document. Other words and omitted fields stay.
-    Confirm repeated source resources by their original location. Confirmation
+    For repeated resources select the original occurrence or original_location.
+    Set location to the current passage. For HTML/HTM include the current
+    text_revision alongside revision after reading the entire passage. Confirmation
     records checked versions in its receipt, preserving article bytes/revision;
     source_refs reports confirmed_revision separately from the original revision.
     readback reports surviving final changes from this job, including structural
@@ -491,7 +551,8 @@ def cancel_job(job_id: str, expected_attempt: int | None = None, expected_vault_
 def retry_job(job_id: str, expected_attempt: int | None = None, expected_vault_id: str | None = None) -> dict:
     """Resume unfinished work after retirement; completed jobs return their original result.
 
-    Unconfirmed original recording is verified without starting another model.
+    Unknown execution or effects block the whole job. Verify the original
+    request and receipts without starting another model.
     Cancellation pending/unconfirmed blocks retry. Original receipts and reread budgets remain.
     An accepted continuation returns to this dispatching request; old chat subscriptions
     do not own its result. Do not pre-review the note merely to resume retained work.

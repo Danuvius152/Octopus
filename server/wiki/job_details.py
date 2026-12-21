@@ -1,6 +1,6 @@
 """Read-only projections of the original item, execution and file receipts."""
 
-from . import grants, job_items
+from . import job_items
 from .history import WikiHistory
 from .store import WikiError
 
@@ -9,27 +9,22 @@ def receipt_attempt(receipt):
     return receipt["details"].get("execution", {}).get("attempt")
 
 
+def readback_status(receipt):
+    # A receipt records obligations, not proof that a worker read the output.
+    plan = receipt["details"].get("readback")
+    if not plan or plan.get("revision") != receipt["output_revision"] or receipt["status"] != "applied":
+        return "unknown"
+    if plan.get("uncertain") or plan.get("ranges") or plan.get("metadata"):
+        return "unverified"
+    return "not_required"
+
+
 def actions(jobs, job):
     stopped = job["status"] not in {"queued", "running"}
-    reason = None
-    if stopped:
-        try:
-            jobs.require_retired(job)
-        except WikiError as error:
-            if error.status != 409:
-                raise
-            reason = str(error)
-    settled = job["settlement_phase"] not in {"pending", "attention", "unconfirmed"}
-    scope = (job["grant"] is not None and not grants.scope_blocked(job.get("error"))
-             and job["grant"]["registration_generation"] == jobs.registration["registration_generation"])
-    needs_material = bool(job["payload"].get("material")
-                          and not any(item.get("kind") != "creation" for item in job["items"]))
-    unfinished = needs_material or any(item["status"] != "done" and not job_items.unresolved(item)
-                     and item["status"] not in {"unknown", "verifying", "excluded"}
-                     and not item.get("receipt_id") and not item.get("output_change_id") for item in job["items"])
-    return {"verify": stopped and reason is None, "retry": stopped and reason is None and settled and scope and unfinished,
-            "readmit": stopped and reason is None and settled and not scope,
-            "blocked_reason": reason}
+    blocked = jobs.control_blockers(job)
+    return {"verify": stopped and blocked["retirement"] is None,
+            "retry": blocked["retry"] is None, "readmit": blocked["readmit"] is None,
+            "blocked_reason": blocked["retirement"]}
 
 
 def detail(jobs, job_id, *, attempt=None, offset=0, limit=30):
@@ -65,7 +60,8 @@ def detail(jobs, job_id, *, attempt=None, offset=0, limit=30):
                             "revision": receipt["output_revision"], "current_path": current["path"] if current else None,
                             "current_revision": current["revision"] if current else None, "operation": receipt["operation"],
                             "status": receipt["status"], "reason": receipt["reason"], "change_id": receipt["change_id"],
-                            "attempt": original_attempt, "details": receipt["details"]})
+                            "attempt": original_attempt, "details": receipt["details"],
+                            "readback_status": readback_status(receipt)})
     return {"job_id": job_id, "vault_id": jobs.registration["vault_id"], "state_version": job["state_version"],
             "current_attempt": job["attempt"], "attempt": selected, "attempts": sorted(attempts), "status": job["status"],
             "settlement_phase": job["settlement_phase"], "error": error,

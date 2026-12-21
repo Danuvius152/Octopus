@@ -261,7 +261,10 @@ export function projectVersionedToolRows(rows: Message[]): Message[] {
 
 /** Complete a single saved body and replay the same call's later facts. */
 export function withFullToolRecord(message: Message, body: Message): Message {
-  return message.tool_records ? withFullToolRecords(message, [body]) : body;
+  if (message.tool_records) return withFullToolRecords(message, [body]);
+  if (message.tool_output_message) return body.type === "tool_result"
+    ? { ...message, tool_output_message: body } : { ...body, tool_output_message: message.tool_output_message };
+  return body;
 }
 
 export function savedToolRowKey(row: MessageInput): string | undefined {

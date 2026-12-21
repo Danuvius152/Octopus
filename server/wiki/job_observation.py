@@ -4,6 +4,7 @@ from typing import Any
 
 from ..mcp_identity import McpScope
 from .contracts import JobSnapshot
+from .job_execution import pending_index_count
 from .registry import registry
 from .store import WikiError
 from .tasks import tasks
@@ -38,6 +39,10 @@ def _current_cards(user_id: str | None, cards: list[dict[str, Any]], scope: McpS
                 "JOIN wiki_job_outbox o ON o.job_id=s.job_id AND o.state_version=s.state_version WHERE j.id=?",
                 (card["job_id"],),
             ).fetchone()
-            result.append(card if row is None else card | JobSnapshot.model_validate_json(row[0]).model_dump()
-                          | {"current_state": "available"})
+            if row is None:
+                result.append(card)
+                continue
+            snapshot = JobSnapshot.model_validate_json(row[0])
+            pending = pending_index_count(db, card["job_id"]) if snapshot.effects.index_pending else 0
+            result.append(card | snapshot.model_dump() | {"current_state": "available", "current_index_pending": pending})
         return result

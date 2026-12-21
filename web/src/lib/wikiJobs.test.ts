@@ -31,12 +31,14 @@ it("never replaces a newer completed version with a delayed running snapshot", (
 
 it("updates current availability independently of version while retaining the newest saved facts", () => {
   const store = useSessionStore.getState();
-  store.mergeWikiJobs("original", [wikiJob({ state_version: 5, current_state: "available" })]);
+  const saved = wikiJob({ state_version: 5, current_state: "available", current_index_pending: 0,
+    effects: { recorded: 2, applied: 2, index_pending: 1 } });
+  store.mergeWikiJobs("original", [saved]);
   store.mergeWikiJobs("original", [wikiJob({ state_version: 3, status: "queued", current_state: "unavailable" })]);
   expect(useSessionStore.getState().wikiJobs.original[0])
-    .toMatchObject({ state_version: 5, status: "running", current_state: "unavailable" });
-  store.mergeWikiJobs("original", [wikiJob({ state_version: 5, current_state: "available" })]);
-  expect(useSessionStore.getState().wikiJobs.original[0].current_state).toBe("available");
+    .toMatchObject({ state_version: 5, status: "running", current_state: "unavailable", current_index_pending: null });
+  store.mergeWikiJobs("original", [saved]);
+  expect(useSessionStore.getState().wikiJobs.original[0]).toEqual(saved);
 });
 
 it.each(["account", "service", "initial-null-generation"])("rejects a late response after %s changes", async (change) => {

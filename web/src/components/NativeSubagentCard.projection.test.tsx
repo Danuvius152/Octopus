@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { Profiler } from "react";
 import { VirtuosoMockContext } from "react-virtuoso";
 import * as streamingText from "../hooks/useStreamingTextNode";
@@ -68,11 +68,11 @@ it("keeps expanded command audit rows and selection when a newly linked call pre
     owner={nativeOutput.nativeWorkKey(metadata)} /></div>);
   const button = screen.getByRole("button", { name: /Antigravity native command.*Exit code 7/ });
   fireEvent.click(button);
-  expect(await screen.findByText("tool_use · run_command")).toBeVisible();
+  expect(await screen.findByRole("button", { name: "run_command" })).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "More saved items" }));
-  const audit = await screen.findByText("tool_use · command_status");
+  const audit = await screen.findByRole("button", { name: "command_status" });
   const row = audit.closest(".rounded") as HTMLElement;
-  fireEvent.click(within(row).getByRole("button", { name: "View full message" }));
+  fireEvent.click(audit);
   const full = await within(row).findByText(/Selected audit body\./);
   const range = document.createRange();
   range.selectNodeContents(full);
@@ -89,9 +89,13 @@ it("keeps expanded command audit rows and selection when a newly linked call pre
       } } } }]));
     expect(full).toBeVisible();
     releaseRefresh();
-    expect(await screen.findByText(/Earlier query/)).toBeVisible();
+    await waitFor(() => expect(screen.getAllByRole("button", { name: "command_status" })).toHaveLength(2));
+    const [prior, current] = screen.getAllByRole("button", { name: "command_status" });
+    expect(current).toBe(audit);
+    fireEvent.click(prior);
+    expect(screen.getByText(/Earlier query/)).toBeVisible();
     expect(button).toHaveAttribute("aria-expanded", "true");
-    expect(within(row).getByRole("button", { name: "Show preview" })).toHaveAttribute("aria-expanded", "true");
+    expect(audit).toHaveAttribute("aria-expanded", "true");
     expect(within(row).getByText(/Selected audit body\./)).toBe(full);
     expect(selection.toString()).toContain("Selected audit body.");
     expect(scroll.scrollTop).toBe(180);

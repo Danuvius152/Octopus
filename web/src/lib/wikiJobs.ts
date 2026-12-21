@@ -29,7 +29,12 @@ function wikiGeneration(state: ReturnType<typeof useSessionStore.getState>, sess
 export function useWikiGeneration(sessionId: string) {
   return useSessionStore((state) => wikiGeneration(state, sessionId));
 }
+export function pendingWikiVersion(sessionId: string, card: JobIdentity, state = useSessionStore.getState()) {
+  return state.wikiJobDirty[sessionId]?.[`${card.vault_id}/${card.job_id}`]?.state_version ?? 0;
+}
 function awaitingConfirmation(state: ReturnType<typeof useSessionStore.getState>, sessionId: string, card: WikiJobCard) {
+  // A WS notification supersedes old actions even while list recovery stalls.
+  if (pendingWikiVersion(sessionId, card, state) > card.state_version) return true;
   const generation = wikiGeneration(state, sessionId);
   if (!generation) return false;
   const confirmation = state.wikiJobConfirmations[wikiJobConfirmationKey(generation, card)];
@@ -130,7 +135,7 @@ function readError(sessionId: string, error: string | null): void {
 
 export function isWikiJobComplete(card: WikiJobCard): boolean {
   return card.current_state !== "unavailable" && card.status === "completed" && ["none", "confirmed"].includes(card.settlement_phase)
-    && (card.recording_pending ?? 0) === 0 && (card.effects?.index_pending ?? 0) === 0;
+    && (card.recording_pending ?? 0) === 0 && (card.current_index_pending ?? card.effects?.index_pending ?? 0) === 0;
 }
 
 function cardsFrom(value: unknown): WikiJobCard[] {
@@ -141,6 +146,7 @@ function cardsFrom(value: unknown): WikiJobCard[] {
     typeof card.status !== "string" || typeof card.scope !== "string" ||
     typeof card.received_at !== "string" || !card.progress ||
     (card.current_state !== undefined && !["available", "unavailable"].includes(card.current_state)) ||
+    (card.current_index_pending != null && (!Number.isInteger(card.current_index_pending) || card.current_index_pending < 0)) ||
     ["total", "completed", "attention", "failed"].some((key) =>
       !Number.isInteger(card.progress[key]) || card.progress[key] < 0) ||
     !Array.isArray(card.outcome_refs) || card.outcome_refs.some((ref: Record<string, unknown>) =>
@@ -202,7 +208,7 @@ export function refreshWikiJobs(sessionId: string, offset = 0, signal?: AbortSig
       const state = useSessionStore.getState();
       const dirty = { ...state.wikiJobDirty[sessionId] };
       for (const card of state.wikiJobs[sessionId] ?? []) {
-        if (awaitingConfirmation(state, sessionId, card)) dirty[`${card.vault_id}/${card.job_id}`] = card;
+        if (awaitingConfirmation(state, sessionId, card)) dirty[`${card.vault_id}/${card.job_id}`] ??= card;
       }
       for (const target of Object.values(dirty)) {
         if (loading.get(sessionId) !== pending || !scopeIsCurrent(scope)) return count;
@@ -403,6 +409,7 @@ export async function loadWikiJobDetail(card: JobIdentity, attempt: number, offs
   try {
     const detail = await readJob<WikiJobDetail>(card, "details", new URLSearchParams({ attempt: String(attempt), offset: String(offset) }), signal);
     if (detail.job_id !== card.job_id || detail.vault_id !== card.vault_id || detail.attempt !== attempt) throw new Error("Wiki task detail identity changed.");
+    if (!Number.isSafeInteger(detail.state_version) || detail.state_version < 0) throw new Error("Invalid Wiki task detail version.");
     return detail;
   } catch (failure) {
     if (failure instanceof WikiJobReadError && failure.status === 404) return null;

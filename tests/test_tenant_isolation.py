@@ -30,6 +30,7 @@ from server.main import app
 from server.routers import agents as agents_router
 from server.routers import connectors as connectors_router
 from server.routers import delegations as delegations_router
+from server.routers import schedules as schedules_router
 from server.session_manager import session_manager
 from server.users import UserManager
 from server.workspace import WorkspaceError, paths_for
@@ -84,6 +85,7 @@ async def two_accounts(tmp_path, monkeypatch):
     await session_manager.initialize(db)
     agents_router.set_manager(AgentManager(db))
     monkeypatch.setattr(connectors_router, "_manager", ConnectorManager(db))
+    monkeypatch.setattr(schedules_router, "_db", db)
     users = UserManager(db)
     deps.set_user_manager(users)
 

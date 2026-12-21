@@ -45,6 +45,14 @@ def test_explicit_read_keeps_local_and_web_requirements_without_submission_permi
     assert context.maintenance.may_submit is False
 
 
+@pytest.mark.parametrize("parent_mode,child_mode", [("read", None), ("auto", "read")])
+def test_read_limit_takes_precedence_over_split_child_command(parent_mode, child_mode):
+    parent = admit(session_id="parent", request_id="r", user_id="reader", prompt="Question", selected=parent_mode)
+    child = derive(AdmittedRequest(parent.origin, parent), "/wiki\nmaintain Library/X.md", selected=child_mode)
+    assert child.execution.mode == "read"
+    assert not child.execution.maintenance.may_submit
+
+
 def test_web_subtask_returns_to_the_direct_parent_with_its_full_source_contract():
     parent = admit(
         session_id="parent", request_id="parent-request", user_id="reader",

@@ -117,6 +117,7 @@ async def test_old_chat_reads_current_attempt_after_human_retry_and_all_notifica
     )
     assert card["origin_request_id"] == before["origin_request_id"]
     assert card["current_state"] == "available"
+    assert card["current_index_pending"] == 0
     detail = await client.get(f"/api/wiki/jobs/{job['id']}/details", params={"attempt": card["attempt"]})
     assert detail.status_code == 200 and detail.json()["current_attempt"] == current["attempt"]
     stale = await client.post(f"/api/wiki/jobs/{job['id']}/retry", json={
@@ -153,6 +154,7 @@ async def test_unreadable_current_job_keeps_only_its_original_summary(jobs, clie
     assert response.status_code == 200, response.text
     card = response.json()[0]
     assert card["current_state"] == "unavailable"
+    assert card["current_index_pending"] is None
     assert card["state_version"] == json.loads(original["body"])["state_version"]
     assert card["error"] is None and "current private detail" not in response.text
     assert card["scope"] == json.loads(original["body"])["scope"]

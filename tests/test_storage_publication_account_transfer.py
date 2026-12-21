@@ -161,6 +161,34 @@ async def test_account_transfer_preserves_retired_reports_and_restricted_agents(
         await database.close()
 
 
+@pytest.mark.parametrize("during_pause", [False, True])
+def test_account_export_preserves_an_unfinished_publication(installation, tmp_path, during_pause):
+    source = Path(installation.db_path)
+    with closing(sqlite3.connect(source)) as stored:
+        owner, = stored.execute("SELECT id FROM users").fetchone()
+    archive = tmp_path / "refused.zip"
+    receipt = Path(installation.db_path + ".publication-start")
+    events = []
+
+    @contextmanager
+    def pause():
+        events.append("pause")
+        if during_pause:
+            receipt.write_bytes(b"reserved")
+        try:
+            yield
+        finally:
+            events.append("resume")
+
+    if not during_pause:
+        receipt.write_bytes(b"reserved")
+    with pytest.raises(InstallationError, match="original release"):
+        export_account(installation, owner, archive, home=source.parent, pause=pause())
+    assert events == (["pause", "resume"] if during_pause else [])
+    assert not archive.exists()
+    assert receipt.read_bytes() == b"reserved"
+
+
 def test_account_export_rejects_format_18_without_modifying_source(installation, tmp_path):
     source = Path(installation.db_path)
     with closing(sqlite3.connect(source)) as stored, stored:

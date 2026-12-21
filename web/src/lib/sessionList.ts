@@ -85,12 +85,18 @@ export class SessionList {
   // Provisional identities only until the inclusive confirmation succeeds.
   // They never filter incoming rows or claim deletion by themselves.
   private unconfirmedMissing = new Set<string>();
+  // A list status can arrive before the full dispatch snapshot. It orders
+  // list projections only and must never supply a Stop or steer target.
+  private statusOrder = new Map<string, Pick<DispatchState, "generation" | "revision">>();
   private unsubscribe: () => void;
 
   constructor() {
     this.unsubscribe = useSessionStore.subscribe((state, before) => {
       const account = state.accountGeneration !== before.accountGeneration || state.token !== before.token;
       if (!account && state.dispatchGeneration === before.dispatchGeneration) return;
+      for (const [id, order] of this.statusOrder) {
+        if (account || order.generation !== state.dispatchGeneration) this.statusOrder.delete(id);
+      }
       if (!account) for (const observation of this.observations.keys()) {
         if (observation.scope.generation === null) observation.initialGeneration =
           observation.initialGeneration === undefined && before.dispatchGeneration === null ? state.dispatchGeneration : null;
@@ -107,6 +113,8 @@ export class SessionList {
       } else if (this.engaged) this.invalidate();
     });
   }
+
+  get connectionGeneration(): number { return this.connection; }
 
   private scope(start = useSessionStore.getState()): Scope {
     return { account: start.accountGeneration, token: start.token, generation: start.dispatchGeneration, connection: this.connection };
@@ -474,9 +482,24 @@ export class SessionList {
     }
     return this.row(info);
   }
+  private staleStatus(id: string, generation: string, revision?: number): boolean {
+    const state = useSessionStore.getState();
+    return state.retiredDispatchGenerations.includes(generation) ||
+      [state.dispatchStates[id], this.statusOrder.get(id)].some(order =>
+        order?.generation === generation && revision !== undefined && revision < order.revision);
+  }
+  status(id: string, data: Pick<SessionInfo, "status"> & Partial<Pick<SessionInfo,
+    "input_action" | "input_reason" | "can_steer">> & Partial<Pick<DispatchState, "generation" | "revision">>) {
+    const { generation, revision, status, input_action, input_reason, can_steer } = data;
+    if (generation && this.staleStatus(id, generation, revision)) return;
+    if (generation && revision !== undefined) this.statusOrder.set(id, { generation, revision });
+    this.patch(id, {
+      status, ...(input_action === undefined ? {} : { input_action, input_reason: input_reason ?? null }),
+      ...(can_steer === undefined ? {} : { can_steer }),
+    });
+  }
   detail(info: SessionInfo, observation: SessionObservation, dispatch: DispatchState | null): boolean {
-    const known = useSessionStore.getState().dispatchStates[info.id];
-    if (dispatch && known?.generation === dispatch.generation && known.revision > dispatch.revision) return false;
+    if (dispatch && this.staleStatus(info.id, dispatch.generation, dispatch.revision)) return false;
     return this.row(info, observation, dispatch?.generation);
   }
   metadata(info: SessionInfo, observation: SessionObservation): boolean {
@@ -791,6 +814,7 @@ export class SessionList {
   }
   private forget(id: string): void {
     this.invalidateTarget(id);
+    this.statusOrder.delete(id);
     this.unconfirmedMissing.delete(id);
     const store = useSessionStore.getState();
     const wasActive = store.activeSessionId === id;

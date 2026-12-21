@@ -56,27 +56,38 @@ from .backend_inputs import (
     worktree_inputs,
 )
 from .backend_ledger import (
+    DeliveryReference,
     FileSelection,
     KnownFailures,
     Ledger,
+    check_history,
+    delivery_digest,
+    failure_checkpoint,
+    history_marker,
     read_ledger,
     selection_path,
     selection_references,
 )
 from .backend_pytest import (
+    TestCase,
     complete_failure_stream,
     complete_timing,
     failure_stream_path,
     native_cases,
+    native_failure_nodes,
     native_worker_inputs,
+    parse_worker_events,
     phase_timing_paths,
     require_complete_phases,
     require_same_nodes,
+    unresolved_failure,
+    validate_crash_failures,
     validate_execution,
     verify_skips,
+    worker_events_path,
     worker_impact,
 )
-from .check_evidence import Evidence
+from .check_evidence import Evidence, fingerprint, stable_bytes
 from .check_temp import (
     RUNTIME_ENV,
     TMPFS_ENV,
@@ -595,6 +606,7 @@ def first_pytest_failure(path: Path) -> dict[str, Any] | None:
 def run_gate(
     gate: Gate, output: Path | None, row: dict[str, Any], save_progress: Callable[[], None] | None = None,
     *, caller: int | None = None, verification: InputVerification | None = None,
+    project_env: vitest_project.ProjectEnvironment | None = None,
 ) -> None:
     argv = list(gate.argv)
     report = None
@@ -608,7 +620,8 @@ def run_gate(
             argv += ["--reporter=default", "--reporter=json", f"--outputFile={report}"]
             evidence = output / f"{gate.id}-diagnostics"
             row["diagnostics"] = str(evidence)
-            environment = dict(os.environ) if gate.vitest_project is None else vitest_project.environment()
+            assert (project_env is None) == (gate.vitest_project is None)
+            environment = dict(os.environ if project_env is None else project_env.launch)
             if gate.vitest_project == "tooling":
                 # The outer gate owns cancellation. Tooling fixture runners
                 # do not share the outer command's Playwright reservation.
@@ -854,6 +867,7 @@ class NativeBackendResult:
     selection: dict[str, FileSelection]
     failed: dict[str, dict[str, list[str]]]
     can_reuse_files: bool
+    streams_complete: bool
     passed_nodes: frozenset[str] = frozenset()
     gaps: frozenset[str] = frozenset()
     affected: frozenset[str] = frozenset()
@@ -965,12 +979,22 @@ class NativeBackendResult:
 
     def save_failures(
         self, path: Path, active: Ledger | None, collection: Ledger, row: dict[str, Any],
+        *, delivery_root: Path | None = None,
     ) -> Ledger:
         # Required before settlement, even when no pass can be published.
         saved = active or collection
         if self.failed:
             row["keep_failure"] = saved.record_failures(collection, self.failed, row["report"], self.workers)
+            if delivery_root:
+                head = row["inputs"]["head"]
+                saved.receipts = saved.history_for(head)
+                saved.receipt_head = head if head != saved.head else None
+                record_delivery(delivery_root, row, self, saved, collection)
+                saved.receipts.append(DeliveryReference.from_failure(row))
+                row["delivery_attempt"].prepare(saved.receipts[-1], collection, self.failed)
             atomic_json(path, saved.as_json(), dispatch_directory=targeted_directory())
+            if delivery_root:
+                row.pop("delivery_attempt").commit(path, head, saved.receipts)
         return saved
 
     def settle_files(
@@ -979,6 +1003,8 @@ class NativeBackendResult:
     ) -> None:
         if saved:
             updated.failed = saved.failed
+            updated.receipts = saved.history_for(inputs.git.head).copy()
+            updated.receipt_head = None
         if group := updated.failed.get(updated.shared_key):
             group.files.update(updated.files)
         covered = self.reusable_files
@@ -1021,6 +1047,90 @@ class NativeBackendResult:
                     updated.excluded.add(code)
 
 
+def backend_failure_scope(detail: dict[str, Any], snapshot: BackendInputs) -> tuple[str | None, dict[str, Any]]:
+    """Use the same teardown observations for settlement and read-only diagnostics."""
+    blocker = "teardown failed" if detail["raw_teardown_failures"] else None
+    effects = {}
+    for failure in detail["failures"]:
+        if failure.get("test_body") is not True:
+            blocker = "failure outside the test body"
+            continue
+        node = failure["nodeid"]
+        teardown = detail["phases"][node][-1]
+        consumers = teardown.get("consumers")
+        if not isinstance(consumers, list) or not set(consumers) <= snapshot.files.keys():
+            blocker = blocker or "unknown write scope"
+            consumers = None
+        if consumers != []:
+            effects[node] = {"reason": teardown.get("write_reason") or "other unknown", "consumers": consumers}
+    return blocker, effects
+
+
+def verified_worker_inputs(
+    diagnostics: dict[str, Any], worker_events: list[dict[str, Any]], cases: list[TestCase],
+) -> set[str]:
+    plugins = native_worker_inputs(diagnostics, worker_events)
+    selected_digest = json_digest(sorted(case.nodeid for case in cases))
+    for observation in worker_events or [diagnostics]:
+        if observation["eligible_sha256"] != selected_digest:
+            raise ValueError("Pytest selection disagrees with discovered offline nodes")
+    return plugins
+
+
+def read_native_reports(
+    row: dict[str, Any], targets: tuple[str, ...], limit: int, *, recovery: bool = False,
+) -> tuple[dict[str, Any], list[TestCase], set[str], set[str], bool, bool]:
+    """Apply the same native checks at dispatch and after evidence restoration."""
+    full = targets == ("tests/",)
+    if row.get("retired") is not True:
+        raise ValueError("Native pytest retirement was not confirmed")
+    execution = Path(row["execution_context"])
+    junit = Path(row["report"])
+    evidence = row["evidence"] = Evidence(str(junit))
+    execution_bytes = evidence.read(execution)
+    diagnostics = json.loads(execution_bytes)
+    row["failed_nodes"] = sorted({failure["nodeid"] for failure in diagnostics["failures"] if failure["nodeid"]})
+    row["review_nodes"] = native_failure_nodes(diagnostics)
+    junit_bytes = evidence.read(junit)
+    row["required_detail"] = events = worker_events_path(execution)
+    worker_events = parse_worker_events(evidence.read(events, sync=True))
+    skipped = verify_skips(diagnostics, worker_events, row["capabilities"], row)
+    # A skipped module may be the only target. Verify the native exit 5
+    # and retain the collector identity before rejecting the gate.
+    allow_empty = not full or bool(diagnostics["collection_skips"])
+    cases = native_cases(diagnostics, allow_empty=allow_empty)
+    requested = diagnostics["workers_requested"]
+    selection = {
+        "targets": list(targets), "marker": HERMETIC_PYTEST_SELECTION,
+        "distribution": row["requested_distribution"] if requested else "no",
+        "workers_started": min(requested, limit), "worker_limit": limit,
+    }
+    for key, value in selection.items():
+        if diagnostics[key] != value:
+            raise ValueError(f"Actual pytest {key} disagrees with the requested selection: {execution}")
+    if diagnostics["keyword"]:
+        raise ValueError(f"Unexpected pytest keyword selection: {execution}")
+    if recovery and diagnostics["worker_crashes"]:
+        validate_crash_failures(diagnostics, row["returncode"], junit_bytes,
+                                evidence.read(failure_stream_path(execution)), worker_events)
+        row["counts"] = None
+        row["delivery"]["worker_crash"] = True
+        return diagnostics, cases, skipped, set(), False, False
+    row["counts"], _, hidden_teardown_error = validate_execution(
+        cases, diagnostics, row["returncode"], junit_bytes, allow_empty=allow_empty,
+    )
+    timing, timing_stream = phase_timing_paths(execution)
+    row["timing_files"] = (timing, timing_stream)
+    timing_complete = complete_timing(timing, timing_stream, diagnostics, evidence.read)
+    failures_complete = complete_failure_stream(execution, diagnostics["failures"], evidence.read)
+    if not timing_complete:
+        row["cache_warning"] = f"Pytest phase timing is incomplete: {timing}"
+    if not failures_complete:
+        row["cache_warning"] = "; ".join(filter(None, (row.get("cache_warning"), "Incomplete pytest failure stream")))
+    plugins = verified_worker_inputs(diagnostics, worker_events, cases)
+    return diagnostics, cases, skipped, plugins, hidden_teardown_error, timing_complete and failures_complete
+
+
 def run_native_backend(
     gate: Gate, output: Path, row: dict[str, Any], snapshot: BackendInputs, save: Callable[[], None],
     targets: tuple[str, ...], caller: int | None, known: KnownFailures, previous: Ledger | None, env_key: str,
@@ -1032,56 +1142,22 @@ def run_native_backend(
     limit = NATIVE_PYTEST_WORKER_LIMIT if full else min(len(targets), NATIVE_PYTEST_WORKER_LIMIT)
     if workers > 1:
         limit = min(workers, NATIVE_PYTEST_WORKER_LIMIT)
+    if "delivery_workers" in row:
+        # A repaired file no longer matches the old failure's content key.
+        # Zero means serial, with auto still reading the same environment.
+        limit = row["delivery_workers"] or NATIVE_PYTEST_WORKER_LIMIT
+    row["requested_distribution"] = gate.native_backend
+    if attempt := row.get("delivery_attempt"):
+        attempt.reserve(gate.cwd, row, output, targets, limit, snapshot, previous)
     argv = backend_command(gate, *targets, "-n", "auto", "--maxprocesses", str(limit),
                            f"--dist={gate.native_backend}", "--max-worker-restart=0")
     run_gate(replace(gate, argv=argv, quiet=True), output, row, save, caller=caller)
     if row["evidence_error"] or row["execution_error"]:
         return None
     try:
-        if row.get("retired") is not True:
-            raise ValueError("Native pytest retirement was not confirmed")
-        execution = Path(row["execution_context"])
-        junit = Path(row["report"])
-        evidence = row["evidence"] = Evidence(str(junit))
-        execution_bytes = evidence.read(execution)
-        junit_bytes = evidence.read(junit)
-        diagnostics = json.loads(execution_bytes)
-        row["failed_nodes"] = sorted({failure["nodeid"] for failure in diagnostics["failures"] if failure["nodeid"]})
-        row["required_detail"] = events = execution.with_name(f"{execution.stem}-worker-events.jsonl")
-        event_bytes = evidence.read(events, sync=True)
-        if event_bytes and not event_bytes.endswith(b"\n"):
-            raise ValueError("Native pytest worker diagnostics ended with an incomplete row")
-        worker_events = [json.loads(line) for line in event_bytes.splitlines()]
-        skipped = verify_skips(diagnostics, worker_events, row["capabilities"], row)
-        # A skipped module may be the only target. Verify the native exit 5
-        # and retain the collector identity before rejecting the gate.
-        allow_empty = not full or bool(diagnostics["collection_skips"])
-        cases = native_cases(diagnostics, allow_empty=allow_empty)
-        requested = diagnostics["workers_requested"]
-        selection = {
-            "targets": list(targets), "marker": HERMETIC_PYTEST_SELECTION,
-            "distribution": gate.native_backend if requested else "no",
-            "workers_started": min(requested, limit), "worker_limit": limit,
-        }
-        for key, value in selection.items():
-            if diagnostics[key] != value:
-                raise ValueError(f"Actual pytest {key} disagrees with the requested selection: {execution}")
-        if diagnostics["keyword"]:
-            raise ValueError(f"Unexpected pytest keyword selection: {execution}")
-        row["counts"], _, hidden_teardown_error = validate_execution(
-            cases, diagnostics, row["returncode"], junit_bytes, allow_empty=allow_empty,
+        diagnostics, cases, skipped, plugins, hidden_teardown_error, streams_complete = read_native_reports(
+            row, targets, limit,
         )
-        timing, timing_stream = phase_timing_paths(execution)
-        row["timing_files"] = (timing, timing_stream)
-        if not complete_timing(timing, timing_stream, diagnostics, evidence.read):
-            row["cache_warning"] = f"Pytest phase timing is incomplete: {timing}"
-        if not complete_failure_stream(execution, diagnostics["failures"], evidence.read):
-            row["cache_warning"] = "; ".join(filter(None, (row.get("cache_warning"), "Incomplete pytest failure stream")))
-        plugins = native_worker_inputs(diagnostics, worker_events)
-        selected_digest = json_digest(sorted(case.nodeid for case in cases))
-        for observation in worker_events or [diagnostics]:
-            if observation["eligible_sha256"] != selected_digest:
-                raise ValueError("Pytest selection disagrees with discovered offline nodes")
         files = {case.file for case in cases} | skipped
         if missing := (files | plugins).difference(snapshot.files):
             raise ValueError(f"Cannot verify collected pytest input identities: {', '.join(sorted(missing))}")
@@ -1090,31 +1166,18 @@ def run_native_backend(
         if plugins.intersection(files).difference(snapshot.shared_cases | snapshot.dependencies):
             raise ValueError("Move pytest plugins out of independently reusable test files")
         failed: dict[str, dict[str, list[str]]] = {}
-        hidden = diagnostics["raw_teardown_failures"]
-        if hidden_teardown_error or hidden:
-            if set(hidden) != {node for node, phases in diagnostics["phases"].items()
-                               if phases[-1]["teardown_error"] and phases[-1]["outcome"] != "failed"}:
-                raise ValueError("Native pytest teardown diagnostics disagree with completed phases")
+        if hidden_teardown_error:
             row.update(reason="Native pytest recorded an unexpected teardown exception", keep_failure=True)
-        blocker = "teardown failed" if hidden else None
+        blocker, effects = backend_failure_scope(diagnostics, snapshot)
         affected = worker_impact(diagnostics) if diagnostics["failures"] else set()
+        if effects:
+            row["write_effects"] = effects
+            for effect in effects.values():
+                if effect["consumers"] is not None:
+                    affected.update(effect["consumers"])
         for failure in diagnostics["failures"]:
             node = failure["nodeid"]
             failed.setdefault(node.partition("::")[0], {}).setdefault(node, []).append(failure["phase"])
-            teardown = diagnostics["phases"][node][-1]
-            consumers = teardown.get("consumers")
-            if failure.get("test_body") is not True:
-                blocker = "failure outside the test body"
-                continue
-            if not isinstance(consumers, list) or not set(consumers) <= snapshot.files.keys():
-                blocker = blocker or "unknown write scope"
-                consumers = None
-            else:
-                affected.update(consumers)
-            if consumers != []:
-                row.setdefault("write_effects", {})[node] = {
-                    "reason": teardown.get("write_reason") or "other unknown", "consumers": consumers,
-                }
         row["failed_files"] = sorted(failed)
         if blocker:
             row["reuse_blocker"] = blocker
@@ -1141,11 +1204,32 @@ def run_native_backend(
         for case in cases:
             nodes.setdefault(case.file, []).append(case.nodeid)
         observed = {name: FileSelection(snapshot.files[name], None if name in skipped else nodes[name]) for name in files}
-        return NativeBackendResult(observed, failed, blocker is None, passed_nodes, gaps, frozenset(affected),
-                                   diagnostics["workers_started"], frozenset(name for name, _ in pending), known)
+        result = NativeBackendResult(
+            observed, failed, can_reuse_files=blocker is None, streams_complete=streams_complete,
+            passed_nodes=passed_nodes, gaps=gaps, affected=frozenset(affected), workers=diagnostics["workers_started"],
+            pending_retests=frozenset(name for name, _ in pending), retests=known,
+        )
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, ET.ParseError) as error:
         row.update(status="failed", evidence_error=str(error))
+        if row.get("review_nodes") and (attempt := row.get("delivery_attempt")):
+            attempt.append({"execution": row["evidence"].artifacts[row["execution_context"]],
+                            "returncode": row["returncode"], "retired": row["retired"]})
         return None
+    if attempt := row.get("delivery_attempt"):
+        if not failed:
+            row.pop("delivery_attempt").clear()
+            return result
+        # Preserve the native observation across a stop during input
+        # confirmation. Only save_failures can bind it to a retest key.
+        collection = result.collection_record(snapshot, env_key)
+        collection.receipts = previous.history_for(snapshot.git.head) if previous else []
+        observation = row.copy()
+        record_delivery(gate.cwd, observation, result, collection, collection)
+        # Input drift can change the observed node list. It cannot set
+        # selection expectations for the original file contents.
+        collection.selection = {name: FileSelection(entry.key, None) for name, entry in result.selection.items()}
+        attempt.prepare(DeliveryReference.from_failure(observation), collection, {})
+    return result
 
 
 def check_git_caller(caller: int | None) -> None:
@@ -1182,8 +1266,8 @@ def run_filtered_git(
 
 
 @contextmanager
-def ledger_lock(path: Path, caller: int | None) -> Iterator[None]:
-    with path.open("a") as lock:
+def ledger_lock(path: Path, caller: int | None) -> Iterator[int]:
+    with path.open("a+" if path.name == "backend.lock" else "a") as lock:
         while True:
             check_git_caller(caller)
             stop_if_requested(targeted_directory())
@@ -1192,7 +1276,7 @@ def ledger_lock(path: Path, caller: int | None) -> Iterator[None]:
                 break
             except BlockingIOError:
                 time.sleep(0.1)
-        yield
+        yield lock.fileno()
 
 
 def capability_inputs(root: Path, *scopes: BackendInputs) -> dict[str, bool]:
@@ -1233,9 +1317,38 @@ def changed_consumers(before: dict[str, bool], after: dict[str, bool]) -> set[st
             for name in REQUIREMENTS[code].files}
 
 
+def withdraw_delivery(path: Path, ledger: Ledger | None) -> None:
+    # Every actual dispatch supersedes the previous delivery, even if
+    # another environment keeps its passes. A failed write blocks dispatch.
+    if ledger and ledger.delivery:
+        ledger.delivery = None
+        atomic_json(path, ledger.as_json(), dispatch_directory=targeted_directory())
+
+
+def record_delivery(root: Path, row: dict[str, Any], outcome: NativeBackendResult, ledger: Ledger,
+                    collection: Ledger) -> None:
+    # A failed cold run can add review obligations even when no file can
+    # seed a supplement. Only an eligible release or its supplement can
+    # publish the active pointer after the receipt commits.
+    eligible = (outcome.streams_complete and not reported_cache_warning(row) and not row.get("evidence_error")
+                and outcome.can_reuse_files and not outcome.gaps and not outcome.pending_retests
+                and not outcome.collection_skipped and not collection.rebuild_reason
+                and bool(row.get("delivery_parent") or outcome.reusable_files))
+    if eligible or outcome.failed:
+        row["delivery"] = {
+            "worktree": str(root.resolve()), "parent": row.get("delivery_parent"), "shared_key": collection.shared_key,
+            "review_only": not eligible,
+            "previous": ledger.receipts[-1].digest if ledger.receipts else None,
+            "workers": outcome.workers, "requested_distribution": row["requested_distribution"],
+            "files": {name: entry.key for name, entry in sorted(outcome.selection.items())},
+            "covered": sorted(outcome.reusable_files) if eligible else [], "artifacts": row["evidence"].artifacts,
+        }
+
+
 def revoke_backend(path: Path, ledger: Ledger, files: Iterable[str]) -> None:
     # Keep collection and pending failures across interruption. Dispatch
     # requires both the file replacement and its directory sync to succeed.
+    ledger.delivery = None
     ledger.revoke(files)
     atomic_json(path, ledger.as_json(), dispatch_directory=targeted_directory())
 
@@ -1386,7 +1499,8 @@ def preserve_displaced_selection(directory: Path, previous: Ledger, env_key: str
     # Under backend.lock copy only the previously confirmed collection. Even
     # if replacement is cancelled, this grants no reuse or failure clearance.
     if previous.env_key != env_key or previous.rebuild_reason:
-        snapshot = replace(previous, passed={}, failed={}, sources={}, rebuild_reason=None)
+        snapshot = replace(previous, passed={}, failed={}, sources={}, rebuild_reason=None,
+                           delivery=None, receipts=[], receipt_head=None)
         atomic_json(selection_path(directory, snapshot), snapshot.as_json(), sync_parent=False,
                     dispatch_directory=targeted_directory())
 
@@ -1483,6 +1597,252 @@ def preview_index(root: Path) -> Iterator[None]:
                 os.environ["GIT_INDEX_FILE"] = previous
 
 
+@dataclass
+class DeliveryAttempt:
+    """One in-flight failure write under backend.lock, never reusable coverage."""
+
+    lock: int
+    dirty: int
+
+    def append(self, value: dict[str, Any]) -> None:
+        line = json.dumps([json_digest(value), value]).encode() + b"\n"
+        if os.write(self.lock, line) != len(line):
+            raise OSError("Incomplete backend recovery record")
+        os.fsync(self.lock)
+
+    def clear(self) -> None:
+        os.ftruncate(self.lock, self.dirty)
+        os.fsync(self.lock)
+
+    def commit(self, path: Path, head: str, history: list[DeliveryReference]) -> None:
+        # Until both replacements are durable, the pending write is replayable.
+        atomic_json(history_marker(path), failure_checkpoint(head, history), dispatch_directory=targeted_directory())
+        self.clear()
+
+    @classmethod
+    def start(cls, lock: int) -> DeliveryAttempt:
+        # Preserve the one-byte stale-diagnostics marker, if present.
+        return cls(lock, os.fstat(lock).st_size)
+
+    def reserve(self, root: Path, row: dict[str, Any], output: Path, targets: tuple[str, ...], limit: int,
+                snapshot: BackendInputs, previous: Ledger | None) -> None:
+        # A stop can precede the first read of the controller report. Pin
+        # the request and original test versions while the writer owns them.
+        facts = {key: row[key] for key in ("action", "inputs", "capabilities", "requested_distribution")}
+        files = {name for name in snapshot.files if name.startswith("tests/")} if targets == ("tests/",) else set(targets)
+        history = previous.history_for(snapshot.git.head) if previous else []
+        facts.update(report=str(output / "pytest.xml"), execution_context=str(output / "pytest-execution.json"))
+        facts["delivery"] = {
+            "worktree": str(root.resolve()), "parent": row.get("delivery_parent"),
+            "shared_key": snapshot.shared_key(files, row["inputs"]["env_sha256"]),
+            "previous": history[-1].digest if history else None,
+            "requested_distribution": row["requested_distribution"],
+            "files": {name: snapshot.files[name] for name in files},
+        }
+        self.append({"receipt": str(output / "results.json"), "dirty": self.dirty,
+                     "request": facts, "targets": targets, "limit": limit})
+
+    def prepare(self, reference: DeliveryReference, collection: Ledger, failures: dict[str, Any]) -> None:
+        self.append({"reference": vars(reference), "failures": failures, "files": sorted(collection.files),
+                     "rebuild_reason": collection.rebuild_reason,
+                     "selection": {name: vars(entry) for name, entry in collection.selection.items()}})
+
+    @staticmethod
+    def interrupted(header: dict[str, Any]) -> dict[str, Any] | None:
+        receipt = Path(header["receipt"])
+        execution = receipt.with_name("pytest-execution.json")
+        report = json.loads(stable_bytes(receipt)[0]) if receipt.exists() else {}
+        if report.get("state") == "interrupted" and "request" in header:
+            [row] = [item for item in report["gates"] if item["id"] == "pytest"]
+            if "interrupted_execution" in row:
+                # refresh_links clears unavailable display links at shutdown.
+                # Replay always opens the paths pinned before dispatch.
+                request = header["request"]
+                execution = Path(request["execution_context"])
+                if (row["action"] != request["action"] or row["inputs"] != request["inputs"]
+                        or row["report"] not in (None, request["report"])
+                        or row["execution_context"] not in (None, str(execution))
+                        or row["failure_log"] not in (None, str(failure_stream_path(execution)))):
+                    raise ValueError("Mismatched interrupted pytest receipt")
+                raw = stable_bytes(execution)[0]
+                if fingerprint(raw) != row["interrupted_execution"]:
+                    raise ValueError("Native pytest execution changed during recovery")
+                if native_failure_nodes(json.loads(raw)):
+                    return {"execution": row["interrupted_execution"], "retired": row["retired"],
+                            "returncode": row["returncode"]}
+        # Contradictory attachments or a lost settlement record cannot be
+        # explained by a receipt that lacks a confirmed interrupted execution.
+        if unresolved_failure(execution):
+            raise ValueError(f"Unresolved native pytest failure: {execution}")
+        return None
+
+    @staticmethod
+    def replay(header: dict[str, Any], change: dict[str, Any]) -> dict[str, Any]:
+        row = header["request"]
+        row.update(retired=change["retired"], returncode=change["returncode"])
+        detail, *_ = read_native_reports(row, tuple(header["targets"]), header["limit"], recovery=True)
+        artifacts = row["evidence"].artifacts
+        if artifacts[row["execution_context"]] != change["execution"]:
+            raise ValueError("Native pytest execution changed during recovery")
+        link = row["delivery"]
+        files = sorted({node.partition("::")[0] for node in row["review_nodes"]})
+        if not files or not all(link["files"].get(name) for name in files):
+            raise ValueError("Unknown original pytest inputs")
+        row["failed_files"] = files
+        link["files"] = {name: link["files"][name] for name in files}
+        link.update(workers=detail["workers_started"], artifacts=artifacts)
+        # A repaired report can add review obligations only. It cannot
+        # establish a collection, a matching retest or any reusable passes.
+        return {"reference": vars(DeliveryReference.from_failure(row)), "failures": {}, "rebuild_reason": None,
+                "files": row["failed_files"], "selection": {
+                    name: vars(FileSelection(key, None)) for name, key in link["files"].items()}}
+
+    @classmethod
+    def recover(cls, lock: int, path: Path, root: Path, *, staged: bool = False) -> None:
+        # Finish a failed mandatory replacement before any writer can
+        # displace the prior selection or start another delivery.
+        size = os.fstat(lock).st_size
+        if size <= 1:
+            return
+        try:
+            raw = os.pread(lock, size, 0)
+            dirty = int(raw.startswith(b"\0"))
+            records = []
+            for line in raw[dirty:].splitlines():
+                digest, value = json.loads(line)
+                if digest != json_digest(value):
+                    raise ValueError("Changed backend recovery record")
+                records.append(value)
+            header, *pending = records
+            if header["dirty"] != dirty:
+                raise ValueError("Invalid backend recovery marker")
+            # Staged checks use fresh inputs and never settle a dispatch
+            # whose native evidence has yet to be validated.
+            if staged and (not pending or "execution" in pending[-1]):
+                return
+            if not pending and (observation := cls.interrupted(header)):
+                pending.append(observation)
+            if pending:
+                if len(pending) > 2:
+                    raise ValueError("Unexpected backend recovery records")
+                change = pending[-1]
+                if "execution" in change:
+                    change = cls.replay(header, change)
+                ref = DeliveryReference(**change["reference"])
+                row = ref.read()
+                link = row["delivery"]
+                if ref.path != header["receipt"] or ref.failure is None or link["worktree"] != str(root.resolve()):
+                    raise ValueError("Mismatched backend recovery record")
+                head = row["inputs"]["head"]
+                collection = Ledger(head, link["shared_key"], set(change["files"]), env_key=row["inputs"]["env_sha256"],
+                                    selection={k: FileSelection(**v) for k, v in change["selection"].items()})
+                prior = read_ledger(path)
+                check_history(path, prior, head)
+                saved = prior or collection
+                history = saved.history_for(head)
+                if not history or history[-1] != ref:
+                    if (history[-1].digest if history else None) != link["previous"]:
+                        raise ValueError("Missing previous backend history")
+                    Evidence(row["report"], link["artifacts"]).confirm()
+                    if change["rebuild_reason"] and saved.shared_key == collection.shared_key:
+                        saved.rebuild_reason = change["rebuild_reason"]
+                    if change["failures"]:
+                        saved.record_failures(collection, change["failures"], row["report"], link["workers"])
+                    else:
+                        saved.rebuild_reason = "unconfirmed backend inputs require full verification"
+                    saved.receipts = [*history, ref]
+                    saved.receipt_head = head if head != saved.head else None
+                    saved.delivery = None
+                    atomic_json(path, saved.as_json(), dispatch_directory=targeted_directory())
+                cls(lock, dirty).commit(path, head, saved.receipts)
+                return
+            cls(lock, dirty).clear()
+        except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, ET.ParseError) as error:
+            raise ValueError(f"Cannot recover backend attempt, restore backend history: {error}") from error
+
+
+def begin_backend_attempt(
+    path: Path, ledger: Ledger | None, known: KnownFailures, lock: int, row: dict[str, Any],
+) -> None:
+    # A worker crash or an interruption can prevent save_failures entirely.
+    # Invalidate the explanation, not the pending failure or its retest rules.
+    # If replacing backend.json fails, the already open backend.lock can
+    # still carry a dirty bit. Readers distrust diagnostics until a writer
+    # durably drops all potentially stale pointers under that same lock.
+    try:
+        dirty = os.fstat(lock).st_size != 0
+        if not known and not dirty:
+            return
+        if ledger and ledger.failed:
+            order = ledger.next_attempt()
+            if dirty:
+                for group in ledger.failed.values():
+                    group.latest.clear()
+            for scope, name, item in known:
+                ledger.failed[scope].latest[name, item.key] = order, None
+            atomic_json(path, ledger.as_json(), dispatch_directory=targeted_directory())
+        if dirty:
+            os.ftruncate(lock, 0)
+            os.fsync(lock)
+    except OSError as error:
+        warning = f"Could not save pytest attempt diagnostics: {error}"
+        try:
+            os.ftruncate(lock, 1)
+            os.fsync(lock)
+        except OSError as marker_error:
+            warning += f"; could not invalidate previous diagnostics: {marker_error}"
+        row["attempt_warning"] = "; ".join(filter(None, (row.get("attempt_warning"), warning)))
+
+
+def latest_backend_failure(ledger: Ledger, known: KnownFailures, inputs: BackendInputs, env_key: str) -> dict[str, Any] | None:
+    """Explain a pending failure without treating a diagnostic as pass evidence."""
+    # Failure.report is the *first* failure. Each node/phase retains its
+    # latest attempt too, including failures outside the active pass set.
+    report = ledger.latest_failure_report(known)
+    if not report:
+        return None
+    expected = {(node, phase) for _, _, failure in known for node, phases in failure.phase_reports.items()
+                for phase, reports in phases.items() if reports[-1] == report}
+    if not expected:
+        return None
+    try:
+        result = json.loads(Path(report).with_name("results.json").read_bytes())
+        [latest] = [r for r in result["gates"] if r["id"] == "pytest" and r["report"] == report]
+        if (latest["inputs"]["env_sha256"] != env_key or latest["status"] != "failed"
+                or latest.get("evidence_error") or not (latest.get("settled") and latest.get("inputs_changed") is False
+                    or result["state"] == "complete" and result["inputs_changed"] is False)):
+            return None
+        context = Path(report).with_name(Path(report).stem + "-execution.json")
+        if latest["execution_context"] != str(context):
+            return None
+        evidence = Evidence(report)
+        detail = json.loads(evidence.read(context))
+        failures = {(f["nodeid"], f["phase"]) for f in detail["failures"]}
+        if not expected <= failures:
+            return None
+        cases = native_cases(detail)
+        validate_execution(cases, detail, latest["returncode"], evidence.read(Path(report)))
+        events = parse_worker_events(evidence.read(worker_events_path(context)))
+        verify_skips(detail, events, latest["capabilities"], {})
+        verified_worker_inputs(detail, events, cases)
+        if (not complete_timing(*phase_timing_paths(context), detail, evidence.read)
+                or not complete_failure_stream(context, detail["failures"], evidence.read)
+                or ("delivery" in latest and evidence.artifacts != latest["delivery"]["artifacts"])):
+            return None
+        evidence.confirm()
+        blocker, effects = backend_failure_scope(detail, inputs)
+        if blocker != latest.get("reuse_blocker") or effects != latest.get("write_effects", {}):
+            return None
+        reasons = {effect["reason"] for effect in effects.values()}
+        if not reasons <= {"unknown path", "command mismatch", "active callback", "long-lived fixture",
+                           "shared write", "other unknown"}:
+            return None
+        return {"report": report, "reuse_blocker": blocker, "write_reasons": sorted(reasons)}
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, ET.ParseError, OverflowError):
+        # Never fall back to an earlier failure when the latest is uncertain.
+        return None
+
+
 def backend_plan(gate: Gate) -> dict[str, Any]:
     if error := selection_error(gate, selection_environment()):
         raise ValueError(error)
@@ -1490,7 +1850,8 @@ def backend_plan(gate: Gate) -> dict[str, Any]:
     directory = worktree_git_path(root, "octopus-check")
     assert gate.native_backend is not None
     preview: dict[str, Any] = {"gate": gate.id, "scope": gate.scope, "targets": None, "nodes": None,
-                               "reused_files": [], "sources": []}
+                               "reused_files": [], "sources": [], "ledger_head": None, "recorded_passes": None,
+                               "shared_inputs_match": None, "reusable_count": None, "latest_failure": None}
     with ExitStack() as stack:
         try:
             lock = stack.enter_context((directory / "backend.lock").open("rb"))
@@ -1502,10 +1863,14 @@ def backend_plan(gate: Gate) -> dict[str, Any]:
                 fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
                 return dict(preview, status="waiting", reason="backend gate in progress", pending_checks=["selection"])
+            if os.fstat(lock.fileno()).st_size > 1:
+                return dict(preview, status="planned", targets=["tests/"], reason="pending backend history recovery",
+                            pending_checks=["recovery under lock", "cold release"])
             ledger = read_ledger(directory / "backend.json")
 
         stack.enter_context(preview_index(root))
         inputs = backend_inputs(root, output=directory, run_filtered=partial(run_filtered_git, None))
+        check_history(directory / "backend.json", ledger, inputs.git.head)
         row: dict[str, Any] = {}
         env_key = formal_inputs(root, gate.native_backend)
         plan = select_backend(root, ledger, inputs, env_key, capability_inputs(root, inputs), row)
@@ -1548,14 +1913,30 @@ def backend_plan(gate: Gate) -> dict[str, Any]:
                        pending_checks=checks)
         if ledger and plan.targets != ("tests/",):
             preview["reused_files"] = sorted(ledger.files.difference(plan.targets))
+            if (ledger.delivery and ledger.head == inputs.git.head and plan.targets and preview["reused_files"]
+                    and not plan.gaps.get("evidence")):
+                try:
+                    preview["delivery_workers"] = ledger.delivery_workers(root, row.get("reused_evidence", []))
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    preview["reason"] = "backend delivery evidence changed, run a cold release"
+                else:
+                    preview["delivery_parent"] = ledger.delivery
+                    preview["inputs"] = input_receipt(inputs, env_key)
             if not changed and "capabilities" not in plan.gaps and all(entry.nodes for entry in ledger.selection.values()):
                 preview["nodes"] = sum(len(entry.nodes or ()) for entry in ledger.selection.values())
+        preview["reusable_count"] = len(preview["reused_files"])
+        if ledger:
+            preview.update(ledger_head=ledger.head or None, recorded_passes=len(ledger.passed),
+                           shared_inputs_match=plan.ledger is not None)
+            if not os.fstat(lock.fileno()).st_size:
+                preview["latest_failure"] = latest_backend_failure(ledger, plan.known, inputs, env_key)
         return preview
 
 
 def run_local_backend(
     gate: Gate, output: Path, position: int, verification: InputVerification, save: Callable[[], None], *,
-    git_dir: Path, fresh: bool, staged: bool, caller: int | None, initial: BackendSample | None,
+    git_dir: Path, lock: int, fresh: bool, staged: bool, caller: int | None, initial: BackendSample | None,
+    explicit_output: bool,
 ) -> BackendCompletion | None:
     from .check_test_imports import check as check_test_imports
 
@@ -1572,6 +1953,8 @@ def run_local_backend(
         stop_if_requested(targeted_directory())
 
     path = git_dir / "backend.json"
+    DeliveryAttempt.recover(lock, path, root, staged=staged)
+    pending_delivery = os.fstat(lock).st_size > 1
     previous = read_ledger(path)
     initial_index = None
     if staged:
@@ -1601,6 +1984,7 @@ def run_local_backend(
 
     before = backend_inputs(root, output=output, run_filtered=run_filtered, index=initial_index,
                             diff_paths=verification.diff_paths, on_snapshot=compare_source)
+    check_history(path, previous, before.git.head)
     if staged:
         if mismatches := before.staged_differences(root, run_filtered, generated_root="web/dist"):
             raise ValueError("Stage or check out these backend input differences: " + ", ".join(sorted(mismatches)))
@@ -1661,7 +2045,7 @@ def run_local_backend(
         check_active()
         return unchanged
 
-    plan = select_backend(root, previous, before, env_key, capabilities, row, fresh=fresh)
+    plan = select_backend(root, previous, before, env_key, capabilities, row, fresh=fresh or pending_delivery)
     reason, targets, known = plan.reason, plan.targets, plan.known
     ledger = plan.ledger
     unmatched = previous if ledger is None else None
@@ -1680,10 +2064,22 @@ def run_local_backend(
     def dispatch(selected: tuple[str, ...], attempt: Gate) -> NativeBackendResult | None:
         full = selected == ("tests/",)
         row.update(action="run" if full else "supplement", reason=reason, capabilities=capabilities)
+        if (not full and not staged and explicit_output and len(report["gates"]) == 1
+                and ledger and ledger.delivery and ledger.head == before.git.head):
+            try:
+                if plan.gaps.get("evidence"):
+                    raise ValueError("missing file evidence")
+                if ledger.files.difference(selected):
+                    row["delivery_workers"] = ledger.delivery_workers(root, row.get("reused_evidence", []))
+                    row["delivery_parent"] = ledger.delivery
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+                raise ValueError(f"Backend delivery evidence changed, run a cold release: {error}") from error
         # Revoke pending evidence only in the ledger selected by this run.
         # An unmatched ledger remains usable by its own inputs.
         if ledger is not None:
             revoke_backend(path, ledger, ledger.files if full else selected)
+        else:
+            withdraw_delivery(path, unmatched)
         names = (name for name in before.files if name.endswith(".py")
                  and name.partition("/")[0] in {"server", "tests", "scripts"}) if full else iter(selected)
         issues = check_test_imports(root, root / TEST_IMPORT_BASELINE, paths=(root / name for name in names))
@@ -1697,6 +2093,10 @@ def run_local_backend(
             row.update(status="failed", evidence_error=str(error))
             return None
         check_active()
+        if not pending_delivery:
+            begin_backend_attempt(path, previous, known, lock, row)
+        if row.get("delivery_parent"):
+            row["delivery_attempt"] = DeliveryAttempt.start(lock)
         result = run_native_backend(attempt, output, row, before, save, selected, caller, known, previous, env_key)
         if result is not None:
             shared_key = before.shared_key(result.files, env_key) if full or ledger is None else ledger.shared_key
@@ -1726,14 +2126,17 @@ def run_local_backend(
             for name in set(targets) - outcome.files:
                 ledger.selection[name] = FileSelection(before.files[name], [])
         row["reason"] = reason
-        if not outcome.failed and (outcome.gaps or row.get("cache_warning")):
+        if not outcome.failed and (outcome.gaps or not outcome.streams_complete):
             row.update(status="failed", evidence_error="Cannot rebuild a shrinking pytest selection with incomplete evidence")
             outcome = None
         elif not outcome.failed:
             check_active()
             targets = ("tests/",)
             # Publish a fresh attempt in the same gate slot before any rebuild I/O.
+            attempt_warning = row.get("attempt_warning")
             row = report["gates"][position] = gate_row(gate)
+            if attempt_warning:
+                row["attempt_warning"] = attempt_warning
             row["rebuild_reason"] = reason
             row["inputs"] = input_receipt(before, env_key)
             outcome = dispatch(targets, replace(gate, id="pytest-rebuild"))
@@ -1751,8 +2154,9 @@ def run_local_backend(
         # survived execution. The receipt still needs its own final check.
         if not confirm_inputs(final=False):
             return BackendCompletion(confirm_inputs)
-        saved = outcome.save_failures(path, saved, collection, row)
-    if row.get("evidence_error") or ledger and ledger.rebuild_reason and outcome.failed:
+        saved = outcome.save_failures(path, saved, collection, row,
+                                      delivery_root=root if row.get("delivery_parent") else None)
+    if pending_delivery or row.get("evidence_error") or ledger and ledger.rebuild_reason and outcome.failed:
         return BackendCompletion(confirm_inputs)
     selection_only = unmatched is not None and not outcome.reusable_files
     if selection_only:
@@ -1765,10 +2169,12 @@ def run_local_backend(
     else:
         updated = ledger
     if outcome.can_reuse_files and not selection_only:
-        updated.head = before.git.head
         outcome.settle_files(updated, saved, before, row)
+        updated.head = before.git.head
     elif saved and not selection_only:
         updated.failed = saved.failed
+    if row.get("delivery_parent") and not outcome.failed:
+        record_delivery(root, row, outcome, updated, updated)
 
     if unmatched is not None and not selection_only and not row.get("cache_warning"):
         try:
@@ -1783,13 +2189,13 @@ class VitestCompletion:
     gate: Gate
     row: dict[str, Any]
     inputs: WorktreeInputs
-    env_key: str
+    environment: vitest_project.ProjectEnvironment
     ledger: Path | None
     cached: dict[str, Any] | None = None
 
     @property
     def key(self) -> str:
-        return json_digest([self.row["inputs"]["inputs_sha256"], self.env_key])
+        return json_digest([self.row["inputs"]["inputs_sha256"], self.environment.key])
 
 
 def vitest_uses_path(root: Path, output: Path, project: str, name: str) -> bool:
@@ -1838,9 +2244,9 @@ def prepare_vitest_projects(
     prepared = {}
     for gate, row, project, uses_path in selected:
         try:
-            env_key = vitest_project.environment_key(root, project, gate.argv)
+            environment = vitest_project.project_environment(root, project, gate.argv)
             inputs = worktree_inputs(root, git, output, uses_path, run_filtered)
-            row["inputs"] = input_receipt(inputs, env_key)
+            row["inputs"] = input_receipt(inputs, environment.key)
             if index is not None:
                 differences = index.index_changes(git) | inputs.staged_differences(root, run_filtered)
                 if differences or not index.matches(git):
@@ -1850,7 +2256,7 @@ def prepare_vitest_projects(
             row.update(status="failed", evidence_error=str(error))
             continue
         ledger = ledger_dir / f"vitest-{project}.json" if ledger_dir is not None else None
-        prepared[gate.id] = VitestCompletion(gate, row, inputs, env_key, ledger)
+        prepared[gate.id] = VitestCompletion(gate, row, inputs, environment, ledger)
     return prepared
 
 
@@ -1883,8 +2289,16 @@ def confirm_vitest_inputs(
     for item in completed:
         assert item.gate.vitest_project is not None
         try:
-            env_key = vitest_project.environment_key(root, item.gate.vitest_project, item.gate.argv)
-            valid &= verification.check_environment(item.env_key, env_key, item.row)
+            environment = vitest_project.project_environment(root, item.gate.vitest_project, item.gate.argv)
+            before_parts, after_parts = item.environment.parts, environment.parts
+            if missing := item.environment.unverified or environment.unverified:
+                unconfirmed(item, ValueError(f"Vitest environment has unverified {missing}"))
+            # Only a difference between two observations establishes drift.
+            common = before_parts.keys() & after_parts.keys()
+            if not verification.check_environment({k: before_parts[k] for k in common},
+                                                   {k: after_parts[k] for k in common}, item.row):
+                item.row["environment_drift"] = vitest_project.environment_changes(before_parts, after_parts)
+                valid = False
             observed.append(item)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             unconfirmed(item, error)
@@ -1923,9 +2337,11 @@ def run_vitest_project(
     assert project is not None
     key = completion.key
     previous = vitest_project.read_ledger(ledger) if ledger else {}
+    missing = completion.environment.unverified
+    row["environment_changes"] = vitest_project.environment_changes(previous.get("environment"), completion.environment.parts)
     failures = previous.get("failures", {})
     known = failures.get(key, [])
-    if previous.get("key") == key and not (fresh or cold):
+    if not missing and previous.get("key") == key and not (fresh or cold):
         if evidence := vitest_project.pass_evidence(previous):
             row.update(status="passed", action="reuse", reason=f"{project} project inputs unchanged",
                        executed_files=0, reused_files=previous["files"], counts=previous["counts"],
@@ -1933,8 +2349,10 @@ def run_vitest_project(
             return
     reason = "fresh project gate" if fresh else "no matching project pass"
     row.update(action="run", reason="release or CI cold run" if cold else reason, reused_files=0)
+    if missing:
+        row["reason"] = f"unverified {missing}, cold project run"
     check_git_caller(caller)
-    if ledger is not None and "key" in previous and (previous["key"] == key or not cold):
+    if ledger is not None and "key" in previous and (previous["key"] == key or not cold or missing):
         previous = {"version": vitest_project.LEDGER_VERSION, "failures": failures}
         if failures:
             atomic_json(ledger, previous, dispatch_directory=targeted_directory())
@@ -1942,8 +2360,9 @@ def run_vitest_project(
             with admit_dispatch(targeted_directory()):
                 ledger.unlink()
             sync_directory(ledger.parent)
-    run_gate(replace(gate, quiet=True) if cold else gate, output, row, save, caller=caller)
-    if ledger is None:
+    run_gate(replace(gate, quiet=True) if cold else gate, output, row, save, caller=caller,
+             project_env=completion.environment)
+    if ledger is None or missing:
         return
     if row.get("vitest_failed"):
         # Bind a failure to the project that ran. Settlement still checks the
@@ -1967,7 +2386,8 @@ def run_vitest_project(
         row.update(vitest_retests=sorted({item["file"] for item in known}), retest_report=str(report))
         del failures[key]
     # Only the optional post-receipt replacement closes these failures.
-    completion.cached = {**vitest_project.pass_record(key, row), "failures": failures}
+    completion.cached = {**vitest_project.pass_record(key, row), "failures": failures,
+                         "environment": completion.environment.parts}
 
 
 def refresh_links(row: dict[str, Any]) -> bool:
@@ -2039,16 +2459,25 @@ def refresh_results(report: dict[str, Any], *, confirm_retests: bool) -> None:
             report["blockers"].setdefault(row["id"], [gate_detail(row) or row["status"]])
 
 
+def reported_cache_warning(row: dict[str, Any]) -> str:
+    # A missed preview update is advisory. Combine it with evidence and
+    # publication warnings only for the receipt and terminal output.
+    return "; ".join(filter(None, (row.get("attempt_warning"), row.get("cache_warning"))))
+
+
 def results_summary(report: dict[str, Any]) -> dict[str, Any]:
     rows = []
     for row in report["gates"]:
         summary = {key: row[key] for key in ("id", "status", "returncode", "duration_seconds", "counts",
                    "action", "reason", "log", "report", "execution_context", "failure_log", "executed_files",
-                   "settled", "inputs_changed", "sources", "command_sha256",
-                   "reused_files", "retest_report", "cache_warning", "inputs", "diagnostics", "retired",
+                   "settled", "inputs_changed", "sources", "command_sha256", "delivery",
+                   "environment_changes", "environment_drift",
+                   "reused_files", "retest_report", "inputs", "diagnostics", "retired", "interrupted_execution",
                    "temporary_directory", "execution_error", "evidence_error", "browser_execution", "source_files", "target_counts",
                    "rebuild_reason", "first_failure", "reuse_blocker", "write_effects", "coverage_gaps",
                    "platform_exclusions", "capabilities") if key in row}
+        if warning := reported_cache_warning(row):
+            summary["cache_warning"] = warning
         if "action" not in row:
             summary.update({key: row[key] for key in ("argv", "cwd", "scope", "selection_environment") if key in row})
         for field in ("failed_nodes", "failed_files", "retest_passed_files"):
@@ -2330,6 +2759,7 @@ def run_checks(
     vitest_index: GitIndex | None = None
     vitest_runs: dict[str, VitestCompletion] = {}
     settlement_locks = ExitStack()
+    lock_fds: dict[str, int] = {}
     ledgers = ["backend"] if formal else []
     ledgers.extend(sorted({f"vitest-{gate.vitest_project}" for gate in projects}))
     committed = False
@@ -2433,7 +2863,16 @@ def run_checks(
             if inputs_confirmed():
                 if backend_cache and formal:
                     path, updated = backend_cache
-                    publish_cache(path, updated.as_json(), report["gates"][gates.index(formal)], caller)
+                    backend_row = report["gates"][gates.index(formal)]
+                    link = backend_row.get("delivery")
+                    if link and not link["review_only"] and not reported_cache_warning(backend_row):
+                        updated.delivery = delivery_digest(proposed)
+                        reference = DeliveryReference(str(target), updated.delivery)
+                        if updated.receipts and updated.receipts[-1].path == reference.path:
+                            updated.receipts[-1] = reference
+                        else:
+                            updated.receipts.append(reference)
+                    publish_cache(path, updated.as_json(), backend_row, caller)
                 for item in vitest_runs.values():
                     if item.cached is not None and item.ledger is not None:
                         publish_cache(item.ledger, item.cached, item.row, caller)
@@ -2461,7 +2900,7 @@ def run_checks(
             # Keep ownership through the last receipt and cache replacement.
             if ledger_dir is not None:
                 for name in ledgers:
-                    settlement_locks.enter_context(ledger_lock(ledger_dir / f"{name}.lock", caller))
+                    lock_fds[name] = settlement_locks.enter_context(ledger_lock(ledger_dir / f"{name}.lock", caller))
                 stop_if_requested(directory)
             if staged_vitest:
                 vitest_index = verification.begin_index(root)
@@ -2518,11 +2957,16 @@ def run_checks(
                             known: KnownFailures = []
                             if ledger_dir is not None:
                                 path = ledger_dir / "backend.json"
+                                DeliveryAttempt.recover(lock_fds["backend"], path, root)
                                 prior = read_ledger(path)
+                                check_history(path, prior, cold_inputs.git.head)
                                 references = tuple(selection_references(ledger_dir, fixed[1], prior))
                                 if prior:
                                     known = prior.applicable_failures(cold_inputs, fixed[1])
                                     revoke_matching(path, prior, cold_inputs, fixed[1], prior.files)
+                                    withdraw_delivery(path, prior)
+                                begin_backend_attempt(path, prior, known, lock_fds["backend"], row)
+                                row["delivery_attempt"] = DeliveryAttempt.start(lock_fds["backend"])
                             outcome = run_native_backend(gate, output, row, cold_inputs, save, ("tests/",), None,
                                                          known, prior, fixed[1])
                             if outcome is not None:
@@ -2536,20 +2980,25 @@ def run_checks(
                                 outcome = outcome.checked_selection(references, cold_inputs, ("tests/",), row, shared_key)
                                 if save_failure:
                                     collection = outcome.collection_record(cold_inputs, fixed[1])
-                                    prior = outcome.save_failures(path, prior, collection, row)
+                                    prior = outcome.save_failures(path, prior, collection, row, delivery_root=root)
                                 if (ledger_dir is not None and outcome.files
                                         and not row.get("evidence_error") and not row.get("cache_warning")):
                                     try:
                                         backend_cache = release_backend_cache(
                                             root, ledger_dir, cold_inputs, fixed[1], outcome, row, prior,
                                         )
+                                        if (backend_cache and backend_cache[0] == path and not outcome.failed
+                                                and len(outcome.files) > 1):
+                                            updated = backend_cache[1]
+                                            record_delivery(root, row, outcome, updated, updated)
                                     except (OSError, SyntaxError, ValueError, subprocess.SubprocessError) as error:
                                         row["cache_warning"] = f"Could not publish backend ledger: {error}"
                         else:
                             assert ledger_dir is not None
                             completion = run_local_backend(
                                 gate, output, position, verification, save, fresh=fresh, initial=fixed,
-                                git_dir=ledger_dir, staged=staged, caller=caller,
+                                git_dir=ledger_dir, lock=lock_fds["backend"], staged=staged, caller=caller,
+                                explicit_output=not local_output,
                             )
                     elif gate.vitest_project:
                         assert output is not None
@@ -2592,10 +3041,20 @@ def run_checks(
         for row in report["gates"]:
             if row["status"] == "incomplete":
                 row["status"] = "interrupted"
+            if row.get("delivery_attempt") and row.get("retired") and row.get("execution_context"):
+                execution = row["execution_context"]
+                try:
+                    evidence = row.get("evidence")
+                    observed = evidence.artifacts.get(execution) if evidence else None
+                    row["interrupted_execution"] = observed or fingerprint(stable_bytes(Path(execution))[0])
+                except (OSError, ValueError) as read_error:
+                    row["evidence_error"] = str(read_error)
         exit_code = 128 + error.signum
         if not committed:
             exit_code = finish("interrupted", exit_code)
     finally:
+        # An exception or stop cannot prove that a dispatch had no failures.
+        # Leave unsettled attempts for the next exclusive writer.
         settlement_locks.close()
         for sig, previous in handlers.items():
             signal.signal(sig, previous)
@@ -2611,6 +3070,12 @@ def run_checks(
         elif compact_terminal and (totals := row.get("counts")):
             counts = "  " + ", ".join(f"{number} {label}" for label, number in totals.items() if label != "exit_code")
         print(f"  {row['status']}  {row['name']}{exit_detail}{counts}" + (f" — {detail}" if detail else ""))
+        for field, label in (("environment_changes", "since last pass"), ("environment_drift", "during execution")):
+            if changes := row.get(field):
+                if changes["dimensions"]:
+                    print(f"    Environment changed {label} — " + ", ".join(changes["dimensions"] + changes["keys"]))
+                if changes.get("unknown"):
+                    print(f"    Environment comparison unavailable {label} — " + ", ".join(changes["unknown"]))
         for node, effect in row.get("write_effects", {}).items():
             readers = effect["consumers"]
             scope = "unknown consumers" if readers is None else "consumers: " + ", ".join(readers)
@@ -2620,8 +3085,8 @@ def run_checks(
         if row.get("retest_passed_files") and (committed or row.get("settled")):
             print(f"    ⚠ FLAKY: {len(row['retest_passed_files'])} previously failing files passed on retest. "
                   f"Original failures: {row['retest_report']}")
-        if row.get("cache_warning"):
-            print(f"    {row['cache_warning']}", file=sys.stderr)
+        if warning := reported_cache_warning(row):
+            print(f"    {warning}", file=sys.stderr)
     for evidence_error in report["evidence_errors"]:
         print(f"  evidence error: {evidence_error}", file=sys.stderr)
     if output is not None:

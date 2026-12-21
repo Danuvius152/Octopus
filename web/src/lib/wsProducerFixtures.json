@@ -68,6 +68,10 @@
   },
   "attempt_started": {
     "attempt_id": "attempt",
+    "dispatch_order": {
+      "generation": "service",
+      "revision": 3
+    },
     "request_id": "request",
     "session_id": "session",
     "type": "attempt_started"
@@ -109,7 +113,13 @@
       "input_action": "preparing",
       "items": [],
       "paused": true,
-      "revision": 18
+      "revision": 2,
+      "stop_target": {
+        "attempt_id": null,
+        "kind": "request",
+        "request_id": "request",
+        "revision": 2
+      }
     },
     "queue_length": 0,
     "request_id": "request",
@@ -154,6 +164,7 @@
       "active_request_id": null,
       "generation": "service",
       "input_action": "queued",
+      "input_reason": "earlier_message",
       "items": [
         {
           "operation": "message",
@@ -164,7 +175,7 @@
         }
       ],
       "paused": true,
-      "revision": 17
+      "revision": 1
     },
     "queue_length": 1,
     "request_id": "request",
@@ -254,7 +265,7 @@
       "input_action": "paused",
       "items": [],
       "paused": true,
-      "revision": 10
+      "revision": 9
     },
     "name": "Contract session",
     "new_session_id": null,
@@ -294,7 +305,7 @@
       "input_action": "paused",
       "items": [],
       "paused": true,
-      "revision": 11
+      "revision": 10
     },
     "name": "Contract session",
     "session": {

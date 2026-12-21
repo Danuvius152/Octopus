@@ -605,6 +605,7 @@ _ONESHOT_ERROR_MESSAGES = {
         'explicit form instead, e.g. "/schedule 30m check the build".'
     ),
     "timeout": 'The AI took too long to read that. Try rephrasing or use "30m …".',
+    "exit_unconfirmed": 'We could not confirm that the text helper stopped. Use the explicit "30m …" form.',
     "failed": 'Couldn\'t reach the AI to read that. Try the explicit "30m …" form.',
     "bad_output": "The AI returned an unexpected response. Try rephrasing.",
     "empty": "The AI returned an empty response. Try rephrasing.",

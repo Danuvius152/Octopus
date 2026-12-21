@@ -81,6 +81,13 @@ assembles a separate one-shot request.
 
 ### Execution and resources
 
+Text helpers and model probes check for caller cancellation even when a
+deadline fires concurrently. An unconfirmed exit keeps the process and private
+configuration with the original owner and blocks installation handoff. Final
+shutdown reports unresolved exit or cleanup. Schedule parsing returns 422
+without creating a definition. File description lookup returns 502 and keeps
+the description for retry. An explicit file path bypasses model lookup.
+
 [Spawn preparation](../../server/harness/spawn.py) centralizes executable
 lookup, child environment and working-directory identity checks. Each caller
 retains the original process, readers, cancellation and retirement obligations.
@@ -94,8 +101,12 @@ later challenges with active stream readers. Use original errors in memory
 for classification and attribution to that attempt. Apply [diagnostic
 filtering](../../server/diagnostics.py) before logging, publishing or saving
 results, including nested provider data, late failures and cleanup errors.
-Recovery and exports must preserve the same protection. Keep useful context
-within the existing size limits and discard private protocol material.
+Match known credentials and their serialized forms before exposing run output.
+Structured diagnostics use field and header names. Free text uses common
+header, key/value, token and URL forms. Stderr and ACP share these rules
+while retaining their own buffering limits and event boundaries. Filter
+protocol errors after adding context and Compact reasons before publication.
+Keep useful context within the existing size limits and discard private protocol material.
 
 MCP ask retains the original SDK Request, accepted creation command and waiter
 through [confirmed original-call cleanup](#mcp-question-retirement).
@@ -758,20 +769,17 @@ call，留下原 attempt 内有界的精确清理凭证并确认 consumed；shut
 `--tmp-overlay` 的 bubblewrap、可用的 Linux 挂载命名空间，以及已完成原生配置迁移
 的服务账号。`~/.gemini/config`
 须有原生 AGY 创建的 `.migrated` 标记，`mcp_config.json` 可以缺失。若尚未迁移，
-先以服务账号用 AGY 默认入口完成原配置迁移，再启用私有配方。准备阶段读取并
-核验原 MCP 设置，检查进程由原 Harness 跟踪。
-启动等待者用尽两秒短进程清理预算后，原 Run
-在既有八秒退休预算内继续接收同一退出证明。仍未确认时按资源退休失败处理。
-提交子进程前重新核验授权和物理工作目录。该子进程在原进程组内复查路径和所读
-配置，复制已核验的 AGY 可执行文件到 Run 的私有目录，并在复制前后核对源版本。
-Run 同步检查准入、版本与期限后放行，子进程将副本只读挂载到原可执行路径。
+先以服务账号用 AGY 默认入口完成原配置迁移，再启用私有配方。准备阶段有界读取
+原 MCP 设置，核对文件版本与物理工作目录。读取超时后原 Run 仍跟踪未退出的工作。
+子进程在挂载视图内验证实际配置，打开原可执行文件，将进程和文件描述符交给
+Run 核对。Run 最后复查授权、绑定、版本和期限，只放行一次。子进程复验挂载与
+可执行文件，通过同一文件描述符执行。许可前失效时不写任何 ACP 帧。
+挂载或身份核验失败时停止启动，不回退到普通启动。退出未确认时原 Run 保留
+进程组、管道和私有目录的清理责任。
 AGY 以 `--gemini-dir` 选择原 Run 的私有 Gemini 目录。写时复制挂载限于该目录
 的 `config/`。已有的用户说明、插件、技能、安装标识与旧版历史迁移目录仍通过原路径访问。
 `--app-data-dir` 显式指回原生应用状态目录，HOME 和物理工作目录沿用原值。
-子进程在挂载视图内验证
-私有 Gemini 目录的实际 MCP 配置后才启动 ACP。
-准备、复制和启动确认共享 15 秒和原整体期限中先到的边界。私有目录需要能容纳
-所选 AGY 可执行文件的副本，随原 Run 资源收回。
+准备与启动确认共用 15 秒和原整体期限中先到的边界。私有视图与启动辅助资源随原 Run 收回。
 AGY 在本 Run 的挂载视图读取合并后的 `mcp_config.json`，私有副本先移除与本次
 ACP 装配同名的宿主条目，再写入私有 ask。其余全局条目保留，宿主文件不变。
 普通启动和私有启动都检查未合并的配置来源。无法排除挂载名冲突时关闭引导。
@@ -864,9 +872,12 @@ Product export does not establish native pull capability. The selectors live in
 
 `GET /api/sessions/{id}/message-export` supplies complete `MessageContent`
 records to a restoring codec. It is separate from browser message windows and
-the raw `transcript-export` audit stream, which preserves storage rows, including
-duplicate sequences. Each export page checks the current account/session binding
-in the same short SQLite transaction as its read, for live and archived sessions.
+the `transcript-export` audit stream, which preserves storage IDs and
+duplicate sequences. Both exports, history reads and submission receipts mask
+recognized diagnostic values in the returned copy. They leave saved recovery
+data, user input and answers unchanged. Each export page checks the current
+account/session binding in the same short SQLite transaction as its read,
+for live and archived sessions.
 Missing and foreign sessions both return 404.
 
 An exported terminal includes its saved `terminal_request_id`. The typed

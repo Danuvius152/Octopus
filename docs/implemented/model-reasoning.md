@@ -121,7 +121,6 @@ Credential refresh, connector loading and other slow preparation happen after
 capture releases the lock. Revoking a credential can still prevent spawn or
 any later frame write; capture grants no continuing authorization.
 
-
 Context-affecting changes follow [context binding](#上下文样本与配置绑定).
 
 `resolve_credential_by_id` in [credentials.py](../../server/sessions/credentials.py)
@@ -191,7 +190,16 @@ results cannot replace another draft. Leaving one editor releases that
 observer. When the last observer leaves, the probe owns cleanup. Unconfirmed
 exit blocks success, CLI fallback and a replacement probe until retirement.
 
-The managed ACP catalog probe has eight seconds for discovery and counts
+The probe validates the active selection directly and switches models at
+most once. Explicit selection and the effective host default can share proof
+for the same model. Each observation expires on its original clock. An
+unrecognized update prevents adding incidental proof. Explicit withdrawal
+invalidates a pending save. The effective PATH and launch identity participate
+in the check. Only `OCTOPUS_AUDIT_NOOP` is excluded from the environment
+comparison. After retirement, recheck authority and the executable path.
+An unresolved final catalog or failed close cannot establish a positive result.
+
+The managed ACP catalog probe has eight seconds including close and counts
 the entire response stream through close. Each frame, including its line
 ending when present, must fit in 4 MiB less 4 KiB. The connection allows
 16 MiB in total. The separate CLI candidate list allows 512 KiB. After an
@@ -261,10 +269,10 @@ Ordinary Codex applies model, reasoning effort and explicit service tier during
 native thread start/resume and verifies the returned effective settings before
 business input. Fast maps to native `priority`; Normal is explicit `default`,
 so a resumed thread cannot retain its previous Fast setting. Model-only changes
-keep the effort binding; effort is not converted into another model. The
-independent exec adapter can render `-m` and TOML effort/tier overrides, but
+keep the effort binding. Changing effort leaves the model selection intact.
 One-shot schedule parsing and file-reference resolution pass the selected
-settings to the text worker. No global Codex config or saved agent row is rewritten.
+model, effort and service tier to the [text worker](codex-backend.md#single-call-text-contract).
+These calls leave global Codex settings and saved agent configuration unchanged.
 
 Claude Code renders explicit effort as `--effort` and sets
 `CLAUDE_CODE_EFFORT_LEVEL` in the child environment to the same value: that

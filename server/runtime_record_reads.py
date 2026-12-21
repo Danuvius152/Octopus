@@ -26,6 +26,7 @@ from .antigravity_output import (
     is_acp_subagent_invocation,
     query_has_competing_launch,
 )
+from .diagnostics import history_diagnostics
 from .message_relations import (
     ACP_ORIGIN_FIELDS,
     CODEX_GENERATION_FIELDS,
@@ -3432,4 +3433,4 @@ class RuntimeHistory:
 
 
 def history_message(row: Mapping[str, Any]) -> MessageRead:
-    return _MESSAGE_READER.validate_python(row)
+    return _MESSAGE_READER.validate_python(history_diagnostics(row))

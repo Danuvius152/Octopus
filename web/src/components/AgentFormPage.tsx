@@ -1,7 +1,7 @@
 import { accountFetch as fetch } from "../lib/accountFetch";
 import { useCallback, useEffect, useRef, useState, type SyntheticEvent } from "react";
 import { IconArchive, IconPlus, IconTrash, IconUsers } from "@tabler/icons-react";
-import { setAgentPinned } from "../api/agents";
+import { readAgentReceipt, setAgentPinned } from "../api/agents";
 import { applyAgentConnector, fetchAgentConnectors, reserveAgentConnector, settleAgentConnector } from "../api/connectors";
 import { newSubmissionId } from "../lib/submission";
 import { signInLabel } from "../lib/modelCredentials";
@@ -232,6 +232,7 @@ function AgentFormInstance({
   const [error, setError] = useState<string | null>(null);
   const [unconfirmed, setUnconfirmed] = useState<UnconfirmedSave | null>(null);
   const checkSaved = async (save: UnconfirmedSave) => {
+    if (!isCurrent() || saving.current) return;
     const reading = { ...save, check: "reading" as const };
     setUnconfirmed(reading);
     try {
@@ -246,8 +247,8 @@ function AgentFormInstance({
   };
   const savedRows = unconfirmed?.check === "ready" ? [...agents, ...archived].filter(row =>
     editingAgentId ? row.id === editingAgentId : row.name === unconfirmed.name) : [];
-  // External updates do not turn untouched fields into draft changes.
-  const initialFields = useRef(agentFields(initialDraft));
+  // Only this form's own confirmed writes advance the PATCH baseline.
+  const patchBase = useRef(agentFields(initialDraft));
 
   const headers = {
     Authorization: `Bearer ${token}`,
@@ -301,21 +302,25 @@ function AgentFormInstance({
       }
     }
     saving.current = true;
-    saveVersion.current += 1;
+    const version = ++saveVersion.current;
+    // A dispatch snapshot can retire the cache request without retiring this draft.
+    const ownsFeedback = () => isCurrent() && saveVersion.current === version;
+    // Keep the uncertain fields for an explicit retry, but retire its comparison.
+    if (unconfirmed) setUnconfirmed({ ...unconfirmed, check: "idle" });
     setBusy(true);
     setError(null);
     const fields = agentFields({
       name, description, avatar, systemPrompt, credentialId, model,
       reasoningEffort, serviceTier, backend, toolAllow, toolDeny, subagents,
     });
-    const initial = initialFields.current;
-    const backendChanged = initial && fields.backend !== initial.backend;
+    const baseline = patchBase.current;
+    const backendChanged = fields.backend !== baseline.backend;
     // The opening owns create/edit identity; list membership can change while
     // its draft remains mounted, including a confirmed archive or deletion.
     const body = editingAgentId
       ? Object.fromEntries(Object.entries(fields).filter(([key, value]) =>
-        JSON.stringify(value) !== JSON.stringify(initial?.[key as keyof typeof fields])
-        // A lost acknowledgment can make restoring the opening value a real edit.
+        JSON.stringify(value) !== JSON.stringify(baseline[key as AgentField])
+        // A lost acknowledgment can make restoring the previous value a real edit.
         || unconfirmed?.fields.includes(key as AgentField)
         // Changing the engine intentionally resets its associated settings,
         // including values that another client may have changed in the meantime.
@@ -339,19 +344,28 @@ function AgentFormInstance({
         if (detail?.field === "service_tier") repairField = "agent-service-tier";
         throw new Error(typeof detail === "string" ? detail : detail?.message ?? `HTTP ${res.status}`);
       }
-      const saved = (await res.json()) as Agent;
+      const saved = await readAgentReceipt(res, editingAgentId);
       unknown = false;
+      if (ownsFeedback()) {
+        setUnconfirmed(null);
+        if (editingAgentId) patchBase.current = fields;
+      }
       if (!agentRequestIsCurrent(request, useSessionStore.getState())) return;
       upsertAgent(saved, request);
       const current = useSessionStore.getState();
-      if (!agentRequestIsCurrent(request, current) || !isCurrent() || current.pageTab !== "form") return;
-      if (!current.agents.some((row) => row.id === saved.id)) throw new Error("This agent was archived while saving. Your draft has been kept.");
+      if (!agentRequestIsCurrent(request, current) || !ownsFeedback() || current.pageTab !== "form") return;
+      const live = current.agents.find(row => row.id === saved.id);
+      if (!live) throw new Error("This agent was archived while saving. Your draft has been kept.");
+      // The server broadcasts before replying. An equivalent WS row confirms
+      // this save, but a different edit winning the merge must not take us away.
+      if (live !== saved && (live.updated_at !== saved.updated_at ||
+        (Object.keys(fields) as AgentField[]).some(key => JSON.stringify(live[key]) !== JSON.stringify(saved[key])))) return;
       // Select what you just made: the sidebar unfolds it, a new session
       // lands under it, and the account menu's "Agent settings" edits it.
       setActiveAgentId(saved.id);
       showChat();
     } catch (e) {
-      if (isCurrent() && agentRequestIsCurrent(request, useSessionStore.getState())) {
+      if (ownsFeedback()) {
         if (unknown) {
           setUnconfirmed({
             name: fields.name, check: "idle",
@@ -362,13 +376,13 @@ function AgentFormInstance({
         }
         const field = repairField;
         if (field) requestAnimationFrame(() => {
-          if (isCurrent() && !saving.current) focusModelDefault(field);
+          if (ownsFeedback()) focusModelDefault(field);
         });
       }
     } finally {
       useSessionStore.getState().endAgentRequest(request);
       saving.current = false;
-      if (isCurrent()) setBusy(false);
+      if (ownsFeedback()) setBusy(false);
     }
   };
 
@@ -393,7 +407,7 @@ function AgentFormInstance({
           const detail = await res.json().catch(() => null);
           throw new Error(detail?.detail || "Failed to archive agent");
         }
-        upsertAgent(await res.json() as Agent, request);
+        upsertAgent(await readAgentReceipt(res, agent.id), request);
         const current = useSessionStore.getState();
         return agentRequestIsCurrent(request, current) && current.archivedAgents.some((row) => row.id === agent.id);
       } catch (e) {
@@ -420,7 +434,7 @@ function AgentFormInstance({
           const detail = await res.json().catch(() => null);
           throw new Error(detail?.detail || "Failed to restore agent");
         }
-        upsertAgent(await res.json() as Agent, request);
+        upsertAgent(await readAgentReceipt(res, agent.id), request);
       } catch (e) {
         if (isCurrent() && agentRequestIsCurrent(request, useSessionStore.getState())) setError(e instanceof Error ? e.message : "Failed to restore agent");
         await refreshAgents(request, knownAgentScope()).catch(() => {});
@@ -433,7 +447,7 @@ function AgentFormInstance({
     setError(null);
     await withAgentRequest(async (request) => {
       try {
-        upsertAgent((await setAgentPinned(token, agent.id, pinned)) as Agent, request);
+        upsertAgent(await setAgentPinned(token, agent.id, pinned), request);
       } catch (e) {
         if (isCurrent() && agentRequestIsCurrent(request, useSessionStore.getState())) setError(e instanceof Error ? e.message : "Failed to update the sidebar");
         await refreshAgents(request, knownAgentScope()).catch(() => {});

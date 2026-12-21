@@ -1,4 +1,5 @@
 import { accountFetch as fetch } from "../lib/accountFetch";
+import { isAgentRead } from "../lib/wsEvents";
 /** Typed fetch wrappers for the agent sidebar-pin routes (sidebar-pins.md).
  *
  * The rest of the agent CRUD still talks to `/api/agents` from the
@@ -23,6 +24,15 @@ async function json<T>(res: Response): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+/** Only a complete write receipt can compete with a WS row by updated_at. */
+export async function readAgentReceipt(res: Response, expectedId: string | null): Promise<AgentRead> {
+  const row = await json<unknown>(res);
+  if (!isAgentRead(row) || !row.id.trim() || (expectedId !== null && row.id !== expectedId)) {
+    throw new Error("Invalid agent update receipt.");
+  }
+  return row;
+}
+
 /** Pin an agent to the sidebar (at the bottom), or take it out. Unpinned
  * agents are still live: listed on the Agents page, callable, scheduled. */
 export async function setAgentPinned(
@@ -30,11 +40,12 @@ export async function setAgentPinned(
   id: string,
   pinned: boolean
 ): Promise<AgentRead> {
-  return json(
+  return readAgentReceipt(
     await fetch(`${API}/${id}/${pinned ? "pin" : "unpin"}`, {
       method: "POST",
       headers: authHeaders(token),
-    })
+    }),
+    id,
   );
 }
 

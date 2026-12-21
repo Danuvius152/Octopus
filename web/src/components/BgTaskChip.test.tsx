@@ -6,7 +6,8 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { deferred } from "../test-support/deferred";
 
 import { BgTaskChip } from "./BgTaskChip";
 import { useSessionStore, type BgTask } from "../stores/sessionStore";
@@ -47,6 +48,25 @@ afterEach(() => {
 });
 
 describe("BgTaskChip", () => {
+  it("keeps the summary failure reason and a single view-owned retry before any row is cached", async () => {
+    const held = deferred<Response>();
+    const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ detail: "Summary unavailable" }, { status: 503 }))
+      .mockReturnValueOnce(held.promise);
+    vi.stubGlobal("fetch", fetcher);
+    const view = render(<BgTaskChip sessionId="s1" taskId="t1" />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("HTTP 503). Summary unavailable");
+    const details = screen.getByRole("button", { name: /Could not read summary/, expanded: false });
+    fireEvent.click(details);
+    expect(details).toHaveAttribute("aria-expanded", "true");
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    const retry = screen.getByRole("button", { name: "Retry task summary" });
+    fireEvent.click(retry);
+    expect(retry).toBeDisabled();
+    view.unmount();
+    expect(fetcher.mock.calls[1][1].signal.aborted).toBe(true);
+    await act(async () => held.resolve(Response.json(makeTask())));
+    expect(useSessionStore.getState().bgTasks.s1).toBeUndefined();
+  });
   it("uses summaries for 200 folded cards and a miss outside the list window", async () => {
     const sessionPath = "/api/sessions/s1";
     const summary = { ...makeTask({ status: "completed" }), output_preview: "preview", has_output: true, preview_truncated: true };
@@ -280,18 +300,57 @@ describe("BgTaskChip", () => {
     expect(screen.getByText("No saved output")).toBeInTheDocument();
   });
 
-  it.each(["unmount", "account", "service"] as const)("discards details after %s invalidates the observation", async (boundary) => {
+  it.each(["unmount", "account", "service", "connection", "selection"] as const)("discards details after %s invalidates the observation", async (boundary) => {
     let respond!: (response: Response) => void;
     vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => { respond = resolve; })));
     const view = render(<BgTaskChip sessionId="s1" taskId="t1" />);
     const original = respond;
+    const signal = vi.mocked(fetch).mock.calls[0][1]!.signal!;
     act(() => {
       if (boundary === "unmount") view.unmount();
       else if (boundary === "account") useSessionStore.setState({ accountGeneration: 22 });
+      else if (boundary === "connection") useSessionStore.setState({ connected: true });
+      else if (boundary === "selection") useSessionStore.setState({ activeSessionId: "s2" });
       else useSessionStore.setState({ dispatchGeneration: "replacement" });
+      expect(signal.aborted).toBe(true);
     });
     await act(async () => original(Response.json(makeTask({ status: "completed", output_preview: "obsolete" }))));
     expect(useSessionStore.getState().bgTasks.s1).toBeUndefined();
+  });
+
+  it.each([200, 503])("withdraws a card-only summary before a late HTTP %s on leaving chat", async (status) => {
+    useSessionStore.setState({ activeSessionId: "s1" });
+    const old = deferred<Response>();
+    const fetcher = vi.fn().mockReturnValueOnce(old.promise)
+      .mockResolvedValueOnce(Response.json(makeTask({ output_preview: "Current" })));
+    vi.stubGlobal("fetch", fetcher);
+    render(<BgTaskChip sessionId="s1" taskId="t1" />);
+    act(() => useSessionStore.getState().openManage("monitor"));
+    expect(fetcher.mock.calls[0][1].signal.aborted).toBe(true);
+    await act(async () => old.resolve(status === 200 ? Response.json(makeTask()) : new Response(null, { status })));
+    expect(useSessionStore.getState().bgTasks.s1).toBeUndefined();
+    expect(useSessionStore.getState().bgTaskReadFailures.s1).toBeUndefined();
+    await act(async () => useSessionStore.getState().showChat());
+    expect(screen.getByText("Current")).toBeVisible();
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the completion event's shared read and subsequent confirmation when leaving chat", async () => {
+    useSessionStore.setState({ activeSessionId: "s1" });
+    const shared = deferred<Response>();
+    const fetcher = vi.fn().mockReturnValueOnce(shared.promise)
+      .mockResolvedValueOnce(Response.json(makeTask({ status: "completed", output_preview: "From event" })));
+    vi.stubGlobal("fetch", fetcher);
+    render(<BgTaskChip sessionId="s1" taskId="t1" />);
+    act(() => {
+      handleWsMessage({ type: "bg_completed", session_id: "s1", task_id: "t1", status: "completed", exit_code: 0, completed_at: "now" });
+      useSessionStore.getState().openManage("monitor");
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(fetcher.mock.calls[0][1].signal.aborted).toBe(false);
+    await act(async () => shared.resolve(Response.json(makeTask())));
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(useSessionStore.getState().bgTasks.s1[0]).toMatchObject({ status: "completed", output_preview: "From event" });
   });
 
   it("accepts newer detail diagnostics after an old list inserted the task", async () => {
@@ -495,7 +554,7 @@ describe("BgTaskChip", () => {
       // The cancel POST is the URL we want to assert on.
       const url = typeof input === "string" ? input : input.toString();
       if (url.endsWith("/cancel") && init?.method === "POST") {
-        return new Response(JSON.stringify({ cancelled: true }), {
+        return new Response(JSON.stringify({ cancelled: true, task_id: "t1" }), {
           status: 200,
           headers: { "content-type": "application/json" },
         });

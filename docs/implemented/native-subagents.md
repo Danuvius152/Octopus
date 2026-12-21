@@ -171,6 +171,14 @@ metadata retain their old interpretation; no ancestry is inferred from text.
 <a id="5-the-card"></a>
 ## The card
 
+ACP compares redacted display fields within the attempt and call. Repeated
+notifications add no card or tool result. Corrections and distinct calls
+remain visible. Codex displays path, role and task separately. The launch
+description adds zero steps. Count a progress item once in its bound turn.
+A shortened path keeps both ends within 512 ASCII JSON bytes. The creation
+item retains the original. Detail reads reconcile on reconnect and support
+manual retry. A superseded read cannot replace current details.
+
 Collapsed cards show the known helper, task, status, available metrics and
 up to two lines of output. Failure, interruption and uncertainty remain visible.
 Expand for the result or current output, progress, original task and on-demand
@@ -357,6 +365,13 @@ The remaining mapping and policy guarantees belong to the
 
 <a id="7-work-that-outlives-its-turn"></a>
 ## Work that outlives its turn
+
+After a successful Claude answer, the original held process can expose a
+`claude_host` Stop target while it still owns active child work. Stop and
+Esc address that host together. Preserve the root answer, completed children
+and queued inputs. Mark remaining active children interrupted only after
+process exit and handling of accepted tail events. Missing exit proof leaves
+the stop unconfirmed. BG jobs and named delegations keep their own controls.
 
 | Backend | Work after the parent result | Status and cleanup |
 | --- | --- | --- |

@@ -48,6 +48,7 @@ from .session_operations import (
     OperationKind,
     ResumeEvidence,
     ResumeRisk,
+    SteeringReason,
     TicketSupplementStatus,
 )
 
@@ -205,6 +206,7 @@ InputAction = Literal[
     "no_target", "unsupported", "resume", "restricted", "configuration_changed",
     "steer_pending_limit", "steer_retention_limit",
 ]
+InputReason = Literal[SteeringReason, "earlier_delegation", "earlier_background", "earlier_message", "earlier_compact"]
 
 
 class SessionInfo(BaseModel):
@@ -245,6 +247,7 @@ class SessionInfo(BaseModel):
     # Idle summaries retain the profile capability. For an active request
     # the Owner's dispatch decision determines both fields.
     input_action: InputAction | None = None
+    input_reason: InputReason | None = Field(default=None, exclude_if=lambda value: value is None)
     can_steer: bool = False
     can_observe_context: bool = False
     can_compact: bool = False
@@ -707,11 +710,36 @@ class BrowserToolContextRef(BaseModel):
         return result
 
 
+class RootTextBlock(BaseModel):
+    request_id: NativeId
+    attempt_id: NativeId
+    block_seq: int = Field(ge=0)
+
+
+class RootTextRange(RootTextBlock):
+    """Safe UTF-8 interval and its delivered prefix, excluding a display ellipsis."""
+
+    start: int = Field(ge=0)
+    end: int = Field(ge=0)
+    prefix_bytes: int = Field(ge=0)
+    truncated: bool
+
+
+class RootTextPreview(BaseModel):
+    content: str
+    root_text: RootTextRange
+
+
+class RootTextCommit(RootTextBlock):
+    committed_seq: int = Field(ge=0)
+
+
 class BrowserMessageContent(MessageContent):
     """A disposable browser representation of an original committed row."""
 
     type: str = Field()
     body_state: Literal["inline", "preview"]
+    root_text: RootTextRange | None = Field(default=None, exclude_if=lambda value: value is None)
     detail_ref: str | None = None
     identity_unavailable: bool = False
     native_item_type: Literal["fileChange"] | None = None
@@ -786,13 +814,23 @@ class IdleWarning(BaseModel):
     in_flight: str | None
 
 
+class StopTarget(BaseModel):
+    kind: Literal["request", "claude_host"]
+    request_id: str
+    attempt_id: str | None
+    revision: int
+
+
 class DispatchState(BaseModel):
     generation: str
     input_action: InputAction = "send"
+    input_reason: InputReason | None = Field(default=None, exclude_if=lambda value: value is None)
     revision: int = 0
     paused: bool = False
     active_request_id: str | None = None
     active_operation: OperationKind | None = None
+    stop_target: StopTarget | None = Field(default=None, exclude_if=lambda value: value is None)
+    stop_status: Literal["stopping", "unconfirmed"] | None = Field(default=None, exclude_if=lambda value: value is None)
     idle_warning: IdleWarning | None = Field(default=None, exclude_if=lambda value: value is None)
     activity: AttemptActivity | None = Field(default=None, exclude_if=lambda value: value is None)
     items: list[DispatchQueueItem] = []
@@ -818,6 +856,7 @@ class SubagentRun(BaseModel):
     stop_reason: str | None = None
     # Sequence of the saved App Server status supporting this snapshot.
     status_seq: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
+    agent_path: str | None = Field(default=None, exclude_if=lambda value: value is None)
     name: str = ""
     description: str = ""
     prompt: str = ""
@@ -933,6 +972,9 @@ class SessionDetail(_SessionDetailFields):
 
 
 class BrowserSessionDetail(_SessionDetailFields):
+    root_text_preview: RootTextPreview | None = None
+    root_text_commit: RootTextCommit | None = None
+    root_text_recheck: bool = False
     messages: list[BrowserMessageContent] = []
     pending_questions: list[BrowserPendingQuestionInfo] = []
     subagents: list[BrowserSubagentRun] = []

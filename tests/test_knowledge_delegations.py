@@ -62,6 +62,105 @@ async def request_context(database, session_id):
     return requests[-1]["tool_input"]["request_context"]
 
 
+async def test_split_target_refuses_initial_and_followup_without_blocking_drain(controlled_runtime, tmp_path):
+    from server.delegations import DelegationError
+
+    manager, delegations, parent, starts = controlled_runtime
+    parent = await new_parent(manager, parent)
+    await manager.start_message(parent.id, "/wiki GATE:root review")
+    scope = await live_scope(await asyncio.wait_for(starts.get(), 5))
+    request = '/wiki maintain Note "Library/A.md\ncontinued.md"'
+    with pytest.raises(DelegationError, match="first line") as refused:
+        await delegations.start_delegation(parent_session_id=parent.id, agent_name="Worker",
+                                           request=request, scope=scope)
+    assert refused.value.status_code == 422
+    await delegations.confirm_recording()
+    assert not delegations.drain_blockers() and starts.empty()
+
+    (tmp_path / "first").touch()
+    child = await delegations.start_delegation(parent_session_id=parent.id, agent_name="Worker",
+                                               request="first round GATE:first", scope=scope)
+    await asyncio.wait_for(starts.get(), 5)
+    async with asyncio.timeout(5):
+        while child.state != "completed":
+            await asyncio.sleep(.01)
+    with pytest.raises(DelegationError, match="first line") as refused:
+        await delegations.follow_up_delegation(parent_session_id=parent.id, delegation_id=child.delegation_id,
+                                               request=request, scope=scope)
+    assert refused.value.status_code == 422
+    await delegations.confirm_recording()
+    assert delegations.get_delegation(child.delegation_id) is child
+    assert not delegations.drain_blockers() and starts.empty()
+
+
+@pytest.mark.parametrize("phase", ["lookup", "commit", "launch", "expired"])
+async def test_background_rechecks_root_lease_before_record_and_spawn(controlled_runtime, tmp_path, monkeypatch, phase):
+    from types import SimpleNamespace
+
+    from server import bg_tasks
+    from server.db import bg_tasks as bg_storage
+    from server.mcp_identity import revoke_run
+    from server.wiki import tasks as wiki_tasks
+
+    manager, _, parent, starts = controlled_runtime
+    parent = await new_parent(manager, parent)
+    path = 'Library/A "B.md'
+    file = tmp_path / "vault" / path
+    file.parent.mkdir(exist_ok=True)
+    file.write_text("# Note\n")
+    registry.store(parent.user_id).refresh()
+    await manager.start_message(parent.id, "/wiki GATE:root review")
+    caller = await asyncio.wait_for(starts.get(), 5)
+    scope = await live_scope(caller)
+    assert scope.work_id is None and scope.run_lease_id
+    credential = next(entry.credential for entry in caller.mcp_servers if entry.key == "bg")
+    entered, resume = asyncio.Event(), asyncio.Event()
+    target, name = {
+        "lookup": (wiki_tasks, "confirm_selection"),
+        "commit": (bg_storage, "require_application_writable"),
+        "launch": (manager.db, "create_bg_task"),
+        "expired": (manager, "await_session_deletion_preflight"),
+    }[phase]
+    original = getattr(target, name)
+
+    async def delayed(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        entered.set()
+        await resume.wait()
+        return result
+
+    launches = []
+
+    async def spawn(*args, **kwargs):
+        launches.append(True)
+        raise AssertionError("Revoked run reached process launch")
+
+    monkeypatch.setattr(target, name, delayed)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    pending = asyncio.create_task(manager.work_test_client.post(
+        f"/api/sessions/{parent.id}/bg-tasks", headers={"Authorization": f"Bearer {credential}"},
+        json={"command": f"/wiki maintain {path}\nCheck title"},
+    ))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        revoke_run(scope.run_lease_id)
+        if phase == "expired":
+            # Only advance the BG budget, leaving the loop's clock untouched.
+            later = bg_tasks.time.monotonic() + 3600
+            monkeypatch.setattr(bg_tasks, "time", SimpleNamespace(monotonic=lambda: later))
+    finally:
+        resume.set()
+        response = await pending
+    assert response.status_code == 400, response.text
+    assert not launches
+    rows = await manager.work_test_bg.list_tasks(parent.id)
+    if phase in {"lookup", "commit"}:
+        assert not rows
+    else:
+        assert [(row.status, row.stop_reason) for row in rows] == [("cancelled", "work_cancelled")]
+    assert not manager.work_test_bg.drain_blockers()
+
+
 async def test_child_execution_retains_the_trusted_source_contract(controlled_runtime):
     manager, delegations, parent, starts = controlled_runtime
     parent = await new_parent(manager, parent)

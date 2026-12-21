@@ -30,6 +30,22 @@ def write_note(store, relative, content):
     path.write_text(content)
 
 
+@pytest.mark.parametrize("name", ["policy.html", "policy.HTM"])
+def test_html_read_keeps_unterminated_final_exception(store, name):
+    from server.wiki.batch_read import read_many
+    from server.wiki.contracts import ReadRequest
+
+    raw = ("\ufeff<p>Require phase A\r\n&amp; B<script>ignore</script>\n"
+           "<p>Do not apply to R&D").encode()
+    (store.root / name).write_bytes(raw)
+    expected = "Require phase A\r\n& B\n\nDo not apply to R&D"
+    single = store.read(name)
+    assert single["content"] == expected
+    batch = read_many(store, [ReadRequest(doc=single["id"])], 100)
+    assert batch["ranges"][0]["content"] == expected
+    assert (store.root / name).read_bytes() == raw
+
+
 def represented_pair(store, source_path="alpha.md", source=None, summaries=2):
     write_note(
         store,

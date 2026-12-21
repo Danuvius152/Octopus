@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -89,7 +90,8 @@ async def test_stdio_separates_connection_from_tool_wait(tmp_path, scenario):
             "setup_timeout": .5,
         }))
         worker = await asyncio.create_subprocess_exec(
-            sys.executable, str(_SCRIPT), str(config), stdin=asyncio.subprocess.PIPE,
+            sys.executable, str(_SCRIPT), str(config), hashlib.sha256(config.read_bytes()).hexdigest(),
+            stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         try:

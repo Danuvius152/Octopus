@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { Profiler } from "react";
+import { deferred } from "../test-support/deferred";
 
 import { AgentDelegationRequestCard } from "./AgentDelegationRequestCard";
 import { DelegationRounds } from "./DelegationRounds";
@@ -49,6 +50,86 @@ it("opens the server window without a transcript and keeps exact history outside
   expect(useSessionStore.getState().delegations.parent).toHaveLength(3);
   expect(screen.getByRole("dialog")).toHaveTextContent(/Work later.*Work earlier/);
   expect(screen.getByRole("dialog")).not.toHaveTextContent("history");
+});
+
+it("rechecks starts, continuations and outside deliveries once per batch, in collection order", async () => {
+  vi.useFakeTimers();
+  const first = delegation({ work_id: "one" });
+  const next = delegation({ work_id: "two" });
+  const done = delegation({ work_id: "outside", state: "completed" });
+  const start = (work_id: string) => handleWsMessage({ type: "delegation_started", session_id: "parent",
+    delegation_id: "child", work_id });
+  const deliver = (row: Delegation) => handleWsMessage({ type: "delegation_delivery", session_id: "parent", delegation: row });
+  const replies: ((response: Response) => void)[] = [];
+  vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => replies.push(resolve))));
+  render(<DelegationRounds sessionId="parent" />);
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Delegation rounds" })));
+  await act(async () => replies[0](Response.json([])));
+  expect(screen.getByText("No delegation rounds.")).toBeVisible();
+  await act(async () => { start("one"); start("one"); });
+  expect(replies).toHaveLength(2);
+  expect(screen.getByRole("button", { name: "Loading rounds…" })).toBeDisabled();
+  await act(async () => replies[1](Response.json([first])));
+  expect(screen.getByText(/Work one/)).toBeVisible();
+  expect(replies).toHaveLength(2);
+  const finished = { ...first, state: "completed" as const };
+  await act(async () => { deliver(finished); start("two"); });
+  expect(replies).toHaveLength(3);
+  await act(async () => replies[2](Response.json([next, finished])));
+  expect(screen.getByRole("dialog")).toHaveTextContent(/Work two.*Work one/);
+  await act(async () => { deliver(done); deliver(done); start("outside"); });
+  expect(replies).toHaveLength(4);
+  expect(screen.getByRole("button", { name: "Loading rounds…" })).toBeDisabled();
+  await act(async () => replies[3](Response.json([next, done, finished])));
+  expect(screen.getByRole("dialog")).toHaveTextContent(/Work two.*Work outside.*Work one/);
+  await act(async () => { deliver(done); start("one"); start("two"); });
+  expect(replies).toHaveLength(4);
+});
+
+it("confirms a start after an older list misses it and independently confirms an outside terminal", async () => {
+  vi.useFakeTimers();
+  const first = delegation({ work_id: "first" });
+  const terminal = delegation({ work_id: "outside", state: "completed" });
+  const replies: ((response: Response) => void)[] = [];
+  vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => replies.push(resolve))));
+  render(<DelegationRounds sessionId="parent" />);
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Delegation rounds" })));
+  const start = { type: "delegation_started", session_id: "parent", delegation_id: "child", work_id: "first" };
+  await act(async () => { handleWsMessage(start); handleWsMessage(start); });
+  expect(replies).toHaveLength(1);
+  await act(async () => replies[0](Response.json([])));
+  expect(replies).toHaveLength(2);
+  expect(screen.getByRole("button", { name: "Loading rounds…" })).toBeDisabled();
+  await act(async () => replies[1](Response.json([first])));
+  expect(screen.getByText(/Work first/)).toBeVisible();
+  const done = { type: "delegation_delivery", session_id: "parent", delegation: terminal };
+  await act(async () => { handleWsMessage(done); handleWsMessage(done); });
+  expect(replies).toHaveLength(3);
+  expect(screen.queryByText(/Work outside/)).toBeNull();
+  await act(async () => replies[2](Response.json([terminal, first])));
+  expect(screen.getByRole("dialog")).toHaveTextContent(/Work outside.*Work first/);
+  await act(async () => { handleWsMessage(done); handleWsMessage({ ...start, work_id: "outside" }); });
+  expect(replies).toHaveLength(3);
+  await act(async () => useSessionStore.getState().setConnected(true));
+  expect(replies).toHaveLength(4);
+  await act(async () => replies[3](Response.json([delegation({ work_id: "missed" }), terminal, first])));
+  expect(screen.getByRole("dialog")).toHaveTextContent(/Work missed.*Work outside.*Work first/);
+});
+
+it("reads over HTTP while offline and stops reading when the account is gone", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json([])));
+  render(<DelegationRounds sessionId="parent" />);
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Delegation rounds" })));
+  expect(fetch).toHaveBeenCalledTimes(1);
+  await act(async () => useSessionStore.getState().setConnected(true));
+  expect(fetch).toHaveBeenCalledTimes(2);
+  await act(async () => {
+    handleWsMessage({ type: "delegation_started", session_id: "parent", delegation_id: "child", work_id: "stale" });
+    useSessionStore.getState().setToken("");
+  });
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(fetch).toHaveBeenCalledTimes(2);
 });
 
 it.each(["before", "after"])("confirms the window once when WS ends the last round %s the first list arrives", async (timing) => {
@@ -215,7 +296,7 @@ it("issues confirmation after an unknown cancel while the older ordinary GET is 
   render(card());
   await act(async () => fireEvent.click(screen.getByTitle("Cancel delegation")));
   expect(screen.getByRole("alert")).toHaveTextContent("unconfirmed");
-  await act(async () => fireEvent.click(screen.getByText("Refresh status")));
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Refresh status" })));
   expect(events).toEqual(["GET", "POST", "GET"]);
   await act(async () => replies[1](Response.json(delegation({ state: "cancelled" }))));
   await act(async () => replies[0](Response.json([delegation()])));
@@ -290,31 +371,73 @@ it("keeps one failure budget across cards, pauses after three failures and offer
   expect(screen.getAllByRole("alert")).toHaveLength(3);
   await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
   expect(calls).toBe(3);
-  await act(async () => fireEvent.click(screen.getAllByText("Refresh status")[0]));
+  await act(async () => fireEvent.click(screen.getAllByRole("button", { name: "Refresh status" })[0]));
   expect(calls).toBe(4);
   expect(screen.getAllByText("completed")).toHaveLength(2);
   expect(screen.getByRole("alert")).toHaveTextContent("could not be confirmed");
 });
 
-it("shows a later exhausted observation even after a successful explicit refresh of running work", async () => {
+it("keeps a newer live phase and reports a failed exact confirmation independently", async () => {
+  const read = deferred<Response>();
+  const current = delegation({ phase: "waiting_answer" });
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(Response.json([delegation()]))
+    .mockResolvedValueOnce(Response.json({ ...delegation(), state: "cancelled" }))
+    .mockReturnValueOnce(read.promise).mockResolvedValueOnce(Response.json(current)));
+  useSessionStore.getState().setMessages("parent", [toolUse(), result()]);
+  useSessionStore.getState().setDelegations("parent", [delegation()]);
+  render(card());
+  await act(async () => fireEvent.click(screen.getByTitle("Cancel delegation")));
+  const refresh = () => screen.getByRole("button", { name: "Refresh status" });
+  fireEvent.click(refresh());
+  act(() => handleWsMessage({ type: "delegation_delivery", session_id: "parent", delegation: current }));
+  await act(async () => read.resolve(Response.json({ detail: "Round unavailable" }, { status: 404 })));
+  expect(screen.getByText("Waiting for an answer")).toBeVisible();
+  expect(screen.getByRole("alert")).toHaveTextContent("HTTP 404). Round unavailable");
+  await act(async () => fireEvent.click(refresh()));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByText("Cancellation requested.")).toBeVisible();
+  expect(refresh()).toBeEnabled();
+});
+
+it("resumes the usual observation cadence after an exhausted round is confirmed running and reports exhaustion again", async () => {
   vi.useFakeTimers();
-  let gets = 0;
-  vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
-    if (init?.method === "POST") return Response.json({});
-    if (++gets === 1) return Response.json([delegation()]);
-    return gets === 2 ? Response.json(delegation()) : Response.json({}, { status: 503 });
+  let lists = 0, exact = 0;
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    if (init?.method === "POST") return Response.json({ ...delegation(), state: "cancelled" });
+    if (url.endsWith("/delegations")) {
+      lists++;
+      return Response.json({ detail: "Read paused" }, { status: 503 });
+    }
+    exact++;
+    return Response.json(delegation());
   }));
   useSessionStore.getState().setMessages("parent", [toolUse(), result()]);
   useSessionStore.getState().setDelegations("parent", [delegation()]);
   render(card());
   await act(async () => {});
   await act(async () => fireEvent.click(screen.getByTitle("Cancel delegation")));
-  await act(async () => fireEvent.click(screen.getByText("Refresh status")));
-  expect(screen.getByText("Current status refreshed.")).toBeTruthy();
-  await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
-  expect(gets).toBe(5);
+  await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+  expect(lists).toBe(3);
+  expect(screen.getByRole("alert")).toHaveTextContent("HTTP 503). Read paused");
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Refresh status" })));
+  expect(exact).toBe(1);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByText("Current status refreshed.")).toBeNull();
+  expect(screen.queryByText("Refresh status")).toBeNull();
+  await act(async () => { await vi.advanceTimersByTimeAsync(1999); });
+  expect(lists).toBe(3);
+  await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+  expect(lists).toBe(4);
+  await act(async () => { await vi.advanceTimersByTimeAsync(8000); });
+  expect(lists).toBe(6);
   expect(screen.getByRole("alert")).toHaveTextContent("could not be confirmed");
-  expect(screen.getAllByText("Refresh status")).toHaveLength(1);
+  expect(screen.getByRole("alert")).toHaveTextContent("HTTP 503). Read paused");
+  expect(screen.getByText("Cancellation requested.")).toBeVisible();
+  expect(screen.getAllByRole("button", { name: "Refresh status" })).toHaveLength(1);
+  render(card());
+  expect(screen.getAllByText(/HTTP 503.*Read paused/)).toHaveLength(2);
+  expect(lists).toBe(6);
+  expect(exact).toBe(1);
 });
 
 it.each(["completed", "cancelled"] as const)("clears an exhausted observation warning when WS confirms %s", async (state) => {
@@ -328,7 +451,7 @@ it.each(["completed", "cancelled"] as const)("clears an exhausted observation wa
   await act(async () => handleWsMessage({ type: "delegation_delivery", session_id: "parent", delegation: delegation({ state }) }));
   expect(screen.getByText(state)).toBeTruthy();
   expect(screen.queryByRole("alert")).toBeNull();
-  expect(screen.getByText("Refresh status")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Refresh status" })).toBeTruthy();
 });
 
 it("shows a failed exact-round cancel while retaining the original running work", async () => {
@@ -361,7 +484,7 @@ it("shows a running exact round and sends its captured work on cancellation", as
   useSessionStore.getState().setMessages("parent", [toolUse(), result()]);
   useSessionStore.getState().setDelegations("parent", [delegation()]);
   render(card());
-  expect(screen.getByText("Asked Vera")).toBeTruthy();
+  expect(screen.getByTitle("Vera")).toHaveTextContent("Asked Vera");
   expect(screen.getByText("running")).toBeTruthy();
   await act(async () => fireEvent.click(screen.getByTitle("Cancel delegation")));
   expect(fetch).toHaveBeenCalledWith(expect.stringContaining("/api/sessions/parent/delegations/child/cancel"),
@@ -420,7 +543,7 @@ it("uses the receipt even when readable names, request text and result text diff
     delegation({ target_agent_name: "Vera", request: "normalized request", state: "completed" }),
   ]);
   render(card(toolUse(), "model-spelled-name"));
-  expect(screen.getByText("Asked Vera")).toBeTruthy();
+  expect(screen.getByTitle("Vera")).toHaveTextContent("Asked Vera");
   expect(screen.getByText("completed")).toBeTruthy();
   expect(screen.queryByTitle("Cancel delegation")).toBeNull();
 });
@@ -452,7 +575,7 @@ it("keeps an interrupted round readable without letting it cancel the new contin
 
   expect(screen.getByText("interrupted")).toBeTruthy();
   expect(screen.getByText("“review the readme”")).toBeTruthy();
-  expect(screen.getByText("Continued Vera")).toBeTruthy();
+  expect(screen.getByText("Continued").parentElement).toHaveTextContent("Continued Vera");
   expect(screen.getByText("“review again”")).toBeTruthy();
   expect(screen.getAllByTitle("Cancel delegation")).toHaveLength(1);
   await act(async () => fireEvent.click(screen.getByTitle("Cancel delegation")));
@@ -466,7 +589,7 @@ it("renders the continuation without requiring a name argument", () => {
   useSessionStore.getState().setMessages("parent", [continued, result()]);
   useSessionStore.getState().setDelegations("parent", [delegation({ state: "completed" })]);
   render(<MessageBubble sessionId="parent" message={continued} />);
-  expect(screen.getByText("Continued Vera")).toBeTruthy();
+  expect(screen.getByTitle("Vera")).toHaveTextContent("Continued Vera");
   expect(screen.getByText("“review again”")).toBeTruthy();
   expect(screen.getByText("completed")).toBeTruthy();
 });
@@ -499,6 +622,26 @@ it("keeps a failed call readable without trusting its receipt", () => {
   expect(screen.queryByTitle("Cancel delegation")).toBeNull();
 });
 
+it("silently updates terminal delivery details and removes only the read error", async () => {
+  const terminal = delegation({ state: "completed", terminal_disposition: "unknown", terminal_delivery_error: "Missing receipt" });
+  useSessionStore.getState().setMessages("parent", [toolUse(), result()]);
+  useSessionStore.getState().setDelegations("parent", [terminal]);
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(Response.json({ detail: "Offline" }, { status: 503 }))
+    .mockResolvedValueOnce(Response.json({ ...terminal, terminal_disposition: "stopped", terminal_delivery_error: "Parent closed" })));
+  const view = render(card());
+  const refresh = () => screen.getByRole("button", { name: "Refresh status" });
+  await act(async () => fireEvent.click(refresh()));
+  expect(screen.getByRole("alert")).toHaveTextContent("HTTP 503). Offline");
+  expect(screen.getByText("Missing receipt")).toBeVisible();
+  await act(async () => fireEvent.click(refresh()));
+  view.rerender(card());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByText("Missing receipt")).toBeNull();
+  expect(screen.getByText("Parent closed")).toBeVisible();
+  expect(screen.queryByText(/Refresh status|Current status refreshed/)).toBeNull();
+  expect(refresh()).toBeEnabled();
+});
+
 it("reports unavailable exact-round state and stops polling a missing round", async () => {
   vi.useFakeTimers();
   vi.stubGlobal("fetch", vi.fn(async (url: string) => url.endsWith("/delegations")
@@ -513,9 +656,10 @@ it("reports unavailable exact-round state and stops polling a missing round", as
   await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
   expect(fetch).toHaveBeenCalledTimes(2);
   expect(screen.getByText(/round-no-longer-retained/)).toHaveTextContent("Accepted");
-  expect(screen.getByText("Refresh status")).toBeTruthy();
+  expect(screen.getByRole("alert")).toHaveTextContent("HTTP 404");
+  expect(screen.getByRole("button", { name: "Refresh status" })).toBeTruthy();
   vi.mocked(fetch).mockResolvedValueOnce(Response.json(delegation({ work_id: "round-no-longer-retained", state: "completed" })));
-  await act(async () => fireEvent.click(screen.getByText("Refresh status")));
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Refresh status" })));
   expect(screen.getByText("completed")).toBeTruthy();
   expect(fetch).toHaveBeenLastCalledWith(expect.stringContaining("/child/rounds/round-no-longer-retained"), expect.anything());
 });
@@ -547,8 +691,12 @@ it("renders the target phase without rerendering for unrelated transcript output
   act(() => store.setMessages("parent", [...messages, { role: "assistant", type: "text", content: "other" }]));
   expect(rendered).not.toHaveBeenCalled();
   act(() => store.setDelegations("parent", [delegation({ phase: "executing" })]));
-  expect(screen.getByText("Executing")).toBeTruthy();
+  expect(screen.queryByText("Waiting for an execution slot")).toBeNull();
+  expect(screen.queryByText("Executing")).toBeNull();
+  expect(screen.getAllByText("running")).toHaveLength(1);
   expect(rendered).toHaveBeenCalledTimes(1);
+  act(() => handleWsMessage({ type: "delegation_delivery", session_id: "parent", delegation: delegation({ phase: "waiting_answer" }) }));
+  expect(screen.getByText("Waiting for an answer")).toBeVisible();
 });
 
 it("opens the receipt's child and keeps the task brief and files readable", async () => {

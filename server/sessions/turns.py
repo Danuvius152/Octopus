@@ -55,7 +55,7 @@ from ..models import (
 )
 from ..monitor import Event as _MonEvent
 from ..native_output import missing_recorded_final_outputs
-from ..runtime_records import RuntimeRecord
+from ..runtime_records import RuntimeRecord, is_answer_root
 from ..service_health import ServiceUnavailable
 from ..session_operations import (
     ConversationHandoffSource,
@@ -121,6 +121,10 @@ if TYPE_CHECKING:
     from ..knowledge import AdmittedRequest, KnowledgeContext
 
 
+def _is_acp_root_text(event: HarnessEvent) -> bool:
+    source = event.answer_source
+    return (source is not None and source.kind == "acp" and is_answer_root(source)
+            and event.answer_group is not None and event.observation_work is None)
 
 
 class TurnsMixin(SessionManagerBase):
@@ -158,9 +162,14 @@ class TurnsMixin(SessionManagerBase):
             *(item for item in session._steer_queue if item.request_id in inline_returns),
         ), key=lambda item: item.order)
         owner = self._session_owners.get(id(session))
+        if owner is not None:
+            action, reason = owner.runtime.input_decision()
+        else:
+            action, reason = ("paused" if session._dispatch_paused else "send"), None
         snapshot = {
             "generation": self._dispatch_generation,
-            "input_action": owner.runtime.input_action() if owner else "paused" if session._dispatch_paused else "send",
+            "input_action": action,
+            **({"input_reason": reason} if reason is not None else {}),
             "revision": session._dispatch_revision,
             "paused": session._dispatch_paused,
             "active_request_id": (
@@ -187,8 +196,14 @@ class TurnsMixin(SessionManagerBase):
         if observation == "owner_failed":
             snapshot["paused"] = True
             snapshot["input_action"] = "paused"
+            snapshot.pop("input_reason", None)
         session._dispatch_revision += 1
         snapshot["revision"] = session._dispatch_revision
+        owner = self._session_owners.get(id(session))
+        snapshot.pop("stop_target", None)
+        snapshot.pop("stop_status", None)
+        if owner is not None:
+            owner.runtime.project_stop(snapshot)
         settlement = session._run.settlement
         activity = settlement.activity if settlement else None
         if (observation != "owner_failed" and settlement and activity is not None
@@ -496,6 +511,7 @@ class TurnsMixin(SessionManagerBase):
         expected_backend: str | None = None,
         before_submit: Callable[[], None] | None = None,
         handoff_source: ConversationHandoffSource | None = None,
+        expected_wiki_registration: tuple[str, str] | None = None,
     ) -> SubmissionReceipt:
         database = self.input_database()
         session = self.sessions.get(session_id)
@@ -540,7 +556,8 @@ class TurnsMixin(SessionManagerBase):
             # Submit has no waiting path before its mailbox registration.
             before_submit()
         return await owner.call_runtime(Submit(queued, steerable, client_request_id, tuple(files), recovery_of_client_id,
-                                              schedule, return_parent=return_parent, expected_backend=expected_backend))
+                                              schedule, return_parent=return_parent, expected_backend=expected_backend,
+                                              expected_wiki_registration=expected_wiki_registration))
 
     async def start_compact(
         self, session_id: str, *, client_request_id: str, expected_backend: str | None = None,
@@ -978,15 +995,26 @@ class TurnsMixin(SessionManagerBase):
     # One event off the stream
     # ------------------------------------------------------------------ #
 
+    def _flush_attempt_delta(self, session: Session, attempt: _Attempt) -> dict[str, Any] | None:
+        frame = self._flush_text_deltas(session.id, attempt.delta_buf, attempt.delta_metadata)
+        if frame is not None:
+            session._run.root_text.tag_delta(frame)
+        return frame
+
     def _coalesce_delta(
         self, session: Session, attempt: _Attempt, event: HarnessEvent
     ) -> dict[str, Any] | None:
         """Buffer a token delta, emitting a frame at most every flush window."""
         flushed = None
         if attempt.delta_metadata != event.runtime_metadata:
-            flushed = self._flush_text_deltas(session.id, attempt.delta_buf, attempt.delta_metadata)
+            flushed = self._flush_attempt_delta(session, attempt)
             attempt.delta_metadata = event.runtime_metadata
         if event.content:
+            if _is_acp_root_text(event):
+                assert event.runtime_metadata is not None
+                run = session._run
+                run.root_text.open(event.runtime_metadata["request_id"], attempt.attempt_id)
+                run.root_text.append(event.content, visible=run.question_attempt_id == attempt.attempt_id)
             attempt.delta_buf.append(event.content)
         if flushed is not None:
             return flushed
@@ -994,7 +1022,7 @@ class TurnsMixin(SessionManagerBase):
         if now - attempt.delta_last_flush < _DELTA_FLUSH_SECONDS:
             return None
         attempt.delta_last_flush = now
-        return self._flush_text_deltas(session.id, attempt.delta_buf, attempt.delta_metadata)
+        return self._flush_attempt_delta(session, attempt)
 
     async def _remember_resume_id(self, session: Session, resume_id: str | None) -> None:
         """Persist the engine-side conversation id this session resumes from."""
@@ -1167,7 +1195,7 @@ class TurnsMixin(SessionManagerBase):
         # Anything else ends the current delta run: flush it first so the
         # partial text can never arrive after the completed block that
         # supersedes it.
-        flushed = self._flush_text_deltas(session.id, attempt.delta_buf, attempt.delta_metadata)
+        flushed = self._flush_attempt_delta(session, attempt)
         if flushed is not None:
             attempt.delta_last_flush = time.monotonic()
             frames.append(flushed)
@@ -1187,7 +1215,7 @@ class TurnsMixin(SessionManagerBase):
         native_card = (event.subagent if event.type == "subagent" and event.subagent and event.subagent.card_id
                        and (event.runtime_metadata or {}).get("native") else None)
         if event.type == "subagent" and event.subagent is not None and native_card is None:
-            self._record_subagent(session, event.subagent)
+            self._record_subagent(session, event.subagent, host=attempt.backend.run_lease_id)
 
         if event.type == "tool_use":
             attempt.saw_tool_use = True
@@ -1225,8 +1253,13 @@ class TurnsMixin(SessionManagerBase):
             )
         msg_content = self._event_to_message_content(event)
         msg_seq: int | None = None
+        block = None
         if msg_content is not None:
             if event.type == "text" and event.text_purpose != "child":
+                if _is_acp_root_text(event):
+                    assert msg_content.runtime_metadata is not None
+                    block = session._run.root_text.open(msg_content.runtime_metadata.request_id, attempt.attempt_id)
+                    msg_content.tool_input = {**(msg_content.tool_input or {}), "root_block_seq": block.block_seq}
                 msg_content.tool_input = {**(msg_content.tool_input or {}), "attempt_context": {
                     "request_id": session._run.settlement.request_id if session._run.settlement else "untracked",
                     "attempt_id": attempt.attempt_id,
@@ -1241,6 +1274,8 @@ class TurnsMixin(SessionManagerBase):
                     "interaction_policy": pending_question.interaction_policy, "wait_mode": pending_question.wait_mode,
                 }
             msg_seq = await self._persist_message(session, msg_content)
+            if block is not None and msg_seq is not None:
+                session._run.root_text.commit(block, msg_seq)
             if native_card is not None:
                 self._record_subagent(session, replace(native_card, status_seq=msg_seq))
             if (msg_seq is not None and event.answer_group is not None
@@ -1266,6 +1301,8 @@ class TurnsMixin(SessionManagerBase):
                 interaction_policy=pending_question.interaction_policy, wait_mode=pending_question.wait_mode,
             )
         if ws_event is not None and msg_content is not None:
+            if block is not None:
+                ws_event["tool_input"] = msg_content.tool_input
             self._tag_persisted(ws_event, msg_seq, msg_content)
         if ws_event is not None:
             frames.append(ws_event)

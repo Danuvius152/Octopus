@@ -2,8 +2,8 @@ import type { RuntimeMetadata } from "../api";
 import type { Message, StreamingItem, SubagentRun } from "../stores/sessionStore";
 import { projectAcpCompactions } from "./acpCompaction";
 import type { MessageInput } from "./turnOutcome";
-import { readRuntimeMetadata, sameAttempt } from "./toolIdentity";
-import { isVersionedToolOpening, projectVersionedToolRows, versionedToolOrigin } from "./versionedTool";
+import { projectToolRows, readRuntimeMetadata, sameAttempt } from "./toolIdentity";
+import { isVersionedToolOpening, versionedToolOrigin } from "./versionedTool";
 
 export function nativeItemKey(value: unknown): string | undefined {
   const identity = readRuntimeMetadata(value);
@@ -425,6 +425,7 @@ function attachHelperCards(rows: Message[], snapshots: SubagentRun[], observatio
     const toolNative = tool.runtime_metadata?.native;
     if (native && (native.root_thread_id !== toolNative?.root_thread_id ||
         native.root_turn_id !== toolNative.root_turn_id)) return;
+    if (native && row.tool_input?.parent_thread_id && row.tool_input.parent_thread_id !== toolNative?.thread_id) return;
     if (acpInvocationCall(row) && !isInvocationParent(tool, row)) return;
     return tool;
   };
@@ -579,7 +580,7 @@ export function nativeChatMessages(messages: Message[], snapshots: SubagentRun[]
     if (work && !snapshotsByWork.has(work)) snapshotsByWork.set(work, run);
   }
   const visible: Message[] = [];
-  for (const message of projectAcpSessionMessages(projectVersionedToolRows(messages))) {
+  for (const message of projectAcpSessionMessages(projectToolRows(messages))) {
     // Snoozing updates the pending question. Its event stays in the history
     // for transcript continuity.
     if (message.type === "question_snoozed") continue;
@@ -704,6 +705,9 @@ export function nativeCardState(messages: Message[], cardId: string, cached?: Su
     const patch = { ...(message.tool_input as Partial<SubagentRun> ?? {}),
       ...(runtime?.work && { card_id: runtime.work.card_id }) };
     const rowIdentity = readRuntimeMetadata(message.runtime_metadata);
+    // App Server deliberately omits the prompt from saved status rows.
+    // Only a live observation or its verified spawn can supply the task.
+    if (rowIdentity?.native) delete patch.prompt;
     const call = acpInvocationCall(message);
     acpInvocation = call && rowIdentity ? { identity: rowIdentity, call } : undefined;
     identity = rowIdentity ?? identity;
@@ -733,7 +737,8 @@ export function nativeCardState(messages: Message[], cardId: string, cached?: Su
       // snapshot can refresh presentation independently of terminal proof.
       const [display, fallback] = older ? [card, cached] : [cached, card];
       card = { ...cached, ...card, name: display.name || fallback.name,
-        description: display.description || fallback.description, steps: cached.steps?.length ? cached.steps : card.steps,
+        agent_path: display.agent_path || fallback.agent_path,
+        description: display.description || fallback.description, steps: display.steps?.length ? display.steps : fallback.steps,
         prompt: card.prompt || cached.prompt, summary: card.summary || cached.summary };
     } else {
       const status = card?.status;

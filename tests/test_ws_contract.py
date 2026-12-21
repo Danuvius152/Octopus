@@ -85,7 +85,12 @@ async def test_python_producers_match_the_browser_samples(tmp_path, request, mon
 
         async def stop_before_execution(event):
             if event.get("type") == "dequeued" and event.get("session_id") == session.id:
-                await manager.interrupt(session.id)
+                snapshot = event["dispatch_state"]
+                samples["command_receipt"] = await process_command(manager, {
+                    "type": "interrupt", "session_id": session.id, "client_command_id": "command",
+                    "request_id": event["request_id"], "attempt_id": None, "generation": snapshot["generation"],
+                    "stop_target": snapshot["stop_target"],
+                }, user["id"])
                 paused.set()
 
         manager.on_broadcast("pause-contract-input", stop_before_execution)
@@ -103,11 +108,6 @@ async def test_python_producers_match_the_browser_samples(tmp_path, request, mon
         assert all("_dispatch_observation" not in samples[key] for key in ("status", "dispatch_state"))
         manager.remove_broadcast("pause-contract-input")
         samples["submission"] = {"type": "submission", **response}
-        snapshot = manager.dispatch_snapshot(session.id)
-        samples["command_receipt"] = await process_command(manager, {
-            "type": "interrupt", "session_id": session.id, "client_command_id": "command",
-            "request_id": None, "attempt_id": None, "generation": snapshot["generation"], "revision": snapshot["revision"],
-        }, user["id"])
         assert samples["command_receipt"]["accepted"] is True
 
         await manager.update_session_configuration(session.id, {"expected_backend": session.backend, "expected_configuration_version": session.configuration_version, "model": "context-model"}, user["id"])
@@ -213,6 +213,15 @@ async def test_python_producers_match_the_browser_samples(tmp_path, request, mon
             return value
 
         actual = stable(samples)
+        # The previous diagnostic can retire in one or several Owner passes.
+        # Preserve the ordering and identity of this request's three revisions.
+        queued = actual["queued"]["dispatch_state"]
+        dequeued = actual["dequeued"]["dispatch_state"]
+        started = actual["attempt_started"]["dispatch_order"]
+        assert queued["revision"] < dequeued["revision"] < started["revision"]
+        assert dequeued["stop_target"]["revision"] == dequeued["revision"]
+        queued["revision"], dequeued["revision"], started["revision"] = 1, 2, 3
+        dequeued["stop_target"]["revision"] = 2
         if request.config.getoption("--update-ws-fixtures"):
             SAMPLES.write_text(json.dumps(actual, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
         assert actual == json.loads(SAMPLES.read_text())

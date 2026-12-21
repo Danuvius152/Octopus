@@ -116,6 +116,135 @@ async function prepare(operation: Operation, reply: SubmissionReply, via: "direc
   return { sendMessage, requests, fetch, view, delivery };
 }
 
+async function leaveOnlyRejectedFiles() {
+  const files = Array.from({ length: 11 }, (_, i) => new File(["x"], `old-${i}.txt`));
+  await act(async () => fireEvent.change(screen.getByTestId("attachment-file-input"), { target: { files } }));
+  for (const remove of screen.getAllByRole("button", { name: /^Remove old-/ })) fireEvent.click(remove);
+  expect(screen.getByText(/old-10.txt/)).toBeVisible();
+}
+
+it("blocks recovery on leftover rejected files and re-uploads only to the selected session", async () => {
+  const { sendMessage, requests } = await prepare("message", { accepted: true, requestId: "original-request" },
+    "direct", { file: true });
+  const first = { ...session, id: "first", handoff_source: { session_id: session.id, revision: "a".repeat(64) } };
+  const fail = (id: string, requestId: string, files: string[]) => act(() => {
+    useSessionStore.setState({ activeSessionId: id, sessions: [session, first] });
+    useSessionStore.getState().addMessage(id, { role: "system", type: "result", seq: 7,
+      content: { kind: "outcome", operation: "message", request_id: requestId, status: "failed",
+        code: "attachment_unavailable", message: "Restore original", recovery: {} },
+      tool_input: { rejected_input: { content: "Original message", attachment_ids: files } } });
+  });
+  const browse = () => screen.queryByRole("button", { name: "Browse loaded content" })?.click();
+  fail(first.id, "opening", []);
+  act(browse);
+  fireEvent.click(await screen.findByRole("button", { name: "Restore draft" }));
+  const late = deferred<SubmissionReply>();
+  sendMessage.mockReturnValueOnce(late.promise);
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Send message" })));
+  expect(sendMessage).toHaveBeenCalledTimes(2);
+  const oldUpload = deferred<Response>();
+  vi.mocked(fetch).mockReturnValueOnce(oldUpload.promise);
+  await leaveOnlyRejectedFiles();
+  await act(async () => late.resolve({ accepted: true, requestId: "retry" }));
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "" } });
+  fail(session.id, "original-request", ["original-file"]);
+  act(browse);
+  const restore = await screen.findByRole("button", { name: "Restore draft and re-upload files" });
+  requests.length = 0;
+  const uploads = () => requests.filter(request => request.url.endsWith("/attachments"));
+  fireEvent.click(restore);
+  expect(uploads()).toHaveLength(0);
+  expect(restore).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Continue with attached files" }));
+  await act(async () => fireEvent.click(restore));
+  await act(async () => oldUpload.resolve(Response.json({ id: "obsolete" })));
+  expect(uploads().map(request => new URL(request.url).pathname)).toEqual([`/api/sessions/${session.id}/attachments`]);
+  expect(await uploadedText(uploads()[0].init!.body)).toBe("evidence");
+  expect(screen.getByRole("button", { name: "Remove evidence.txt" })).toBeVisible();
+  expect(sendMessage).toHaveBeenCalledTimes(2);
+});
+
+it.each(["late", "unknown", "lost", "first"])("keeps the original AGY File after a new draft and a %s direct reply", async timing => {
+  useSessionStore.setState({ sessions: [{ ...session, backend: "antigravity-cli" }] });
+  const accepted: SubmissionReply = { accepted: true, requestId: "original-request",
+    execution: { state: "pending", state_version: 1, execution_owner_request_id: "original-request",
+      delivery_state: "none", recoverable_input: false } };
+  const { sendMessage, requests, delivery } = await prepare("message", accepted, "direct", { file: true, holdDelivery: true });
+  const editor = screen.getByRole("textbox");
+  fireEvent.change(editor, { target: { value: "My later draft" } });
+  fireEvent.click(screen.getByRole("button", { name: "Remove evidence.txt" }));
+  if (timing === "first") await act(async () => delivery.resolve(accepted));
+  else {
+    if (timing === "unknown") await act(async () => delivery.resolve({ accepted: false, state: "unknown" }));
+    if (timing === "lost") await act(async () => delivery.reject(new Error("Disconnected")));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry admission confirmation" })));
+    expect(requests.filter(r => r.url.endsWith("/submission?client_id=" + sendMessage.mock.calls[0][4]))).toHaveLength(1);
+    if (timing === "late") await act(async () => delivery.resolve(accepted));
+  }
+  expect(screen.queryByRole("button", { name: "Retry admission confirmation" })).toBeNull();
+  act(() => useSessionStore.getState().addMessage(session.id, { role: "system", type: "result", seq: 7,
+    content: { kind: "outcome", operation: "message", request_id: "original-request", status: "failed", code: "attachment_unavailable",
+      message: "Re-upload the original files", recovery: {} },
+    tool_input: { rejected_input: { content: "Original message", attachment_ids: ["original-file"] } } }));
+  expect(editor).toHaveValue("My later draft");
+  const browse = screen.queryByRole("button", { name: "Browse loaded content" });
+  if (browse) fireEvent.click(browse);
+  const restore = await screen.findByRole("button", { name: "Restore draft and re-upload files" });
+  expect(restore).toBeDisabled();
+  fireEvent.change(editor, { target: { value: "" } });
+  await act(async () => fireEvent.click(restore));
+  const uploads = requests.filter(request => request.url.endsWith("/attachments"));
+  expect(uploads).toHaveLength(2);
+  expect(await uploadedText(uploads[1].init!.body)).toBe("evidence");
+  expect(editor).toHaveValue("Original message");
+  expect(sendMessage).toHaveBeenCalledOnce();
+});
+
+it.each(["direct", "GET first", "lost reply"])("restores a withdrawn AGY File only in its original session after a new edit (%s)", async timing => {
+  useSessionStore.setState({ sessions: [{ ...session, backend: "antigravity-cli" }, { ...session, id: "other" }] });
+  const withdrawn: SubmissionReply = { accepted: true, requestId: "original-request",
+    execution: { state: "withdrawn", state_version: 2, execution_owner_request_id: "original-request",
+      delivery_state: "none", recoverable_input: true } };
+  const { delivery, requests, sendMessage, fetch } = await prepare("message", withdrawn, "direct",
+    { file: true, edit: true, holdDelivery: true });
+  const originalFetch = fetch.getMockImplementation()!;
+  fetch.mockImplementation(async (url, init) => String(url).includes("/attachments/")
+    ? new Response(null, { status: 410 }) : originalFetch(url, init));
+  const id = sendMessage.mock.calls[0][4];
+  fireEvent.click(screen.getByRole("button", { name: "Remove evidence.txt" }));
+  if (timing === "lost reply") await act(async () => delivery.reject(new Error("Disconnected")));
+  if (timing !== "direct") await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry admission confirmation" })));
+  if (timing !== "lost reply") await act(async () => delivery.resolve(withdrawn));
+  const editor = screen.getByRole("textbox");
+  expect(editor).toHaveValue("My later draft");
+  const restore = screen.getByRole("button", { name: "Restore draft" });
+  expect(restore).toBeDisabled();
+  fireEvent.change(editor, { target: { value: "" } });
+  act(() => useSessionStore.setState({ activeSessionId: "other" }));
+  const otherRestore = screen.queryByRole("button", { name: "Restore draft" });
+  if (otherRestore) await act(async () => fireEvent.click(otherRestore));
+  expect(requests.filter(r => r.url.endsWith("/attachments"))).toHaveLength(1);
+  expect(otherRestore).toBeNull();
+  expect(screen.getByRole("textbox")).toHaveValue("");
+  act(() => useSessionStore.setState({ activeSessionId: session.id }));
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Restore draft" })));
+  const uploads = requests.filter(r => r.url.endsWith("/attachments"));
+  expect(uploads).toHaveLength(2);
+  for (const upload of uploads) expect(new URL(upload.url).pathname).toBe(`/api/sessions/${session.id}/attachments`);
+  expect(await uploadedText(uploads[1].init!.body)).toBe("evidence");
+  expect(editor).toHaveValue("Original message");
+  act(() => useSessionStore.setState({ activeSessionId: "other" }));
+  expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
+  fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
+  expect(sendMessage).toHaveBeenCalledOnce();
+  act(() => useSessionStore.setState({ activeSessionId: session.id }));
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Send message" })));
+  expect(sendMessage).toHaveBeenCalledTimes(2);
+  expect(sendMessage.mock.calls[1][0]).toBe(session.id);
+  expect(sendMessage.mock.calls[1][4]).not.toBe(id);
+  expect(sendMessage.mock.calls[1][5]).toBe(id);
+});
+
 it.each(["pending", "running", "done"] as const)("retains original Files after GET confirms message %s", async (state) => {
   const { sendMessage, requests } = await prepare("message", { accepted: true, requestId: "original-request",
     execution: { state, state_version: 1, execution_owner_request_id: "original-request", delivery_state: "none", recoverable_input: false } }, "GET", { file: true });
@@ -197,7 +326,7 @@ it.each((["message", "continuation"] as const).flatMap(operation =>
   expect(requests.filter(request => request.url.includes("/submission?client_id="))).toHaveLength(via === "GET" ? 1 : 0);
 });
 
-it.each(["edit", "shared edit", "select file", "switch session", "switch account", "unmount"] as const)(
+it.each(["edit", "shared edit", "select file", "switch session", "switch account", "different request", "unmount"] as const)(
   "does not complete an abandoned File recovery after %s", async (change) => {
     const confirmation = deferred<Response>();
     const { sendMessage, requests, view } = await prepare("message", { accepted: true }, "GET",
@@ -235,9 +364,10 @@ it.each(["edit", "shared edit", "select file", "switch session", "switch account
       render(<ChatView sendMessage={vi.fn()} interrupt={vi.fn()} answerQuestion={vi.fn()}
         connected onToggleSidebar={vi.fn()} onOpenSchedules={vi.fn()} />);
     }
+    const requestId = change === "different request" ? "unrelated" : "original-request";
     await act(async () => confirmation.resolve(Response.json({ accepted: true,
-      session_id: session.id, client_request_id: clientId, request_id: "original-request", operation: "message",
-      execution: { state: "done", state_version: 2, execution_owner_request_id: "original-request", delivery_state: "none", recoverable_input: false } })));
+      session_id: session.id, client_request_id: clientId, request_id: requestId, operation: "message",
+      execution: { state: "done", state_version: 2, execution_owner_request_id: requestId, delivery_state: "none", recoverable_input: false } })));
     expect(screen.getByRole("textbox")).toHaveValue(expectedText);
     expect(requests.filter(request => request.url.endsWith("/attachments"))).toHaveLength(change === "select file" ? 2 : 1);
     expect(screen.queryByRole("button", { name: "Remove evidence.txt" })).toBeNull();
@@ -385,6 +515,11 @@ it.each((["message", "continuation"] as const).flatMap((operation) =>
   const restore = screen.getByRole("button", { name: operation === "message" ? "Restore draft" : "Continue as new message" });
   expect(restore).toBeDisabled();
   fireEvent.change(screen.getByRole("textbox"), { target: { value: "" } });
+  if (via === "direct") {
+    await leaveOnlyRejectedFiles();
+    expect(restore).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Continue with attached files" }));
+  }
   await act(async () => fireEvent.click(restore));
   expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toContain(operation === "message" ? "Original message" : "Original decision");
   expect(screen.getByRole("button", { name: "Remove evidence.txt" })).toBeInTheDocument();

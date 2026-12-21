@@ -44,14 +44,25 @@ record = install(audit_path, agy_binary=agy_binary, codex_binary=codex_binary)
 # The guard is active before the app, lifespan or harness registry is imported.
 from server import fork_git, fork_helpers
 from server.harness import OneshotAdapter, all_backends, get_harness
-from server.harness.claude_code import ClaudeEventParser
-from server.harness.driver import ArgvDriver
-from tests.harness_profiles import process_profile
+from server.harness.claude_code import ClaudeDriver
+
+
+class OfflineClaudeDriver(ClaudeDriver):
+    async def send_input(self, io, text, **kwargs):
+        # Only pass the fixture selection through the real stdin writer.
+        selection = "children" if text.endswith("fixture Claude children") else "ordinary"
+        return await super().send_input(io, selection, **kwargs)
 
 
 def offline_argv(ctx):
     # Do not pass credentials, MCP configuration or prompt to the test program.
     return list(OFFLINE_ARGV), {"cwd": ctx.working_dir, "env": {"OCTOPUS_E2E_OFFLINE": "1"}}
+
+
+def offline_claude_argv(ctx):
+    argv, kwargs = offline_argv(ctx)
+    kwargs["env"]["OCTOPUS_E2E_CLAUDE"] = "1"
+    return argv, kwargs
 
 
 def offline_oneshot_argv(ctx):
@@ -88,12 +99,13 @@ for backend in all_backends():
         harness.profile = replace(harness.profile, discover_model_settings=None,
                                   oneshot=OneshotAdapter.strict(offline_oneshot_argv, str.strip))
         continue
-    harness.profile = process_profile(
+    assert backend == "claude-code"
+    harness.profile = replace(
         harness.profile,
         binary=OFFLINE_ARGV[0],
-        build_turn_argv=offline_argv,
+        build_turn_argv=offline_claude_argv,
         oneshot=OneshotAdapter.strict(offline_oneshot_argv, str.strip),
-        new_driver=lambda runtime: ArgvDriver(runtime, ClaudeEventParser()),
+        new_driver=OfflineClaudeDriver,
         premature_exit_recovery=False,
     )
 

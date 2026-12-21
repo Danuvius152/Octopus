@@ -1,6 +1,7 @@
 """Controlled host/provider HTTP and clocks for real connector wrapper tests."""
 
 import asyncio
+import sqlite3
 from types import SimpleNamespace
 
 import httpx
@@ -8,6 +9,24 @@ import httpx._api
 import pytest
 
 from server.mcp_servers.connectors import _shared, github
+
+
+def capture_rejected_secret(monkeypatch, connection, installation_id, *secrets):
+    """Attach the rejected encrypted value and synthetic context to a real SQLite write failure."""
+    execute = connection.execute
+    rejected = []
+
+    async def with_context(sql, parameters=()):
+        try:
+            return await execute(sql, parameters)
+        except sqlite3.IntegrityError as error:
+            encrypted, = (value for value in parameters if value != installation_id)
+            rejected.append(encrypted)
+            error.add_note(" ".join((*secrets, encrypted)))
+            raise
+
+    monkeypatch.setattr(connection, "execute", with_context)
+    return rejected
 
 
 @pytest.fixture

@@ -1,8 +1,12 @@
+import { WikiJobCards } from "./WikiJobCards";
+import { controlWikiJob } from "../lib/wikiJobs";
+import { handleWsMessage } from "../hooks/useWebSocket";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { WikiJobDetails } from "./WikiJobDetails";
 import { wikiJob } from "../lib/wikiJobs.fixture";
 import { useSessionStore } from "../stores/sessionStore";
+import { deferred } from "../test-support/deferred";
 
 const unavailable = vi.fn();
 const dialogProps = { close: vi.fn(), setUnavailable: unavailable, check: vi.fn() };
@@ -14,11 +18,6 @@ const detail = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 const saved = { receipt_id: "receipt", path: "Library/note.md", operation: "publish", status: "applied", reason: "Saved" };
-function deferred() {
-  let resolve!: (response: Response) => void;
-  const promise = new Promise<Response>((yes) => { resolve = yes; });
-  return { promise, resolve };
-}
 
 beforeEach(() => {
   useSessionStore.setState(useSessionStore.getInitialState(), true);
@@ -28,15 +27,16 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 it("refreshes open details at the card version boundary and ignores an older response", async () => {
-  const old = deferred();
+  const old = deferred<Response>();
   const fetcher = vi.fn().mockImplementationOnce(() => old.promise).mockResolvedValue(Response.json(detail({
-    status: "completed", state_version: 2, outputs: [saved],
+    status: "completed", state_version: 2, outputs: [{ ...saved, readback_status: "unverified" }],
     actions: { verify: true, retry: false, readmit: false, blocked_reason: null },
   })));
   vi.stubGlobal("fetch", fetcher);
   const view = render(<WikiJobDetails card={wikiJob({ state_version: 1 })} sessionId="s" {...dialogProps} />);
   view.rerender(<WikiJobDetails card={wikiJob({ status: "completed", state_version: 2 })} sessionId="s" {...dialogProps} />);
   await screen.findByText("Historical output");
+  expect(screen.getByText("Output readback unverified")).toBeTruthy();
   expect(screen.getByText("Verify saved result and index")).toBeTruthy();
   await act(async () => old.resolve(Response.json(detail({ error: "stale failure" }))));
   expect(screen.queryByText("stale failure")).toBeNull();
@@ -46,7 +46,7 @@ it("refreshes open details at the card version boundary and ignores an older res
 
 it("follows the latest attempt until the user explicitly selects a historical attempt", async () => {
   const fetcher = vi.fn(async (url: string) => Response.json(detail({
-    attempt: Number(new URL(url).searchParams.get("attempt")), current_attempt: 3, attempts: [1, 2, 3],
+    state_version: 3, attempt: Number(new URL(url).searchParams.get("attempt")), current_attempt: 3, attempts: [1, 2, 3],
   })));
   vi.stubGlobal("fetch", fetcher);
   const view = render(<WikiJobDetails card={wikiJob({ attempt: 1 })} sessionId="s" {...dialogProps} />);
@@ -61,8 +61,54 @@ it("follows the latest attempt until the user explicitly selects a historical at
   expect(new URL(fetcher.mock.calls[3][0]).searchParams.get("attempt")).toBe("1");
 });
 
+it.each([2, 6, 7])("discards mixed versions and protects historical text when a restart returns v%i", async (restart) => {
+  const offsets: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url.includes("/outputs/")) return Response.json({ view: "history", content: "Saved text", next_start: null });
+    const offset = new URL(url).searchParams.get("offset")!;
+    offsets.push(offset);
+    const version = [3, 6, restart, 7, 7][offsets.length - 1];
+    return Response.json(detail({ state_version: version, actions: { verify: true },
+      outputs: [{ ...saved, receipt_id: String(offsets.length), reason: `Evidence ${offsets.length}` }],
+      next_offset: offset === "0" ? 1 : null }));
+  }));
+  render(<WikiJobDetails card={wikiJob({ state_version: 2 })} sessionId="s" {...dialogProps} />);
+  fireEvent.click(await screen.findByText("Historical output"));
+  await screen.findByText("Saved text");
+  await act(async () => { fireEvent.click(screen.getByText("More task evidence")); });
+  expect(offsets).toEqual(["0", "1", "0"]);
+  expect(screen.queryByText("Evidence 1")).toBeNull();
+  expect(screen.queryByText("Evidence 2")).toBeNull();
+  if (restart !== 6) {
+    expect(screen.queryByText("Verify saved result and index")).toBeNull();
+    fireEvent.click(screen.getByText("Refresh task details"));
+    await screen.findByText("Evidence 4");
+    fireEvent.click(screen.getByText("More task evidence"));
+    await screen.findByText("Evidence 5");
+    expect(screen.getByText("Evidence 4")).toBeVisible();
+  } else {
+    expect(screen.getByText("Evidence 3")).toBeVisible();
+  }
+  expect(screen.getByText("Saved text")).toBeVisible();
+});
+
+it("does not revive controls below a discarded continuation's version on manual refresh", async () => {
+  const versions = [6, 8, 7, 7, 8];
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json(detail({
+    state_version: versions.shift(), actions: { verify: true }, next_offset: 1,
+  }))));
+  render(<WikiJobDetails card={wikiJob({ state_version: 2 })} sessionId="s" {...dialogProps} />);
+  fireEvent.click(await screen.findByText("More task evidence"));
+  fireEvent.click(await screen.findByText("Refresh task details"));
+  await screen.findByText(/older than the last observed version/);
+  expect(screen.queryByText("Verify saved result and index")).toBeNull();
+  fireEvent.click(screen.getByText("Refresh task details"));
+  expect(await screen.findByText("Verify saved result and index")).toBeEnabled();
+  expect(versions).toHaveLength(0);
+});
+
 it("does not let an old evidence page replace refreshed details or mark them unavailable", async () => {
-  const page = deferred();
+  const page = deferred<Response>();
   const fetcher = vi.fn(async (url: string) => {
     if (new URL(url).searchParams.get("offset") === "1") return page.promise;
     return Response.json(detail({ next_offset: 1 }));
@@ -120,7 +166,7 @@ it.each([
 });
 
 it.each(["history", "current", "error"])("finishes the %s output read after confirmation refreshes details", async (kind) => {
-  const confirmation = deferred(), result = deferred();
+  const confirmation = deferred<Response>(), result = deferred<Response>();
   const card = wikiJob();
   let details = 0;
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
@@ -189,4 +235,47 @@ it("shows operation ID failures in the dialog", async () => {
   fireEvent.click(await screen.findByText("Verify saved result and index"));
   expect((await screen.findByRole("alert")).textContent).toContain("Secure randomness is unavailable");
   expect(fetcher).toHaveBeenCalledTimes(1);
+});
+
+it.each([false, true])("retains the opened output when WS supersedes a page (completed: %s)", async (completed) => {
+  const page = deferred<Response>(), list = deferred<Response>();
+  const card = wikiJob({ state_version: 6, attempt: 2 });
+  const posts: string[] = [];
+  let lists = 0;
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    if (init?.method === "POST") posts.push(url);
+    if (url.includes("/outputs/")) return Response.json({ view: "history", content: "Saved text", next_start: null });
+    if (!url.includes("/details")) return lists++ ? list.promise : Response.json([card]);
+    const params = new URL(url).searchParams;
+    if (params.get("offset") === "1") return page.promise;
+    return Response.json(detail({ attempt: Number(params.get("attempt")), current_attempt: 2, attempts: [1, 2],
+      state_version: lists > 1 ? 8 : 6, actions: { verify: true }, outputs: [saved], next_offset: 1 }));
+  }));
+  useSessionStore.setState({ activeSessionId: "s" });
+  render(<WikiJobCards sessionId="s" />);
+  fireEvent.click(await screen.findByText("Task details"));
+  if (completed) fireEvent.change(await screen.findByLabelText("Maintenance attempt"), { target: { value: "1" } });
+  fireEvent.click(await screen.findByText("Historical output"));
+  await screen.findByText("Saved text");
+  fireEvent.click(screen.getByText("More task evidence"));
+  await act(async () => handleWsMessage({ type: "wiki_job_changed", session_id: "s", job_id: "job-1",
+    vault_id: "vault-1", state_version: 8 }));
+  expect(lists).toBe(2);
+  if (completed) await act(async () => list.resolve(Response.json([{ ...card, status: "completed", state_version: 8 }])));
+  await act(async () => page.resolve(Response.json(detail({ attempt: completed ? 1 : 2, current_attempt: 2,
+    state_version: 6, error: "stale page", actions: { verify: true } }))));
+  expect(screen.getByText("Saved text")).toBeVisible();
+  expect(screen.queryByText("stale page")).toBeNull();
+  if (completed) {
+    expect(screen.getByLabelText("Maintenance attempt")).toHaveValue("1");
+  } else {
+    await act(async () => list.resolve(new Response("", { status: 503 })));
+    for (const label of ["Verify saved result and index", "Cancel maintenance"]) {
+      const button = screen.getByText(label);
+      expect(button).toBeDisabled();
+      fireEvent.click(button);
+    }
+    await expect(controlWikiJob("s", card, "verify")).rejects.toThrow(/Refresh/);
+  }
+  expect(posts).toEqual([]);
 });

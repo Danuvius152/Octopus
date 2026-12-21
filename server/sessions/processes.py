@@ -158,12 +158,15 @@ class ProcessesMixin(SessionManagerBase):
         revoke_run(getattr(session._run.backend, "run_lease_id", None))
         session._run.backend = None
         session._run.held_since = None
+        session._run.held_settlement = None
         return [] if defer_legacy_cards else self._interrupt_legacy_subagents(session, reason)
 
-    def _interrupt_legacy_subagents(self, session: Session, reason: str) -> list[dict[str, Any]]:
+    def _interrupt_legacy_subagents(self, session: Session, reason: str, *, host: str | None = None) -> list[dict[str, Any]]:
         """Close unfinished legacy cards after the original writer's prefix."""
         frames = []
         for key, run in list(session._subagents.items()):
+            if host is not None and session._subagent_hosts.get(key) != host:
+                continue
             if run.status in {"running", "unknown"} and not run.card_id:
                 update = replace(run, status="interrupted", stop_reason=reason)
                 session._subagents[key] = update

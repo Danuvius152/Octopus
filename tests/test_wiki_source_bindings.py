@@ -14,6 +14,7 @@ from server.wiki import format, source_bindings
 from server.wiki import history as history_module
 from server.wiki.history import WikiHistory
 from server.wiki.store import WikiError, WikiStore
+from tests.wiki_app import journal_delete
 
 
 @pytest.fixture
@@ -273,7 +274,7 @@ def pending_external_save(history, raw, path="consumer.md"):
     journal = history.state / "external-change.json"
     with history.locked():
         history_module.atomic(journal, json.dumps({
-            "version": 2, "source_binding_protocol": 1, "id": uuid.uuid4().hex,
+            "version": 3, "phase": "dispatched", "source_binding_protocol": 1, "id": uuid.uuid4().hex,
             "before": history.capture_external([path]), "paths": [path], "actor": "app:sapphire", "reason": "save",
         }).encode())
         history.store.path(path).write_bytes(raw)
@@ -285,7 +286,7 @@ def rename_consumer(history, target):
     with history.locked():
         journal = history.state / "external-change.json"
         history_module.atomic(journal, json.dumps({
-            "version": 2, "source_binding_protocol": 1, "id": uuid.uuid4().hex,
+            "version": 3, "phase": "dispatched", "source_binding_protocol": 1, "id": uuid.uuid4().hex,
             "before": history.capture_external(paths), "paths": paths, "actor": "app:sapphire", "reason": "rename",
         }).encode())
         history.store.path(paths[0]).rename(history.store.path(target))
@@ -655,7 +656,7 @@ def test_unsupported_source_format_is_retained_without_promoting_derived_edges(h
         assert {p.relative_to(store.root): p.read_bytes() for p in store.root.rglob("*.md")} == bodies
 
 
-@pytest.mark.parametrize("missing", list(source_bindings.TABLES))
+@pytest.mark.parametrize("missing", [*source_bindings.TABLES, "operation_receipts", "wiki_protocols"])
 def test_publication_rejects_missing_source_authority_without_recreating_it(history, missing):
     from server.storage_verification import verify_wiki
 
@@ -679,30 +680,21 @@ def test_publication_rejects_missing_source_authority_without_recreating_it(hist
 
 
 def pending_trash_restore(history, tmp_path, missing_source_plan=False):
-    archive = tmp_path / "trash" / "saved"
-    archive.mkdir(parents=True)
-    (archive / "info.json").write_text(json.dumps({"path": "consumer.md"}))
     journal = history.state / "external-change.json"
     with history.locked():
         before = history.capture_external(["consumer.md"])
-        deletion = {
-            "version": 2, "source_binding_protocol": 1, "id": uuid.uuid4().hex, "before": before,
-            "paths": ["consumer.md"], "actor": "human", "reason": "delete",
-            "trash_root": str(archive.parent),
-        }
-        history_module.atomic(journal, json.dumps(deletion).encode())
-        history.store.path("consumer.md").rename(archive / "file")
+        archive, deletion = journal_delete(history, before, tmp_path / "trash")
         history.finish_external(deletion)
         history.recover()
         assert not journal.exists()
         with history.store.connect() as db:
             if missing_source_plan:
                 db.execute("UPDATE app_trash SET source_plan=NULL")
-            restored = dict(db.execute("SELECT * FROM app_trash WHERE trash_id='saved'").fetchone())
+            restored = dict(db.execute("SELECT * FROM app_trash WHERE trash_id=?", (archive.name,)).fetchone())
         history_module.atomic(journal, json.dumps({
             "version": 2, "source_binding_protocol": 1, "id": uuid.uuid4().hex, "before": {},
             "paths": ["consumer.md"], "actor": "human", "reason": "trash/restore",
-            "restored": restored, "trash_id": "saved",
+            "restored": restored, "trash_id": archive.name,
         }).encode())
         (archive / "file").rename(history.store.path("consumer.md"))
     return journal
@@ -847,6 +839,47 @@ def test_prepared_after_without_exact_source_plan_stays_unknown(history):
         current.close()
 
 
+@pytest.mark.parametrize("retry", ["uninterrupted", "read", "reopen"])
+def test_legacy_html_recovery_waits_for_declarations_before_sealing_unknown(history, monkeypatch, retry):
+    store = history.store
+    path = "consumer.html"
+    history.write("a.md", b"# Today's target", None, "human", "create")
+    before = b"<p>No sources</p>"
+    history.write(path, before, None, "human", "create")
+    doc = store.read(path)["id"]
+    proposed = source() + b'<p id="live">Body</p>'
+    with history.locked():
+        receipt = history.record(path, before, proposed, "human", "legacy preparation", "prepared")
+        store.path(path).write_bytes(proposed)
+    store.close()
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("DELETE FROM change_source_bindings WHERE change_id=?", (receipt["id"],))
+
+    def fail_parse(text):
+        raise MemoryError("interrupted anchor extraction")
+
+    current = store
+    try:
+        with monkeypatch.context() as fault:
+            if retry != "uninterrupted":
+                fault.setattr(format, "html_anchors", fail_parse)
+            current = WikiStore(store.root, store.state, store.vault_id, health=store.health)
+            if retry != "uninterrupted":
+                assert current.read(path)["quality"] == "error"
+                with current.connect() as db:
+                    pending = db.execute("SELECT pending_plan FROM source_binding_head WHERE source_doc=?", (doc,)).fetchone()[0]
+                    assert pending and json.loads(pending)["unknown_current"]
+        if retry == "reopen":
+            current = reopen(current)
+        ref = dependency(current, path)
+        assert ref["doc"] is None and ref["status"] == "unknown"
+        with current.connect() as db:
+            assert db.execute("SELECT pending_plan FROM source_binding_head WHERE source_doc=?", (doc,)).fetchone()[0] is None
+            assert not db.execute("SELECT 1 FROM source_bindings WHERE source_doc=? AND policy='bound'", (doc,)).fetchone()
+    finally:
+        current.close()
+
+
 @pytest.mark.parametrize("failed_table", ["source_binding_observations", "source_binding_head"])
 def test_source_record_failure_rolls_back_new_facts_and_keeps_original_proof(history, failed_table, tmp_path):
     original, _consumer, _raw, _receipt = setup_replacement(history)
@@ -919,6 +952,80 @@ print(json.dumps({'observations':observations}))
     assert {path.relative_to(store.root): path.read_bytes() for path in store.root.rglob("*.md")} == bodies
 
 
+def test_external_git_oversized_html_keeps_history_and_sources_without_building_anchor_tree(history, monkeypatch):
+    from server.wiki import store as store_module
+
+    store = history.store
+    monkeypatch.setattr(store_module, "MAX_DOCUMENT_BYTES", 512)
+    history.write("a.md", b"# Evidence", None, "human", "create")
+    before = source() + b'<p id="original">Original</p>'
+    history.write("consumer.html", before, None, "human", "create")
+    target = store.read("a.md")
+    assert dependency(store, "consumer.html")["doc"] == target["id"]
+    journal = history.state / "external-change.json"
+    after = before + b'<p id="large">' + b"x" * 512 + b"</p>"
+    with history.locked():
+        entry = {"version": 3, "phase": "dispatched", "source_binding_protocol": 1, "id": uuid.uuid4().hex,
+                 "before": history.capture_external(), "paths": None,
+                 "actor": "app:sapphire", "reason": "git"}
+        history_module.atomic(journal, json.dumps(entry).encode())
+        store.path("consumer.html").write_bytes(after)
+
+    parsed = []
+    anchors = format.html_anchors
+
+    def observe_parse(text):
+        parsed.append(len(text))
+        return anchors(text)
+
+    monkeypatch.setattr(format, "html_anchors", observe_parse)
+    history.recover()
+    assert not journal.exists() and store.path("consumer.html").read_bytes() == after
+    change, = [item for item in history.history("consumer.html")["items"] if item["reason"] == "git"]
+    assert history.read_blob(change["before_hash"]) == before
+    assert history.read_blob(change["after_hash"]) == after
+    with store.connect() as db:
+        for side in ("before", "after"):
+            plan = source_bindings.change_plan(db, change["id"], side)
+            assert plan["entries"][0]["target_doc"] == target["id"]
+    assert store.index_state()["index_error_count"] == 1
+    assert not parsed
+
+
+def test_external_git_bad_encoding_is_settled_once_and_preserves_previous_source(history):
+    target, consumer, original, _ = setup_replacement(history)
+    journal = history.state / "external-change.json"
+    with history.locked():
+        entry = {"version": 3, "phase": "dispatched", "source_binding_protocol": 1, "id": uuid.uuid4().hex,
+                 "before": history.capture_external(), "paths": None,
+                 "actor": "app:sapphire", "reason": "git"}
+        history_module.atomic(journal, json.dumps(entry).encode())
+        history.store.path("consumer.md").write_bytes(b"\xff")
+
+    store = reopen(history.store)
+    try:
+        assert not journal.exists()
+        assert store.read(target["id"])["path"] == "moved.md"
+        failed = store.read(consumer["id"])
+        assert failed["quality"] == "error" and failed["index_error_count"] == 1
+        assert store.path("consumer.md").read_bytes() == b"\xff"
+        assert not failed["metadata"]["source_refs"]
+        store = reopen(store)
+        recovered = WikiHistory(store)
+        recovered.recover()
+        assert store.read(consumer["id"])["index_epoch"] == failed["index_epoch"]
+        changes = recovered.history("consumer.md")["items"]
+        change, = [item for item in changes if item["reason"] == "git"]
+        assert change["status"] == "applied"
+        assert recovered.read_blob(change["after_hash"]) == b"\xff"
+        assert recovered.read_blob(change["before_hash"]) == original
+        recovered.restore(change["id"], failed["revision"], "before", "human")
+        assert dependency(store)["doc"] == target["id"]
+        assert store.index_state()["index_error_count"] == 0
+    finally:
+        store.close()
+
+
 def test_vault_wide_external_move_preserves_proof_for_an_unchanged_related_note(history):
     a, consumer, raw, _ = setup_replacement(history)
     history.write("unrelated.md", b"# Unrelated\nOther evidence.\n", None, "human", "create")
@@ -927,7 +1034,7 @@ def test_vault_wide_external_move_preserves_proof_for_an_unchanged_related_note(
     with history.locked():
         before = history.capture_external()
         history_module.atomic(journal, json.dumps({
-            "version": 2, "source_binding_protocol": 1, "id": uuid.uuid4().hex,
+            "version": 3, "phase": "dispatched", "source_binding_protocol": 1, "id": uuid.uuid4().hex,
             "before": before, "paths": None, "actor": "app:sapphire", "reason": "rename",
         }).encode())
         history.store.path("unrelated.md").rename(history.store.path("renamed.md"))

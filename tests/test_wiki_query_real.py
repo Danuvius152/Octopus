@@ -16,24 +16,32 @@ import pytest
 
 from server.agent_manager import AgentManager
 from server.aio import complete_cleanup
+from server.bg_tasks import BgTaskManager
 from server.config import settings
 from server.database import Database
 from server.deps import get_session_manager
 from server.diagnostics import exception_diagnostic
 from server.main import _wiki_error
 from server.mcp_identity import mint
-from server.mcp_servers import wiki as wiki_tools
+from server.routers import bg_tasks
 from server.routers.wiki import router
 from server.session_manager import SessionManager
 from server.wiki import WikiError, registry
 from server.wiki.workflow import guide
 from tests.accounts import create_account
 from tests.callback_api import start_callback_api
+from tests.wiki_baseline import returned_ranges
+from tests.wiki_delivery import WikiDelivery, received_calls
 from tests.wiki_query_evidence import (
+    cancel_input,
     collect_evaluation,
+    evaluation_background,
     guarded_credential,
     observe_invocations,
     observe_model_measurements,
+    record_event,
+    recorded_answer,
+    retire_background,
 )
 
 pytestmark = [pytest.mark.real, pytest.mark.real_codex, pytest.mark.knowledge_eval]
@@ -47,12 +55,16 @@ class QueryProbe:
     manager: SessionManager
     agent_id: str
     root: Path
-    requests: list[tuple[str, dict]] = field(default_factory=list)
-    responses: list[tuple[str, dict]] = field(default_factory=list)
     last_session_id: str | None = None
     last_request_id: str | None = None
     last_events: list[dict] = field(default_factory=list)
+    terminal_times: dict[int, float] = field(default_factory=dict)
+    background: BgTaskManager | None = None
+    linked_returns: list[dict] = field(default_factory=list)
+    user_id: str | None = None
+    answer_ref: dict | None = None
     call_trace: list[dict] = field(default_factory=list)
+    client_receipts: list[dict] = field(default_factory=list)
     usage_observations: list[dict] = field(default_factory=list)
     cleanup_failures: list[dict] = field(default_factory=list)
     credential_id: str = ''
@@ -65,12 +77,16 @@ class QueryProbe:
         logger.error("Wiki query %s cleanup failed:\n%s", phase, diagnostic)
 
     async def ask(self, question):
-        self.requests.clear()
-        self.responses.clear()
+        self.answer_ref = None
+        self.linked_returns.clear()
         self.call_trace.clear()
+        self.client_receipts.clear()
         self.usage_observations.clear()
         self.model_observations.clear()
         self.last_events.clear()
+        self.terminal_times.clear()
+        self.cleanup_failures.clear()
+        self.input_context.pop("original_answer_ref", None)
         self.last_session_id = self.last_request_id = None
         self.input_context['rendered_attempt_profiles'] = []
         session = await self.manager.create_session(
@@ -83,7 +99,7 @@ class QueryProbe:
 
         async def observe(event):
             if event.get("session_id") == session.id:
-                self.last_events.append(deepcopy(event))
+                record_event(self, deepcopy(event))
 
         subscription = f"wiki-query-{self.last_request_id}"
         self.manager.on_broadcast(subscription, observe)
@@ -94,14 +110,14 @@ class QueryProbe:
                 )
                 assert receipt.accepted and receipt.request_id == self.last_request_id
                 completion = await receipt.wait()
-                assert completion.recording_state == "committed"
-                assert completion.outcome is not None and completion.outcome.status == "success"
+                return await recorded_answer(self, completion)
         except BaseException as failure:
             async def retire_request(original_failure=failure):
                 try:
                     # Cancelling the waiter does not cancel its accepted work.
                     # This entry captures and joins the original request's retirement.
-                    await self.manager.cancel_request(session.id, self.last_request_id)
+                    await cancel_input(self, self.last_request_id)
+                    await retire_background(self)
                 except Exception as cleanup_error:
                     self.record_cleanup_failure("request", cleanup_error)
                     original_failure.add_note("Original request cleanup failed; see cleanup_failures.")
@@ -115,28 +131,13 @@ class QueryProbe:
             raise
         finally:
             self.manager.remove_broadcast(subscription)
-        events = self.last_events
-        assert not any(event.get("type") == "error" for event in events), events
-        outcomes = [event for event in events if event.get("type") == "result"]
-        assert len(outcomes) == 1, events
-        outcome = outcomes[0]
-        assert outcome.get("terminal") is True and outcome.get("is_error") is False, outcome
-        assert outcome.get("session_id") == session.id and outcome.get("request_id") == self.last_request_id, outcome
-        assert isinstance(outcome.get("content"), dict), outcome
-        assert outcome["content"].get("status") == "success" and outcome["content"].get("request_id") == self.last_request_id, outcome
-        answer = "\n".join(event.get("content", "") for event in events if event.get("type") == "assistant_text")
-        assert answer.strip(), events
-        return answer
+
+    @property
+    def deliveries(self):
+        return received_calls(self)
 
     def reads(self):
-        result = []
-        for operation, response in self.responses:
-            if operation == "read":
-                result.append((response["path"], response["start"], response["end"]))
-            elif operation == "read-many":
-                paths = {document["id"]: document["path"] for document in response["documents"]}
-                result.extend((paths[part["doc"]], part["start"], part["end"]) for part in response["ranges"])
-        return result
+        return [(doc["path"], part["start"], part["end"]) for _, doc, part in returned_ranges(self.deliveries)]
 
 
 def default_query_root(tmp_path):
@@ -169,7 +170,10 @@ async def query_probe_context(tmp_path, monkeypatch, registration=None):
     manager = SessionManager()
     await manager.initialize(db)
     api, probe, failure = None, None, None
+    background = None
     async def close_resources():
+        if background:
+            await background.shutdown()
         await manager.drain_turns()
         await manager.drain_credential_refreshes()
         await manager.stop_all_held_processes()
@@ -178,6 +182,7 @@ async def query_probe_context(tmp_path, monkeypatch, registration=None):
         await db.close()
 
     try:
+        background = await evaluation_background(manager, monkeypatch, registration)
         credential_id = registration['credential_id'] if registration else None
         if credential_id:
             await db.save_credential(credential_id, 'codex', 'Registered evaluation home', 'oauth', '',
@@ -188,7 +193,7 @@ async def query_probe_context(tmp_path, monkeypatch, registration=None):
         profile = registration['profile'] if registration else {}
         agent = await AgentManager(db).create_agent(name="Weber", backend="codex", system_prompt=guide("curator"),
                                                     credential_id=credential_id, **profile,
-                                                    mcp_servers=[], user_id=owner["id"])
+                                                    mcp_servers=["bg"] if background else [], user_id=owner["id"])
         registry.configure(owner["id"], root, agent["id"])
         probe = QueryProbe(manager, agent["id"], root, credential_id=credential_id or '')
         probe.input_context = {'transport': 'SessionManager.start_message', 'forced_wiki_mode': 'read',
@@ -198,42 +203,17 @@ async def query_probe_context(tmp_path, monkeypatch, registration=None):
         if credential_id:
             observe_invocations(monkeypatch, probe)
         observe_model_measurements(monkeypatch, probe)
-        original_result = manager._handle_result_event
-
-        async def record_usage(session, attempt, event):
-            current = session._run.request
-            probe.usage_observations.append({
-                "session_id": session.id, "request_id": getattr(current, 'request_id', None),
-                "attempt_id": attempt.attempt_id, "native_thread_id": event.session_id,
-                "reused": attempt.reused, "is_error": event.is_error,
-                "raw": deepcopy(event.raw),
-            })
-            await original_result(session, attempt, event)
-
-        monkeypatch.setattr(manager, "_handle_result_event", record_usage)
-        api = await start_callback_api(router, overrides={get_session_manager: lambda: manager}, exception_handlers={WikiError: _wiki_error},
-                                       readiness_token=mint("callback-api-readiness", user_id=owner["id"]))
+        probe.user_id = owner["id"]
+        probe.background = background
+        probe.input_context["background"] = bool(background)
+        extra = [bg_tasks.router] if background else []
+        api = await start_callback_api(
+            router, *extra, middleware=lambda app: app.add_middleware(WikiDelivery, probe=probe),
+            overrides={get_session_manager: lambda: manager}, exception_handlers={WikiError: _wiki_error},
+            readiness_token=mint("callback-api-readiness", user_id=owner["id"]),
+        )
         monkeypatch.setattr(settings, "port", api.port)
 
-        # Namespace reload precedes wrapping the real HTTP/auth/read shim.
-        original_call = wiki_tools.call
-
-        def record_call(method, path, *, params=None, body=None):
-            observation = {"method": method, "operation": path,
-                           "params": deepcopy(params), "body": deepcopy(body)}
-            probe.call_trace.append(observation)
-            try:
-                result = original_call(method, path, params=params, body=body)
-            except Exception as error:
-                observation["exception"] = {"type": type(error).__name__, "message": str(error)}
-                raise
-            observation["response"] = deepcopy(result)
-            if "error" not in result:
-                probe.requests.append((path, dict(params or body or {})))
-                probe.responses.append((path, result))
-            return result
-
-        monkeypatch.setattr(wiki_tools, "call", record_call)
         yield probe
     except BaseException as error:
         failure = error
@@ -260,28 +240,19 @@ async def query_probe(tmp_path, monkeypatch):
         yield probe
 
 
-async def evaluate(query_probe, question, request):
+async def evaluate(query_probe, question, request, expected_sources=None):
     configured = request.config.getoption("knowledge_eval_output")
     output = Path(configured) if configured else query_probe.root.parent / "quality-evidence"
-    path = await collect_evaluation(query_probe, question, case_id=request.node.nodeid, output=output)
+    path = await collect_evaluation(query_probe, question, case_id=request.node.nodeid, output=output,
+                                    expected_sources=expected_sources)
     request.node.user_properties.append(("knowledge_evidence", str(path)))
 
 
 @pytest.mark.parametrize("question", ["介绍我的背景", "我的职业是什么"])
 async def test_codex_personal_facts_use_current_me_directory_without_guessing(query_probe, question, request):
-    await evaluate(query_probe, question, request)
-    assert_personal_read_workflow(query_probe)
-
-
-def assert_personal_read_workflow(probe):
-    """Read every current personal note, batching without repeated passages."""
-    expected = {path.relative_to(probe.root).as_posix(): len(path.read_text())
-                for path in (probe.root / "Library/Me").glob("*.md")}
-    reads = probe.reads()
-    assert {path for path, _, _ in reads} == set(expected), "Personal facts require the current directory's evidence"
-    assert all(start == 0 and end == expected[path] for path, start, end in reads), "Short notes must be completely read"
-    assert len(reads) == len(set(reads)), "The same personal passage was delivered repeatedly"
-    assert any(operation == "read-many" for operation, _ in probe.responses), "Short personal notes should use the existing batch reader"
+    sources = [{"path": path.relative_to(query_probe.root).as_posix(), "full": True}
+               for path in (query_probe.root / "Library/Me").glob("*.md")]
+    await evaluate(query_probe, question, request, expected_sources=sources)
 
 
 async def test_codex_knowledge_question_with_my_still_searches_the_term(query_probe, request):
@@ -294,4 +265,5 @@ async def test_codex_locates_curated_report_by_topic_and_named_object(query_prob
 
 
 async def test_codex_whole_report_evaluation_reads_all_current_pages(query_probe, request):
-    await evaluate(query_probe, "完整读完那篇 Vidu 技术报告再评价其结论。", request)
+    await evaluate(query_probe, "完整读完那篇 Vidu 技术报告再评价其结论。", request,
+                   expected_sources=[{"path": REPORT, "full": True}])

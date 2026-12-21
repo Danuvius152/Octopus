@@ -67,8 +67,6 @@ def _login_target(executable, argv, cwd, env):
             or _executable_path(launch[0], cwd, env) == _PYTHON):
         return None
     script = _python_script(launch[1:])
-    if script[:2] == [_AGY_LAUNCH_CHECK, "--observed"]:
-        return script[2:]
     return launch if script[1:3] == acp[:2] else None
 
 

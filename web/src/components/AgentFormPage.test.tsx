@@ -142,6 +142,59 @@ describe("AgentFormPage", () => {
     await waitFor(() => expect(patches[2]).toEqual({ reasoning_effort: "low" }));
   });
 
+  it.each(["", "Revised"])("settles a confirmed retry even when the server has a newer role (retry %j)", async role => {
+    const retry = deferred<Response>();
+    const writes: unknown[] = [];
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (init?.method !== "PATCH") return emptyRead(url);
+      writes.push(JSON.parse(String(init.body)));
+      return writes.length === 2 ? retry.promise : json({}, 503);
+    });
+    mount("ag1");
+    const input = screen.getByLabelText("One-line role");
+    const save = screen.getByRole("button", { name: "Save Agent" });
+    fireEvent.change(input, { target: { value: "First attempt" } });
+    fireEvent.click(save);
+    await screen.findByText(/Save result unknown/);
+    fireEvent.change(input, { target: { value: role } });
+    fireEvent.click(save);
+    const latest = agent({ description: "Another client", updated_at: "2026-01-01T00:00:02Z" });
+    act(() => handleWsMessage({ type: "agent_updated", agent: latest }));
+    await act(async () => retry.resolve(json(agent({ description: role, updated_at: "2026-01-01T00:00:01Z" }))));
+    expect(useSessionStore.getState().agents).toEqual([latest]);
+    expect(useSessionStore.getState().mainView).toBe("agent-form");
+    expect(screen.queryByText(/Save result unknown/)).toBeNull();
+    expect(input).toHaveValue(role);
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Rename only" } });
+    await act(async () => fireEvent.click(save));
+    expect(writes).toEqual([{ description: "First attempt" }, { description: role }, { name: "Rename only" }]);
+  });
+
+  it("retires an outstanding comparison when a new save is refused", async () => {
+    const check = deferred<Response>();
+    let writes = 0;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (init?.method === "PATCH") return ++writes === 1 ? json({}, 503) : json({ detail: "Revision refused" }, 409);
+      if (url.endsWith("/agents?include_archived=true")) return check.promise;
+      return emptyRead(url);
+    });
+    mount("ag1");
+    const save = screen.getByRole("button", { name: "Save Agent" });
+    const role = screen.getByLabelText("One-line role");
+    fireEvent.change(role, { target: { value: "First attempt" } });
+    fireEvent.click(save);
+    fireEvent.click(await screen.findByRole("button", { name: "Check saved values" }));
+    fireEvent.change(role, { target: { value: "Revision" } });
+    fireEvent.click(save);
+    await screen.findByText("Revision refused");
+    await act(async () => check.resolve(json([agent({ description: "Earlier comparison" })])));
+    expect(screen.queryByText(/One-line role: Earlier comparison/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Check saved values" })).toBeEnabled();
+    expect(screen.getByText("Revision refused")).toBeVisible();
+    expect(role).toHaveValue("Revision");
+    expect(writes).toBe(2);
+  });
+
   it("distinguishes saved sub-agent content and identically labeled sign-ins after a lost save", async () => {
     const original = agent({
       credential_id: "first",
@@ -186,21 +239,85 @@ describe("AgentFormPage", () => {
     expect(writes).toHaveLength(1);
   });
 
-  it("checks for an agent after an unknown creation without submitting again", async () => {
+  it.each([408, 503, "network", "decode"])("keeps an uncertain PATCH after the first dispatch snapshot (%s)", async failure => {
+    const write = deferred<Response>();
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
-      if (init?.method === "POST") return json({}, 502);
-      if (url.includes("/api/agents?include_archived=true")) return json([agent({ id: "new", name: "New helper" })]);
+      if (init?.method === "PATCH") return write.promise;
+      if (url.endsWith("/agents?include_archived=true")) return json([
+        agent({ name: "Renamed", description: "Original ID" }),
+        agent({ id: "another", description: "Same name" }),
+      ]);
+      return emptyRead(url);
+    });
+    mount("ag1");
+    const role = screen.getByLabelText("One-line role");
+    fireEvent.change(role, { target: { value: "My draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Agent" }));
+    expect(useSessionStore.getState().dispatchGeneration).toBeNull();
+    act(() => handleWsMessage({ type: "dispatch_state", session_id: "s1", dispatch_state: {
+      generation: "first", revision: 1, paused: false, active_request_id: null, active_operation: null, items: [],
+    } }));
+    expect(useSessionStore.getState().dispatchGeneration).toBe("first");
+    await act(async () => {
+      if (failure === "network") write.reject(new TypeError("Failed to fetch"));
+      else write.resolve(typeof failure === "number" ? json({}, failure) : new Response("{"));
+    });
+    expect(screen.getByText(/Save result unknown/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Check saved values" }));
+    expect(await screen.findByText(/One-line role: Original ID/)).toBeVisible();
+    expect(screen.queryByText(/One-line role: Same name/)).toBeNull();
+    expect(role).toHaveValue("My draft");
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(1);
+    expect(useSessionStore.getState().mainView).toBe("agent-form");
+  });
+
+  it.each(["candidate", "absent", "failed"])("checks an unknown creation without submitting again (%s)", async result => {
+    const write = deferred<Response>();
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (init?.method === "POST") return write.promise;
+      if (url.includes("/api/agents?include_archived=true")) {
+        if (result === "failed") return json({}, 503);
+        return json(result === "candidate" ? [agent({ id: "new", name: "New helper" })] : []);
+      }
       return emptyRead(url);
     });
     mount();
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "New helper" } });
     fireEvent.click(screen.getByRole("button", { name: "Create Agent" }));
+    act(() => useSessionStore.setState({ dispatchGeneration: "first" }));
+    await act(async () => write.resolve(json({}, 502)));
     fireEvent.click(await screen.findByRole("button", { name: "Check saved values" }));
-    expect(await screen.findByText(/Name: New helper/)).toBeVisible();
+    const expected = result === "candidate" ? /Name: New helper/
+      : result === "absent" ? /No matching agent/ : /Could not read saved values/;
+    expect(await screen.findByText(expected)).toBeVisible();
+    expect(screen.getByText(/Save result unknown/)).toBeVisible();
+    expect(useSessionStore.getState().mainView).toBe("agent-form");
     expect(screen.getByLabelText("Name")).toHaveValue("New helper");
     const creates = fetchMock.mock.calls.filter(([, init]) => init?.method === "POST");
     expect(creates).toHaveLength(1);
     expect(JSON.parse(String(creates[0][1]?.body)).mcp_servers).toEqual(["ask", "bg", "ask_agent", "schedule"]);
+  });
+
+  it.each([
+    ["wrong ID", agent({ id: "wrong" })],
+    ["missing fields", { id: "ag1" }],
+    ["invalid nested field", { ...agent(), subagents: [null] }],
+  ] as const)("keeps a draft for comparison after a malformed 2xx save (%s)", async (_, receipt) => {
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (init?.method === "PATCH") return json(receipt);
+      if (url.endsWith("/agents?include_archived=true")) return json([agent({ description: "Server role" })]);
+      return emptyRead(url);
+    });
+    mount("ag1");
+    fireEvent.change(screen.getByLabelText("One-line role"), { target: { value: "Local role" } });
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save Agent" })));
+    expect(useSessionStore.getState().agents).toEqual([agent()]);
+    expect(screen.getByText(/Save result unknown/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Check saved values" }));
+    expect(await screen.findByText(/One-line role: Server role/)).toBeVisible();
+    expect(screen.getByLabelText("One-line role")).toHaveValue("Local role");
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(1);
+    expect(useSessionStore.getState().mainView).toBe("agent-form");
   });
 
   it("retains each engine draft and rechecks an effort-only edit on return to Antigravity", async () => {
@@ -861,6 +978,33 @@ describe("AgentFormPage", () => {
     expect(connectorWrites).toHaveBeenCalledOnce();
   });
 
+  it("keeps a newer successful save and the next form's feedback when an old success arrives", async () => {
+    const old = deferred<Response>();
+    let writes = 0;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (init?.method !== "PATCH") return emptyRead(url);
+      if (++writes === 1) return old.promise;
+      return writes === 2 ? json(agent({ description: "New" })) : json({}, 503);
+    });
+    mount("ag1", [agent(), agent({ id: "ag2", name: "Vera" })]);
+    const save = (value: string) => {
+      fireEvent.change(screen.getByLabelText("One-line role"), { target: { value } });
+      fireEvent.click(screen.getByRole("button", { name: "Save Agent" }));
+    };
+    save("Old");
+    act(() => useSessionStore.getState().openAgentForm("ag1"));
+    save("New");
+    await waitFor(() => expect(useSessionStore.getState().mainView).toBe("chat"));
+    act(() => useSessionStore.getState().openAgentForm("ag2"));
+    save("Other");
+    await screen.findByText(/Save result unknown/);
+    await act(async () => old.resolve(json(agent({ description: "Old" }))));
+    expect(useSessionStore.getState().agents.find(row => row.id === "ag1")?.description).toBe("New");
+    expect(useSessionStore.getState().mainView).toBe("agent-form");
+    expect(screen.getByLabelText("One-line role")).toHaveValue("Other");
+    expect(screen.getByText(/Save result unknown/)).toBeVisible();
+  });
+
   it.each(["switch", "reopen", "account"] as const)(
     "a retired save cannot close, report errors in or unlock a new %s draft",
     async (transition) => {
@@ -978,7 +1122,7 @@ describe("AgentFormPage", () => {
     expect(role).toHaveValue("Local draft");
   });
 
-  it.each(["update", "archive"])("a late form receipt preserves the newer WS %s", async (event) => {
+  it.each(["update", "archive", "delete", "same save", "earlier edit"])("handles a form receipt after a WS %s", async (event) => {
     const existing = agent({ name: "Original" });
     let finish!: (response: Response) => void;
     fetchMock.mockImplementation(async (url: unknown, init?: RequestInit) => {
@@ -989,16 +1133,25 @@ describe("AgentFormPage", () => {
     fireEvent.change(screen.getByLabelText("One-line role"), { target: { value: "Draft" } });
     fireEvent.click(screen.getByRole("button", { name: "Save Agent" }));
     await waitFor(() => expect(finish).toBeTypeOf("function"));
-    act(() => handleWsMessage(event === "update"
-      ? { type: "agent_updated", agent: { ...existing, name: "Newer update" } }
-      : { type: "agent_archived", agent_id: existing.id }));
-    await act(async () => finish(json({ ...existing, description: "Draft" })));
+    const saved = { ...existing, description: "Draft", updated_at: "2026-01-01T00:00:02Z" };
+    act(() => {
+      if (event === "archive") handleWsMessage({ type: "agent_archived", agent_id: existing.id });
+      else if (event === "delete") handleWsMessage({ type: "agent_deleted", agent_id: existing.id });
+      else handleWsMessage({ type: "agent_updated", agent: event === "earlier edit"
+        ? { ...existing, description: "Earlier", updated_at: "2026-01-01T00:00:01Z" }
+        : event === "update" ? { ...saved, name: "Newer update" } : saved });
+    });
+    await act(async () => finish(json(saved)));
     const current = useSessionStore.getState().agents.find((row) => row.id === existing.id);
-    if (event === "update") expect(current?.name).toBe("Newer update");
-    else {
-      expect(current).toBeUndefined();
-      expect(useSessionStore.getState().mainView).toBe("agent-form");
+    if (event === "same save" || event === "earlier edit") {
+      expect(current).toEqual(saved);
+      expect(useSessionStore.getState().mainView).toBe("chat");
+      return;
     }
+    if (event === "update") expect(current?.name).toBe("Newer update");
+    else expect(current).toBeUndefined();
+    expect(useSessionStore.getState().mainView).toBe("agent-form");
+    expect(screen.getByLabelText("One-line role")).toHaveValue("Draft");
   });
 
   it("preserves a legacy unsupported policy and requires an explicit correction", async () => {

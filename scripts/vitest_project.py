@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
+import subprocess
 from collections import Counter
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -13,7 +16,6 @@ from .backend_inputs import (
     frontend_installation_metadata,
     json_digest,
     metadata_identity,
-    tool_candidates,
     without_git_context,
 )
 from .check_evidence import Evidence
@@ -72,24 +74,260 @@ def environment() -> dict[str, str]:
     return env
 
 
-def environment_key(root: Path, project: str, argv: tuple[str, ...]) -> str:
+@dataclass
+class ToolSearch:
+    """Resolve PATH and shebangs from the same launch directory."""
+
+    base: Path
+    search: list[Path]
+    to_base: Path = Path()
+    links: dict[str, Path] = field(default_factory=dict)
+    directories: frozenset[Path] = frozenset()
+    verified: bool = True
+
+    def location(self, path: Path) -> Path | None:
+        if path.is_absolute() or not self.to_base.parts:
+            return self.base / path
+        # Fresh fixture directories have no persistent tools of their own.
+        # Follow their explicit links, or walk out to the stable ancestor.
+        # Leave the remaining path intact for the OS (including symlink/..).
+        local = Path()
+        for index, part in enumerate(path.parts):
+            # Normalize one step at a time, only after checking the previous
+            # component. A recursive mkdir may also reach a private sibling.
+            local = Path(os.path.normpath(local / part))
+            if local == self.to_base:
+                return self.base.joinpath(*path.parts[index + 1:])
+            if part == "..":
+                continue
+            if str(local) in self.links:
+                return self.links[str(local)].joinpath(*path.parts[index + 1:])
+            if not any(directory.is_relative_to(local) for directory in self.directories):
+                return None
+        return None
+
+    def candidates(self, name: str, chain: tuple[Path, ...] = ()) -> list[Any]:
+        directories = [Path()] if "/" in name else self.search
+        return [entry for directory in directories if (entry := self.launch(directory / name, chain))]
+
+    def launch(self, command: Path, chain: tuple[Path, ...] = (), *, shell_input: bool = False) -> dict[str, Any] | None:
+        path = self.location(command)
+        if path is None:
+            return None
+        try:
+            info = path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError:
+            self.verified = False
+            return None
+        if not stat.S_ISREG(info.st_mode) or not os.access(path, os.R_OK if shell_input else os.X_OK):
+            return None
+        try:
+            target = path.resolve(strict=True)
+            entry: dict[str, Any] = {
+                "launch": [str(path), metadata_identity(path, follow_symlinks=False)],
+                "target": [str(target), metadata_identity(target)],
+            }
+            if shell_input:
+                return entry
+            if target in chain or len(chain) >= 8:
+                self.verified = False
+                return entry
+            with path.open("rb") as stream:
+                header = stream.readline(256)
+            if header.startswith(b"\x7fELF"):
+                return entry
+            if not header.startswith(b"#!") or len(header) == 256 or b"\0" in header:
+                self.verified = False
+                return entry
+            fields = re.split(rb"[ \t]+", header[2:].rstrip(b"\n").strip(b" \t"), maxsplit=1)
+            if not fields[0]:
+                self.verified = False
+                return entry
+            interpreter = Path(os.fsdecode(fields[0]))
+            chain = (*chain, target)
+            target_info = self.launch(interpreter, chain)
+            entry["interpreter"] = target_info
+            # The kernel opens the interpreter directly. env performs its own
+            # PATH search. Do not guess at split strings or overrides.
+            if not target_info:
+                return entry
+            resolved = Path(target_info["target"][0])
+            if interpreter.name == "env" or resolved.name == "env":
+                if len(fields) == 2 and re.fullmatch(rb"[a-zA-Z0-9_./+][a-zA-Z0-9_./+-]*", fields[1]):
+                    entry["command"] = self.candidates(os.fsdecode(fields[1]), chain)
+                else:
+                    self.verified = False
+            elif len(fields) == 2:
+                # Linux passes one optional argument. A shell opens that file
+                # as source, even without execute permission or a shebang.
+                if resolved.name in {"sh", "dash", "bash"} and not fields[1].startswith((b"-", b"+")):
+                    entry["source"] = self.launch(Path(os.fsdecode(fields[1])), shell_input=True)
+                    if entry["source"] is None:
+                        # Some shells retry a missing script using PATH.
+                        self.verified = False
+                else:
+                    self.verified = False
+        except (OSError, RuntimeError, ValueError):
+            self.verified = False
+            return None
+        return entry
+
+
+SHARED_VARIABLES = {
+    "CI", "TZ", "LANG", "LANGUAGE", "HOME", "PATH", "GIT_EXEC_PATH", "NODE_ENV", "NODE_OPTIONS", "NODE_PATH",
+    "OCTOPUS_API_PORT", "OCTOPUS_E2E_MODE", "OCTOPUS_E2E_SCOPE",
+}
+# Prefixes select inputs, never names for disclosure. A changed private key
+# affects the variables dimension without appearing in the ledger or report.
+PUBLIC_KEYS = SHARED_VARIABLES | {
+    "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "VITEST_MAX_WORKERS", "BUN_INSTALL", "PLAYWRIGHT_BROWSERS_PATH",
+    "PYTHONPATH", "PYTHONUNBUFFERED", "PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX",
+}
+DIMENSIONS = {"argv", "tools", "dependencies", "cpu", "storage", "variables"}
+
+
+@dataclass(frozen=True)
+class ProjectEnvironment:
+    launch: dict[str, str] = field(repr=False, compare=False)
+    parts: dict[str, str]
+
+    @property
+    def unverified(self) -> str | None:
+        missing = []
+        if "tools" not in self.parts:
+            missing.append("tool interpreter")
+        if "GIT_EXEC_PATH" not in self.parts:
+            missing.append("GIT_EXEC_PATH")
+        return ", ".join(missing) or None
+
+    @property
+    def key(self) -> str:
+        return json_digest(self.parts)
+
+
+def environment_changes(previous: object, current: dict[str, str]) -> dict[str, list[str]] | None:
+    if not isinstance(previous, dict) or not previous:
+        return None
+    # Only compare known, well-formed fields. Never echo keys from the ledger.
+    expected = DIMENSIONS | PUBLIC_KEYS
+    comparable = {k for k in expected & current.keys() if isinstance(previous.get(k), str)
+                  and re.fullmatch("[0-9a-f]{64}", previous[k])}
+    changed = {k for k in comparable if current[k] != previous[k]}
+    if changed & PUBLIC_KEYS:
+        changed.add("variables")
+    result = {"dimensions": sorted(changed & DIMENSIONS), "keys": sorted(changed & PUBLIC_KEYS)}
+    if expected - comparable:
+        result["unknown"] = sorted(expected - comparable)
+    return result
+
+
+def project_environment(root: Path, project: str, argv: tuple[str, ...]) -> ProjectEnvironment:
+    try:
+        return observe_environment(root, project, argv)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        # OS errors may contain paths from the process environment.
+        raise ValueError(f"Cannot inspect Vitest environment ({type(error).__name__})") from None
+
+
+def observe_environment(root: Path, project: str, argv: tuple[str, ...]) -> ProjectEnvironment:
     env = environment()
     web = root / "web"
-    search = [web / directory for directory in os.get_exec_path(env)]
+    # Git exports its effective helper directory to hooks. Resolve the
+    # standalone default using the same cwd and search path as the project.
+    if "GIT_EXEC_PATH" not in env:
+        try:
+            default = subprocess.check_output(
+                ["git", "--exec-path"], cwd=web, env=env, stderr=subprocess.PIPE, timeout=10, text=True,
+            ).rstrip("\n")
+            if os.path.isabs(default) and "\0" not in default and "\n" not in default:
+                env["GIT_EXEC_PATH"] = default
+        except (OSError, ValueError, subprocess.SubprocessError):
+            # Keep the caller's unset value for the cold run. No helper
+            # directory was confirmed, so this observation cannot certify it.
+            pass
+    search = [Path(directory) for directory in os.get_exec_path(env)]
+    storage = formal_storage()
     # Bun runs the package script with local and ancestor bins ahead of PATH.
     script_bins = [path / "node_modules/.bin" for path in (web, *web.parents)]
-    binaries: dict[str, Any] = {"bun": tool_candidates("bun", search),
-                                "node": tool_candidates("node", script_bins + search)}
+    direct = ToolSearch(web, search)
+    script = ToolSearch(web, script_bins + search)
+    binaries: dict[str, Any] = {"bun": direct.candidates("bun"), "node": script.candidates("node"),
+                                "vitest": script.candidates("vitest")}
+    searches = [direct, script]
     if project == "tooling":
+        binaries["child_bun"] = script.candidates("bun")
         python = root / ".venv/bin/python"
-        binaries["python"] = (str(python), str(python.resolve()), metadata_identity(python)) if python.is_file() else None
+        binaries["python"] = script.launch(python)
+        # e2eOwnership runs under <check-tmp>/<run>/<fixture>, sometimes
+        # linking the installation. offlineAudit nests another runner below it.
+        # e2eUI uses a child of the home cache and also starts a package script.
+        scratch = Path(storage[1])
+        # Node's homedir() preserves an explicit empty HOME. path.join then
+        # gives the UI fixture a cache relative to the package working directory.
+        home = env["HOME"] if "HOME" in env else str(Path.home())
+        cache_path = Path(os.path.normpath(os.path.join(home, ".cache", "octopus-tests")))
+        cache = (web / cache_path).resolve()
+        ui_bins = [path / "node_modules/.bin" for path in (cache, *cache.parents)]
+        installed = frozenset({Path("node_modules/.bin")})
+        fixtures = {
+            "ownership": ToolSearch(scratch, script.search, Path("../.."), directories=installed),
+            "linked": ToolSearch(scratch, script.search, Path("../.."), {"node_modules": web / "node_modules"}),
+            "audit": ToolSearch(scratch, script.search, Path("../../.."), directories=installed | {Path("inherited-temp")}),
+            "ui": ToolSearch(cache, script.search, Path(".."), directories=installed),
+            "ui_package": ToolSearch(cache, ui_bins + script.search, Path(".."), {"e2e": web / "e2e"}, installed),
+        }
+        # e2eOwnership's two installations exercise different partition plans.
+        # run.ts creates their evidence directories only after starting Bun,
+        # before each Playwright process resolves Node from its shebang.
+        partitions = {
+            "ownership": ("1-mock-mock", "2-chromium-main", "3-installation-main", "4-installation-accounts",
+                          "1-chromium-main"),
+            "linked": ("1-chromium-main", "2-installation-main"),
+        }
+        # A cache created in the shared check run by one fixture can already
+        # exist for a later Bun launch, including at a different nesting depth.
+        run_fixtures = [fixture for fixture in fixtures.values() if fixture.to_base.parent.parts]
+        for producer in run_fixtures:
+            if not cache_path.is_relative_to("..") or cache_path.is_relative_to(producer.to_base):
+                continue
+            # offlineAudit also reuses its own parent across runner directories.
+            producer.directories |= {cache_path}
+            run = producer.to_base.parent
+            if cache_path.is_relative_to(run):
+                shared = cache_path.relative_to(run)
+                for consumer in run_fixtures:
+                    consumer.directories |= {consumer.to_base.parent / shared}
+        for name, fixture in fixtures.items():
+            binaries[name] = {"bun": fixture.candidates("bun")}
+            # Bun's run.ts creates the cache relative to its own cwd before
+            # collection. Unlike Node, Bun falls back to an absolute home for "".
+            if home and not cache_path.is_absolute():
+                fixture.directories |= {cache_path}
+            if name in partitions:
+                fixture.directories |= {Path("evidence/collection"),
+                                        *(Path("evidence") / phase for phase in partitions[name])}
+            binaries[name]["node"] = fixture.candidates("node")
+        searches.extend(fixtures.values())
     variables = {name: value for name, value in env.items()
-                 if name in {"CI", "TZ", "LANG", "LANGUAGE", "HOME", "PATH", "NODE_ENV", "NODE_OPTIONS", "NODE_PATH"}
+                 if name in SHARED_VARIABLES
                  or name.startswith(("LC_", "VITE_", "VITEST_", "BUN_", "PLAYWRIGHT_", "PW_"))
-                 or name in {"OCTOPUS_API_PORT", "OCTOPUS_E2E_MODE", "OCTOPUS_E2E_SCOPE"}
                  or project == "tooling" and name.startswith(("PYTHON", "OCTOPUS_E2E_"))}
-    return json_digest([argv, binaries, frontend_installation_metadata(root), sorted(os.sched_getaffinity(0)),
-                        formal_storage(), variables])
+    verified = all(scope.verified for scope in searches)
+    parts = {
+        "argv": json_digest(argv),
+        "dependencies": json_digest(frontend_installation_metadata(root)),
+        "cpu": json_digest(sorted(os.sched_getaffinity(0))),
+        "storage": json_digest(storage),
+        "variables": json_digest({k: v for k, v in variables.items() if k not in PUBLIC_KEYS}),
+    }
+    if verified:
+        parts["tools"] = json_digest(binaries)
+    parts.update({name: json_digest([name, variables.get(name)]) for name in PUBLIC_KEYS})
+    if "GIT_EXEC_PATH" not in env:
+        del parts["GIT_EXEC_PATH"]
+    return ProjectEnvironment(env, parts)
 
 
 def valid_pass(files: object, counts: object) -> bool:

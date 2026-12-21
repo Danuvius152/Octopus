@@ -159,8 +159,14 @@ def response(store, result):
     if not receipt:
         return result
     with store.connect() as db:
-        row = db.execute('SELECT details,doc_id FROM operation_receipts WHERE id=?', (receipt,)).fetchone()
-    state = json.loads(row['details']).get('readback') if row else None
+        row = db.execute('''SELECT r.details,r.doc_id,r.operation,r.job_id,s.attempt
+            FROM operation_receipts r LEFT JOIN wiki_job_state s ON r.job_id=s.job_id
+            WHERE r.id=?''', (receipt,)).fetchone()
+    details = json.loads(row['details']) if row else {}
+    if row and row['job_id']:
+        result = result | {'job_id': row['job_id'], 'operation': row['operation'],
+                           'attempt': details.get('execution', {}).get('attempt', row['attempt'])}
+    state = details.get('readback')
     if state is None:
         return result
     from .history import WikiHistory

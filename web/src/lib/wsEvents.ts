@@ -1,6 +1,6 @@
 import type { components } from "../api/contracts";
 import type { Agent, Application, AttachmentMetadata, Delegation, QuestionItem, SessionInfo } from "../stores/sessionStore";
-import { isInputAction, readActivity, readDispatchState, type DispatchState } from "./sessionDispatch";
+import { isInputAction, isInputReason, readActivity, readDispatchState, type DispatchState } from "./sessionDispatch";
 import { readRuntimeMetadata } from "./toolIdentity";
 import { readContextState, type ContextState } from "./sessionContext";
 import { isDelegationPhase, isDelegationState } from "./delegationState";
@@ -13,6 +13,7 @@ import { isAcpForm } from "./acpForms";
 import { isAcpCompactionPatch } from "./acpCompaction";
 import { isResumeEvidence, resumeRisks } from "./turnOutcome";
 import { isConversationHandoffSource } from "./conversationHandoff";
+import { isRootRange, rootSourceMatches, validRootContent, validRootPlaceholder } from "./rootText";
 
 type Guard<T> = (value: unknown) => value is T;
 type Value<G> = G extends Guard<infer T> ? T : never;
@@ -53,7 +54,7 @@ const attachment: Guard<AttachmentMetadata> = fields({ id, filename: text, size:
 const question: Guard<QuestionItem> = fields({ question: text, header: optional(text), multiSelect: optional(boolean),
   options: optional(nullable(array(fields({ label: text, description: optional(text) })))) });
 const subagentDefinition = fields({ name: text, description: text, prompt: text, model: maybeText, tools: array(text) });
-const agent: Guard<Agent> = fields({
+export const isAgentRead: Guard<Agent> = fields({
   id, name: text, description: text, avatar: maybeText, system_prompt: text, ...settings, credential_id: maybeText,
   backend, mcp_servers: array(text), tool_allow: text, tool_deny: text, subagents: array(subagentDefinition),
   is_system: boolean, archived: boolean, pinned: boolean, pin_order: maybeNumber,
@@ -74,7 +75,8 @@ export const isSessionInfo: Guard<SessionInfo> = fields({
   has_inputs: optional(nullable(boolean)),
   handoff_source: optional(nullable(isConversationHandoffSource)),
   parent_session_id: maybeText, delegation_request: maybeText, app_id: maybeText,
-  can_steer: boolean, input_action: optional(nullable(isInputAction)), can_observe_context: boolean, can_compact: boolean, compact_unavailable_reason: maybeText,
+  can_steer: boolean, input_action: optional(nullable(isInputAction)), input_reason: optional(nullable(isInputReason)),
+  can_observe_context: boolean, can_compact: boolean, compact_unavailable_reason: maybeText,
   can_fork: boolean, forked_from_session_id: maybeText, fork_after_seq: maybeNumber,
   fork_prefilled_prompt: maybeText, fork_revert_record: optional(nullable(fields({ ran: boolean, files: array(text),
     stash_ref: maybeText, status: text, refused_reason: maybeText, error: maybeText }))),
@@ -158,7 +160,7 @@ function event<const K extends string, const S extends Rules>(type: K, rules: S)
   return { type, matches: fields({ ...envelope, type: oneOf(type), ...rules }) };
 }
 const definitions = [
-  event("browser_unavailable", { message: text, detail_ref: maybeText }),
+  event("browser_unavailable", { message: text, detail_ref: maybeText, root_text: optional(isRootRange) }),
   event("context_state", { ...inSession, generation: id,
     context_state: ((value: unknown): value is ContextState | null => readContextState(value) !== undefined) }),
   event("submission", { ...inSession, client_request_id: id, accepted: boolean, message: maybeText, code: maybeText,
@@ -173,8 +175,8 @@ const definitions = [
   event("dequeued", { ...inSession, dispatch_state: dispatch }),
   event("recording_failed", { ...inSession, dispatch_state: optional(dispatch), message: maybeText }),
   event("delivery_notice", { ...inSession, ...diagnostic }),
-  event("assistant_delta", { ...inSession, content: text }),
-  event("assistant_text", { ...inSession, content: text }),
+  event("assistant_delta", { ...inSession, content: text, root_text: optional(isRootRange) }),
+  event("assistant_text", { ...inSession, content: text, root_text: optional(isRootRange) }),
   event("native_compaction", { ...inSession, seq: integer, runtime_metadata: runtime, content: isAcpCompactionPatch }),
   event("assistant_thinking", { ...inSession, content: text }),
   event("assistant_thinking_delta", { ...inSession, content: text, runtime_metadata: runtime,
@@ -183,9 +185,9 @@ const definitions = [
     display_truncated: optional(boolean), acp_subagent_invocation: optional(boolean),
     acp_type: optional(text), acp_root: optional(id), acp_dispatch: optional(array(id)),
     acp_dispatch_call: optional(id),
-    parent_thread_id: maybeText, tool_call_id: maybeText, tool_use_id: maybeText,
+    parent_thread_id: maybeText, tool_call_id: maybeText, tool_use_id: maybeText, agent_path: maybeText,
     status: optional(oneOf("running", "completed", "failed", "cancelled", "interrupted", "unknown")), stop_reason: maybeText,
-    name: optional(text), description: optional(text), prompt: optional(text), summary: optional(text),
+    name: optional(text), description: optional(text), prompt: optional(text), summary: optional(text), steps: optional(array(text)),
     tokens: maybeNumber, tool_uses: maybeNumber, duration_ms: maybeNumber }),
   event("tool_use", { ...inSession, tool: id, input: nullable(record), tool_use_id: maybeText }),
   event("tool_result", { ...inSession, output: optional(legacyOr(record)), tool: maybeText, tool_use_id: maybeText, is_error: optional(boolean),
@@ -201,7 +203,8 @@ const definitions = [
   event("question_answer", { ...inSession, question_id: id, content: text }),
   event("question_closed", { ...inSession, question_id: id, message: text, reason: maybeText }),
   event("status", { ...inSession, status: oneOf("idle", "running"), can_steer: optional(boolean),
-    input_action: optional(isInputAction), generation: optional(id), revision: optional(integer) }),
+    input_action: optional(isInputAction), input_reason: optional(nullable(isInputReason)),
+    generation: optional(id), revision: optional(integer) }),
   event("result", { ...inSession, content: optional(legacyOr(outcome)), message: maybeText, is_error: optional(boolean),
     cost: maybeNumber, claude_session_id: maybeText, code: maybeText,
     terminal: optional(boolean), answer_promotions: optional(orderedAnswerSequences) }),
@@ -216,6 +219,7 @@ const definitions = [
     exit_code: maybeNumber, truncated: optional(boolean), completed_at: nullable(text),
     idle_timeout_seconds: maybeNumber, timeout_seconds: maybeNumber, stop_reason: maybeText }),
   event("bg_delivery", { ...inSession, task_id: id, delivery_disposition: optional(nullable(oneOf("stopped", "unknown"))), delivery_error: maybeText }),
+  event("delegation_started", { ...inSession, delegation_id: id, work_id: id }),
   event("delegation_delivery", { ...inSession, delegation: isDelegation }),
   event("schedules_changed", {}),
   event("connector_installations_changed", {}),
@@ -223,9 +227,9 @@ const definitions = [
   event("application_updated", { application, application_id: optional(id) }),
   event("application_archived", { application_id: optional(id), application: optional(application) }),
   event("application_deleted", { application_id: id }),
-  event("agent_created", { agent, agent_id: optional(id) }),
-  event("agent_updated", { agent, agent_id: optional(id) }),
-  event("agent_archived", { agent_id: id, agent: optional(agent) }),
+  event("agent_created", { agent: isAgentRead, agent_id: optional(id) }),
+  event("agent_updated", { agent: isAgentRead, agent_id: optional(id) }),
+  event("agent_archived", { agent_id: id, agent: optional(isAgentRead) }),
   event("agent_deleted", { agent_id: id }),
   event("session_created", { ...inSession, session: optional(isSessionInfo) }),
   event("session_unarchived", { ...inSession, session: isSessionInfo, dispatch_state: optional(dispatch) }),
@@ -245,6 +249,21 @@ function identitiesAgree(data: WsEvent): boolean {
     if (data.content.activity && data.content.activity.attempt_id !== data.attempt_id) return false;
   }
   switch (data.type) {
+    case "browser_unavailable":
+      return !data.root_text || data.identity_unavailable === true && data.runtime_metadata == null &&
+        validRootPlaceholder(data.session_id, data.seq, data.detail_ref, data.root_text);
+    case "assistant_delta":
+    case "assistant_text": {
+      const span = data.root_text;
+      if (!span) return true;
+      if (!rootSourceMatches(data.runtime_metadata, span) || !validRootContent(data.content, span) ||
+          data.request_id !== span.request_id || data.attempt_id !== span.attempt_id) return false;
+      const purpose = data.runtime_metadata?.record?.text_purpose;
+      return data.type === "assistant_delta" ? data.seq == null && purpose == null :
+        (purpose === "progress" || purpose === "final_answer") &&
+        integer(data.seq) && span.start === 0 && data.tool_input?.root_block_seq === span.block_seq &&
+        !data.tool_input.acp_session_message && (!span.truncated || data.body_state === "preview");
+    }
     case "submission":
       return !data.accepted || id(data.request_id);
     case "application_archived":

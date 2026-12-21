@@ -34,8 +34,8 @@ Phone / Browser
   [agent's memory directory](docs/implemented/memory.md). Open sessions pick up
   applicable agent settings on the next turn. See the
   [Harness contract](docs/implemented/harness-layer.md) for backend capabilities.
-  Antigravity accepts human steering only on [qualifying new ACP sessions](docs/implemented/inline-steering.md#current-capability-and-delivery).
-  On resume, follow-up messages queue for the next turn.
+  Antigravity negotiates [human steering](docs/implemented/inline-steering.md#current-capability-and-delivery)
+  on each new or resumed ACP connection. Managed returns queue in admission order.
 - Accounts use invite-only signup, password authentication, account-scoped
   records, workspace selection and concurrency quotas. Credentials and connector
   tokens are encrypted under an account key wrapped by the installation master
@@ -124,8 +124,9 @@ have no credential picker.
 
 Install development dependencies with
 `PIP_CONSTRAINT="$PWD/constraints-python.txt" .venv/bin/pip install -c constraints-python.txt -c constraints-wiki.txt -e '.[test,dev]'`.
-`pyproject.toml` owns direct runtime, test and checking-tool requirements;
-`constraints-wiki.txt` owns the four-package parsing baseline, while the generated
+`pyproject.toml` owns direct runtime, test and checking-tool requirements.
+The [Wiki constraints](constraints-wiki.txt) pin the parsing baseline, including
+JustHTML for anchors in complete HTML documents. The generated
 `constraints-python.txt` records the verified resolved combination. The build
 constraint also applies inside pip's isolated build. Install into an isolated
 environment when a running service shares the existing venv.

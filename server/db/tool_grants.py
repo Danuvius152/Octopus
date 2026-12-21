@@ -13,6 +13,7 @@ from ..connectors.base import ConnectorBase, ConnectorInstallation
 from ..connectors.custom import CustomConnector
 from ..connectors.github import business_scopes
 from ..connectors.registry import get_connector
+from ..session_operations import SteeringReason
 from .transaction import Transaction
 
 if TYPE_CHECKING:
@@ -58,7 +59,7 @@ class ToolGrant:
         self.connectors: list[tuple[ConnectorBase, ConnectorInstallation]] = []
         self.original: ToolSelection | None = None
         self.current: ToolSelection | None = None
-        self.revoked = False
+        self.steering_loss: SteeringReason | None = None
         self.entry_changed = Event()
 
     def invalidate_pending_entries(self) -> None:
@@ -69,6 +70,10 @@ class ToolGrant:
     @property
     def writer_current(self) -> bool:
         return self.owns_writer() and self.db.owns_connection(self.connection)
+
+    @property
+    def revoked(self) -> bool:
+        return self.steering_loss is not None
 
     @property
     def can_steer(self) -> bool:
@@ -140,11 +145,11 @@ class ToolGrant:
     def committed(self, selection: ToolSelection | None) -> None:
         self.current = selection
         if selection is None or selection != self.original:
-            self.close_steering()
+            self.close_steering("authority_revoked" if selection is None else "tools_changed")
 
-    def close_steering(self) -> None:
+    def close_steering(self, reason: SteeringReason = "configuration_changed") -> None:
         if not self.revoked:
-            self.revoked = True
+            self.steering_loss = reason
             self.wake()
 
     def permits(self, namespace: str, installation_id: str | None, tool: str) -> bool:

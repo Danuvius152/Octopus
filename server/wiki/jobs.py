@@ -22,6 +22,7 @@ from . import (
     job_execution,
     job_items,
     materials,
+    source_details,
 )
 from .curation import WikiCuration
 from .formats import MARKDOWN_SQL, is_markdown_maintenance, require_markdown_maintenance
@@ -57,6 +58,18 @@ class WikiJobs:
             pass  # Check the captured Store's connection guard even with a supplied registration.
 
     @staticmethod
+    def encode_payload(db, payload, task):
+        """Freeze the supplement and its reader requirement with the original job."""
+        from . import protocols
+        from .tasks import tasks
+
+        note = tasks.maintenance_note(task, payload.get("material", ""))
+        if note:
+            protocols.advance_registration(db, protocols.COMMAND_NOTES)
+            payload = payload | {"command_note": note}
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+    @staticmethod
     def request_hash(request):
         return hashlib.sha256(json.dumps(request, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
@@ -71,7 +84,7 @@ class WikiJobs:
                 raise WikiError("Idempotency key already names a different maintenance request", 409)
             return self.get(alias["job_id"], db=db)
         if previous:
-            if json.loads(previous["payload"]).get("request") != request:
+            if job_items.decode_payload(previous["payload"]).get("request") != request:
                 raise WikiError("Idempotency key already names a different maintenance request", 409)
             return self.get(previous["id"], db=db)
         return None
@@ -113,6 +126,7 @@ class WikiJobs:
             if new_alias and previous["status"] in {"queued", "running", "interrupted"}:
                 payload = previous["payload"]
                 if (payload["scope"] != request["scope"]
+                        or payload.get("command_note", "") != tasks.maintenance_note(task, request["material"])
                         or self.source_intent(payload["sources"]) != self.source_intent(alias_sources)):
                     raise WikiError(
                         "The existing material has a pending job with different maintenance intent; inspect it before submitting article maintenance",
@@ -129,7 +143,7 @@ class WikiJobs:
     @staticmethod
     def public(row):
         result = dict(row)
-        result["payload"] = json.loads(result["payload"])
+        result["payload"] = job_items.decode_payload(result["payload"])
         result["items"] = job_items.decode(result["items"])
         try:
             result["attempt_errors"] = json.loads(result["attempt_errors"])
@@ -151,9 +165,13 @@ class WikiJobs:
 
         if db is None:
             with self.store.connect() as connection:
+                # Job items, receipts, grant and version must describe one commit.
+                connection.execute("BEGIN")
                 return self.get(job_id, db=connection)
         row = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
-        receipts = [dict(receipt) for receipt in db.execute("SELECT r.*,coalesce(c.status,'applied') AS status FROM operation_receipts r LEFT JOIN changes c ON c.id=r.change_id WHERE r.job_id=? ORDER BY r.rowid", (job_id,))]
+        receipts = [dict(receipt) for receipt in db.execute("""SELECT r.*,
+            CASE WHEN r.change_id IS NULL THEN 'applied' ELSE coalesce(c.status,'unknown') END AS status
+            FROM operation_receipts r LEFT JOIN changes c ON c.id=r.change_id WHERE r.job_id=? ORDER BY r.rowid""", (job_id,))]
         if row is None:
             raise WikiError("Maintenance job not found", 404)
         for receipt in receipts:
@@ -212,8 +230,6 @@ class WikiJobs:
     def enqueue(self, key, payload, items, *, task=None, mcp_scope=None, requester=None):
         creation = payload.get("creation")
         grants.creation_policy(task, creation)
-        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-        digest = hashlib.sha256(raw.encode()).hexdigest()
         replayed = self.replay(key, payload.get("request", payload), task=task, mcp_scope=mcp_scope, requester=requester)
         if replayed is not None:
             return replayed
@@ -245,6 +261,8 @@ class WikiJobs:
                                          actual_paths=self.effect_paths(db, previous_job))
                 self.subscribe(db, alias["job_id"], requester)
                 return self.get(alias["job_id"], db=db)
+            raw = self.encode_payload(db, payload, task)
+            digest = hashlib.sha256(raw.encode()).hexdigest()
             previous = db.execute(
                 "SELECT * FROM jobs WHERE request_key=?", (key,)
             ).fetchone()
@@ -425,7 +443,7 @@ class WikiJobs:
             with self.store.connect() as db:
                 pending = db.execute("SELECT id,payload,items FROM jobs WHERE status IN ('queued','running','interrupted') ORDER BY created_at").fetchall()
             for job in pending:
-                pending_payload = json.loads(job["payload"])
+                pending_payload = job_items.decode_payload(job["payload"])
                 eligible = (
                     pending_payload.get("kind") == "submission"
                     and (not pending_payload.get("target") or is_markdown_maintenance(pending_payload["target"]))
@@ -550,14 +568,14 @@ class WikiJobs:
     async def settle_cancelled(self, job_id, manager):
         """Explicit evidence verification joins the same original cancellation."""
         job = await _io(self.get, job_id)
-        if job["status"] != "cancelled" or job["settlement_phase"] == "confirmed":
+        if job["status"] != "cancelled" or (job["settlement_phase"] == "confirmed" and not self.unconfirmed(job)):
             return
         await asyncio.shield(WikiWorker.cancel_attempt(self, job, manager, verify=True))
 
     async def _finish_cancelled(self, job, manager, *, unprepared=False):
         job_id = job["id"]
         job = await _io(self.get, job_id)
-        if job["settlement_phase"] == "confirmed":
+        if job["settlement_phase"] == "confirmed" and not self.unconfirmed(job):
             return
         try:
             await _io(self.require_retired, job, manager=manager)
@@ -576,10 +594,8 @@ class WikiJobs:
             if ref.get("phase") == "rejected" and ref.get("disposition") in {"closed", "not_admitted"}:
                 confirmed.append(True)
                 continue
-            session_id, request_id = ref.get("session_id"), ref.get("request_id")
-            outcome = (await manager.db.get_committed_terminal(session_id, request_id)
-                       if manager is not None and session_id and request_id else None)
-            confirmed.append(outcome is not None and outcome.get("request_id") == request_id)
+            outcome = await self.original_terminal(manager, ref)
+            confirmed.append(outcome is not None)
             if confirmed[-1] and job_execution.is_current(job, ref):
                 await _io(job_execution.transition, self, job_id, ref, "settled", recording_state="committed", terminal=outcome)
         if refs and all(confirmed):
@@ -776,8 +792,6 @@ class WikiJobs:
                 if job_controls.replay(db, job_id, control):
                     return job
             self.require_control(job, expected_attempt, expected_vault_id)
-            if job["settlement_phase"] in {"pending", "attention"}:
-                raise WikiError("Confirm the original cancellation and result recording before re-admission", 409)
             with self.store.connect() as db:
                 accepted = db.execute("SELECT request_hash FROM wiki_grant_readmissions WHERE job_id=? AND registration_generation=?",
                                       (job_id, self.registration["registration_generation"])).fetchone()
@@ -785,11 +799,8 @@ class WikiJobs:
                     if accepted[0] != request_hash:
                         raise WikiError("This job was already re-admitted with a different finite scope", 409)
                     return job
-            if job["status"] in {"running", "queued", "completed"}:
-                raise WikiError("Only stopped work awaiting scope review can be re-admitted", 409)
-            if job["grant"] is not None and job["grant"]["registration_generation"] == self.registration["registration_generation"]:
-                raise WikiError("This job already has a current grant; use retry", 409)
-            self.require_retired(job)
+            if reason := self.control_blockers(job)["readmit"]:
+                raise WikiError(reason, 409)
             payload = job["payload"]
             selected = []
             material_target = None
@@ -822,6 +833,7 @@ class WikiJobs:
                     selected.append({"doc": current["id"], "path": current["path"], "revision": current["revision"],
                                      "quality": current["quality"], "status": "pending"})
             previous_reservations = job["grant"]["reservations"] if job["grant"] else []
+            eligible = self.retry_targets(job, readmission=True)
             existing_creations = []
             reacquire = []
             if creation and job["grant"]:
@@ -830,7 +842,7 @@ class WikiJobs:
                 for path in requested:
                     reservation = by_path.get(path)
                     item = next((item for item in job["items"] if item.get("reservation_id") == (reservation or {}).get("id")), None)
-                    if reservation is None or reservation["state"] == "bound" or item is None:
+                    if reservation is None or item is None or job_execution.item_key(item) not in eligible:
                         raise WikiError("Re-admission must retain an original unfinished creation target", 409)
                     existing_creations.append(dict(item, status="pending"))
                     if reservation["state"] == "released":
@@ -888,28 +900,27 @@ class WikiJobs:
                 retained = {item["doc"]: item for item in job["items"] if item.get("doc")}
                 for item in selected:
                     prior = retained.get(item["doc"], {})
+                    if prior and job_execution.item_key(prior) not in eligible:
+                        item.update(prior)
+                        if item["status"] in {"pending", "excluded"}:
+                            item.update(status="attention", error="Verify the retained effect or exhausted reread budget")
+                        continue
                     if prior.get("revision") != item["revision"] and prior.get("revision"):
                         prior.setdefault("previous_revisions", []).append(prior["revision"])
                     item.update(prior | item)
-                    if job_items.unresolved(item):
-                        item["status"] = "verifying"
-                    elif prior.get("status") == "unknown":
-                        item["status"] = "unknown"
                 included = {job_execution.item_key(item) for item in [*completed, *selected, *created]}
                 excluded = [item for item in job["items"] if job_execution.item_key(item) not in included]
                 for item in excluded:
                     # Finite re-admission removes this item from dispatch, while
                     # its original request and result remain inspectable.
-                    if item["status"] == "pending" and not job_items.unresolved(item):
-                        item["status"] = "excluded"
-                        if item.get("reservation_id"):
-                            db.execute("UPDATE wiki_path_reservations SET state='released' WHERE id=? AND state='reserved'",
-                                       (item["reservation_id"],))
+                    item["status"] = "excluded"
+                    if item.get("reservation_id"):
+                        db.execute("UPDATE wiki_path_reservations SET state='released' WHERE id=? AND state='reserved'",
+                                   (item["reservation_id"],))
                 items = [*completed, *selected, *created, *excluded]
-                recovery = any(job_items.unresolved(item) for item in items if item["status"] != "done")
                 job_events.next_dispatch(db, job_id)
                 db.execute("UPDATE jobs SET status=?,error=NULL,session_id=?,items=?,attempt_errors=?,updated_at=? WHERE id=?",
-                           ("interrupted" if recovery else "queued", job["session_id"] if recovery else None,
+                           ("queued", None,
                             job_items.encode(items), self.retain_error(job), datetime.now(UTC).isoformat(), job_id))
                 self.subscribe(db, job_id, requester)
                 job_controls.record(db, job_id, control)
@@ -959,79 +970,128 @@ class WikiJobs:
                     or task.assigned_request_id is not None and task.request_id != task.assigned_request_id):
                 raise WikiError("The original worker attempt is no longer current", 403)
 
+    @staticmethod
+    def retry_targets(job, *, readmission=False):
+        published = {r["item_doc"] for r in job_execution.possible_effects(job) if r["operation"] in MAINTENANCE_OPERATIONS}
+        reservations = job["grant"]["reservations"] if job["grant"] else ()
+        available = {r["id"] for r in reservations if r["state"] in {"reserved", "released"}}
+        targets = set()
+        for item in job["items"]:
+            if item["status"] in {"done", "verifying"} or (item["status"] == "excluded" and not readmission):
+                continue
+            if item.get("kind") == "creation":
+                if item["reservation_id"] not in available:
+                    continue
+            elif (item["doc"] in published or item.get("retry_count", 0) >= 2
+                  or (item.get("receipt_id") or item.get("output_change_id")) and item.get("operation") != "ingest"):
+                continue
+            targets.add(job_execution.item_key(item))
+        return targets
+
+    @staticmethod
+    async def original_terminal(manager, reference):
+        """Account transfers retain the exact settled outcome but omit sessions."""
+        session, request = reference.get("session_id"), reference.get("request_id")
+        if not session or not request:
+            return None
+        recorded = reference.get("terminal")
+        live = await manager.db.get_committed_terminal(session, request) if manager else None
+        if reference.get("phase") == "settled" and reference.get("recording_state") == "committed" and recorded:
+            if (not isinstance(recorded, dict) or recorded.get("request_id") != request
+                    or live is not None and live.get("status") != recorded.get("status")):
+                return None
+            if (live is None and type(reference.get("attempt")) is int
+                    and recorded.get("status") in {"success", "failed", "interrupted"}):
+                return recorded
+        return live if live and live.get("request_id") == request else None
+
+    @staticmethod
+    def unconfirmed(job):
+        return (any(item["status"] in {"unknown", "verifying"} or job_items.unresolved(item) for item in job["items"])
+                or any(receipt["status"] != "applied" for receipt in job_execution.possible_effects(job)))
+
+    @classmethod
+    def completion_status(cls, job):
+        # An empty curation has nothing to do. A submission may still need
+        # ingestion before its first document item exists.
+        if not cls.needs_material(job) and all(item["status"] == "done" for item in job["items"]) and not cls.unconfirmed(job):
+            return "completed"
+        return "completed_with_attention"
+
+    def control_blockers(self, job):
+        """Detail and both dispatch paths use the same whole-job decision."""
+        retirement = None
+        active = job["status"] in {"running", "queued"}
+        if not active:
+            try:
+                self.require_retired(job)
+            except WikiError as error:
+                if error.status != 409:
+                    raise
+                retirement = str(error)
+        blocked = retirement
+        if job["settlement_phase"] in {"pending", "attention", "unconfirmed"}:
+            blocked = "Confirm the original cancellation and result recording before retry"
+        elif not blocked and self.unconfirmed(job):
+            blocked = "Inspect the original unknown execution; a new explicit task is required for new work"
+        elif active or job["status"] == "completed":
+            blocked = "Only cancelled, failed, interrupted or attention jobs can be retried"
+        retry = readmit = blocked
+        if not blocked:
+            if job["grant"] is None or grants.scope_blocked(job.get("error")):
+                retry = "Complete trusted scope re-admission before retrying this job"
+            elif job["grant"]["registration_generation"] != self.registration["registration_generation"]:
+                retry = "Complete trusted scope re-admission for the current registration"
+            else:
+                readmit = "This job already has a current grant; use retry"
+                if not self.retry_targets(job) and not self.needs_material(job):
+                    retry = "No proven unfinished work remains; verify the original effects instead"
+        return {"retirement": retirement, "retry": retry, "readmit": readmit}
+
+    @staticmethod
+    def needs_material(job):
+        return bool(job["payload"].get("material") and not any(item.get("kind") != "creation" for item in job["items"]))
+
     def _retry(self, job_id, control=None, *, requester=None, task=None, mcp_scope=None):
         job = self.get(job_id)
-        if job["status"] == "completed":
+        if job["status"] == "completed" and not self.unconfirmed(job):
             with self.store.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
                 self.require_dispatch_caller(task, mcp_scope)
                 self.subscribe(db, job_id, requester)
                 job_controls.record(db, job_id, control)
                 return self.get(job_id, db=db)
-        if job["settlement_phase"] in {"pending", "attention"}:
-            raise WikiError("Confirm the original cancellation and result recording before retry", 409)
-        if any(item["status"] == "unknown" for item in job["items"]):
-            raise WikiError("Inspect the original unknown execution; a new explicit task is required for new work", 409)
-        if grants.scope_blocked(job.get("error")) or job["grant"] is None:
-            raise WikiError("Complete trusted scope re-admission before retrying this job", 409)
-        if job["grant"]["registration_generation"] != self.registration["registration_generation"]:
-            raise WikiError("Complete trusted scope re-admission for the current registration", 409)
-        if job["status"] in {"running", "queued", "completed"}:
-            raise WikiError(
-                "Only cancelled, failed, interrupted or attention jobs can be retried",
-                409,
-            )
-        self.require_retired(job)
+        if reason := self.control_blockers(job)["retry"]:
+            raise WikiError(reason, 409)
         with self.store.connect() as db:
             released = [dict(row) for row in db.execute("SELECT * FROM wiki_path_reservations WHERE job_id=? AND state='released'", (job_id,))]
-        pending = {item["reservation_id"] for item in job["items"]
-                   if item.get("kind") == "creation" and item["status"] not in {"done", "excluded"}}
-        needs_material = bool(job["payload"].get("material") and not any(item.get("kind") != "creation" for item in job["items"]))
+        targets = self.retry_targets(job)
+        pending = {key for kind, key in targets if kind == "reservation"}
+        needs_material = self.needs_material(job)
         reacquire = [row for row in released if row["id"] in pending or row["purpose"] == "framework_material" and needs_material]
         for row in reacquire:
             target = grants.targets(self.store, [row["path"]])[0]
             if target["path_key"] != row["path_key"]:
                 raise WikiError("The original physical creation target changed before retry", 409)
-        reacquired_ids = {row["id"] for row in reacquire}
         for item in job["items"]:
+            if job_execution.item_key(item) not in targets:
+                if item["status"] == "pending":
+                    item.update(status="attention", error="Verify the retained effect or exhausted reread budget")
+                continue
             self.retain_item_result(item)
-            if item["status"] not in {"done", "excluded"}:
-                if job_items.unresolved(item):
-                    item.update(status="verifying")
-                    continue
-                if item.get("kind") == "creation":
-                    if item["reservation_id"] in reacquired_ids or not self.settle_item(job_id, item):
-                        item.update(status="pending")
-                        item.pop("error", None)
-                    continue
-                if item["status"] == "verifying" or self.publication(job_id, item["doc"]):
-                    item.update(status="verifying")
+            if item.get("kind") != "creation":
+                current = self.store.read(item["doc"], length=1)
+                if current["revision"] != item["revision"]:
+                    item.setdefault("previous_revisions", []).append(item["revision"])
+                    item["revision"] = current["revision"]
+                elif item.get("worker_request", {}).get("disposition") == "not_admitted":
+                    item.update(status="pending", quality=current["quality"])
                     item.pop("error", None)
                     continue
-                if item.get("retry_count", 0) >= 2:
-                    item.update(status="attention", error="The two reread attempts are exhausted; create a new explicit task after review")
-                    continue
-                try:
-                    current = self.store.read(item["doc"], length=1)
-                except WikiError:
-                    pass
-                else:
-                    if (item.get("worker_request", {}).get("disposition") == "not_admitted"
-                            and current["revision"] == item["revision"]):
-                        # The retiring owner proved this attempt never entered
-                        # a model. Unchanged accepted input needs no reread.
-                        item.update(status="pending", quality=current["quality"])
-                        item.pop("error", None)
-                        continue
-                    if current["revision"] != item["revision"]:
-                        item.setdefault("previous_revisions", []).append(
-                            item["revision"]
-                        )
-                        item["revision"] = current["revision"]
-                    item["retry_count"] = item.get("retry_count", 0) + 1
-                    item["quality"] = current["quality"]
-                item.pop("error", None)
-                item["status"] = "pending"
+                item["retry_count"] = item.get("retry_count", 0) + 1
+                item["quality"] = current["quality"]
+            item.pop("error", None)
+            item["status"] = "pending"
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             current = db.execute("SELECT status,error,session_id,updated_at FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -1043,11 +1103,10 @@ class WikiJobs:
                 raise WikiError("The retained grant changed before retry", 409)
             self.require_dispatch_caller(task, mcp_scope)
             grants.reacquire(db, reacquire)
-            recovery = any(item["status"] == "verifying" for item in job["items"])
             job_events.next_dispatch(db, job_id)
             db.execute("UPDATE jobs SET status=?,items=?,error=NULL,session_id=?,attempt_errors=?,updated_at=? WHERE id=?",
-                       ("interrupted" if recovery else "queued", job_items.encode(job["items"]),
-                        job["session_id"] if recovery else None, self.retain_error(job), datetime.now(UTC).isoformat(), job_id))
+                       ("queued", job_items.encode(job["items"]),
+                        None, self.retain_error(job), datetime.now(UTC).isoformat(), job_id))
             self.subscribe(db, job_id, requester)
             job_controls.record(db, job_id, control)
         worker.wake(self.user_id)
@@ -1094,11 +1153,11 @@ class WikiJobs:
             verifier = WikiWorker()
             verifier.manager = manager
             for item in job["items"]:
-                if item["status"] == "excluded":
+                if item["status"] in {"done", "excluded"}:
                     continue
                 if item.get("worker_request", {}).get("request_id"):
                     await verifier._recover_recorded_item(self, job_id, item, io=verify_io)
-                elif item["status"] not in {"pending", "done"} or await _io(self.publication, job_id, item.get("doc")):
+                elif item["status"] != "pending" or await _io(self.publication, job_id, item.get("doc")):
                     await verify_io(self.settle_item, job_id, item)
         return await _io(self._commit_verification, job, control, original, task=task, mcp_scope=mcp_scope)
 
@@ -1128,7 +1187,7 @@ class WikiJobs:
             if current["status"] in {"running", "queued"}:
                 raise WikiError("The original work changed during verification", 409)
             if current["status"] != "cancelled":
-                status = "completed" if job["items"] and all(item["status"] == "done" for item in job["items"]) else "completed_with_attention"
+                status = self.completion_status(current | {"items": job["items"]})
                 db.execute("UPDATE jobs SET items=?,status=?,updated_at=? WHERE id=?",
                            (job_items.encode(job["items"]), status, datetime.now(UTC).isoformat(), job["id"]))
             job_controls.record(db, job["id"], control)
@@ -1162,17 +1221,33 @@ class WikiJobs:
         with self.store.connect() as db:
             receipt = db.execute("""SELECT r.id AS receipt_id,r.job_id,r.item_doc AS source_doc,
                 coalesce(json_extract(r.details,'$.input_source_revision'),p.input_revision,r.input_revision) AS input_revision,r.path AS output_path,r.output_revision,r.change_id,
-                coalesce(p.indexed,0) AS indexed,coalesce(c.status,'applied') AS change_status,
+                coalesce(p.indexed,0) AS indexed,
+                CASE WHEN r.change_id IS NULL THEN 'applied' ELSE coalesce(c.status,'unknown') END AS change_status,
                 r.doc_id AS output_doc,r.operation FROM operation_receipts r
                 LEFT JOIN changes c ON c.id=r.change_id
                 LEFT JOIN job_publications p ON p.change_id=r.change_id
-                WHERE r.job_id=? AND r.item_doc=? AND r.operation IN (""" + ",".join("?" for _ in MAINTENANCE_OPERATIONS)
+                WHERE c.status IS NOT 'rejected' AND r.job_id=? AND r.item_doc=?
+                AND r.operation IN (""" + ",".join("?" for _ in MAINTENANCE_OPERATIONS)
                 + ")" + exact + " ORDER BY r.rowid DESC LIMIT 1", (job_id, document_id, *MAINTENANCE_OPERATIONS, *parameters)).fetchone()
             if receipt:
                 return receipt
             if exact:
                 return None
-            return db.execute("SELECT p.*,c.status AS change_status,r.document_id AS output_doc FROM job_publications p JOIN changes c ON c.id=p.change_id JOIN change_retention r ON r.change_id=c.id WHERE p.job_id=? AND p.source_doc=? ORDER BY p.rowid DESC LIMIT 1", (job_id, document_id)).fetchone()
+            return db.execute("""SELECT p.*,c.status AS change_status,r.document_id AS output_doc
+                FROM job_publications p JOIN changes c ON c.id=p.change_id JOIN change_retention r ON r.change_id=c.id
+                WHERE c.status != 'rejected' AND p.job_id=? AND p.source_doc=? ORDER BY p.rowid DESC LIMIT 1""",
+                (job_id, document_id)).fetchone()
+
+    def settle_index(self, db, job_id, output):
+        """An unchanged review can be the latest receipt for an earlier write."""
+        indexed = self.store.require_indexed(db, output["path"])
+        if (indexed["id"], indexed["revision"]) != (output["id"], output["revision"]):
+            raise WikiError("Published identity or revision changed during index verification", 409)
+        db.execute("""UPDATE job_publications SET indexed=1
+            WHERE job_id=? AND output_revision=? AND indexed=0 AND change_id IN (
+                SELECT c.id FROM changes c JOIN change_retention r ON r.change_id=c.id
+                WHERE c.status='applied' AND r.document_id=? AND c.after_hash=?)""",
+            (job_id, output["revision"], output["id"], output["revision"]))
 
     def recover_publication(self, job_id, item):
         """Recognize our durable publication before treating it as input drift."""
@@ -1192,7 +1267,7 @@ class WikiJobs:
                 # The receipt precedes the atomic write. A crash followed by
                 # editing or reverting the file cannot prove whether it landed.
                 # Preserve that uncertainty instead of generating another draft.
-                item.update(status="attention", error="Publication interrupted before its applied marker; review the retained change and current text without regenerating the note")
+                item.update(status="unknown", error="Publication interrupted before its applied marker; review the retained change and current text without regenerating the note")
                 return True
             try:
                 output = self.store.read(published["output_doc"], length=1)
@@ -1206,8 +1281,7 @@ class WikiJobs:
                 if operation in {"save", "organize"} and output["stale"]:
                     raise WikiError("Published output or its cited sources changed; review the existing publication", 409)
                 with self.store.connect() as db:
-                    self.store.require_indexed(db, output["path"])
-                    db.execute("UPDATE job_publications SET indexed=1 WHERE change_id=?", (published["change_id"],))
+                    self.settle_index(db, job_id, output)
             except WikiError as exc:
                 item.update(status="attention", index_complete=False,
                             output_revision=published["output_revision"],
@@ -1220,14 +1294,29 @@ class WikiJobs:
 
     def settle_item(self, job_id, item, terminal=None):
         """One rule for normal completion, cancellation and startup verification."""
+        unknown = item["status"] == "unknown"
         recovered = (self.recover_creation(job_id, item) if item.get("kind") == "creation"
                      else self.recover_publication(job_id, item))
+        return self.settle_execution(item, recovered, unknown, terminal)
+
+    @staticmethod
+    def settle_execution(item, recovered, unknown, terminal=None):
+        """A terminal can settle an execution even if it produced no file."""
+        if recovered and item["status"] == "unknown":
+            return True
         reference = item.get("worker_request") or {}
+        if reference.get("phase") == "rejected" and reference.get("disposition") in {"closed", "not_admitted"}:
+            if not recovered:
+                item.update(status="attention", error="The original request was not admitted")
+            return recovered
+        if unknown and not reference.get("request_id"):
+            item.update(status="unknown", error="No original execution identity is available; inspect the retained evidence")
+            return recovered
         if reference.get("request_id"):
             terminal = terminal or reference.get("terminal")
             if (reference.get("phase") != "settled" or reference.get("recording_state") != "committed"
                     or not terminal or terminal.get("request_id") != reference["request_id"]):
-                item.update(status="attention", error="Original execution terminal is not verified; saved effects are retained without rerunning the model")
+                item.update(status="unknown", error="Original execution terminal is not verified; saved effects are retained without rerunning the model")
                 return recovered
             if terminal.get("status") != "success":
                 item.update(status="attention", error=terminal.get("message") or terminal.get("code") or "Original execution did not complete successfully; saved effects are retained")
@@ -1269,7 +1358,6 @@ class WikiJobs:
                     exact = " AND json_extract(r.details,'$.execution.request_id')=? AND json_extract(r.details,'$.execution.session_id')=? AND json_extract(r.details,'$.execution.attempt')=?"
                     parameters = (reference["request_id"], reference.get("session_id"), reference.get("attempt"))
                 with self.store.connect() as db:
-                    self.store.require_indexed(db, output["path"])
                     # Only B's original creation or a later primary review of B
                     # can settle it. Auxiliary navigation receipts prove neither.
                     receipt = db.execute("""SELECT r.*,c.status AS change_status,p.indexed FROM operation_receipts r
@@ -1279,13 +1367,14 @@ class WikiJobs:
                           AND ((r.change_id=? AND json_extract(r.details,'$.creation_reservation_id')=?)
                             OR json_extract(r.details,'$.input_source_doc')=?)
                           AND (r.change_id IS NULL OR c.status='applied')
-                          AND (r.change_id=? OR p.indexed=1 OR r.change_id IS NULL)""" + exact + " ORDER BY r.rowid DESC LIMIT 1",
+                          AND (r.change_id=? OR p.job_id=r.job_id OR r.change_id IS NULL)""" + exact + " ORDER BY r.rowid DESC LIMIT 1",
                         (job_id, row["document_id"], output["revision"], row["document_id"], *MAINTENANCE_OPERATIONS,
                          row["change_id"], row["id"], row["document_id"], row["change_id"], *parameters)).fetchone()
-                if receipt is None or output["id"] != row["document_id"]:
-                    raise WikiError("The created identity or its recorded output changed; verify without recreating it", 409)
+                    if receipt is None or output["id"] != row["document_id"]:
+                        raise WikiError("The created identity or its recorded output changed; verify without recreating it", 409)
+                    self.settle_index(db, job_id, output)
             except WikiError as exc:
-                item.update(status="attention", index_complete=False, error=str(exc))
+                item.update(status="attention" if row["state"] == "bound" else "unknown", index_complete=False, error=str(exc))
                 return True
             item.update(status="done", doc=output["id"], output=output["path"], output_revision=output["revision"],
                         input_revision=receipt["input_revision"], receipt_id=receipt["id"],
@@ -1305,41 +1394,65 @@ class WikiJobs:
             if maintenance_blockers(db, [identifier]):
                 raise WikiError("The target or its current source chain needs repair before maintenance", 409)
 
-    def reread(self, job_id, item, error, *, retryable=True):
-        if job_items.unresolved(item):
-            item.update(status="attention", error="Execution result recording remains unconfirmed; verify the original request without regenerating content")
-            return
+    def reread(self, job_id, item, error, *, attempt):
         history = WikiHistory(self.store)
         with history.locked():
-            fresh = self.get(job_id)
-            persisted = next(entry for entry in fresh["items"] if entry["doc"] == item["doc"])
-            item["retry_count"] = persisted.get("retry_count", 0)
-            retrying = retryable and item["retry_count"] < 2
-            if retrying:
-                # Reserve the attempt durably before reading or starting a new
-                # worker turn. Restarts and manual retry cannot reset it.
-                item["retry_count"] += 1
-                persisted.update(item)
-                self.update(job_id, expected_status="running", items=fresh["items"])
-            snapshot = self.store.read_snapshot(item["doc"], length=1)
-            current, raw = snapshot.document, snapshot.raw
-            candidate = history.record(current["path"], raw, raw, "curator-worker", error, "conflict", document_id=current["id"], proposal={
-                "job_id": job_id, "source_doc": current["id"], "source_path": current["path"], "expected_revision": item["revision"],
-                "source_revision": current["revision"],
-                "operation": "reread-and-organize", "reason": error,
-            })
-            item.setdefault("candidate_changes", []).append(candidate["id"])
-            item.setdefault("input_revision", item["revision"])
-            item["path"] = current["path"]
-            if not retrying:
-                item.update(status="attention", error=error + "; retained candidate for review")
-            else:
-                if current["revision"] != item["revision"]:
-                    item.setdefault("previous_revisions", []).append(item["revision"])
-                item.update(status="pending", revision=current["revision"], quality=current["quality"], retry_reason=error)
-                item.pop("error", None)
-            persisted.update(item)
-            self.update(job_id, expected_status="running", items=fresh["items"])
+            key = job_execution.item_key(item)
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                fresh = self.get(job_id, db=db)
+                matches = [entry for entry in fresh["items"] if job_execution.item_key(entry) == key]
+                if len(matches) != 1 or key[0] != "document":
+                    item.update(status="attention", error="Original reread target is missing or ambiguous")
+                    return
+                persisted = matches[0]
+                if (fresh["status"] != "running" or fresh["attempt"] != attempt or persisted["status"] != "pending"
+                        or persisted.get("revision") != item.get("revision")
+                        or persisted.get("retry_count", 0) != item.get("retry_count", 0)
+                        or job_items.unresolved(persisted) or job_items.unresolved(item)
+                        or job_execution.coordinates(persisted.get("worker_request", {}))
+                        != job_execution.coordinates(item.get("worker_request", {}))):
+                    item.clear()
+                    item.update(persisted)
+                    return
+                item["retry_count"] = persisted.get("retry_count", 0)
+                retrying = item["retry_count"] < 2
+                if retrying:
+                    # Commit the charge before reading. A restart cannot reset it.
+                    item["retry_count"] += 1
+                    persisted["retry_count"] = item["retry_count"]
+                    db.execute("UPDATE jobs SET items=?,updated_at=? WHERE id=?",
+                               (job_items.encode(fresh["items"]), datetime.now(UTC).isoformat(), job_id))
+            try:
+                snapshot = self.store.read_snapshot(item["doc"], length=1)
+            except WikiError as exc:
+                item.update(status="attention", error=str(exc))
+                job_execution.save_progress(self, job_id, attempt, [item])
+                return
+            # Cancellation takes the same registration lock. Keep the spent
+            # budget but never attach a proposal to a stopped or replaced item.
+            with registry.registered(self.user_id, self.store, self.registration, caller=self.caller):
+                active = self.get(job_id)
+                if (active["status"] != "running" or active["attempt"] != attempt
+                        or persisted not in active["items"]):
+                    return
+                current, raw = snapshot.document, snapshot.raw
+                candidate = history.record(current["path"], raw, raw, "curator-worker", error, "conflict", document_id=current["id"], proposal={
+                    "job_id": job_id, "source_doc": current["id"], "source_path": current["path"], "expected_revision": item["revision"],
+                    "source_revision": current["revision"],
+                    "operation": "reread-and-organize", "reason": error,
+                })
+                item.setdefault("candidate_changes", []).append(candidate["id"])
+                item.setdefault("input_revision", item["revision"])
+                item["path"] = current["path"]
+                if not retrying:
+                    item.update(status="attention", error=error + "; retained candidate for review")
+                else:
+                    if current["revision"] != item["revision"]:
+                        item.setdefault("previous_revisions", []).append(item["revision"])
+                    item.update(status="pending", revision=current["revision"], quality=current["quality"], retry_reason=error)
+                    item.pop("error", None)
+                job_execution.save_progress(self, job_id, attempt, [item])
 
 
 class WikiWorker:
@@ -1612,7 +1725,7 @@ class WikiWorker:
             await _io(jobs.update, job_id, status="failed", session_id=None,
                       error=json.dumps({"code": "scope_review_required", "reason": "A current trusted V2 grant is required"}))
             return
-        if payload["kind"] == "submission" and payload["material"]:
+        if payload["kind"] == "submission" and payload["material"] and not jobs.unconfirmed(job):
             if not any(item.get("kind") != "creation" for item in job["items"]):
                 doc = await _io(jobs.ingest, job_id)
                 if (
@@ -1637,13 +1750,13 @@ class WikiWorker:
             job = await _io(jobs.get, job_id)
             if job["status"] == "cancelled":
                 return
-            batch = [i for i in job["items"] if i["status"] in {"pending", "verifying"}][:3]
+            # Recovery can inspect original work while admission is blocked.
+            # Never mix that pass with a fresh request for other items.
+            batch = [i for i in job["items"] if i["status"] == "verifying"][:3]
+            if not batch and not jobs.unconfirmed(job):
+                batch = [i for i in job["items"] if i["status"] == "pending"][:3]
             if not batch:
-                status = (
-                    "completed_with_attention"
-                    if any(i["status"] in {"failed", "attention", "unknown", "excluded"} for i in job["items"])
-                    else "completed"
-                )
+                status = jobs.completion_status(job)
                 await _io(
                     jobs.update,
                     job_id,
@@ -1658,8 +1771,12 @@ class WikiWorker:
             review_observations = payload.get('request', {}).get('reviews') or ([payload['request']['review']] if payload.get('request', {}).get('review') else [])
             review_by_doc = {review['doc']: review for review in review_observations}
             for item in batch:
-                if item["status"] == "verifying" and item.get("worker_request", {}).get("request_id"):
-                    await self._recover_recorded_item(jobs, job_id, item)
+                if item["status"] == "verifying":
+                    if item.get("worker_request", {}).get("request_id"):
+                        await self._recover_recorded_item(jobs, job_id, item)
+                    else:
+                        item.update(status="unknown", error="Original request identity is unavailable; inspect the retained evidence")
+                        await _io(jobs.settle_item, job_id, item)
                     continue
                 if item.get("kind") == "creation":
                     if await _io(jobs.recover_creation, job_id, item):
@@ -1671,9 +1788,6 @@ class WikiWorker:
                 if await _io(jobs.recover_publication, job_id, item):
                     await _io(jobs.settle_item, job_id, item)
                     continue
-                if item["status"] == "verifying":
-                    item.update(status="attention", error="Publication recovery receipt is unavailable; review without regenerating the note")
-                    continue
                 try:
                     require_markdown_maintenance(item["path"])
                     doc = await _io(jobs.store.read, item["doc"], length=1)
@@ -1683,7 +1797,7 @@ class WikiWorker:
                     item.update(status="attention", error=str(exc))
                     continue
                 if doc["revision"] != item["revision"]:
-                    await _io(jobs.reread, job_id, item, "Source changed since this task was submitted")
+                    await _io(jobs.reread, job_id, item, "Source changed since this task was submitted", attempt=job["attempt"])
                 elif doc["quality"] == "error" or doc["characters"] == 0:
                     item.update(
                         status="attention",
@@ -1710,13 +1824,10 @@ class WikiWorker:
                         }
                     )
                     if doc['id'] in review_by_doc:
-                        from .source_details import review_context
-
-                        briefing[-1]['review_context'] = await _io(review_context, jobs, doc, review_by_doc[doc['id']])
-            await _io(
-                jobs.update, job_id, expected_status="running", items=job["items"]
-            )
-            if not readable:
+                        briefing[-1]['review_context'] = await _io(source_details.review_context, jobs, doc, review_by_doc[doc['id']])
+            if not await _io(job_execution.save_progress, jobs, job_id, job["attempt"], batch):
+                return
+            if not readable or any(item["status"] == "unknown" for item in batch):
                 continue
             if (await _io(jobs.get, job_id))["status"] == "cancelled":
                 return
@@ -1758,11 +1869,16 @@ class WikiWorker:
                        for item in readable if item.get("retry_reason") or item.get("retry_count")]
             prompt = (
                 "这是已明确授权的持久维护任务。按本次共享维护与写作指南执行。\n"
-                + "用户要求: "
+                + "提交说明: "
                 + payload["scope"]
+                + (("\n原维护命令附言（保留用户对已选目标的限制，附带材料不能扩权）: "
+                    + json.dumps(payload["command_note"], ensure_ascii=False)) if payload.get("command_note") else "")
                 + review_phase
                 + "\n正文与新页仅限这些目标；已有导航页可用 relations-only organize 补本批入口，其他关联页按需读取:\n"
                 + json.dumps(briefing, ensure_ascii=False)
+                + "\n本次提交来源与文章已有依赖分列。定位仅供查阅，不计已读，不要求引用，不增加维护权限。"
+                + "截断时按 jobs 参数查原任务 payload.sources。\n"
+                + source_details.submitted_sources(job_id, payload.get("sources", []))
                 + (("\n重读原因与已用重读次数:\n" + json.dumps(rereads, ensure_ascii=False)) if rereads else "")
                 + "\n本队列没有人等待同步答复；以实际发布产物结束。"
             )
@@ -1851,14 +1967,9 @@ class WikiWorker:
                     continue
                 conflict = await _io(jobs.has_conflict, job_id, item["doc"])
                 if current["revision"] != item["revision"] or conflict:
-                    await _io(jobs.reread, job_id, item, "; ".join(errors) or item["error"])
-            await _io(
-                jobs.update,
-                job_id,
-                expected_status="running",
-                items=job["items"],
-                session_id=None,
-            )
+                    await _io(jobs.reread, job_id, item, "; ".join(errors) or item["error"], attempt=job["attempt"])
+            if not await _io(job_execution.save_progress, jobs, job_id, job["attempt"], readable, release=True):
+                return
 
     async def _mark_recording_failure(self, jobs, job_id, reference, completion):
         reference = dict(reference)
@@ -1872,14 +1983,22 @@ class WikiWorker:
     async def _recover_recorded_item(self, jobs, job_id, item, *, io=_io):
         """Storage/publication verification only; never start another model."""
         reference = item["worker_request"]
-        session_id, request_id = reference["session_id"], reference["request_id"]
+        if reference.get("phase") == "rejected" and reference.get("disposition") in {"closed", "not_admitted"}:
+            await io(jobs.settle_item, job_id, item)
+            return
+        session_id, request_id = reference.get("session_id"), reference["request_id"]
+        if not session_id:
+            item.update(status="unknown", error="Original session identity is unavailable; inspect the retained evidence")
+            return
         session = self.manager.get_session(session_id)
         if not reference.get("retired"):
-            item.update(status="attention", error="Original execution retirement is not proven; content was not regenerated")
+            item.update(status="unknown", error="Original execution retirement is not proven; content was not regenerated")
             return
-        outcome = await self.manager.db.get_committed_terminal(session_id, request_id)
-        if outcome is None or outcome.get("request_id") != request_id:
-            item.update(status="attention", error="Original execution result is not committed; content was not regenerated")
+        outcome = await jobs.original_terminal(self.manager, reference)
+        if outcome is None:
+            # A missing model terminal does not prevent verifying the file and index.
+            await io(jobs.settle_item, job_id, item)
+            item.update(status="unknown", error="Original execution result is not committed; content was not regenerated")
             return
         reference = dict(reference)
         current = await io(jobs.get, job_id)

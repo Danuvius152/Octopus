@@ -49,6 +49,7 @@ def session_info(
         "model": get("model"), "reasoning_effort": get("reasoning_effort"), "service_tier": get("service_tier"),
         "parent_session_id": get("parent_session_id"), "delegation_request": get("delegation_request"),
         "app_id": get("app_id"), "archived": archived, "can_steer": can_steer, "input_action": action,
+        "input_reason": snapshot.get("input_reason") if snapshot else None,
         "can_observe_context": can_observe_context, "can_compact": compact_reason is None,
         "compact_unavailable_reason": compact_reason,
         **fork_info_fields(

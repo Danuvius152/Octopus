@@ -29,7 +29,7 @@ GUIDE_FILES = (
     "worker-v2", "maintenance-v2", "article-v2", "writing",
 )
 QUERY_TOOLS = frozenset({
-    "info", "search", "read", "read_many", "list_documents", "graph", "inspect_image",
+    "info", "index_errors", "search", "read", "read_many", "list_documents", "graph", "inspect_image",
     "jobs", "load_guide", "maintenance_status", "maintenance_select", "maintenance_selection",
 })
 

@@ -431,6 +431,16 @@ async def test_startup_quarantines_orphans_and_bad_relationships_without_hiding_
             assert row["enabled"] is False
             assert row["interval_seconds"] == 3600
             assert runner._scheduler.get_job(row["id"]) is None
+        for edit in ({"name": "Needs a new destination"}, {"enabled": False}):
+            changed = await client.patch("/api/schedules/schedule", json=edit)
+            assert changed.status_code == 200, changed.text
+            saved = changed.json()
+            assert saved["name"] == "Needs a new destination"
+            assert saved["enabled"] is False and saved["invalid_reason"] == "origin_agent_mismatch"
+            assert saved["origin_session_id"] == wrong.id
+            assert runner._scheduler.get_job("schedule") is None
         refused = await client.patch("/api/schedules/schedule", json={"enabled": True})
         assert refused.status_code == 409
-        assert (await db.load_schedules())[0]["enabled"] is False
+        current = await db.get_schedule_definition("schedule")
+        assert current["enabled"] is False and current["invalid_reason"] == "origin_agent_mismatch"
+        assert runner._scheduler.get_job("schedule") is None

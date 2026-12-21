@@ -32,16 +32,15 @@ it. BG results and delegation terminals therefore queue separately, in
 admission order, on both new and resumed sessions. A later correction cannot
 pass an earlier queued result. Codex can target the active root explicitly.
 
-The Run observes the executable, effective user, physical working directory,
-history directories, host settings and login, project instructions, MCP and
-customization sources from before the first read. It follows symlink targets
-and watches discovery entries even when absent. Project observation extends
-through the outermost detected Git root, or just the working directory when
-there is none. Stable nonempty settings are eligible. The launch view binds
-the observed file contents and verifies the mounted sources before permission
-to start. The Run retains its observers through cleanup. A material change,
-a gap in observation or a loss of authorization closes steering for that
-attempt even if the old contents return. A later Run can qualify afresh.
+Ordinary startup runs the selected executable directly. Steering depends on
+the effective configuration and authority observed by the Run, including the
+executable, login, model, physical directory, Git scope and MCP assembly.
+Across waits for preparation, persistence or authorization the writer
+rechecks the original target and qualification. The final synchronous write
+checks the binding once. Ordinary startup requires neither a private
+mount nor continuous observation of every file. An observed incompatible
+change closes eligibility for this attempt even if the old value returns.
+The [private ask path](harness-layer.md#antigravity-的长-ask) has its own launch permit.
 
 SessionOwner combines the Driver's active target with dispatch order, pause
 state and capacity. Snapshots and WebSocket updates carry the same action and
@@ -192,6 +191,12 @@ The delayed-ACK cases also verify that both timely and late acceptance preserve
 the Git anchor captured before the write.
 
 ## Antigravity ACP input groups
+
+New groups bind `agy-configuration-v2` to `configuration_covered`.
+Recovery checks each group's own contract, member identities, connection,
+write order, responses and exit evidence. Keep older groups under their
+original rules. Missing or mixed evidence leaves delivery unconfirmed and
+cannot authorize automatic replay.
 
 The controlled ACP peer in `tests/test_antigravity_acp_input.py` exercises concurrent
 prompts with a test profile. The target is scoped to the original connection,

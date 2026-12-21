@@ -130,6 +130,37 @@ it("preserves the selected helper between two receipts as their calls enter the 
   expect(document.getSelection()?.toString()).toBe("Selected");
 });
 
+it("keeps the selected result when paging reveals the fileChange opening and its path", () => {
+  const runtime_metadata = { request_id: "r", attempt_id: "a", tool_call_id: "change",
+    native: { thread_id: "root", turn_id: "turn", root_thread_id: "root", root_turn_id: "turn", item_id: "edit" } };
+  const call: Message = { role: "assistant", type: "tool_use", seq: 1, tool_name: "fileChange", runtime_metadata,
+    tool_input: { threadId: "root", turnId: "turn", item: { id: "edit", type: "fileChange", status: "inProgress",
+      changes: [{ path: "readme.md", kind: { type: "add" }, diff: "New content" }] } } };
+  const result: Message = { role: "tool", type: "tool_result", seq: 2, tool_name: "fileChange", runtime_metadata,
+    content: "Selected result" };
+  applyTranscript("foreground", { messages: [result], oldest_loaded_seq: 2, next_message_seq: 3, has_more_messages: true });
+  const view = render(<VirtuosoMockContext.Provider value={{ viewportHeight: 600, itemHeight: 80 }}>
+    <ChatView sendMessage={vi.fn()} interrupt={vi.fn()} answerQuestion={vi.fn()}
+      connected onToggleSidebar={vi.fn()} onOpenSchedules={vi.fn()} />
+  </VirtuosoMockContext.Provider>);
+  fireEvent.click(view.getByRole("button", { name: "Browse loaded content" }));
+  const button = view.getByRole("button", { name: /Selected result/ });
+  fireEvent.click(button);
+  const text = view.getByText("Selected result").firstChild!;
+  document.getSelection()!.setBaseAndExtent(text, 0, text, 8);
+  act(() => {
+    const store = useSessionStore.getState();
+    expect(store.prependMessages("foreground", [call], 1, false,
+      { window: store.messageWindows.foreground, beforeSeq: 2 }).state).toBe("merged");
+  });
+  expect(button).toBeVisible();
+  expect(button).toHaveAttribute("aria-expanded", "true");
+  expect(view.getByText("Selected result").firstChild).toBe(text);
+  expect(document.getSelection()?.toString()).toBe("Selected");
+  expect(view.getByRole("button", { name: /fileChange.*readme.md/ })).toBeVisible();
+  expect(view.queryByText(/New content/)).toBeNull();
+});
+
 it.each([true, false])("keeps a failed receipt visible and restores the action only on its own full record (same call=%s)", async same => {
   const scope = { request_id: "r", attempt_id: "a", tool_call_id: "call" };
   const call: Message = { role: "assistant", type: "tool_use", seq: 1, tool_name: "subagent:wait_agent", runtime_metadata: scope };
@@ -150,8 +181,14 @@ it.each([true, false])("keeps a failed receipt visible and restores the action o
   const failure = view.getByRole("button", { name: /Wait for assistants · Failed.*Failure preview/ });
   expect(reads).not.toHaveBeenCalled();
   fireEvent.click(failure);
-  expect(await view.findByText("Full failure")).toBeVisible();
-  expect(failure).toHaveAccessibleName(same ? /Wait for assistants · Failed/ : /^Error$/);
+  if (same) {
+    expect(await view.findByText("Full failure")).toBeVisible();
+  } else {
+    expect(await view.findByRole("alert")).toHaveTextContent("does not match this call");
+    expect(view.queryByText("Full failure")).toBeNull();
+    expect(view.getByText("Failure preview")).toBeVisible();
+  }
+  expect(failure).toHaveAccessibleName(/Wait for assistants · Failed/);
   expect(view.getByRole("button", { name: /Assistant activity · 1 record/, expanded: false })).toBeVisible();
   expect(reads).toHaveBeenCalledTimes(1);
 });
@@ -423,6 +460,64 @@ it("links a fast child in place and keeps its direct terminal across stale snaps
   check();
   const rows = useSessionStore.getState().messages[sessionId];
   expect(nativeOutput.nativeDetailAnchor(rows, nativeOutput.nativeCardState(rows, card.card_id)!)).toBe(1);
+});
+
+it("keeps Codex paths, tasks and steps separate across WS and a cold transcript", () => {
+  const session_id = "foreground";
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", tool_call_id: "spawn-call",
+    native: { thread_id: "child", turn_id: "child-turn", root_thread_id: "root", root_turn_id: "root-turn",
+      parent_thread_id: "root" } };
+  const card = { task_id: "child", native_thread_id: "child", native_turn_id: "child-turn", parent_thread_id: "root",
+    card_id: JSON.stringify(["request", "attempt", "child", "root", "root-turn", "spawn"]),
+    tool_call_id: "spawn-call", name: "reviewer", agent_path: "/root/helper", status: "running" };
+  const event = { type: "subagent", session_id, runtime_metadata, ...card };
+  useSessionStore.getState().setSubagents(session_id, [{ ...card, runtime_metadata, status: "running",
+    name: "", agent_path: "/root/stale", status_seq: 0, prompt: "", summary: "", description: "", steps: [] }]);
+  handleWsMessage({ ...event, name: "", seq: 1, prompt: "Audit docs", steps: [] });
+  const view = render(<VirtuosoMockContext.Provider value={{ viewportHeight: 600, itemHeight: 80 }}>
+    <ChatView sendMessage={vi.fn()} interrupt={vi.fn()} answerQuestion={vi.fn()}
+      connected onToggleSidebar={vi.fn()} onOpenSchedules={vi.fn()} />
+  </VirtuosoMockContext.Provider>);
+  fireEvent.click(view.getByRole("button", { name: "Browse loaded content" }));
+  const helper = () => view.getByRole("button", { name: /reviewer/ });
+  const initial = view.getByRole("button", { name: /sub-agent.*Audit docs/ });
+  fireEvent.click(initial);
+  expect(view.getByText("Agent path")).toBeVisible();
+  expect(Object.values(useSessionStore.getState().subagents[session_id])).toMatchObject([
+    { agent_path: "/root/helper", status_seq: 1 },
+  ]);
+  expect(view.queryByText("/root/stale")).toBeNull();
+  expect(view.getByText("/root/helper")).toBeVisible();
+  act(() => { handleWsMessage({ ...event, seq: 2 }); });
+  expect(helper()).toHaveTextContent("Audit docs");
+  expect(view.getByText("/root/helper")).toBeVisible();
+  expect(view.queryAllByRole("listitem")).toHaveLength(0);
+  const progress = { ...event, seq: 3, steps: ["Commentary"] };
+  act(() => { handleWsMessage(progress); handleWsMessage(progress); });
+  expect(view.getAllByRole("listitem")).toHaveLength(1);
+  expect(view.getByRole("listitem")).toHaveTextContent("Commentary");
+  expect(helper()).toHaveTextContent("Audit docs");
+  const saved = useSessionStore.getState().messages[session_id].filter(row => row.type === "native_subagent");
+  expect(JSON.stringify(saved)).not.toContain("Audit docs");
+  const reload = (messages: Message[]) => act(() => {
+    useSessionStore.getState().setSubagents(session_id, []);
+    applyTranscript(session_id, { messages, oldest_loaded_seq: messages[0].seq!, next_message_seq: 4, has_more_messages: false });
+  });
+  reload(saved);
+  expect(view.getByText("/root/helper")).toBeVisible();
+  expect(helper()).not.toHaveTextContent("Audit docs");
+  expect(view.queryByText("Original task")).toBeNull();
+  expect(view.getByRole("listitem")).toHaveTextContent("Commentary");
+  const opener = (parent: string): Message => ({ role: "assistant", type: "tool_use", tool_name: "spawnAgent", seq: 0,
+    runtime_metadata: { ...runtime_metadata, native: { ...runtime_metadata.native, thread_id: parent,
+      turn_id: "root-turn", item_id: "spawn" } },
+    tool_input: { threadId: parent, turnId: "root-turn", item: { id: "spawn", type: "collabAgentToolCall",
+      tool: "spawnAgent", receiverThreadIds: ["child"], senderThreadId: parent, prompt: "Audit docs" } } });
+  reload([opener("other"), ...saved]);
+  expect(helper()).not.toHaveTextContent("Audit docs");
+  reload([opener("root"), ...saved]);
+  expect(helper()).toHaveTextContent("Audit docs");
+  expect(view.getByRole("listitem")).toHaveTextContent("Commentary");
 });
 
 it.each(["canonical call", "legacy spawn card"])("keeps an expanded App Server card open through turn binding and refresh (%s)", (mode) => {

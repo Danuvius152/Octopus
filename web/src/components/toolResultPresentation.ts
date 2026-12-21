@@ -1,10 +1,10 @@
 import type { Message } from "../stores/sessionStore";
-import { readRuntimeMetadata } from "../lib/toolIdentity";
+import { nativeToolItem, readRuntimeMetadata } from "../lib/toolIdentity";
 
 export const toolResultCardClass = "msg msg-tool-result rounded-lg border overflow-hidden";
 export const toolResultHeaderClass = "tool-header w-full flex items-center gap-2 px-3 py-2 pr-12 text-left text-sm";
 export const toolResultIconClass = "tool-icon text-muted-foreground size-[14px] shrink-0";
-export const toolResultLabelClass = "tool-result-label text-xs font-semibold uppercase tracking-wider shrink-0";
+export const toolResultLabelClass = "tool-result-label text-xs font-semibold uppercase tracking-wider shrink-0 max-w-[calc(100%_-_2rem)] [overflow-wrap:anywhere]";
 export const toolResultPreviewClass = "tool-preview truncate text-xs text-muted-foreground font-mono";
 const previewLength = 120;
 const nativeResultPreviews = new WeakMap<Message, string>();
@@ -13,27 +13,10 @@ function record(value: unknown): Record<string, unknown> | undefined {
   if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
 }
 
-function collaborationItem(message: Message) {
-  const source = readRuntimeMetadata(message.runtime_metadata)?.native;
-  if (!source?.item_id) return;
-  const input = message.tool_input;
-  let item = record(input?.native_item);
-  if (!item) {
-    let params = input;
-    if (!params && message.type === "tool_result" && message.content?.startsWith("{") &&
-      message.content.length <= 16 * 1024 && message.tool_name) {
-      try { params = record(JSON.parse(message.content)); } catch { return; }
-    }
-    if (params?.threadId !== source.thread_id || params.turnId !== source.turn_id) return;
-    item = record(params.item);
-  }
-  if (item?.id === source.item_id) return item;
-}
-
 /** Only the verified spawn for this receiver can restore a missing brief. */
 export function helperBrief(message: Message | undefined, thread?: string | null) {
   if (!message || !thread) return;
-  const item = collaborationItem(message);
+  const item = nativeToolItem(message);
   if (item?.type === "collabAgentToolCall" && item.tool === "spawnAgent" &&
       item.senderThreadId === message.runtime_metadata?.native?.thread_id &&
       Array.isArray(item.receiverThreadIds) && item.receiverThreadIds.includes(thread) &&
@@ -46,7 +29,7 @@ export function collaborationLabel(message: Message): string | undefined {
   const source = readRuntimeMetadata(message.runtime_metadata)?.native;
   let action: unknown;
   if (source?.item_id) {
-    const item = collaborationItem(message);
+    const item = nativeToolItem(message);
     if (!item) return;
     if (item.type === "subAgentActivity") {
       switch (item.kind) {
@@ -97,6 +80,12 @@ function nativeFileChange(message: Message, content: string) {
   const item = record(payload?.item);
   if (payload?.threadId === source.thread_id && payload.turnId === source.turn_id &&
       item?.id === source.item_id && item.type === "fileChange") return item;
+}
+
+export function fileChangePath(message: Message) {
+  if (message.tool_name !== "fileChange") return;
+  const item = nativeToolItem(message);
+  if (item?.type === "fileChange" && Array.isArray(item.changes)) return record(item.changes[0])?.path;
 }
 
 function fileChangeEntry(entry: unknown) {
@@ -268,8 +257,10 @@ export function toolResultPresentation(message: Message) {
     && typeof native.savedPath === "string" ? native.savedPath : undefined;
   const action = collaborationLabel(message);
   const status = action ? `${action} · ${errored ? "Failed" : "Returned"}` :
-    outcome ? `Error · ${outcome}` : native?.type === "hookPrompt" ? "Hook prompt" : errored ? "Error" : "Result";
-  const label = exit === undefined ? status : `${status} · Exit ${exit}`;
+    outcome ? `Error · ${outcome}` : terminal === "unknown" ? `${errored ? "Error" : "Result"} · Unknown` :
+      native?.type === "hookPrompt" ? "Hook prompt" : errored ? "Error" : "Result";
+  const visibleExit = exit === 0 && terminal === "completed" && message.is_error === false ? undefined : exit;
+  const label = visibleExit === undefined ? status : `${status} · Exit ${visibleExit}`;
   const abnormal = errored || exit !== undefined && exit !== 0;
   // A local read can put an earlier field before a newly delivered one.
   // Keep their identities even when both fields have identical text.
@@ -308,5 +299,5 @@ export function toolResultPresentation(message: Message) {
     return sections;
   };
   const detail = () => parts().map(part => part.text).join("\n\n");
-  return { parts, detail, preview, unavailable, errored: abnormal, savedPath, label, changes, extra, outcome, exit };
+  return { parts, detail, preview, unavailable, errored: abnormal, savedPath, label, changes, extra, outcome, exit, visibleExit };
 }

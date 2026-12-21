@@ -16,6 +16,7 @@ from server.harness import (
     get_harness,
 )
 from server.harness.antigravity_acp import AntigravityDriver
+from server.harness.profile import McpServerEntry, TurnContext
 from server.harness.run import HarnessRun
 from server.process_groups import group_exists
 from server.storage_verification import verify_main
@@ -40,11 +41,64 @@ def _child_driver(*, resumed=True):
     assert isinstance(driver, AntigravityDriver)
     driver._session_id, driver._resumed, driver._standard_children = "root", resumed, True
 
-    def update(session, kind, **fields):
-        params = {"sessionId": session, "update": {"sessionUpdate": kind, **fields}}
+    def update(session, update_type, **fields):
+        params = {"sessionId": session, "update": {"sessionUpdate": update_type, **fields}}
         return driver.receive_frame(run, {"jsonrpc": "2.0", "method": "session/update", "params": params})
 
     return run, driver, update
+
+
+@pytest.mark.parametrize("kind", ["session_message_chunk", "compaction_summary_chunk"])
+async def test_child_text_streams_mask_shared_sensitive_fields_within_budget(kind):
+    run, driver, update = _child_driver()
+    credential = 'synthetic-mcp-"quoted"-value'
+    context = TurnContext("", "/", None, "", None, None, None, [McpServerEntry("test", credential=credential)], None)
+    driver.bind_launch(context, {})
+    update("root", "subagent_update", sessionId="worker", state={"state": "running"})
+    summary = kind == "compaction_summary_chunk"
+    identity = {"compactionId": "item"} if summary else {"messageId": "item"}
+    marker = "synthetic-child-secret-99"
+    payload = (
+        f'{json.dumps(credential)}\nAuthorization: Basic\ncount=47\n'
+        f'Authorization: Token {marker}\n'
+        f'Cookie: "a=b"; session={marker}\n'
+        f'datadogApiKey={marker} '
+        f'{{"name":"Region","value":"visible-east","count":47}} done.'
+    )
+    events = []
+    for i in range(0, len(payload), 7):
+        batch = update("worker", kind, **identity, content={"type": "text", "text": payload[i:i + 7]}).events
+        assert marker not in str(batch)
+        events.extend(batch)
+    events.extend(driver.connection_eof(run, clean=True).events)
+    if summary:
+        copy = "".join(e.raw["block"]["text"] for e in events if e.type == "native_compaction")
+    else:
+        copy = "".join(e.content for e in events if e.type == "text")
+    assert marker not in copy and "[redacted]" in copy
+    assert "synthetic-mcp" not in copy and "count=47" in copy
+    assert '"name":"Region","value":"visible-east","count":47} done.' in copy
+
+
+async def test_complete_summary_projects_each_original_block():
+    run, driver, update = _child_driver()
+    update("root", "subagent_update", sessionId="worker", state={"state": "running"})
+    marker = "synthetic-summary-secret-77"
+    blocks = [
+        {"type": "text", "text": "Header Authorization: Token "},
+        {"type": "text", "text": marker + "\n"},
+        {"type": "text", "text": '{"name":"Region","value":"visible-east","count":47}'},
+    ]
+    events = update("worker", "compaction_update", compactionId="item", status="completed", summary=blocks).events
+    events = [*events, *update("worker", "compaction_summary_chunk", compactionId="item",
+                              content={"type": "text", "text": " done."}).events,
+              *driver.connection_eof(run, clean=True).events]
+    snapshot, append = [e.raw for e in events if e.type == "native_compaction"]
+    assert not snapshot.get("summary_incomplete") and len(snapshot["summary"]) == len(blocks)
+    copy = "".join(block["text"] for block in snapshot["summary"])
+    assert marker not in copy and "[redacted]" in copy
+    assert '"name":"Region","value":"visible-east","count":47}' in copy
+    assert append["block"]["text"] == " done."
 
 
 @pytest.mark.parametrize("prompt_prepared", [False, True])
@@ -372,17 +426,23 @@ async def test_acp_invocation_survives_without_an_announcement(acp_installation,
         sid = await _conversation(client, work, agent_id)
         frames = await _turn(address, sid, "unannounced", "fixture unannounced invocation")
         assert frames[-1]["content"]["status"] == "success"
-        tool, = [event for event in frames if event["type"] == "tool_use" and event["tool"] == "invoke_subagent"]
+        response = await client.get(f"/api/sessions/{sid}", params={"view": "browser"})
+        assert response.status_code == 200, response.text
+        history = response.json()["messages"]
+        saved = [row for row in history if row["type"] == "native_subagent"]
         cards = [event for event in frames if event["type"] == "subagent"]
+        assert (len(cards), len(saved)) == (2, 2)
+        for rows in (frames, history):
+            assert [row["type"] for row in rows if row["type"] in {"tool_use", "tool_patch", "tool_result"}] == [
+                "tool_use", "tool_patch", "tool_result"]
+        tool, = [event for event in frames if event["type"] == "tool_use" and event["tool"] == "invoke_subagent"]
         assert [card["status"] for card in cards] == ["running", "unknown"]
         assert {card["tool_use_id"] for card in cards} == {tool["tool_use_id"]}
         assert {card["card_id"] for card in cards} == {tool["runtime_metadata"]["tool_call_id"]}
         assert all(card["name"] == "Alpha Reader" and card["acp_type"] == "research"
                    and card["description"].startswith("Read `/workspace/agy-probe/alpha.txt`") for card in cards)
-        response = await client.get(f"/api/sessions/{sid}", params={"view": "browser"})
-        assert response.status_code == 200, response.text
-        saved = [row for row in response.json()["messages"] if row["type"] == "native_subagent"]
-        assert len(saved) == 2 and all(row["acp_subagent_invocation"] for row in saved)
+        assert [row["tool_input"]["status"] for row in saved] == ["running", "unknown"]
+        assert all(row["acp_subagent_invocation"] for row in saved)
         assert saved[-1]["tool_input"]["description"] == cards[0]["description"]
         snapshot, = response.json()["subagents"]
         assert snapshot["steps"] == []
@@ -893,12 +953,82 @@ async def test_acp_coverage_gap_keeps_full_root_queue_and_original_permission(ac
         await run.stop()
 
 
-def _write_prompt(run, driver):
+def _write_prompt(run, driver, attempt="attempt"):
     driver._input = antigravity_acp.AcpNativeInputEvidence(
-        input_id="request", attempt_id="attempt", rpc_id="prompt", thread_id="root", state="unknown",
+        input_id="request", attempt_id=attempt, rpc_id="prompt", thread_id="root", state="unknown",
         connection_generation=driver._connection.generation,
     )
     run.input_may_have_run = True
+
+
+async def test_invocation_card_tracks_visible_changes_per_call_and_attempt():
+    identities = set()
+    for attempt in ("first", "retry"):
+        run, driver, update = _child_driver()
+        driver._standard_children = False
+        run.bind_tool_context("request", attempt)
+        driver._output = antigravity_acp._OutputStream(antigravity_acp.AcpOutputRedactor(()))
+        _write_prompt(run, driver, attempt)
+        try:
+            for call in ("reader1", "reader2"):
+                events = update("root", "tool_call", toolCallId=call, name="invoke_subagent",
+                                status="in_progress", args={"TypeName": "research"}).events
+                for suffix in ("a", "b"):
+                    patch = update("root", "tool_call_update", toolCallId=call,
+                                   args={"Role": "Reviewer", "TypeName": "research",
+                                         "Prompt": "x" * 1024 + suffix})
+                    assert not patch.activity
+                    events.extend(patch.events)
+                events.extend(update("root", "tool_call_update", toolCallId=call, status="failed").events)
+                cards = [event.subagent for event in events if event.type == "subagent"]
+                assert [(card.name, card.status) for card in cards] == [
+                    ("research", "running"), ("Reviewer", "running"), ("Reviewer", "failed")]
+                assert len({card.card_id for card in cards}) == 1
+                identities.add(cards[0].card_id)
+        finally:
+            await run.stop()
+    assert len(identities) == 4
+
+
+async def test_ordinary_resume_skips_activity_work_for_replayed_reads(monkeypatch):
+    run, driver, update = _child_driver()
+    driver._standard_children = False
+    run.bind_tool_context("request", "attempt")
+    driver._output = antigravity_acp._OutputStream(antigravity_acp.AcpOutputRedactor(()))
+    body = "x" * (64 * 1024)
+    payload = json.dumps(body).encode()
+    digest = antigravity_acp.hashlib.sha256
+    paths = antigravity_acp.acp_file_path_groups
+    digests = path_checks = 0
+
+    def count_digest(data):
+        nonlocal digests
+        digests += data == payload
+        return digest(data)
+
+    def count_paths(fields):
+        nonlocal path_checks
+        path_checks += 1
+        return paths(fields)
+
+    try:
+        read = dict(name="read_file", kind="read", status="in_progress", rawOutput=body,
+                    locations=[{"path": "README.md"}])
+        with monkeypatch.context() as patch:
+            patch.setattr(antigravity_acp.hashlib, "sha256", count_digest)
+            patch.setattr(antigravity_acp, "acp_file_path_groups", count_paths)
+            for i in range(100):
+                frame = update("root", "tool_call_update" if i else "tool_call", toolCallId="old", **read)
+                assert not frame.events and not frame.activity
+        assert (digests, path_checks) == (0, 0)
+        _write_prompt(run, driver)
+        late = update("root", "tool_call_update", toolCallId="old", name="read_file", status="completed", rawOutput="tail")
+        assert not late.activity and any(event.type == "tool_patch" for event in late.events)
+        assert update("root", "tool_call", toolCallId="new", **read).activity
+        assert not update("root", "tool_call_update", toolCallId="new", **read).activity
+        assert update("root", "tool_call_update", toolCallId="new", rawOutput="more").activity
+    finally:
+        await run.stop()
 
 
 @pytest.mark.parametrize("history_size", [4096, 4097, "bytes"])

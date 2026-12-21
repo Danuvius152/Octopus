@@ -22,9 +22,13 @@ import uuid
 import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .store import WikiError
+
+if TYPE_CHECKING:
+    from ..service_health import ServiceHealth
+    from .event_inbox import EventInbox, PendingBatch
 
 _HEADER = struct.Struct("iIII")
 _MODIFICATIONS = 0x00000FCE
@@ -75,7 +79,7 @@ class FileChanges:
 
 class VaultEvents:
     @classmethod
-    def acquire(cls, root: Path, state: Path, *, health):
+    def acquire(cls, root: Path, state: Path, *, health: "ServiceHealth") -> "VaultEvents":
         # Registry replacement may retain old operation leases. They must share
         # both the observer and uncommitted events, rather than replay a deletion
         # against the successor identity. One process owns this state at a time.
@@ -99,7 +103,7 @@ class VaultEvents:
             observer._references += 1
             return observer
 
-    def __init__(self, root: Path, *, health=None):
+    def __init__(self, root: Path, *, health: "ServiceHealth | None" = None):
         from ..service_health import ServiceHealth
 
         self.health = health if health is not None else ServiceHealth()
@@ -114,7 +118,7 @@ class VaultEvents:
         self._release_error: BaseException | None = None
         self._owner: io.BufferedRandom | None = None
         self.epoch = uuid.uuid4().hex
-        self.journal = None
+        self.journal: EventInbox | None = None
         self.root_generation = "unavailable"
         self._uncertain_reason: str | None = None
         self._fd = -1
@@ -151,7 +155,7 @@ class VaultEvents:
                 self.journal.uncertain(str(error))
             raise
 
-    def bind_journal(self, db_path, vault_id):
+    def bind_journal(self, db_path: Path, vault_id: str) -> None:
         from .event_inbox import EventInbox
 
         with self._lock:
@@ -212,7 +216,7 @@ class VaultEvents:
             self.queued = FileChanges()
             self._changes = FileChanges()
 
-    def check_recovery_tail(self, pending):
+    def check_recovery_tail(self, pending: list["PendingBatch"]) -> None:
         with self._lock:
             sequences = self.queued.receipts + self._changes.receipts
             if (sequences != [row["seq"] for row, _ in pending]
@@ -220,12 +224,12 @@ class VaultEvents:
                            for row, _ in pending)):
                 raise WikiError("Filesystem recovery observation changed; replan required", 409)
 
-    def reconcile_applied(self):
+    def reconcile_applied(self) -> None:
         if self.journal is not None and self.journal.applied(self.queued.receipts):
             self.journal.acknowledge(self.queued.receipts)
             self.queued = FileChanges()
 
-    def persist(self, records, *, armed=False):
+    def persist(self, records: list[dict[str, Any]], *, armed: bool = False) -> None:
         if self.journal is not None:
             seq = self.journal.receive(records, self.epoch, self.root_generation, armed=armed)
             if seq is not None:
@@ -291,7 +295,7 @@ class VaultEvents:
                     active.difference_update(bound)
                     active.update(event.destination + path[len(event.path):] for path in bound)
 
-    def process_record(self, record, *, replay=False):
+    def process_record(self, record: object, *, replay: bool = False) -> None:
         from .store import WikiError
 
         if not isinstance(record, dict):
@@ -301,7 +305,8 @@ class VaultEvents:
             self._uncertain_reason = "Filesystem notifications were lost or unmounted"
             return
         if record.get("type") == "settle":
-            previous = self._moves.pop(record.get("cookie"), None)
+            cookie = record.get("cookie")
+            previous = self._moves.pop(cookie, None) if isinstance(cookie, int) else None
             if previous is None or previous[0].path != record.get("path"):
                 raise WikiError("Filesystem move resolution does not match its received source", 503)
             previous[0].kind = "delete"

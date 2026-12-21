@@ -127,7 +127,7 @@ class AcpResumeInputProof:
         compact = terminal.get("compact")
         group = saved.input_group
         if group is not None:
-            if (group.coverage != "covered" or item.steer_contract != group.contract
+            if (not group.has_resume_coverage or item.steer_contract != group.contract
                     or terminal.get("status") != "success" or exit.stop_reason != "end_turn"
                     or item.stop_reason == "cancelled" or saved.installation_required and item.state != "accepted"):
                 return unknown

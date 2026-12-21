@@ -411,6 +411,9 @@ async def _resolve_showme_description(
             case "auth_probe_unavailable":
                 failure.code = "auth_probe_unavailable"
                 failure.detail = "Couldn't verify the engine's sign-in status. Try again or open a file by path."
+            case "exit_unconfirmed":
+                failure.detail = "Couldn't confirm that the text helper stopped. You can still choose a file."
+                return _showme_error(502, failure)
         return _showme_error(422, failure)
     except ValueError as error:
         return _showme_error(422, ShowMeFileErrorResponse(detail=str(error), description=description))

@@ -2082,12 +2082,12 @@ async def test_transient_retry_continues_captured_conversation_without_output(ma
     attempt1 = _SeqBackend(
         events=[
             HarnessEvent(type="session_started", session_id="failed-new-id"),
-            HarnessEvent(type="result", is_error=True,
+            HarnessEvent(type="result", is_error=True, cost=.23,
                          content="API Error: 529 Overloaded"),
         ]
     )
     attempt2 = _SeqBackend(
-        events=[HarnessEvent(type="result", is_error=False, session_id="good-id")]
+        events=[HarnessEvent(type="result", is_error=False, session_id="good-id", cost=.12)]
     )
     monkeypatch.setattr(manager, "_make_run", model_run_factory(_seq_factory([attempt1, attempt2])))
 
@@ -2096,6 +2096,31 @@ async def test_transient_retry_continues_captured_conversation_without_output(ma
     assert any(e.get("code") == "transient_retry" for e in events)
     assert attempt2.started_resume == "failed-new-id"
     assert attempt2.started_with.startswith("Continue the user's")
+    terminal, = [event for event in events if event.get("terminal")]
+    assert terminal["cost"] == pytest.approx(.35)
+
+
+async def test_stop_in_backoff_does_not_count_the_failed_attempt_twice(manager, monkeypatch):
+    from server.harness import HarnessEvent
+
+    agent = await manager.db.get_system_agent()
+    session = await manager.create_session(agent["id"], "Stop during backoff", None, backend="claude-code")
+    run = _SeqBackend([HarnessEvent(type="session_started", session_id="saved-thread"),
+                       HarnessEvent(type="result", is_error=True, cost=.23, content="API Error: 529 Overloaded")])
+    monkeypatch.setattr(manager, "_make_run", model_run_factory(_seq_factory([run])))
+    retrying = asyncio.Event()
+
+    async def observe(event):
+        if event.get("code") == "transient_retry":
+            retrying.set()
+
+    manager.on_broadcast("paid-backoff", observe)
+    receipt = await manager.start_message(session.id, "Stop after classification")
+    await asyncio.wait_for(retrying.wait(), 3)
+    assert await manager.interrupt(session.id)
+    assert (await asyncio.wait_for(receipt.wait(), 3)).outcome.status == "interrupted"
+    terminal, = [row for row in await manager.db.load_messages(session.id) if row["type"] == "result"]
+    assert terminal["cost"] == .23
 
 
 @pytest.mark.asyncio
@@ -2235,10 +2260,13 @@ async def test_attempt_activity_follows_driver_observation(manager, monkeypatch,
     start, = [event for event in events if event["type"] == "attempt_started"]
     terminal, = [event for event in events if event.get("terminal")]
     activity = terminal["content"].get("activity")
+    # Attempt binding changes the Stop target even without telemetry.
+    order = start["dispatch_order"]
+    snapshot = manager.dispatch_snapshot(session.id)
+    assert order["generation"] == snapshot["generation"] and 0 < order["revision"] <= snapshot["revision"]
     if calls is None:
-        assert activity is None and "dispatch_order" not in start
+        assert activity is None
     else:
-        assert "dispatch_order" in start
         assert activity["attempt_id"] == start["attempt_id"]
         assert activity["unconfirmed_calls"] == calls
         assert activity["last_activity_scope"] == "root"
@@ -2489,18 +2517,36 @@ async def test_user_interrupt_stops_idle_recovery(manager, monkeypatch):
     assert session.status == SessionStatus.idle
 
 
-async def test_stop_during_idle_retry_selection_preserves_one_terminal(manager, monkeypatch):
+@pytest.mark.parametrize("entry", ["internal", "ws", "ws-activity", "ws-transient"])
+async def test_stop_during_retry_selection_preserves_one_terminal(manager, monkeypatch, entry):
+    import json
+    from contextlib import nullcontext
+
     from server.config import settings
     from server.harness import HarnessEvent
+    from tests.websocket_client import connection, frame, receipt_frame
 
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .1)
+    transient = entry == "ws-transient"
+    idle_limit = {"ws-activity": 1, "ws-transient": 0}.get(entry, .1)
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", idle_limit)
     monkeypatch.setattr(settings, "turn_max_seconds", 0)
     monkeypatch.setattr(settings, "turn_idle_max_retries", 2)
-    session = await _new(manager, "Stop before idle retry")
+    if transient:
+        agent = await manager.db.get_system_agent()
+        session = await manager.create_session(agent["id"], "Stop before transient retry", None, backend="claude-code")
+    else:
+        session = await _new(manager, "Stop before idle retry")
     runs = []
+    if entry == "ws-activity":
+        monkeypatch.setattr(_StallBackend, "unconfirmed_calls", property(lambda self: 0))
 
     def make_run(*args, **kwargs):
-        backend = _StallBackend([HarnessEvent(type="session_started", session_id="saved-thread")])
+        start = HarnessEvent(type="session_started", session_id="saved-thread")
+        if transient:
+            failure = HarnessEvent(type="result", is_error=True, cost=.23, content="API Error: 529 Overloaded")
+            backend = _SeqBackend([start, failure])
+        else:
+            backend = _StallBackend([start])
         runs.append(backend)
         return backend
 
@@ -2509,7 +2555,7 @@ async def test_stop_during_idle_retry_selection_preserves_one_terminal(manager, 
     classify = manager._after_attempt
 
     async def hold_retry(target, turn, attempt):
-        if not selected.is_set():
+        if not transient and not selected.is_set():
             attempt.result = HarnessEvent(type="result", is_error=True, cost=.23)
         decision = await classify(target, turn, attempt)
         if decision.retry:
@@ -2518,19 +2564,48 @@ async def test_stop_during_idle_retry_selection_preserves_one_terminal(manager, 
         return decision
 
     monkeypatch.setattr(manager, "_after_attempt", hold_retry)
-    receipt = await manager.start_message(session.id, "One paid attempt")
-    try:
-        await asyncio.wait_for(selected.wait(), 3)
-        owner = manager._session_owners[id(session)]
-        stop = asyncio.create_task(manager.interrupt(session.id))
-        async with asyncio.timeout(3):
-            while not owner.stop_waiting:
-                await asyncio.sleep(0)
-    finally:
-        release.set()
-    assert await stop
+    token = await UserManager(manager.db).issue_token(session.user_id)
+    async with connection(manager, token) if entry != "internal" else nullcontext() as socket:
+        receipt = await manager.start_message(session.id, "One paid attempt")
+        try:
+            await asyncio.wait_for(selected.wait(), 3)
+            owner = manager._session_owners[id(session)]
+            if socket:
+                current = manager.dispatch_snapshot(session.id)
+                target = current["stop_target"]
+                assert target["request_id"] == receipt.request_id and target["attempt_id"] is None
+                async with asyncio.timeout(2):
+                    while True:
+                        event = await receipt_frame(socket[1], "dispatch_state")
+                        if event["dispatch_state"].get("stop_target") == target:
+                            break
+                await socket[0].put({"type": "websocket.receive", "text": json.dumps({
+                    "type": "interrupt", "client_command_id": "stop-recovery", "session_id": session.id,
+                    "request_id": receipt.request_id, "attempt_id": None, "generation": current["generation"],
+                    "stop_target": target,
+                })})
+            else:
+                stop = asyncio.create_task(manager.interrupt(session.id))
+            async with asyncio.timeout(3):
+                while not owner.stop_waiting:
+                    await asyncio.sleep(0)
+        finally:
+            release.set()
+        if socket:
+            seen = {}
+            async with asyncio.timeout(3):
+                while not {"command_receipt", "result"} <= seen.keys():
+                    event = await frame(socket[1])
+                    seen[event["type"]] = event
+            assert seen["command_receipt"]["accepted"]
+            assert seen["result"]["cost"] == .23 and seen["result"]["terminal"]
+        else:
+            assert await stop
     completion = await asyncio.wait_for(receipt.wait(), 3)
-    assert completion.outcome.code == "turn_timeout" and completion.outcome.recovery["idle"] == 0
+    if transient:
+        assert completion.outcome.status == "interrupted"
+    else:
+        assert completion.outcome.code == "turn_timeout" and completion.outcome.recovery["idle"] == 0
     rows = await manager.db.load_messages(session.id)
     assert not any(row["type"] == "recovery" and row["content"]["code"] == "turn_timeout_retry" for row in rows)
     terminal, = [row for row in rows if row["type"] == "result"]

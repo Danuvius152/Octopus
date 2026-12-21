@@ -40,6 +40,41 @@ def addition(source, navigation):
                            "explanation": "This selected note belongs in the existing navigation topic."}]}
 
 
+async def test_unconfirmed_navigation_receipt_blocks_completion_and_retry(client, tmp_path):
+    from server.wiki.store import WikiError
+    from tests.wiki_job_runtime import Curator
+
+    root, jobs, job, config, _ = await setup_notes(client, tmp_path)
+    async with assigned(job, config, client=client) as (headers, _):
+        source, navigation = await read_pair(client, headers, "Library/index.md")
+        added = await client.post("/api/wiki/organize", headers=headers, json=addition(source, navigation))
+        assert added.status_code == 200, added.text
+        original = await client.post("/api/wiki/revise", headers=headers, json={
+            "doc": source["id"], "expected_revision": source["revision"],
+            "operation": "no_change", "reason": "The original note meets the requirement",
+        })
+        assert original.status_code == 200, original.text
+    manager = Curator(jobs)
+    jobs.update(job["id"], status="failed", session_id=None)
+    assert (await jobs.verify(job["id"], manager))["status"] == "completed"
+    with jobs.store.connect() as db:
+        assert db.execute("UPDATE changes SET status='conflict' WHERE id=?", (added.json()["change_id"],)).rowcount == 1
+    before = (root / navigation["path"]).read_bytes()
+    for _ in range(2):
+        verified = await jobs.verify(job["id"], manager)
+        assert verified["items"][0]["status"] == "done"
+        assert verified["status"] == "completed_with_attention"
+        detail = await client.get(f"/api/wiki/jobs/{job['id']}/details", headers=client.headers)
+        assert not detail.json()["actions"]["retry"]
+        with pytest.raises(WikiError, match="unknown"):
+            jobs.retry(job["id"])
+    jobs.update(job["id"], status="completed")
+    with pytest.raises(WikiError, match="unknown"):
+        jobs.retry(job["id"])
+    assert (root / navigation["path"]).read_bytes() == before
+    assert manager.turns == manager.sessions == 0
+
+
 @pytest.mark.parametrize("index,topic", [("Library/index.md", False), ("Wiki/topics/topic.md", True)])
 async def test_selected_note_can_add_an_index_link_without_reviewing_or_rewriting_the_index(client, tmp_path, index, topic):
     root, jobs, job, config, original = await setup_notes(client, tmp_path, index=index, topic=topic)
@@ -331,10 +366,12 @@ async def test_navigation_checks_the_original_scope_at_each_write_boundary(clien
 @pytest.mark.parametrize("phase", ["prepare", "replace"])
 @pytest.mark.parametrize("mutation", ["input-edit", "input-replace", "index-replace"])
 async def test_navigation_cannot_reuse_stale_or_same_byte_replacement_proofs(client, tmp_path, monkeypatch, phase, mutation):
-    from server.wiki import history
+    from server.wiki import history, job_execution
 
     root, jobs, job, config, original = await setup_notes(client, tmp_path)
-    async with assigned(job, config, client=client) as (headers, _):
+    async with assigned(job, config, client=client) as (headers, task):
+        running = jobs.get(job["id"])
+        ref = job_execution.prepare(jobs, running, running["items"], task.session_id, "navigation-request")
         source, navigation = await read_pair(client, headers, "Library/index.md")
         injected = []
 
@@ -371,6 +408,15 @@ async def test_navigation_cannot_reuse_stale_or_same_byte_replacement_proofs(cli
         with jobs.store.connect() as db:
             assert db.execute("SELECT count(*) FROM operation_receipts WHERE job_id=?", (job["id"],)).fetchone()[0] == (phase == "replace")
             assert db.execute("SELECT count(*) FROM job_publications WHERE job_id=?", (job["id"],)).fetchone()[0] == 0
+    if phase == "replace":
+        assert [r["status"] for r in jobs.get(job["id"])["receipts"]] == ["rejected"]
+        job_execution.transition(jobs, job["id"], ref, "settled", recording_state="committed", retired=True,
+                                 terminal={"request_id": ref["request_id"], "status": "failed"})
+        await jobs.cancel(job["id"], None)
+        await jobs.settle_cancelled(job["id"], None)
+        assert jobs.get(job["id"])["settlement_phase"] == "confirmed"
+        assert jobs.retry(job["id"])["status"] == "queued"
+        assert (root / navigation["path"]).read_bytes() == original
 
 
 @pytest.mark.parametrize("origin", ["material", "created"])

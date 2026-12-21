@@ -210,7 +210,7 @@ os._exit(0)
         assert path.read_bytes() == main_bytes
     elif damage != "unmarked":
         with closing(sqlite3.connect(path)) as writer:
-            writer.execute(f"PRAGMA user_version={999 if damage == 'future_version' else 11}")
+            writer.execute(f"PRAGMA user_version={999 if damage == 'future_version' else 18}")
             writer.commit()
     original = path.read_bytes()
     wal = Path(str(path) + "-wal")

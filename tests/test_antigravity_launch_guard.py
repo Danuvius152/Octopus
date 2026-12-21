@@ -2,7 +2,6 @@
 
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 
@@ -32,12 +31,11 @@ def test_offline_login_allows_python_diagnostic_arguments(arguments):
 
 
 def test_offline_mount_checks_the_final_command_before_spawn(tmp_path, monkeypatch, _hermetic_execution_boundary):
-    launcher = Path(__file__).resolve().parents[1] / "server/harness/_agy_mcp_config.py"
     marker = tmp_path / "started"
     wrapper = tmp_path / "wrapper"
     wrapper.write_text(f'#!/bin/sh\ntouch "{marker}"\n')
     wrapper.chmod(0o700)
-    prefix = [str(wrapper), "--dev-bind", "/", "/", "--", sys.executable, "-I", str(launcher), "--observed"]
+    prefix = [str(wrapper), "--dev-bind", "/", "/", "--"]
     direct = [sys.executable, "-I", str(tmp_path / "unregistered"), *ACP_ARGS]
     fake = tmp_path / "registered"
     fake.touch()

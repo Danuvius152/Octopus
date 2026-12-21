@@ -4,6 +4,7 @@ import { WikiJobCards } from "./WikiJobCards";
 import { useSessionStore } from "../stores/sessionStore";
 import { wikiJob } from "../lib/wikiJobs.fixture";
 import { deferred } from "../test-support/deferred";
+import { handleWsMessage } from "../hooks/useWebSocket";
 import { applySessionSnapshot, loadSessionSnapshot } from "../lib/hydrateSession";
 
 function MountedChat() {
@@ -20,6 +21,36 @@ beforeEach(() => {
   useSessionStore.setState({ token: "token-a", activeSessionId: "original", dispatchGeneration: "service-a", connected: true });
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+it.each([true, false])("combines hidden events on return for only the visible session (on first page: %s)", async (onPage) => {
+  let version = 1;
+  const fetcher = vi.fn(async (url: string) => {
+    if (!onPage && version > 1 && !url.includes("job_id=")) {
+      return Response.json(page().map(card => ({ ...card, job_id: "other-" + card.job_id })));
+    }
+    return Response.json([wikiJob({ state_version: version, scope: `Version ${version}` })]);
+  });
+  vi.stubGlobal("fetch", fetcher);
+  render(<MountedChat />);
+  await screen.findByText("Version 1");
+  await navigate("schedules");
+  fetcher.mockClear();
+  version = 4;
+  await act(async () => {
+    for (const session_id of ["original", "another"]) {
+      for (const state_version of [2, 4, 3]) {
+        handleWsMessage({ type: "wiki_job_changed", session_id, job_id: "job-1", vault_id: "vault-1", state_version });
+      }
+    }
+  });
+  expect(fetcher).not.toHaveBeenCalled();
+  await navigate("chat");
+  await screen.findByText("Version 4");
+  expect(fetcher).toHaveBeenCalledTimes(onPage ? 1 : 2);
+  const urls = fetcher.mock.calls.map(([url]) => new URL(url));
+  expect(urls.every(url => url.pathname.endsWith("/sessions/original/wiki-jobs"))).toBe(true);
+  if (!onPage) expect(urls[1].searchParams.get("job_id")).toBe("job-1");
+});
 
 it.each(["archived", "live"])("waits for the first %s session snapshot before accepting an explicit Wiki control", async (kind) => {
   useSessionStore.setState({ dispatchGeneration: null });

@@ -4,7 +4,7 @@ import uuid
 
 import pytest
 
-from server.wiki import catalog
+from server.wiki import catalog, extract
 from server.wiki import store as store_module
 from server.wiki.curation import WikiCuration
 from server.wiki.history import WikiHistory
@@ -220,6 +220,188 @@ def test_managed_alias_add_remove_and_target_anchor_edits_invalidate_navigation(
     edges = {edge["resource"]: edge for edge in store.graph("consumer.md")["edges"]}
     assert edges["Owned"]["to"] is None and edges["Owned"]["status"] == "unresolved"
     assert edges["a.md#good"]["status"] == "missing_anchor"
+
+
+@pytest.mark.parametrize("update", ["read", "refresh"])
+def test_transient_extraction_failure_recovers_without_a_file_edit(store, monkeypatch, update):
+    write(store, "reference.md", "[rule](policy.md#rule)")
+    store.refresh()
+    write(store, "policy.md", "# Rule\nActual policy")
+    with monkeypatch.context() as fault:
+        def interrupted(raw, suffix):
+            raise MemoryError("temporary extraction failure")
+
+        fault.setattr(store_module, "extract", interrupted)
+        store.refresh()
+        failed = store.documents(quality="error")
+        item, = failed["items"]
+        assert item["path"] == "policy.md"
+    if update == "refresh":
+        store.refresh()
+        assert store.index_state()["index_error_count"] == 0
+    current = store.read(item["id"])
+    assert current["revision"] == item["revision"]
+    assert current["quality"] == "text" and current["content"] == "# Rule\nActual policy"
+    assert current["index_epoch"] == failed["index_epoch"] + 1
+    assert store.graph("reference.md")["edges"][0]["status"] == "resolved"
+
+
+@pytest.mark.parametrize("update", ["read", "refresh", "reopen"])
+def test_failed_extraction_changes_pages_once_per_content_or_rule_change(store, monkeypatch, update):
+    write(store, "a.md", "[check](bad.htm#ok)")
+    write(store, "b.md", "Other")
+    bad = store.path("bad.htm")
+    bad.write_bytes(b"\xff")
+    store.refresh()
+    first = store.documents(limit=1)
+    assert first["index_error_count"] == 1
+    original = store.read("bad.htm")
+    assert original["quality"] == "error"
+    assert store.read("bad.htm")["index_epoch"] == first["index_epoch"]
+    store.refresh()
+    assert store.documents(cursor=first["next_cursor"])["items"]
+    monkeypatch.setattr(extract, "HTML_BODY_VERSION", "changed")
+    if update == "read":
+        store.read("bad.htm")
+    elif update == "refresh":
+        store.refresh()
+    else:
+        store.close()
+        store = WikiStore(store.root, store.state, store.vault_id, health=store.health)
+    try:
+        with pytest.raises(WikiError, match="Index changed"):
+            store.documents(cursor=first["next_cursor"])
+        changed = store.index_state()["index_epoch"]
+        assert changed == first["index_epoch"] + 1
+        store.refresh()
+        current = store.read("bad.htm")
+        assert current["revision"] == original["revision"] and current["index_epoch"] == changed
+        assert current["metadata"]["html_body_version"] == "changed"
+        bad.write_bytes(b"\xfe")
+        new = store.read("bad.htm")
+        assert new["quality"] == "error" and new["revision"] != current["revision"]
+        assert new["index_epoch"] == changed + 1
+        cursor = store.documents(limit=1)["next_cursor"]
+        bad.write_text('<p id="ok">Fixed</p>')
+        with pytest.raises(WikiError, match="Index changed"):
+            store.documents(cursor=cursor)
+        graph = store.graph("a.md")
+        assert graph["index_error_count"] == 0 and graph["edges"][0]["status"] == "resolved"
+        store.refresh()
+        assert store.graph("a.md")["index_epoch"] == graph["index_epoch"]
+    finally:
+        if update == "reopen":
+            store.close()
+
+
+@pytest.mark.parametrize("suffix,body", [("html", '<p id="rule">Example</p>'), ("md", "# Rule")])
+def test_retained_anchors_do_not_prove_an_unreadable_original(store, monkeypatch, suffix, body):
+    monkeypatch.setattr(store_module, "MAX_DOCUMENT_BYTES", 512)
+    target = "policy." + suffix
+    write(store, target, body)
+    write(store, "consumer.md", f"[rule]({target}#rule) [doc]({target})")
+    store.refresh()
+    original = store.read(target)
+    assert [edge["status"] for edge in store.graph("consumer.md")["edges"]] == ["resolved", "resolved"]
+    write(store, target, "x" * 513)
+    graph = store.graph("consumer.md", model_response=True)
+    assert [edge["status"] for edge in graph["edges"]] == ["version_unknown", "resolved"]
+    assert {edge["to"] for edge in graph["edges"]} == {original["id"]}
+    write(store, "another.md", f"[rule]({target}#rule)")
+    store.refresh()
+    assert store.graph("another.md")["edges"][0]["status"] == "version_unknown"
+    write(store, target, body)
+    assert store.graph("another.md")["edges"][0]["status"] == "resolved"
+    assert store.graph("consumer.md")["edges"][0]["status"] == "resolved"
+
+
+@pytest.mark.parametrize("retained", [False, True])
+@pytest.mark.parametrize("update", ["synchronize", "refresh"])
+def test_oversized_move_replaces_path_names_without_losing_last_revision(store, monkeypatch, retained, update):
+    monkeypatch.setattr(store_module, "MAX_DOCUMENT_BYTES", 512)
+    write(store, "consumer.md", "[old](before.md) [new](after.md) [[before]] [[after]]")
+    if retained:
+        write(store, "before.md", "Preserved passage.")
+        store.refresh()
+    write(store, "before.md", "x" * 513)
+    store.refresh()
+    before = store.search("before.md")["items"][0]
+    assert bool(before["revision"]) == retained
+    cursor = store.documents(limit=1)["next_cursor"]
+    store.path("before.md").rename(store.path("after.md"))
+    getattr(store, update)()
+    with pytest.raises(WikiError, match="Index changed"):
+        store.documents(cursor=cursor)
+    graph = store.graph("consumer.md", model_response=True)
+    assert [edge["to"] for edge in graph["edges"]] == [None, before["id"]] * 2
+    node, = [node for node in graph["nodes"] if node["id"] == before["id"]]
+    assert (node["path"], node["title"], node["revision"]) == ("after.md", "after", before["revision"])
+    assert node["quality"] == "error" and node["stale"] and node["metadata"]["resource_error"] == "document_too_large"
+    assert before["id"] in {item["id"] for item in store.search("after", intent="lookup")["items"]}
+    assert before["id"] not in {item["id"] for item in store.search("before", intent="lookup")["items"]}
+    if retained:
+        assert store.search("Preserved", intent="lookup")["items"][0]["id"] == before["id"]
+        assert store.search("Preserved", intent="question")["items"] == []
+    store.refresh()
+    again = store.graph("consumer.md", model_response=True)
+    for field in ("index_epoch", "index_errors", "edges", "nodes"):
+        assert again[field] == graph[field]
+    write(store, "after.md", "Fixed")
+    repaired = store.graph("consumer.md", model_response=True)
+    assert repaired["index_epoch"] > graph["index_epoch"] and repaired["index_error_count"] == 0
+    assert store.read(before["id"])["content"] == "Fixed"
+
+
+@pytest.mark.parametrize("update", ["synchronize", "refresh"])
+def test_unsupported_suffix_removes_navigation_and_invalidates_pages(store, update):
+    write(store, "a.md", "Original body")
+    write(store, "b.md", "Other body")
+    write(store, "consumer.md", "[old](a.md) [new](back.md)")
+    store.refresh()
+    target = store.read("a.md")["id"]
+    first = store.documents(limit=1)
+    store.path("a.md").rename(store.path("away.bin"))
+    getattr(store, update)()
+    with pytest.raises(WikiError, match="Index changed"):
+        store.documents(cursor=first["next_cursor"])
+    removed = store.graph("consumer.md")
+    assert [(edge["to"], edge["status"]) for edge in removed["edges"]] == [(None, "unresolved")] * 2
+    first = store.documents(limit=1)
+    store.refresh()
+    second = store.documents(cursor=first["next_cursor"], limit=1)
+    assert {item["path"] for item in first["items"] + second["items"]} == {"b.md", "consumer.md"}
+    assert second["next_cursor"] is None
+    assert store.graph("consumer.md")["edges"] == removed["edges"]
+    store.path("away.bin").rename(store.path("back.md"))
+    assert [edge["to"] for edge in store.graph("consumer.md")["edges"]] == [None, target]
+
+
+def test_reopen_repairs_legacy_html_and_oversized_lookup_without_rewriting_originals(store, monkeypatch):
+    monkeypatch.setattr(store_module, "MAX_DOCUMENT_BYTES", 512)
+    write(store, "consumer.md", "[html](file.html#ok) [old](old.md) [new](new.md)")
+    write(store, "file.html", '<p id="ok">Hello</p>')
+    write(store, "old.md", "x" * 513)
+    store.refresh()
+    original = store.read("file.html")
+    target = store.search("old.md")["items"][0]["id"]
+    store.path("old.md").rename(store.path("new.md"))
+    store.synchronize()
+    # Pre-upgrade rows had neither HTML attributes nor the final lookup
+    # keys for an oversized move, despite a matching file signature.
+    with store.connect() as db:
+        db.execute("UPDATE documents SET metadata=json_remove(metadata,'$.html_anchors') WHERE path='file.html'")
+        db.execute("UPDATE wiki_edges SET status='missing_anchor' WHERE resource='file.html#ok'")
+        db.execute("UPDATE wiki_lookup_names SET key='old.md' WHERE doc_id=? AND namespace='path'", (target,))
+        db.execute("UPDATE wiki_edges SET target_doc=NULL,status='unresolved' WHERE resource='new.md'")
+    store.close()
+    reopened = WikiStore(store.root, store.state, store.vault_id, health=store.health)
+    try:
+        edges = reopened.graph("consumer.md")["edges"]
+        assert [(edge["to"], edge["status"]) for edge in edges] == [
+            (original["id"], "resolved"), (None, "unresolved"), (target, "resolved")]
+        assert reopened.read("file.html")["text_revision"] == original["text_revision"]
+    finally:
+        reopened.close()
 
 
 def test_persistent_graph_pending_resumes_and_missing_reverse_cache_rebuilds(store):

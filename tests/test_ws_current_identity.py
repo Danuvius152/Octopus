@@ -96,7 +96,7 @@ async def test_identity_refusal_for_unknown_session_preserves_the_socket(runtime
 
 
 @pytest.mark.parametrize('missing', ['request_id', 'attempt_id'])
-async def test_idle_stop_requires_explicit_null_targets(runtime, tmp_path, missing):
+async def test_idle_stop_rejects_missing_and_null_targets(runtime, tmp_path, missing):
     manager, db, bearer = runtime
     agent = await db.get_system_agent()
     session = await manager.create_session(agent['id'], 'Idle identity', str(tmp_path), backend='codex')
@@ -108,9 +108,9 @@ async def test_idle_stop_requires_explicit_null_targets(runtime, tmp_path, missi
         refusal = await send_control(browser, payload)
         assert refusal['accepted'] is False and refusal['code'] == 'stale_command'
         assert manager.dispatch_snapshot(session.id) == before
-        accepted = await send_control(browser, {**payload, missing: None, 'client_command_id': 'explicit-idle-target'})
-        assert accepted['accepted'] is True
-        assert manager.dispatch_snapshot(session.id)['paused'] is True
+        empty = await send_control(browser, {**payload, missing: None, 'client_command_id': 'explicit-idle-target'})
+        assert empty['code'] == 'stale_command'
+        assert manager.dispatch_snapshot(session.id) == before
 
 
 async def test_idle_stop_captured_before_a_completed_turn_cannot_pause_the_new_idle_state(runtime, monkeypatch, tmp_path):
@@ -133,8 +133,9 @@ async def test_idle_stop_captured_before_a_completed_turn_cannot_pause_the_new_i
         refusal = await send_control(browser, payload)
         assert refusal['accepted'] is False and refusal['code'] == 'stale_command'
         assert manager.dispatch_snapshot(session.id) == current
-        accepted = await send_control(browser, {**payload, 'client_command_id': 'current-idle-stop', 'revision': current['revision']})
-        assert accepted['accepted'] is True
+        empty = await send_control(browser, {**payload, 'client_command_id': 'current-idle-stop', 'revision': current['revision']})
+        assert empty['code'] == 'stale_command'
+        assert manager.dispatch_snapshot(session.id) == current
 
 
 async def test_correlated_question_requires_the_complete_answer_batch(runtime, monkeypatch, tmp_path):

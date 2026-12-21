@@ -108,6 +108,10 @@ def read(curation, doc, *, view="full", ids=None, expected_revision=None, budget
         from .read_response import INDEX_FIELDS
 
         state = {key: document[key] for key in (*INDEX_FIELDS, "index_errors") if key in document}
+        if task is not None:
+            from .model_response import without_diagnostics
+
+            state = without_diagnostics(state)
         parts = coordinates(curation.store, document, text).blocks
         if ids is not None:
             requested = set(ids)

@@ -18,13 +18,20 @@ from ._agy_acp_codec import (
     AcpConnection,
     AcpProtocolError,
     AcpRpcError,
-    client_info,
     encode_frame,
     initialize_params,
+    object_fields,
     require_envelope,
 )
 from ._agy_mcp_config import file_revision
-from .antigravity_execution import HOST_CONFIG, HOST_SETTINGS, PROJECT_SETTINGS
+from .antigravity_execution import (
+    HOST_LOGIN_MATERIAL,
+    HOST_SETTINGS,
+    NATIVE_CONFIG,
+    native_initial_settings,
+    project_directories,
+    project_settings,
+)
 from .model_settings import (
     CatalogCapacityMessage,
     ModelOption,
@@ -33,7 +40,11 @@ from .model_settings import (
 )
 from .profile import ManagedProbeRunner, SpawnAuthorizer
 from .run import parse_json_line
-from .spawn import require_process_working_directory, which_with_fallback
+from .spawn import (
+    augmented_path,
+    require_process_working_directory,
+    which_with_fallback,
+)
 
 ACP_ARGS = ("acp", "--process-per-session", "--dangerously-skip-permissions")
 # Allow a full session/new snapshot, a config notification and the changed
@@ -188,24 +199,34 @@ class AcpModelOptions:
 def discovery_identity(binary: str, cwd: str | None) -> tuple[object, ...]:
     def revision(path: Path) -> tuple[int, int, int, int, int] | None:
         try:
-            return file_revision(path.stat())
+            value = file_revision(path.stat())
+            if path == home / NATIVE_CONFIG and native_initial_settings(path, value):
+                return None
+            return value
         except OSError:
             return None
 
-    executable = Path(which_with_fallback(binary) or os.path.join(os.getcwd(), binary))
+    resolved = which_with_fallback(binary) or os.path.join(os.getcwd(), binary)
+    executable = Path(resolved)
     home = Path.home()
-    config_root = home / HOST_CONFIG
-    project = Path(cwd) if cwd else None
-    project_revisions = tuple(revision(project / path) for path in PROJECT_SETTINGS) if project is not None else ()
+    project = Path(cwd).resolve() if cwd else None
+    paths = project_settings(project, project_directories(project)[-1]) if project is not None else ()
     # Host login and project resolution can also depend on the inherited
     # environment. Keep only a digest in the in-process directory key.
+    # Match prepare_spawn, including dynamically discovered NVM directories.
+    child = child_environment(os.environ)
+    child["PATH"] = augmented_path(child.get("PATH"), os.path.dirname(resolved))
     environment = hashlib.sha256()
-    for key, value in sorted(child_environment(os.environ).items()):
+    for key, value in sorted(child.items()):
+        if key == "OCTOPUS_AUDIT_NOOP":  # Synthetic diagnostic control, never a prefix rule.
+            continue
         environment.update(os.fsencode(f"{key}={value}\0"))
+    handshake = initialize_params({})
     return (
-        executable, revision(executable), os.getuid(), config_root, *(revision(config_root / path) for path in HOST_SETTINGS),
-        project_revisions,
-        client_info()["version"], environment.digest(),
+        executable, revision(executable), os.geteuid(), home,
+        *(revision(home / path) for path in (*HOST_SETTINGS, HOST_LOGIN_MATERIAL)),
+        tuple((path, revision(path)) for path in paths),
+        handshake["protocolVersion"], handshake["clientInfo"]["version"], environment.digest(),
     )
 
 
@@ -252,14 +273,48 @@ async def _acp_catalog(
     writer, reader = process.stdin, _CatalogReader(process.stdout)
     connection = AcpConnection()
     discard = asyncio.create_task(_discard_output(process.stderr))
+    outcome: AcpModelOptions | Exception | None = None
+    initial_status: Literal["confirmed", "unknown", "withdrawn"] = "confirmed"
 
-    async def require_directory() -> None:
+    def observe_update(params: dict[str, Any], method: str) -> None:
+        nonlocal outcome, initial_status
+        update = object_fields(params.get("update"))
+        if update.get("sessionUpdate") != "config_option_update":
+            return
+        if method not in ("session/set_config_option", "session/close") or params.get("sessionId") != session:
+            return
+        if method == "session/close" and not isinstance(outcome, AcpModelOptions):
+            return
+        try:
+            observed = AcpModelOptions.read(update)
+        except AcpProtocolError:
+            if method == "session/close":
+                raise
+            # An unreadable update blocks reuse from this probe alone. It
+            # cannot revoke an earlier verification or undo a withdrawal.
+            if initial_status == "confirmed":
+                initial_status = "unknown"
+            return
+        if (initial.model.current not in observed.model.labels
+                or (observed.model.current == initial.model.current and observed.thought != initial.thought)):
+            initial_status = "withdrawn"
+        if isinstance(outcome, AcpModelOptions):
+            # During close there is no later set response. The target must
+            # still be selected with its controls, but other names may change.
+            if (observed.model.current != outcome.model.current or observed.thought != outcome.thought
+                    or not outcome.thought_verified):
+                raise AcpProtocolError("Antigravity changed model controls during close")
+            outcome = observed
+
+    async def require_directory() -> os.stat_result:
         directory = await authorize()
         if directory is None:
             raise WorkingDirectoryUnavailable()
         try:
             with directory as fd:
-                require_process_working_directory(process.pid, working_dir, os.fstat(fd))
+                expected = os.fstat(fd)
+                require_process_working_directory(process.pid, working_dir, expected)
+                return expected
         except OSError as error:
             raise WorkingDirectoryUnavailable() from error
 
@@ -278,6 +333,8 @@ async def _acp_catalog(
                 require_envelope(frame)
                 if "method" not in frame:
                     connection.resolve(frame)
+                elif frame["method"] == "session/update" and "id" not in frame:
+                    observe_update(object_fields(frame.get("params")), method)
                 elif "id" in frame:
                     if frame["method"] == "session/request_permission":
                         reply = encode_frame(id=frame["id"], result={"outcome": {"outcome": "cancelled"}})
@@ -294,7 +351,6 @@ async def _acp_catalog(
         session = opened.get("sessionId")
         if not isinstance(session, str) or not session:
             raise AcpProtocolError("Antigravity did not return a discovery session")
-        outcome: ModelSettings | Exception | None = None
         try:
             initial = AcpModelOptions.read(opened)
             target = model or initial.model.current
@@ -311,9 +367,10 @@ async def _acp_catalog(
                         raise
                 else:
                     selected = AcpModelOptions.read(changed, allow_unknown_effort=True)
-            await require_directory()
-            outcome = selected.catalog(initial, target)
-            return outcome
+            expected = await require_directory()
+            if initial.model.current not in selected.model.labels:
+                initial_status = "withdrawn"
+            outcome = selected
         except _CatalogLimit:
             connection.close()  # No more protocol reads. Managed retirement drains the pipes.
             raise
@@ -334,8 +391,34 @@ async def _acp_catalog(
                         limit.field = outcome.field
                     if outcome is not None:
                         raise
-                except (AcpProtocolError, OSError, TimeoutError, ValueError):
-                    pass
+                except (AcpProtocolError, OSError, ValueError) as error:
+                    if isinstance(outcome, AcpModelOptions):
+                        raise AcpProtocolError("Antigravity did not confirm discovery close") from error
+        if capabilities.close:
+            # A successful close or exit cannot prove the peer stayed in
+            # the authorized directory while handling the close request.
+            try:
+                require_process_working_directory(process.pid, working_dir, expected)
+            except FileNotFoundError as error:
+                if error.filename != f"/proc/{process.pid}/cwd":
+                    raise WorkingDirectoryUnavailable() from error
+                return ModelSettings(
+                    models_verified=False, reasoning_effort_support="unknown",
+                    catalog_error="Antigravity closed before its working directory could be verified. Try again.",
+                )
+            except OSError as error:
+                raise WorkingDirectoryUnavailable() from error
+        catalog = outcome.catalog(initial, target)
+        if catalog.selected_model_verified and not outcome.thought_verified:
+            catalog.unverified_control = "reasoning_effort"
+        elif target != initial.model.current and catalog.selected_model_verified:
+            if initial_status == "withdrawn":
+                catalog.withdrawn_default = True
+            elif initial_status == "confirmed":
+                # Project the original controls against the final directory.
+                host = AcpModelOptions(Select(initial.model.current, outcome.model.labels), initial.thought)
+                catalog.initial_catalog = host.catalog(initial, initial.model.current)
+        return catalog
     except _CatalogLimit:
         # The protocol has stopped. Let the original managed operation bound
         # retirement without the discovery timer replacing the observed cause.
@@ -362,11 +445,19 @@ async def discover(
             bound_authority = authorize
             bound_dir = working_dir
             async with precise_budget:
-                return await probe(
+                catalog = await probe(
                     [binary, *ACP_ARGS], {},
                     lambda process: _acp_catalog(process, model, bound_dir, bound_authority, precise_budget),
                     interactive=True, stream_limit=FRAME_LIMIT,
                 )
+                # Retirement can outlive the last check of the child's cwd.
+                # Reopen the captured directory under current grants before
+                # Harness can publish either observation to other readers.
+                directory = await authorize()
+                if directory is None:
+                    raise WorkingDirectoryUnavailable()
+                with directory:
+                    return catalog
         return await _cli_candidates(binary, probe)
     except (AcpProtocolError, OSError, ValueError, TimeoutError) as error:
         if isinstance(error, TimeoutError) and not precise_budget.expired():

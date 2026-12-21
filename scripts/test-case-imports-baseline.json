@@ -211,8 +211,6 @@
   "tests/test_wiki_app_parameters.py:tests.test_wiki_history:legacy_snapshot",
   "tests/test_wiki_app_parameters.py:tests.test_wiki_maintenance_state:client",
   "tests/test_wiki_app_parameters.py:tests.test_wiki_maintenance_state:prepare",
-  "tests/test_wiki_app_request_lifetime.py:tests.test_wiki_history:sapphire",
-  "tests/test_wiki_asset_notes.py:tests.test_wiki_history:*",
   "tests/test_wiki_autonomy.py:tests.test_wiki_mode_protocol:accepted_read_input",
   "tests/test_wiki_baseline_real.py:tests.test_wiki_chat_real:ordinary_chat_probe",
   "tests/test_wiki_baseline_real.py:tests.test_wiki_query_real:query_probe_context",

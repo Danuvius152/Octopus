@@ -70,7 +70,8 @@ class Batch:
             LEFT JOIN job_publications p ON p.change_id=r.change_id
             LEFT JOIN wiki_path_reservations reservation ON reservation.change_id=r.change_id
               AND reservation.job_id=r.job_id AND reservation.document_id=r.doc_id
-              AND reservation.output_revision=r.output_revision AND reservation.purpose='requested_knowledge_page'""")]
+              AND reservation.output_revision=r.output_revision AND reservation.purpose='requested_knowledge_page'
+            WHERE c.status IS NOT 'rejected'""")]
         self.receipts_by_doc = defaultdict(list)
         self.related_inputs = defaultdict(set)
         for receipt in self.receipts:

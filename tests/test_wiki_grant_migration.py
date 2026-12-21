@@ -13,7 +13,7 @@ from tests import wiki_api as wiki_api
 client = wiki_api.client
 
 
-async def test_readmission_retains_original_recording_reference_for_its_document(client, tmp_path):
+async def test_unknown_recording_blocks_readmission_and_retains_original_identity(client, tmp_path):
     from server.wiki.history import WikiHistory
 
     root = tmp_path / "vault"
@@ -44,14 +44,17 @@ async def test_readmission_retains_original_recording_reference_for_its_document
     registry.configure((await wiki_api.session_manager.db.get_system_agent())["user_id"], root, "replacement-curator")
     refused = await client.post(f"/api/wiki/jobs/{job['id']}/retry", headers=client.headers)
     assert refused.status_code == 409
-    accepted = await client.post(f"/api/wiki/jobs/{job['id']}/readmit", headers=client.headers,
-                                 json={"paths": ["Library/a.md", "Library/b.md"]})
-    assert accepted.status_code == 200, accepted.text
+    blocked = await client.post(f"/api/wiki/jobs/{job['id']}/readmit", headers=client.headers,
+                                json={"paths": ["Library/a.md", "Library/b.md"]})
+    assert blocked.status_code == 409 and "unknown" in blocked.text
     current = WikiJobs((await wiki_api.session_manager.db.get_system_agent())["user_id"])
-    by_path = {item["path"]: item for item in accepted.json()["items"]}
+    retained = current.get(job["id"])
+    assert retained["attempt"] == job["attempt"]
+    by_path = {item["path"]: item for item in retained["items"]}
     assert {key: by_path[first["path"]]["worker_request"][key] for key in reference} == reference
     assert by_path[first["path"]]["worker_request"]["retired"] is True
-    assert by_path[first["path"]]["revision"] == observed["revision"] != first["revision"]
+    assert by_path[first["path"]]["revision"] == first["revision"] != observed["revision"]
+    assert current.store.read(first["doc"])["revision"] == observed["revision"]
     assert "recording_failure" not in by_path["Library/b.md"]
     assert {item["doc"] for item in by_path.values()} == {item["doc"] for item in items}
     assert scope_facts(current.store) == original_scope

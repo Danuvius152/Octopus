@@ -78,7 +78,7 @@
 | [账户隔离的未支持性质](plans/multi-tenancy-gaps.md) | proposed | OAuth 浏览器绑定、宿主隔离和产品政策的待决范围。 |
 | [跨会话工作视图与外部输入](plans/agent-router-and-channels.md) | proposed | 统一工作查询和外部渠道分派尚未定义。 |
 | [通用资源 CLI 缺口](plans/octo-cli.md) | proposed | 当前 octopus CLI 尚不是通用 octo 资源管理接口。 |
-| [原生运行时的能力边界](plans/runtime-execution-scope.md) | paused | 任意 post-final 递归和额外实机核验未纳入当前承诺。 |
+| [原生运行时的能力边界](plans/runtime-execution-scope.md) | paused | AGY 子活动续时与独立取消等待新证据。任意 post-final 递归和额外实机核验未纳入当前承诺。 |
 
 <!-- END plans-index -->
 

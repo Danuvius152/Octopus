@@ -12,11 +12,11 @@ const LABELS: Record<string, string> = {
   failed: "Failed", cancelled: "Cancelled",
 };
 
-function Card({ card, sessionId, generation, check }: {
+function Card({ card, sessionId, generation, check, details, setDetails }: {
+  details: boolean; setDetails: (open: boolean) => void;
   card: WikiJobCard; sessionId: string; generation: string | null; check: () => void;
 }) {
   const { busy, error, receipt, submit, awaitingCard, unconfirmed } = useWikiJobControl(sessionId, card);
-  const [details, setDetails] = useState(false);
   const [missing, setMissing] = useState<{ card: WikiJobCard; generation: string | null } | null>(null);
   const setUnavailable = useCallback(() => setMissing({ card, generation }), [card, generation]);
   const currentUnavailable = card.current_state === "unavailable";
@@ -40,7 +40,11 @@ function Card({ card, sessionId, generation, check }: {
       {card.progress.attention + card.progress.failed > 0 && ` · ${card.progress.attention + card.progress.failed} need review`}
       {(card.effects?.applied ?? 0) > 0 && ` · ${card.effects!.applied} accepted operations`}
     </p>
-    {(card.effects?.index_pending ?? 0) > 0 && <p className="mt-1 text-xs">Content saved; indexing remains pending. Existing output will be recovered.</p>}
+    {(card.effects?.index_pending ?? 0) > 0 && <p className="mt-1 text-xs">
+      {card.current_index_pending === 0
+        ? `Earlier versions without confirmed indexing (${card.effects!.index_pending}) are covered by later indexed versions.`
+        : "Indexing is unconfirmed for one or more saved versions."}
+    </p>}
     {unsettled && <p role="status" className="mt-1 text-xs">
       {card.settlement_phase === "pending" ? "Cancellation requested; waiting for the original execution to retire."
         : "Original execution or result recording is unconfirmed. Retry is blocked."}
@@ -85,6 +89,7 @@ export function WikiJobCards({ sessionId }: { sessionId: string }) {
   const [loading, setLoading] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const [showCompleted, setShowCompleted] = useState(false);
+  const [opened, setOpened] = useState<Set<string>>(() => new Set());
   useEffect(() => {
     let active = true;
     const controller = new AbortController();
@@ -109,19 +114,30 @@ export function WikiJobCards({ sessionId }: { sessionId: string }) {
     finally { if (current() && !signal?.aborted) setLoading(false); }
   };
   if (!cards?.length && !error && !refreshError) return null;
+  // Keep an open observer in its original keyed list until the user closes it.
+  const key = (card: WikiJobCard) => `${sessionId}/${account}/${card.vault_id}/${card.job_id}`;
   const completed = cards?.filter(isWikiJobComplete) ?? [];
   const check = () => setRefresh((value) => value + 1);
-  const renderCard = (card: WikiJobCard) => <Card key={`${sessionId}/${account}/${card.vault_id}/${card.job_id}`}
-    card={card} sessionId={sessionId} generation={generation} check={check} />;
+  const renderCard = (card: WikiJobCard) => {
+    const id = key(card);
+    return <Card key={id} card={card} sessionId={sessionId} generation={generation} check={check}
+      details={opened.has(id)} setDetails={(open) => setOpened((previous) => {
+        const next = new Set(previous);
+        if (open) next.add(id);
+        else next.delete(id);
+        return next;
+      })} />;
+  };
   return <section aria-label="Wiki maintenance tasks" className="max-h-64 overflow-y-auto space-y-2 pb-2">
     {!generation && <p role="status" className="text-xs">Waiting for session details to enable maintenance controls. Reopen the chat if loading fails.</p>}
-    {cards?.filter((card) => !isWikiJobComplete(card)).map(renderCard)}
-    {completed.length > 0 && <>
-      <button type="button" aria-expanded={showCompleted} onClick={() => setShowCompleted(!showCompleted)} className="text-xs text-muted-foreground">
+    {[
+      ...(cards ?? []).filter((card) => !isWikiJobComplete(card)).map(renderCard),
+      completed.length > 0 &&
+      <button key="completed" type="button" aria-expanded={showCompleted} onClick={() => setShowCompleted(!showCompleted)} className="text-xs text-muted-foreground">
         Completed maintenance ({completed.length} loaded)
-      </button>
-      {showCompleted && completed.map(renderCard)}
-    </>}
+      </button>,
+      ...completed.filter((card) => showCompleted || opened.has(key(card))).map(renderCard),
+    ]}
     {more && <button type="button" disabled={loading} onClick={() => void loadMore()} className="text-xs text-primary">More maintenance tasks</button>}
     {refreshError && <p role="status" className="text-xs text-destructive">State refresh failed: {refreshError}</p>}
     {(refreshError || awaitingConfirmation) &&

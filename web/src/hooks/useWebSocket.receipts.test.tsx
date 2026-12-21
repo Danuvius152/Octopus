@@ -27,7 +27,8 @@ beforeEach(() => {
   useSessionStore.setState(useSessionStore.getInitialState(), true);
   useSessionStore.getState().setToken("receipt-test");
   useSessionStore.setState({ controlCommands: {}, activeAttempts: { s: { request_id: "r", attempt_id: "a" } },
-    dispatchGeneration: "g", dispatchStates: { s: { generation: "g", revision: 1, active_request_id: "r", active_operation: "message" as const, paused: false, items: [] } } });
+    dispatchGeneration: "g", dispatchStates: { s: { generation: "g", revision: 1,
+      stop_target: { kind: "request", request_id: "r", attempt_id: "a", revision: 1 }, active_request_id: "r", active_operation: "message" as const, paused: false, items: [] } } });
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
@@ -59,7 +60,7 @@ it.each([3, 5])("confirms Stop during continuous activity when the second detail
     confirmation.resolve(detail(revision));
   });
   expect(useSessionStore.getState().dispatchStates.s).toEqual(dispatch(Math.max(4, revision)));
-  const pending = result.current.interrupt("s");
+  const pending = result.current.interrupt("s", useSessionStore.getState().dispatchStates.s, useSessionStore.getState().accountGeneration);
   const payload = JSON.parse(socket.send.mock.calls[0][0]);
   expect(payload).toMatchObject({ type: "interrupt", ...attempt });
   act(() => socket.onmessage?.({ data: JSON.stringify({ type: "command_receipt", operation: "interrupt", session_id: "s",
@@ -67,14 +68,37 @@ it.each([3, 5])("confirms Stop during continuous activity when the second detail
   expect((await pending).accepted).toBe(true);
 });
 
+it("sends the displayed host unchanged and only refreshes on stale Stop", async () => {
+  const { result } = renderHook(useWebSocket);
+  const socket = Socket.instances[0];
+  const state = useSessionStore.getState();
+  const next = state.dispatchStates.s;
+  const held = { ...next, active_request_id: null, active_operation: null,
+    stop_target: { kind: "claude_host" as const, revision: 1, request_id: "old", attempt_id: "old-a" } };
+  const fetch = vi.fn(async () => Response.json({ id: "s", messages: [], dispatch_state: next,
+    active_attempt: { request_id: "r", attempt_id: "a" } }));
+  vi.stubGlobal("fetch", fetch);
+  const pending = result.current.interrupt("s", held, state.accountGeneration);
+  const payload = JSON.parse(socket.send.mock.calls[0][0]);
+  expect(payload).toMatchObject({ type: "interrupt", request_id: "old", attempt_id: "old-a", stop_target: held.stop_target });
+  await act(async () => {
+    socket.onmessage?.({ data: JSON.stringify({ type: "command_receipt", operation: "interrupt", session_id: "s",
+      client_command_id: payload.client_command_id, accepted: false, code: "stale_command" }) });
+    expect((await pending).accepted).toBe(false);
+  });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(socket.send).toHaveBeenCalledTimes(1);
+  expect(useSessionStore.getState().controlCommands).toEqual({});
+});
+
 it("reports disconnected controls and correlates Stop with its attempt", async () => {
   const { result } = renderHook(useWebSocket);
   const socket = Socket.instances[0];
   socket.readyState = 3;
-  expect((await result.current.interrupt("s")).accepted).toBe(false);
+  expect((await result.current.interrupt("s", useSessionStore.getState().dispatchStates.s, useSessionStore.getState().accountGeneration)).accepted).toBe(false);
   expect(Object.values(useSessionStore.getState().controlCommands)[0].state).toBe("failed");
   socket.readyState = 1;
-  const pending = result.current.interrupt("s");
+  const pending = result.current.interrupt("s", useSessionStore.getState().dispatchStates.s, useSessionStore.getState().accountGeneration);
   const payload = JSON.parse(socket.send.mock.calls[0][0]);
   expect(payload).toMatchObject({ request_id: "r", attempt_id: "a", type: "interrupt" });
   expect(useSessionStore.getState().controlCommands[payload.client_command_id].state).toBe("pending");
@@ -109,6 +133,7 @@ it.each([
   ["g", "next-request", "a2"], ["g", "r", "a2"], ["g", "r", null], ["g", null, null], ["new-service", "r2", "a2"],
 ])("hydrates a coherent Stop target %s / %s / %s before sending the control", async (generation, requestId, attemptId) => {
   const dispatch = { generation, revision: 2, active_request_id: requestId,
+    stop_target: requestId && { kind: "request", request_id: requestId, attempt_id: attemptId, revision: 2 },
     active_operation: requestId === null ? null : "message" as const, paused: false, items: [] };
   const active = attemptId === null ? null : { request_id: requestId, attempt_id: attemptId };
   vi.stubGlobal("fetch", vi.fn(async () => Response.json({ id: "s", messages: [], dispatch_state: dispatch, active_attempt: active })));
@@ -121,7 +146,11 @@ it.each([
     await act(async () => { await observeSession("s", "detail").done; });
     expect(useSessionStore.getState().activeAttempts.s ?? null).toEqual(active);
     expect(targets.every((target) => JSON.stringify(target) === JSON.stringify(active))).toBe(true);
-    const pending = result.current.interrupt("s");
+    if (!requestId) {
+      expect(useSessionStore.getState().dispatchStates.s.stop_target).toBeNull();
+      return;
+    }
+    const pending = result.current.interrupt("s", useSessionStore.getState().dispatchStates.s, useSessionStore.getState().accountGeneration);
     const socket = Socket.instances[0];
     const payload = JSON.parse(socket.send.mock.calls[0][0]);
     expect(payload).toMatchObject({ type: "interrupt", request_id: requestId, attempt_id: attemptId, generation, revision: 2 });
@@ -136,7 +165,7 @@ it.each([
 it("marks an unconfirmed Stop unknown and never replays it on reconnect", async () => {
   const { result } = renderHook(useWebSocket);
   const socket = Socket.instances[0];
-  const pending = result.current.interrupt("s");
+  const pending = result.current.interrupt("s", useSessionStore.getState().dispatchStates.s, useSessionStore.getState().accountGeneration);
   act(() => { socket.readyState = 3; socket.onclose?.({ code: 1006 }); vi.advanceTimersByTime(3000); });
   expect((await pending).state).toBe("unknown");
   expect(Object.values(useSessionStore.getState().controlCommands)[0].state).toBe("unknown");

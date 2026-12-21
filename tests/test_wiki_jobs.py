@@ -20,6 +20,22 @@ from tests.wiki_job_runtime import Curator, process, sapphire_delete
 from tests.wiki_job_runtime import jobs as jobs
 
 
+async def test_empty_curation_can_finish_but_uningested_material_still_needs_work(jobs):
+    curator = Curator(jobs)
+    empty = jobs.curate("empty-curation", "Check all originals")
+    assert empty["items"] == []
+    finished = await process(jobs, empty, curator)
+    assert finished["status"] == "completed"
+    assert (await jobs.verify(empty["id"], curator))["status"] == "completed"
+
+    submission = jobs.maintain("before-ingest", "Unprocessed material", "Store the input", [], None, [], "human")
+    assert submission["items"] == []
+    jobs.update(submission["id"], status="interrupted")
+    checked = await jobs.verify(submission["id"], curator)
+    assert checked["status"] == "completed_with_attention" and not checked["receipts"]
+    assert curator.sessions == curator.turns == 0
+
+
 async def test_no_change_requires_actual_read_and_survives_worker_restart_without_regeneration(jobs, client, tmp_path):
     from server.mcp_identity import mint
     from server.wiki.registry import registry
@@ -264,6 +280,139 @@ async def test_queued_source_change_rereads_then_resolves_its_candidate(jobs):
     assert resolved is not None
 
 
+@pytest.mark.parametrize("reservation_first", [True, False])
+async def test_reread_spends_only_the_original_material_budget(jobs, reservation_first):
+    path = "Library/note.md"
+    WikiHistory(jobs.store).write(path, b"# Note\noriginal\n", None, "human", "create")
+    job = jobs.maintain("mixed-budget", "", "Review and create", [path], None, [], "human",
+                        creation={"purpose": "requested_knowledge_page", "paths": ["Library/new.md"]})
+    material, reservation = sorted(job["items"], key=lambda item: item.get("kind") == "creation")
+    items = [reservation, material] if reservation_first else [material, reservation]
+    job = jobs.update(job["id"], items=items, status="running")
+    for count in (1, 2, 2):
+        edited = f"# Note\nHuman change {count} / {material.get('retry_count', 0)}\n"
+        jobs.store.path(path).write_text(edited)
+        jobs.reread(job["id"], material, "input changed", attempt=job["attempt"])
+        saved = {item["path"]: item for item in WikiJobs(jobs.user_id).get(job["id"])["items"]}
+        assert saved[path]["retry_count"] == count
+        assert saved[reservation["path"]] == reservation
+        assert jobs.store.path(path).read_text() == edited
+        assert not jobs.store.path(reservation["path"]).exists()
+    assert saved[path]["status"] == "attention"
+    jobs.update(job["id"], items=[reservation])
+    jobs.reread(job["id"], material, "removed", attempt=job["attempt"])
+    assert material["status"] == "attention" and "missing" in material["error"]
+    assert jobs.get(job["id"])["items"] == [reservation]
+
+
+@pytest.mark.parametrize("edit", [False, True])
+async def test_material_ingest_and_reserved_page_share_a_real_worker_batch(jobs, edit):
+    job = jobs.maintain("ingest-and-create", "# Input\nSource material.\n", "Review", [],
+                        "Library/input.md", [], "human",
+                        creation={"purpose": "requested_knowledge_page", "paths": ["Library/new.md"]})
+    path = jobs.store.path("Library/input.md")
+
+    class MixedCurator(Curator):
+        async def _events(self, session_id, prompt, **kwargs):
+            if self.turns:
+                async for event in super()._events(session_id, prompt, **kwargs):
+                    yield event
+                return
+            self.turns += 1
+            creation, material = jobs.get(job["id"])["items"]
+            assert creation["kind"] == "creation" and "doc" not in creation
+            assert creation["worker_request"] == material["worker_request"]
+            assert material["path"] == "Library/input.md"
+            if edit:
+                path.write_text(path.read_text() + "Human edit.\n")
+            yield {"type": "result", "is_error": False}
+
+    curator = MixedCurator(jobs)
+    result = await process(jobs, job, curator)
+    creation, material = result["items"]
+    assert curator.turns == 1 + int(edit)
+    assert material.get("retry_count", 0) == int(edit)
+    assert "retry_count" not in creation and not jobs.store.path(creation["path"]).exists()
+    assert path.read_text().startswith("# Input\n")
+    assert path.read_text().endswith("Source material.\n" + ("Human edit.\n" if edit else ""))
+    if edit:
+        assert material["status"] == "done" and path.read_text().count("Human edit.") == 1
+
+
+async def test_cancel_after_budget_commit_cannot_publish_a_reread_candidate(jobs, monkeypatch):
+    path = "Library/note.md"
+    WikiHistory(jobs.store).write(path, b"# Input\nOriginal.\n", None, "human", "create")
+    job = jobs.maintain("cancel-reread", "", "Review", [path], None, [], "human")
+    job = jobs.update(job["id"], status="running")
+    snapshot = jobs.store.read_snapshot
+
+    def cancel_after_read(*args, **kwargs):
+        result = snapshot(*args, **kwargs)
+        assert jobs.get(job["id"])["items"][0]["retry_count"] == 1
+        jobs.mark_cancelled(job["id"])
+        return result
+
+    monkeypatch.setattr(jobs.store, "read_snapshot", cancel_after_read)
+    item = job["items"][0]
+    jobs.reread(job["id"], item, "changed", attempt=job["attempt"])
+    stopped = jobs.get(job["id"])
+    assert stopped["status"] == "cancelled" and stopped["items"][0]["retry_count"] == 1
+    assert not jobs.conflicts(job["id"], item["doc"])
+
+
+async def test_stale_or_cancelled_worker_cannot_spend_the_next_attempts_budget(jobs):
+    path = "Library/source.md"
+    WikiHistory(jobs.store).write(path, b"# Input\nRetain this\n", None, "human", "create")
+    original = jobs.maintain("stale-budget", "", "Review", [path], None, [], "human")
+    jobs.next_queued()
+    current = jobs.get(original["id"])
+    assert current["attempt"] != original["attempt"]
+    jobs.reread(current["id"], original["items"][0], "late", attempt=original["attempt"])
+    assert jobs.get(current["id"])["items"] == current["items"]
+    jobs.mark_cancelled(current["id"])
+    jobs.reread(current["id"], dict(current["items"][0]), "cancelled", attempt=current["attempt"])
+    assert jobs.get(current["id"])["items"] == current["items"]
+    assert not jobs.conflicts(current["id"], current["items"][0]["doc"])
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_rejected_prepared_write_rereads_only_the_edited_item(jobs, monkeypatch, mixed):
+    import server.wiki.history as history_module
+
+    paths = ["Library/first.md", "Library/second.md"] if mixed else ["Library/first.md"]
+    for path in paths:
+        WikiHistory(jobs.store).write(path, b"# Original\n", None, "human", "create")
+    job = jobs.maintain("write-race", "", "organize", paths, None, [], "human")
+    target = jobs.store.path(paths[0])
+    atomic = history_module.atomic
+    edited = False
+
+    def edit_before_replace(path, raw, **kwargs):
+        nonlocal edited
+        if path == target and not edited:
+            assert jobs.get(job["id"])["receipts"][-1]["status"] == "prepared"
+            target.write_text("# Original\nKeep this human edit.\n")
+            edited = True
+        return atomic(path, raw, **kwargs)
+
+    monkeypatch.setattr(history_module, "atomic", edit_before_replace)
+    curator = Curator(jobs)
+    await process(jobs, job, curator)
+    result = WikiJobs(jobs.user_id).get(job["id"])
+    assert edited and "Keep this human edit." in target.read_text()
+    items = {item["path"]: item for item in result["items"]}
+    assert items[paths[0]]["status"] == "done" and items[paths[0]]["retry_count"] == 1
+    if mixed:
+        # The other document landed, but its original shared turn failed.
+        assert result["status"] == "completed_with_attention"
+        assert items[paths[1]]["status"] == "attention" and "retry_count" not in items[paths[1]]
+        assert [r["status"] for r in result["receipts"] if r["path"] == paths[1]] == ["applied"]
+    else:
+        assert result["status"] == "completed"
+    assert [r["status"] for r in result["receipts"] if r["path"] == paths[0]] == ["rejected", "applied"]
+    assert curator.turns == 2
+
+
 @pytest.mark.parametrize("conflicts", [1, 10])
 async def test_publish_conflicts_use_two_durable_reread_attempts(jobs, conflicts):
     WikiHistory(jobs.store).write(
@@ -283,8 +432,8 @@ async def test_publish_conflicts_use_two_durable_reread_attempts(jobs, conflicts
         assert curator.turns == 3
         # Reload from SQLite and manual retry do not grant another model turn.
         restarted = WikiJobs(jobs.user_id)
-        restarted.retry(job["id"])
-        await process(restarted, job, curator)
+        with pytest.raises(WikiError, match="unfinished"):
+            restarted.retry(job["id"])
         assert curator.turns == 3
         assert restarted.get(job["id"])["items"][0]["retry_count"] == 2
 
@@ -392,6 +541,37 @@ async def test_restart_before_prepared_request_keeps_budget_and_marks_unknown_wi
     assert curator.turns == 0
     with pytest.raises(WikiError, match="new explicit task"):
         jobs.retry(job["id"])
+    restarted = WikiJobs(jobs.user_id)
+    for _ in range(2):
+        verified = await restarted.verify(job["id"], curator)
+        assert verified["items"][0]["status"] == "unknown"
+        with pytest.raises(WikiError, match="new explicit task"):
+            restarted.retry(job["id"])
+        assert verified["attempt"] == result["attempt"]
+    assert curator.turns == 0
+    assert jobs.store.path("Library/note.md").read_bytes() == b"# Note\nupdated original\n"
+
+
+async def test_unknown_blocks_retry_of_another_failed_item_after_restart(jobs):
+    from server.wiki.job_details import detail
+
+    paths = ["Library/first.md", "Library/second.md"]
+    for path in paths:
+        WikiHistory(jobs.store).write(path, b"# Note\noriginal\n", None, "human", "create")
+    job = jobs.maintain("mixed", "", "organize", paths, None, [], "human")
+    job["items"][0].update(status="unknown")
+    job["items"][1].update(status="failed")
+    jobs.update(job["id"], status="completed_with_attention", items=job["items"])
+    restarted = WikiJobs(jobs.user_id)
+    curator = Curator(restarted)
+    for _ in range(2):
+        assert not detail(restarted, job["id"])["actions"]["retry"]
+        await restarted.verify(job["id"], curator)
+        with pytest.raises(WikiError, match="new explicit task"):
+            restarted.retry(job["id"])
+    assert restarted.get(job["id"])["attempt"] == job["attempt"]
+    assert curator.turns == 0
+    assert all(jobs.store.path(path).read_bytes() == b"# Note\noriginal\n" for path in paths)
 
 
 async def test_active_publication_protects_unindexed_output_until_recovered(
@@ -450,12 +630,13 @@ async def test_extraction_error_after_publish_recovers_index_without_another_mod
     published_bytes = jobs.store.path("Library/note.md").read_bytes()
     with jobs.store.connect() as db:
         assert db.execute("SELECT indexed FROM job_publications").fetchone()[0] == 0
-    # A fresh queue instance represents restart; retry restores only the index.
+    # A fresh queue instance represents restart. Verification restores only the index.
     monkeypatch.setattr(store_module, "extract", original_extract)
     restarted = WikiJobs(jobs.user_id)
-    retried = restarted.retry(job["id"])
-    assert retried["items"][0].get("retry_count", 0) == 0
-    result = await process(restarted, job, curator)
+    with pytest.raises(WikiError, match="unfinished"):
+        restarted.retry(job["id"])
+    result = await restarted.verify(job["id"], curator)
+    assert result["items"][0].get("retry_count", 0) == 0
     assert result["status"] == "completed_with_attention"
     assert result["items"][0]["index_complete"] is True
     assert result["items"][0]["worker_request"]["terminal"]["status"] == "failed"
@@ -544,10 +725,9 @@ async def test_published_item_recovery_never_generates_again_or_consumes_reread_
         with pytest.raises(WikiError, match="Confirm the original cancellation"):
             restarted.retry(job["id"])
     elif scenario == "index_error_source_changed":
-        restarted.retry(job["id"])
+        outcome = await restarted.verify(job["id"], curator)
     else:
         restarted.recover_jobs()
-    if scenario != "cancelled_source_changed":
         outcome = await process(restarted, job, curator)
     expected = "cancelled" if scenario == "cancelled_source_changed" else "completed_with_attention"
     assert outcome["status"] == expected, outcome
@@ -558,6 +738,20 @@ async def test_published_item_recovery_never_generates_again_or_consumes_reread_
         assert db.execute("SELECT count(*) FROM job_publications").fetchone()[0] == 1
 
 
+async def test_restart_after_claim_cannot_ingest_with_unknown_reservation(jobs):
+    job = jobs.maintain("claim-before-ingest", "# Input\nOriginal material.", "Review", [], None, [], "human",
+                        creation={"purpose": "requested_knowledge_page", "paths": ["Library/new.md"]})
+    assert jobs.next_queued() == job["id"]
+    jobs.recover_jobs(previous_writers_retired=True)
+    assert jobs.next_queued() == job["id"]
+    curator = Curator(jobs)
+    result = await process(jobs, job, curator)
+    assert result["status"] == "completed_with_attention"
+    assert [item["status"] for item in result["items"]] == ["unknown"]
+    assert curator.turns == curator.sessions == 0
+    assert not result["receipts"] and not list(jobs.store.root.rglob("*.md"))
+
+
 @pytest.mark.parametrize("stage", ["after_atomic_edited", "after_atomic_reverted", "before_atomic"])
 async def test_uncertain_publication_receipt_never_starts_another_model_turn(jobs, monkeypatch, stage):
     import server.wiki.history as history_module
@@ -565,7 +759,9 @@ async def test_uncertain_publication_receipt_never_starts_another_model_turn(job
     history = WikiHistory(jobs.store)
     original = b"# Note\nOriginal condition.\n"
     history.write("Library/note.md", original, None, "human", "create")
-    job = jobs.maintain("uncertain-publication", "", "organize", ["Library/note.md"], None, [], "human")
+    history.write("Library/other.md", b"# Other\nOriginal.\n", None, "human", "create")
+    other = jobs.store.read("Library/other.md")
+    job = jobs.maintain("uncertain-publication", "", "organize", ["Library/note.md", other["path"]], None, [], "human")
     curator = Curator(jobs)
     original_status = WikiHistory.status
     original_atomic = history_module.atomic
@@ -601,15 +797,29 @@ async def test_uncertain_publication_receipt_never_starts_another_model_turn(job
     outcome = await process(restarted, job, curator)
     assert outcome["status"] == "completed_with_attention", outcome
     item = outcome["items"][0]
-    assert item["status"] == "attention"
+    assert item["status"] == "unknown"
     assert item["index_complete"] is False and item["output_change_id"] == receipt["change_id"]
+    from server.wiki.job_details import detail
+    from server.wiki.registry import registry
+
+    assert ("document", other["id"]) in restarted.retry_targets(outcome)
+    for _ in range(2):
+        verified = await restarted.verify(job["id"], curator)
+        assert verified["items"][0]["status"] == "unknown"
+        assert verified["items"][0]["worker_request"]["recording_state"] == "committed"
+        assert not detail(restarted, job["id"])["actions"]["retry"]
+        with pytest.raises(WikiError, match="unknown"):
+            restarted.retry(job["id"])
     assert item.get("retry_count", 0) == 0 and curator.turns == 1
     assert path.read_bytes() == before_recovery
     with jobs.store.connect() as db:
         assert db.execute("SELECT count(*),sum(indexed) FROM job_publications").fetchone()[:] == (1, 0)
         assert db.execute("SELECT status FROM changes WHERE id=?", (receipt["change_id"],)).fetchone()[0] == ("conflict" if stage == "after_atomic_edited" else "interrupted")
-    # A queued recovery protects its roots regardless of their age.
-    restarted.retry(job["id"])
+    with pytest.raises(WikiError, match="unknown"):
+        restarted.retry(job["id"])
+    # A queued restart recovery protects its roots regardless of their age.
+    restarted.update(job["id"], status="interrupted")
+    restarted.recover_jobs()
     future = datetime.now(UTC) + timedelta(days=100)
     history.cleanup(future)
     assert (history.blobs / receipt["output_revision"]).is_file()
@@ -621,14 +831,22 @@ async def test_uncertain_publication_receipt_never_starts_another_model_turn(job
     # The remaining receipt must still prevent automatic regeneration.
     history.cleanup(future)
     assert not (history.blobs / receipt["output_revision"]).is_file()
-    restarted.retry(job["id"])
-    outcome = await process(restarted, job, curator)
+    with pytest.raises(WikiError, match="unknown"):
+        restarted.retry(job["id"])
+    outcome = await restarted.verify(job["id"], curator)
     assert outcome["status"] == "completed_with_attention"
     assert outcome["items"][0].get("retry_count", 0) == 0 and curator.turns == 1
     assert path.read_bytes() == before_recovery
+    registry.configure(jobs.user_id, jobs.store.root, "replacement-curator")
+    current = WikiJobs(jobs.user_id)
+    with pytest.raises(WikiError, match="unknown"):
+        current.readmit(job["id"], ["Library/note.md"])
+    assert current.get(job["id"])["attempt"] == outcome["attempt"]
+    assert current.store.read(other["path"])["revision"] == other["revision"]
+    assert curator.turns == 1
 
 
-async def test_recording_failure_retry_verifies_original_without_new_model(jobs):
+async def test_recording_failure_requires_verifying_original_without_new_model(jobs):
     from server.models import TurnOutcome
     from server.sessions.submission import RequestCompletion, SubmissionReceipt
 
@@ -665,15 +883,57 @@ async def test_recording_failure_retry_verifies_original_without_new_model(jobs)
     assert item["worker_request"]["phase"] == "unknown"
     assert curator.turns == 1
     assert item.get("retry_count", 0) == 0
-    second = await process(jobs, jobs.retry(job["id"]), curator)
-    assert second["items"][0]["status"] == "attention"
+    with pytest.raises(WikiError, match="unknown"):
+        jobs.retry(job["id"])
+    second = await jobs.verify(job["id"], curator)
+    assert second["items"][0]["status"] == "unknown"
+    assert second["items"][0]["receipt_id"] == first["receipts"][-1]["id"]
+    assert second["items"][0]["index_complete"]
+    with pytest.raises(WikiError, match="unknown"):
+        jobs.retry(job["id"])
     assert curator.turns == 1
     curator.committed = True
-    finished = await process(jobs, jobs.retry(job["id"]), curator)
+    finished = await jobs.verify(job["id"], curator)
+    assert finished["attempt"] == second["attempt"] == first["attempt"]
+    assert finished["receipts"] == first["receipts"]
     assert finished["status"] == "completed"
     assert finished["items"][0]["index_complete"] is True
     assert "recording_failure" not in finished["items"][0]
     assert curator.turns == 1
+
+
+@pytest.mark.parametrize("backend,extra", [
+    ("codex", []), ("claude-code", []), ("antigravity-cli", []),
+    ("codex", ["节" * 2000]), ("codex", [f"L{i}" for i in range(3, 20)]),
+])
+async def test_first_worker_input_hands_off_saved_submission_sources(jobs, monkeypatch, backend, extra):
+    from tests.fake_run import capture_model_runs
+
+    manager = wiki_api.session_manager
+    await manager.db.update_agent(jobs.registration["curator_agent_id"], backend=backend)
+    runs = capture_model_runs(manager, monkeypatch)
+    history = WikiHistory(jobs.store)
+    path = "Library/A B.md"
+    history.write(path, b"# Selected\n", None, "human", "create")
+    history.write("Library/source.md", b"# Source\nPRIVATE_BODY\n", None, "human", "create")
+    doc = jobs.store.read("Library/source.md")
+    sources = [{"doc": doc["path"], "revision": doc["revision"], "location": loc}
+               for loc in ["L1", "L2", *extra]]
+    job = jobs.maintain("source-handoff", "", "复核原文", [path], None, sources, "human")
+    saved = jobs.get(job["id"])["payload"]["sources"]
+    finished = await process(jobs, job, manager)
+    assert finished["status"] == "completed_with_attention"  # No model publication.
+    assert len(runs) == 1
+    prompt = runs[0].prompt
+    assert path in prompt and "复核原文" in prompt and "PRIVATE_BODY" not in prompt
+    line, = [line for line in prompt.split("\n") if line.startswith('{"submitted_sources"')]
+    assert len(line.encode()) <= 4096
+    handoff = json.loads(line)["submitted_sources"]
+    assert handoff["total"] == len(saved) and handoff["truncated"] == bool(extra)
+    count = len(handoff["items"])
+    assert 2 <= count <= 8 and handoff["items"] == saved[:count]
+    assert (count < len(saved)) == bool(extra)
+    assert handoff["jobs"] == {"job_id": job["id"], "view": "full"}
 
 
 async def test_worker_keeps_completed_session_until_owned_cleanup_and_archives_once(jobs, monkeypatch):

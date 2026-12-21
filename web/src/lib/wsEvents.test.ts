@@ -25,6 +25,32 @@ it("restores older sessions while rejecting unrecognized input actions", () => {
   Reflect.deleteProperty(event.session, "input_action");
   expect(decodeWsEvent(event).kind).toBe("event");
   expect(decodeWsEvent({ ...event, session: { ...event.session, input_action: "untrusted" } }).kind).toBe("invalid");
+  expect(decodeWsEvent({ ...event, session: { ...event.session, input_reason: "untrusted" } }).kind).toBe("invalid");
+});
+
+it("keeps a newer queue reason when a late status precedes its full snapshot", () => {
+  handleWsMessage(creation);
+  const session_id = creation.session_id;
+  const status = { type: "status", session_id, status: "running", generation: "live", input_action: "queued" };
+  const dispatch = { generation: "live", revision: 1, paused: false, active_request_id: null, active_operation: null, items: [] };
+  handleWsMessage({ type: "dispatch_state", session_id, dispatch_state: dispatch });
+  handleWsMessage({ ...status, revision: 4, input_reason: "earlier_delegation" });
+  handleWsMessage({ ...status, revision: 3, input_reason: "earlier_message" });
+  expect(useSessionStore.getState().sessions[0].input_reason).toBe("earlier_delegation");
+  expect(useSessionStore.getState().dispatchStates[session_id].revision).toBe(1);
+  handleWsMessage({ type: "dispatch_state", session_id, dispatch_state: { ...dispatch, generation: "restart" } });
+  handleWsMessage({ ...status, generation: "restart", revision: 1, input_reason: "earlier_message" });
+  handleWsMessage({ ...status, revision: 5, input_reason: "earlier_delegation" });
+  expect(useSessionStore.getState().sessions[0].input_reason).toBe("earlier_message");
+});
+
+it("clears an earlier reason on a newer status without one", () => {
+  handleWsMessage(creation);
+  const status = { type: "status", session_id: creation.session_id, status: "running", generation: "service" };
+  handleWsMessage({ ...status, revision: 2, input_action: "configuration_changed", input_reason: "tools_changed" });
+  expect(useSessionStore.getState().sessions[0].input_reason).toBe("tools_changed");
+  handleWsMessage({ ...status, revision: 3, input_action: "queued" });
+  expect(useSessionStore.getState().sessions[0].input_reason).toBeNull();
 });
 
 it("adds an announced session once and preserves newer status and archive facts", () => {
@@ -37,6 +63,16 @@ it("adds an announced session once and preserves newer status and archive facts"
   handleWsMessage(creation);
   expect(useSessionStore.getState().sessions).toEqual([]);
   expect(useSessionStore.getState().archivedSessions).toEqual([{ ...creation.session, status: "running", archived: true }]);
+});
+
+it("requires a complete delegation start identity and a textual native step trail", () => {
+  const start = { type: "delegation_started", session_id: "parent", delegation_id: "child", work_id: "work" };
+  expect(decodeWsEvent(start).kind).toBe("event");
+  for (const field of ["session_id", "delegation_id", "work_id"]) {
+    expect(decodeWsEvent({ ...start, [field]: "" }).kind).toBe("invalid");
+  }
+  expect(decodeWsEvent({ ...producers.subagent, steps: ["Command"] }).kind).toBe("event");
+  expect(decodeWsEvent({ ...producers.subagent, steps: [{}] }).kind).toBe("invalid");
 });
 
 it("rejects invalid phases while allowing later phase evidence for the same round", () => {

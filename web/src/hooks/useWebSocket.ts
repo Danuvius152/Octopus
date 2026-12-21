@@ -3,6 +3,7 @@ import { newSubmissionId, type SubmissionReply } from "../lib/submission";
 import type { ConversationHandoffSource } from "../lib/conversationHandoff";
 import {
   loadSessionSnapshots,
+  recoverRootText,
   observeSession,
   hydrateSession,
   confirmAuxiliaryTask,
@@ -11,6 +12,7 @@ import { decodeWsEvent, type WsEvent } from "../lib/wsEvents";
 import type { QuestionAnswerPayload } from "../lib/questionDrafts";
 import { schedules } from "../lib/scheduleList";
 import { sessions as sessionList } from "../lib/sessionList";
+import { delegationWindowChanged } from "../lib/delegationReads";
 import { refreshKnownAgents } from "../lib/refreshAgents";
 import { modelCredentials } from "../lib/modelCredentials";
 import { connectorInstallations } from "../lib/connectorInstallations";
@@ -115,15 +117,17 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
       created_at: msg.created_at ?? data.created_at ?? undefined,
     });
   if (seq !== null && sessionId) {
-    if (!shouldApplyWsEvent(seq, lastAppliedSeq[sessionId]) ||
-        getState().messages[sessionId]?.some((message) => message.seq === seq)) {
+    const known = getState().messages[sessionId]?.find((message) => message.seq === seq);
+    if ((!shouldApplyWsEvent(seq, lastAppliedSeq[sessionId]) || known) &&
+        !(known?.identity_unavailable && data.type === "assistant_text" && data.root_text)) {
       return; // already in snapshot; ignore to avoid duplicate
     }
   }
 
   switch (data.type) {
     case "browser_unavailable":
-      addMessage(sessionId || "__global", { role: "system", type: "notice", content: data.message,
+      addMessage(sessionId || "__global", { role: data.root_text ? "assistant" : "system", type: "notice",
+        content: data.message, root_text: data.root_text,
         body_state: data.detail_ref ? "preview" : undefined, detail_ref: data.detail_ref });
       break;
     case "submission":
@@ -136,13 +140,16 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
       const current = state.dispatchStates[sessionId];
       if (order && (state.retiredDispatchGenerations.includes(order.generation) ||
           (current?.generation === order.generation && current.revision >= order.revision &&
-            (current.active_request_id !== data.request_id || current.activity?.attempt_id !== data.attempt_id)))) break;
+            (current.active_request_id !== data.request_id ||
+              (current.activity?.attempt_id ?? current.stop_target?.attempt_id) !== data.attempt_id)))) break;
       state.setActiveAttempt(sessionId, { request_id: data.request_id, attempt_id: data.attempt_id });
       break;
     }
     case "wiki_job_changed":
       getState().invalidateWikiJob(sessionId, { vault_id: data.vault_id, job_id: data.job_id, state_version: data.state_version });
-      if (sessionId === getState().activeSessionId) void refreshWikiJobs(sessionId).catch(() => {});
+      if (getState().mainView === "chat" && sessionId === getState().activeSessionId) {
+        void refreshWikiJobs(sessionId).catch(() => {});
+      }
       break;
     case "context_state":
       getState().applyContextState(sessionId, data.generation, data.context_state);
@@ -170,7 +177,9 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
     // Partial text, still being written. `addMessage` drops the buffer when
     // the completed block lands, so there's nothing to clear here.
     case "assistant_delta":
-      appendStreamingText(sessionId, data.content, data.runtime_metadata ?? readAttemptIdentity(data));
+      if (data.root_text) {
+        if (getState().mergeRootText(sessionId, { content: data.content, root_text: data.root_text }, false)) recoverRootText(sessionId);
+      } else appendStreamingText(sessionId, data.content, data.runtime_metadata ?? readAttemptIdentity(data));
       break;
 
     // A schedule was created, changed or deleted — by this browser, another
@@ -186,6 +195,7 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
 
     case "assistant_text":
       addMessage(sessionId, {
+        root_text: data.root_text,
         role: data.tool_input?.acp_session_message ? "system" : "assistant",
         type: "text",
         content: data.content,
@@ -224,6 +234,7 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
         status: (data.status) ?? "running",
         stop_reason: (data.stop_reason) ?? null,
         name: (data.name) ?? "",
+        agent_path: data.agent_path,
         description: (data.description) ?? "",
         prompt: (data.prompt) ?? "",
         summary: (data.summary) ?? "",
@@ -231,9 +242,7 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
         tokens: (data.tokens) ?? null,
         tool_uses: (data.tool_uses) ?? null,
         duration_ms: (data.duration_ms) ?? null,
-        // The trail is built in the store from each step as it arrives; the
-        // wire carries the step, not the history.
-        steps: [],
+        steps: data.steps ?? [],
       });
       break;
 
@@ -332,18 +341,9 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
       break;
     }
 
-    case "status": {
-      const state = getState();
-      const dispatch = state.dispatchStates[sessionId];
-      if (data.generation && (state.retiredDispatchGenerations.includes(data.generation) ||
-          (dispatch?.generation === data.generation && data.revision !== undefined && data.revision < dispatch.revision))) break;
-      sessionList.patch(sessionId, {
-        status: data.status,
-        ...(data.input_action === undefined ? {} : { input_action: data.input_action }),
-        ...(data.can_steer === undefined ? {} : { can_steer: data.can_steer }),
-      });
+    case "status":
+      sessionList.status(sessionId, data);
       break;
-    }
 
     case "recovery":
       addMessage(sessionId, { role: "system", type: "recovery", content: data.content ?? data.message });
@@ -458,10 +458,15 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
       break;
     }
 
+    case "delegation_started":
+      delegationWindowChanged(sessionId, data, "started");
+      break;
+
     case "delegation_delivery": {
       const incoming = data.delegation;
       if (!incoming?.delegation_id || !incoming.work_id || incoming.parent_session_id !== sessionId) break;
       getState().upsertDelegation(sessionId, incoming);
+      delegationWindowChanged(sessionId, incoming, incoming.state === "running" ? "started" : "finished");
       break;
     }
 
@@ -724,6 +729,12 @@ export function useWebSocket() {
       }, 15_000);
       const finish = (reply: SubmissionReply) => {
         clearTimeout(timeout);
+        if (operation === "interrupt" && reply.code === "stale_command" && getState().accountGeneration === generation) {
+          getState().dismissControlCommand(id);
+          void observeSession(sessionId, "detail", { fresh: true }).done.catch(() => {});
+          resolve(reply);
+          return;
+        }
         update(reply.state === "unknown" ? "unknown" : reply.accepted ? "accepted" : "failed", reply.message);
         resolve(reply);
       };
@@ -741,14 +752,13 @@ export function useWebSocket() {
   }, [send]);
 
   const interrupt = useCallback(
-    (sessionId: string) => {
-      const state = getState();
-      const requestId = state.dispatchStates[sessionId]?.active_request_id ?? null;
-      const active = state.activeAttempts[sessionId];
-      return sendCommand({ type: "interrupt", session_id: sessionId, request_id: requestId,
-        attempt_id: active?.request_id === requestId ? active.attempt_id : null,
-        generation: state.dispatchStates[sessionId]?.generation ?? null,
-        revision: state.dispatchStates[sessionId]?.revision ?? null });
+    (sessionId: string, displayed: DispatchState, accountGeneration: number): Promise<SubmissionReply> => {
+      const { stop_target, generation, revision } = displayed;
+      if (!stop_target || accountGeneration !== getState().accountGeneration) {
+        return Promise.resolve({ accepted: false, code: "stale_command" });
+      }
+      return sendCommand({ type: "interrupt", session_id: sessionId, generation, revision, stop_target,
+        request_id: stop_target.request_id, attempt_id: stop_target.attempt_id });
     },
     [sendCommand]
   );

@@ -33,7 +33,10 @@ it.each(["Stop", "answer"])("shows a failed %s notice when secure command identi
   vi.stubGlobal("crypto", undefined);
   let accepted = true;
   await act(async () => {
-    const reply = await (operation === "Stop" ? result.current.interrupt("s") : result.current.answerQuestion("s", "question", [{ text: "Keep my answer" }]));
+    const reply = await (operation === "Stop" ? result.current.interrupt("s", {
+      generation: "g", revision: 1, paused: false, active_request_id: "r", active_operation: "message", items: [],
+      stop_target: { kind: "request", request_id: "r", attempt_id: "a", revision: 1 },
+    }, useSessionStore.getState().accountGeneration) : result.current.answerQuestion("s", "question", [{ text: "Keep my answer" }]));
     accepted = reply.accepted;
   });
   expect(accepted).toBe(false);

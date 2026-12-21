@@ -26,20 +26,38 @@ class PrivateModel:
 
     def __init__(self, script: Path, monkeypatch, consumers, *, workspace: Path | None = None):
         from server import fork_helpers
+        from server.harness import run
 
         self.script = str(script)
-        work = workspace or script.parent
+        work = self.workspace = (workspace or script.parent).resolve(strict=True)
         self.processes: list[asyncio.subprocess.Process] = []
         self._launches: Counter[tuple[str, ...]] = Counter()
         self._consumers = consumers
-        self.commands: set[tuple[str, ...]] = set()
+        self._pending: dict[int, tuple[dict[str, str], tuple[str, ...]]] = {}
+        prepare = run.prepare_spawn
         spawn = asyncio.create_subprocess_exec
 
+        def prepare_launch(argv, options, **kwargs):
+            argv, options = prepare(argv, options, **kwargs)
+            declared = options.get("_private_peer")
+            if declared and declared[0] is self:
+                del options["_private_peer"]
+                if tuple(argv) == declared[1]:
+                    self.prepare(argv, options)
+            return argv, options
+
         async def observe(*args, **kwargs):
+            # Harness forwards the fresh environment from prepare_spawn through
+            # final authorization. Equal values from a different call do not
+            # identify that launch. Keep the object alive until consumption.
+            pending = self._pending.pop(id(kwargs.get("env")), None)
+            private = (pending is not None and args == pending[1] and kwargs.get("start_new_session") is True
+                       and Path(kwargs.get("cwd") or ".").resolve(strict=True) == work)
             process = await spawn(*args, **kwargs)
-            if args in self.commands:
+            if pending is not None:
                 self.processes.append(process)
-                self._launches[str(work), *args] += 1
+                if private:
+                    self._launches[args] += 1
             return process
 
         # Only the fixture's fresh non-repository directory skips Git.
@@ -51,22 +69,44 @@ class PrivateModel:
             return await lookup(directory, git)
 
         monkeypatch.setattr(fork_helpers, "_git_toplevel", toplevel)
+        monkeypatch.setattr(run, "prepare_spawn", prepare_launch)
         monkeypatch.setattr(asyncio, "create_subprocess_exec", observe)
 
-    def argv(self, *args: str) -> list[str]:
+    def render(self, *args: str, cwd: str):
         command = [sys.executable, "-u", self.script, *args]
-        self.commands.add(tuple(command))
-        return command
+        return command, {"cwd": cwd, "_private_peer": (self, tuple(command))}
+
+    def track_driver(self, monkeypatch, driver_type, *, expected: tuple[str, ...] | None = None):
+        build = driver_type.build_argv
+
+        def render(driver, context):
+            # Validation may discard this render. Only prepare_spawn consumes
+            # the declaration and allocates per-invocation evidence.
+            command, options = build(driver, context)
+            return command, {**options, "_private_peer": (self, expected or tuple(command))}
+
+        monkeypatch.setattr(driver_type, "build_argv", render)
+
+    def prepare(self, command, options):
+        env = options["env"]
+        self._pending[id(env)] = env, tuple(command)
+
+    def confirmed(self) -> bool:
+        return not self._pending and len(self.processes) == self._launches.total()
 
     async def retire(self) -> None:
+        forced = False
         for process in self.processes:
             if process.returncode is None:
+                forced = True
                 process.kill()
             await asyncio.wait_for(process.wait(), 3)
             assert not Path(f"/proc/{process.pid}").exists()
             assert not group_exists(process.pid)
         # Publish only after every observed process and its group have exited.
-        self._consumers.update(self._launches)
+        if not forced and self.confirmed():
+            for command, count in self._launches.items():
+                self._consumers[str(self.workspace), *command] = count
 
 
 def oneshot_with_builder(profile: RuntimeProfile, build: Callable) -> OneshotAdapter:

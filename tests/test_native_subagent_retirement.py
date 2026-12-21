@@ -167,7 +167,9 @@ async def test_successful_parent_ends_unfinished_helper_without_reporting_helper
     assert helper["stop_reason"] == "parent_done"
     assert helper["tool_call_id"]
     assert helper["summary"] == "Partial evidence remains readable"
-    assert helper["steps"]
+    # The spawn describes the parent action. This child reported no progress items.
+    assert helper["description"] == "starting"
+    assert helper["steps"] == []
     async with asyncio.timeout(3):
         while not any(event.get("type") == "subagent" and event.get("status") == "interrupted" for event in events):
             await asyncio.sleep(.01)

@@ -21,11 +21,11 @@ import logging
 import os
 import re
 import uuid
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, NamedTuple, cast
 
 from ..backend_metadata import BACKEND_CREDENTIAL_STYLES
 from ..context_models import (
@@ -280,10 +280,10 @@ _TASK_SUBTYPES = frozenset(
     {"task_started", "task_progress", "task_updated", "task_notification"}
 )
 
-# How many sub-agent runs the parser remembers names for. One entry is ~100
-# bytes and a turn spawns a handful; this exists only so a process held across
-# hundreds of turns can't grow one.
+# Inactive summaries and live claims have independent connection budgets.
 _MAX_TRACKED_TASKS = 64
+_MAX_ACTIVE_TASKS = 1024
+_MAX_REPLAY_SOURCES = 3 * _MAX_ACTIVE_TASKS  # task, run and tool aliases on one connection
 _MAX_TRACKED_INPUTS = 1024
 _MAX_TRACKED_SOURCES = 1024
 # Preserve the transcript proof budget for historical streams with large blocks.
@@ -592,8 +592,12 @@ class ClaudeDriver(StreamJsonDriver):
             self._source_observations[key] = None
         else:
             self._source_observations[key] = binding
-        if len(self._source_observations) > _MAX_TRACKED_SOURCES:
-            self._source_observations.pop(next(iter(self._source_observations)))
+        # Keep task provenance separate from the rolling window. Even after
+        # completion, a repeated short ID must remain ambiguous across inputs.
+        pinned = self.parser.task_sources if isinstance(self.parser, ClaudeEventParser) else {}
+        while len(self._source_observations) > _MAX_TRACKED_SOURCES + len(pinned):
+            expired = next(source for source in self._source_observations if source not in pinned)
+            del self._source_observations[expired]
 
     def _source_claims(self, obj: dict[str, Any], keys: list[ClaudeSourceKey]) -> set[ObservationBinding | None]:
         if self._session_id is None or obj.get("session_id") != self._session_id:
@@ -657,6 +661,15 @@ class ClaudeDriver(StreamJsonDriver):
         if self._session_id is None or obj.get("session_id") != self._session_id:
             return
         if binding is not None:
+            if obj.get("type") == "system" and obj.get("subtype") in _TASK_SUBTYPES:
+                if not out.events:
+                    return
+                # A written input can prove a task after its Agent call has
+                # left the rolling window. Retain the merged tool binding too,
+                # so a later reuse cannot become its only recorded owner.
+                child = out.events[0].subagent
+                if child and child.tool_use_id:
+                    self._remember_source(("tool", "", child.tool_use_id), binding)
             for key in keys:
                 if key[0] != "tool":
                     self._remember_source(key, binding)
@@ -787,7 +800,10 @@ class ClaudeDriver(StreamJsonDriver):
         return io.format_diagnostic((result,)) if isinstance(result, str) else None
 
     def receive_frame(self, io: DriverHost, obj: dict[str, Any], *, raw: str | None = None) -> ParseOutput:
+        previous = self.held_work
         out = self.receive(obj, connection=io.connection)
+        if self.held_work != previous:
+            io.steering_changed()
         if not out.end_of_stream:
             return out
         if self._observation is not None:
@@ -832,8 +848,29 @@ class ClaudeDriver(StreamJsonDriver):
             if len(self._root_results) > _MAX_TRACKED_SOURCES:
                 self._root_results.pop(next(iter(self._root_results)))
 
+    @property
+    def can_reuse_connection(self) -> bool:
+        return not isinstance(self.parser, ClaudeEventParser) or not self.parser.retire_after_drain
+
+    @property
+    def held_work(self) -> tuple[ObservationBinding, object] | None:
+        return self.parser.held_work if isinstance(self.parser, ClaudeEventParser) else None
+
     def _parse_task(self, obj: dict[str, Any], binding: ObservationBinding | None) -> ParseOutput:
-        return cast(ClaudeEventParser, self.parser)._task_event(obj["subtype"], obj, scope=binding)
+        out = cast(ClaudeEventParser, self.parser)._task_event(
+            obj["subtype"], obj, scope=binding, written_input=self._supplied_inputs(obj) is not None)
+        # A competing start can contradict a pinned short ID even without a
+        # session label. Mark the route ambiguous without needing another
+        # replay slot. A progress update alone does not prove another start.
+        if (binding is None and obj["subtype"] == "task_started" and out.events
+                and (child := out.events[0].subagent) is not None):
+            short_ids: list[ClaudeSourceKey] = [("task", "", child.task_id)]
+            if child.tool_use_id:
+                short_ids.append(("tool", "", child.tool_use_id))
+            for key in short_ids:
+                if key in self._source_observations:
+                    self._source_observations[key] = None
+        return out
 
     def _observe_answer_stream(self, obj: dict[str, Any], out: ParseOutput) -> None:
         if self._identity is None or self._session_id is None or obj.get("session_id") != self._session_id:
@@ -942,6 +979,14 @@ class ClaudeDriver(StreamJsonDriver):
             root_output = kind in {"assistant", "stream_event"} and not obj.get("parent_tool_use_id")
             if (binding is None or task and claims - {None, binding}
                     or root_output and claims - {binding}):
+                return ParseOutput(activity=False)
+        # Before falling back to short IDs, isolate a competing native run.
+        # Its observations may affect drain but cannot update the first card.
+        if task and isinstance(self.parser, ClaudeEventParser):
+            run = obj.get("run_id")
+            if (isinstance(run, str) and run and ("task_run", "", run) not in self._source_observations
+                    and self.parser.competing_run(obj, run, binding)):
+                self._parse_task(obj, None)
                 return ParseOutput(activity=False)
         if kind == "user":
             return self._tool_results(obj, keys, binding, connection)
@@ -1117,7 +1162,13 @@ def build_turn_argv(ctx: TurnContext) -> tuple[list[str], dict[str, Any]]:
 # ------------------------------------------------------------------ event parsing
 
 
-@dataclass
+class _TaskIdentity(NamedTuple):
+    task: str
+    run: str | None
+    tool: str | None
+
+
+@dataclass(eq=False)
 class _ClaudeTask:
     scope: ObservationBinding | None
     task: str
@@ -1125,6 +1176,35 @@ class _ClaudeTask:
     tool: str | None
     name: str = ""
     ambiguous: bool = False
+    requires_run: bool = False
+    terminal: str | None = None
+    awaiting_terminal: bool = False
+
+    def note_collision(self, other: _ClaudeTask) -> None:
+        # Preserve the strongest evidence needed even after the peer is
+        # evicted. Distinct spawning tools can still identify legacy tasks.
+        if self.tool and other.tool and self.tool != other.tool:
+            self.ambiguous = True
+        else:
+            self.requires_run = True
+
+    def matches_run(self, run: str | None, tool: str | None, written_scope: ObservationBinding | None) -> bool:
+        # When short IDs are disputed, only the original input together
+        # with its spawning tool can supply a missing native run ID.
+        if run is None:
+            return False
+        if self.run is not None:
+            return self.run == run
+        return (written_scope is not None and written_scope is self.scope
+                and self.tool is not None and self.tool == tool)
+
+    def sources(self) -> list[ClaudeSourceKey]:
+        keys: list[ClaudeSourceKey] = [("task", "", self.task)]
+        if self.run:
+            keys.append(("task_run", "", self.run))
+        if self.tool:
+            keys.append(("tool", "", self.tool))
+        return keys
 
 
 class ClaudeEventParser(EventParser):
@@ -1134,8 +1214,24 @@ class ClaudeEventParser(EventParser):
 
     def __init__(self) -> None:
         self._captured_session_id: str | None = None
-        # Keep terminal tasks for the later task_notification carrying the summary.
+        # The summary window can evict inactive aliases. Live tasks belong
+        # to this connection until their terminal, independently of display.
         self._tasks: deque[_ClaudeTask] = deque(maxlen=_MAX_TRACKED_TASKS)
+        # Membership keeps the host alive. Only a start with complete replay
+        # evidence can additionally authorize Stop.
+        self._active: dict[_ClaudeTask, bool] = {}
+        self._drain_unknown = False
+        # Completed and overflowed starts cannot acquire Stop on replay.
+        # This evidence outlives both the summary and its written input.
+        # For an unattributed task ID, retain only the run/tool values
+        # shared by all its observations, to rule out late completions.
+        self._spent_sources: dict[tuple[ObservationBinding | None, ClaudeSourceKey], _TaskIdentity] = {}
+        self._history_incomplete = False
+        self._short_history_lost = False
+        # Each live record (including overflow awaiting a terminal) and
+        # each replay entry independently pin their driver routing keys.
+        self.task_sources: Counter[ClaudeSourceKey] = Counter()
+        self.held_work: tuple[ObservationBinding, object] | None = None
 
     def parse(self, obj: dict[str, Any]) -> ParseOutput:
         kind = obj.get("type")
@@ -1227,7 +1323,133 @@ class ClaudeEventParser(EventParser):
             return f"MCP namespaces not connected count={len(broken)}: {', '.join(broken)}"
         return None
 
-    def _task_event(self, subtype: str, obj: dict[str, Any], *, scope: ObservationBinding | None = None) -> ParseOutput:
+    @property
+    def retire_after_drain(self) -> bool:
+        # A full history requests rotation, never cancellation. An unbound
+        # or excess start can veto rotation, but cannot authorize Stop.
+        return (len(self._spent_sources) >= _MAX_REPLAY_SOURCES
+                and not self._active and not self._drain_unknown
+                and not any(task.awaiting_terminal for task in self._tasks))
+
+    def competing_run(self, obj: dict[str, Any], run: str, binding: ObservationBinding | None) -> bool:
+        task, tool = obj.get("task_id"), obj.get("tool_use_id")
+        for item in self._tasks:
+            if item.scope is None and item.task == task and item.run == run:
+                return item.awaiting_terminal
+        if obj.get("subtype") != "task_started" or not tool:
+            return False
+        if (None, ("task_run", "", run)) in self._spent_sources:
+            return False  # A replay cannot create a new competing start.
+        for item in (*self._active, *self._tasks):
+            if (item.scope is not None and (binding is None or binding is item.scope)
+                    and item.task == task and item.tool == tool and not item.matches_run(run, tool, binding)
+                    and (item in self._active or item.awaiting_terminal)):
+                # A second start can reuse both short IDs before the first
+                # task reports its run. Do not assign it the competing ID.
+                item.requires_run = True
+                return True
+        return False
+
+    def _prevent_restart(self, task: _ClaudeTask) -> None:
+        # A start without trusted input provenance can only veto reuse of
+        # its aliases. It cannot assign them to a later input.
+        identity = _TaskIdentity(task.task, task.run, task.tool)
+        for key in task.sources():
+            source = (task.scope, key)
+            if source in self._spent_sources:
+                if task.scope is None and key[0] == "task":
+                    prior = self._spent_sources[source]
+                    self._spent_sources[source] = _TaskIdentity(
+                        task.task, prior.run if prior.run == task.run else None,
+                        prior.tool if prior.tool == task.tool else None,
+                    )
+                continue
+            if len(self._spent_sources) >= _MAX_REPLAY_SOURCES:
+                self._history_incomplete = True
+                # This identity can no longer be checked in the replay
+                # table. Protect live peers before the summary can vanish.
+                for peer in (*self._active, *self._tasks):
+                    if (peer is not task and peer.task == task.task
+                            and (peer in self._active or peer.awaiting_terminal)):
+                        peer.note_collision(task)
+                break
+            self._spent_sources[source] = identity
+            self.task_sources[key] += 1
+
+    def _can_claim_sources(
+        self, frame: _ClaudeTask, known: _ClaudeTask | None,
+        *, starting: bool, written_input: bool, has_aliases: bool,
+    ) -> bool:
+        sources = frame.sources()
+        # Provenance survives overflow even when Stop authority does not.
+        # Only an ID supplied on this frame can identify the original run.
+        independent = written_input
+        if frame.run is not None and not starting:
+            recorded = self._spent_sources.get((frame.scope, ("task_run", "", frame.run)))
+            if recorded is not None and recorded.task != frame.task:
+                return False
+            if recorded is not None or (known is not None and known.run == frame.run
+                                        and (known in self._active or known.awaiting_terminal)):
+                independent = True
+        # The driver can have a single mapped input even when the same
+        # short IDs were previously seen without a binding. Only evidence
+        # carried by this frame can distinguish that earlier task.
+        unbound = self._spent_sources.get((None, sources[0]))
+        if not independent and unbound is not None:
+            if not (unbound.run and frame.run and unbound.run != frame.run
+                    or unbound.tool and frame.tool and unbound.tool != frame.tool):
+                return False
+        previous = known.sources() if known is not None else []
+        # Check the whole identity on admission. Every frame can also
+        # propose *new* aliases for a task already in flight.
+        if starting:
+            claims = sources[1:] + previous[1:] or sources
+        else:
+            claims = [key for key in sources[1:] if key not in previous]
+        for key in claims:
+            if (frame.scope, key) in self._spent_sources:
+                # A task whose summary was evicted can still report its
+                # own completion. It cannot seed a start or relabel a peer.
+                if not has_aliases and not starting:
+                    continue
+                return False
+            # Native runs identify one execution. Short aliases may be
+            # reused across inputs only with independent provenance.
+            if key in self.task_sources and (key[0] == "task_run" or not independent):
+                return False
+        return True
+
+    def _missing_history(self, task: _ClaudeTask) -> bool:
+        return (self._history_incomplete and (task.terminal is not None or task.awaiting_terminal)
+                and any((task.scope, key) not in self._spent_sources for key in task.sources()))
+
+    def _release_task_sources(self, task: _ClaudeTask) -> None:
+        for key in task.sources():
+            self.task_sources[key] -= 1
+            if not self.task_sources[key]:
+                del self.task_sources[key]
+
+    def _remember_task(self, task: _ClaudeTask) -> None:
+        if task in self._tasks:
+            return
+        if len(self._tasks) == self._tasks.maxlen:
+            # Prefer summaries over pending starts when choosing a victim.
+            victim = next((item for item in self._tasks if not item.awaiting_terminal),
+                          self._tasks[0] if task.awaiting_terminal else task)
+            if victim.awaiting_terminal:
+                self._release_task_sources(victim)
+                self._drain_unknown = True
+            if self._missing_history(victim):
+                # Neither bounded store can now prove uniqueness. Subsequent
+                # starts cannot rely on either short ID for completion.
+                self._short_history_lost = True
+            if victim is task:
+                return
+            self._tasks.remove(victim)
+        self._tasks.append(task)
+
+    def _task_event(self, subtype: str, obj: dict[str, Any], *, scope: ObservationBinding | None = None,
+                    written_input: bool = False) -> ParseOutput:
         """`system/task_*` → one normalized `subagent` event.
 
         The CLI reports a sub-agent in four shapes (started / progress /
@@ -1243,7 +1465,8 @@ class ClaudeEventParser(EventParser):
         run_id = run if isinstance(run, str) and run else None
         tool = obj.get("tool_use_id")
         tool_use_id = tool if isinstance(tool, str) and tool else None
-        aliases = [entry for entry in self._tasks if entry.scope is scope and entry.task == task_id]
+        aliases = [entry for entry in self._active if entry.scope is scope and entry.task == task_id]
+        aliases.extend(entry for entry in self._tasks if entry.scope is scope and entry.task == task_id)
         matches = [entry for entry in aliases if (run_id and entry.run == run_id)
                    or (tool_use_id and entry.tool == tool_use_id)]
         if len(matches) > 1:
@@ -1259,14 +1482,35 @@ class ClaudeEventParser(EventParser):
             (not tool_use_id or not aliases[0].tool) and (not run_id or not aliases[0].run)
         ):
             known = aliases[0]
+        # Check proposed identities before merging aliases. A rejected replay
+        # must not mark a current task ambiguous or assign it an old run ID.
+        starting = subtype == "task_started" and (
+            known is None or known not in self._active and not known.awaiting_terminal and not known.terminal
+        )
+        if known is not None and known.requires_run and not known.matches_run(
+            run_id, tool_use_id, scope if written_input else None,
+        ):
+            return ParseOutput(activity=False)
+        bound = bool(scope and scope.identity and isinstance(obj.get("task_id"), str))
+        frame = _ClaudeTask(scope, task_id, run_id, tool_use_id)
+        if scope is not None and scope.identity:
+            if not self._can_claim_sources(
+                frame, known, starting=starting, written_input=written_input, has_aliases=bool(aliases),
+            ):
+                return ParseOutput(activity=False)
         if known is None:
             if aliases and not tool_use_id and not run_id:
                 return ParseOutput(activity=False)
             # Eviction of one colliding task must not make the other unique.
             for entry in aliases:
                 entry.ambiguous = True
-            known = _ClaudeTask(scope, task_id, run_id, tool_use_id, ambiguous=bool(aliases))
-            self._tasks.append(known)
+            known = frame
+            # Reuse within one input is invisible to the driver's binding
+            # map. Evicting an older summary cannot make a short ID unique.
+            known.ambiguous = bool(aliases) or (scope, ("task", "", task_id)) in self._spent_sources
+        if known in self._active or known.awaiting_terminal:
+            # This frame can supply a previously absent run or tool ID.
+            self._release_task_sources(known)
         known.run = run_id or known.run
         known.tool = tool_use_id or known.tool
         known.name = obj.get("subagent_type") or known.name
@@ -1280,8 +1524,45 @@ class ClaudeEventParser(EventParser):
         status = str(obj.get("status") or patch.get("status") or "running")
         # The CLI's terminal words are "completed" / "failed" / "cancelled";
         # anything else is still in flight.
-        if status not in ("completed", "failed", "cancelled"):
-            status = "running"
+        if status in ("completed", "failed", "cancelled"):
+            known.terminal = status
+        else:
+            status = known.terminal or "running"
+
+        # Update before handing observations to the bounded Owner mailbox.
+        # A gap between tasks invalidates even a click from this same attempt.
+        # A progress patch for an evicted task cannot prove it never ended.
+        if known.terminal:
+            known.awaiting_terminal = False
+            self._active.pop(known, None)
+        elif starting:
+            # If the live task arrives second, retain the same conflict on
+            # admission, even if this start itself displaces the summary.
+            if self._short_history_lost:
+                known.requires_run = True
+            elif self._history_incomplete:
+                for peer in self._tasks:
+                    if peer is not known and peer.task == task_id and self._missing_history(peer):
+                        known.note_collision(peer)
+            if not bound or len(self._active) >= _MAX_ACTIVE_TASKS:
+                known.awaiting_terminal = True
+            else:
+                if known in self._tasks:
+                    self._tasks.remove(known)
+                self._active[known] = not self._history_incomplete
+        if known not in self._active:
+            # Pin overflow aliases before summary eviction. A task-only
+            # terminal cannot reconstruct the original tool or run later.
+            if known.terminal or known.awaiting_terminal:
+                self._prevent_restart(known)
+            self._remember_task(known)
+        if known in self._active or known.awaiting_terminal:
+            self.task_sources.update(known.sources())
+        active = next((task.scope for task, verified in self._active.items() if verified), None)
+        if active is None:
+            self.held_work = None
+        elif self.held_work is None or self.held_work[0] is not active:
+            self.held_work = active, object()
 
         update = SubagentUpdate(
             task_id=task_id,

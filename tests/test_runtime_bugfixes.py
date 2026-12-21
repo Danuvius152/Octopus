@@ -293,7 +293,11 @@ async def test_publication_survives_registration_change_without_another_model_ru
         resumed = WikiWorker()
         resumed.manager = test_wiki_jobs.Curator(current)
         await resumed.run(jobs.user_id)
-        assert current.get(job["id"])["status"] == "completed"
+        assert current.get(job["id"])["status"] == "completed_with_attention"
+        checked = await current.verify(job["id"], manager)
+        assert checked["status"] == "completed"
+        assert checked["items"][0]["index_complete"]
+        assert manager.turns == 1
         assert current.store.path("Library/published.md").read_bytes() == published
         assert resumed.manager.turns == 0
     finally:
@@ -340,11 +344,17 @@ async def test_unconfirmed_recording_survives_rebinding_without_regeneration(job
         assert reference["request_id"] == manager.original_request_id
         assert reference["phase"] == "unknown" and reference["recording_state"] == "unconfirmed"
         retained = current.store.path("Library/unconfirmed.md").read_bytes()
-        attention = await test_wiki_jobs.process(current, trusted_readmit(current, job["id"]), manager)
+        with pytest.raises(WikiError, match="unknown"):
+            current.readmit(job["id"], [])
+        attention = await current.verify(job["id"], manager)
         assert attention["status"] == "completed_with_attention"
+        assert attention["items"][0]["status"] == "unknown"
+        with pytest.raises(WikiError, match="unknown"):
+            current.retry(job["id"])
         assert manager.turns == 1
         manager.committed = True
-        finished = await test_wiki_jobs.process(current, current.retry(job["id"]), manager)
+        finished = await current.verify(job["id"], manager)
+        assert finished["attempt"] == first["attempt"] and finished["receipts"] == first["receipts"]
         assert finished["status"] == "completed"
         assert manager.turns == 1
         assert current.store.path("Library/unconfirmed.md").read_bytes() == retained
@@ -413,11 +423,12 @@ async def test_rebinding_terminal_commit_failure_preserves_original_without_rege
         # The fault child really exited above; this is the startup owner's
         # previous-writer proof, not a guess based on absent in-memory state.
         current.recover_jobs(previous_writers_retired=True)
-        readmitted = trusted_readmit(current, proof["job_id"])
-        finished = await asyncio.wait_for(test_wiki_jobs.process(current, readmitted, manager), 5)
+        with pytest.raises(WikiError, match="unknown"):
+            current.readmit(proof["job_id"], [])
+        finished = await asyncio.wait_for(current.verify(proof["job_id"], manager), 5)
         # Rechecking the committed original request creates no new execution.
-        assert finished["attempt"] == readmitted["attempt"]
-        assert finished["status"] == ("completed" if committed else "completed_with_attention")
+        assert finished["attempt"] == original["attempt"]
+        assert finished["status"] == "completed"
         reference = finished["items"][0]["worker_request"]
         assert reference["request_id"] == proof["request_id"]
         assert reference["session_id"] == proof["session_id"]

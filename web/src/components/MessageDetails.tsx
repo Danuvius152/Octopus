@@ -3,10 +3,12 @@ import { IconArrowsMaximize, IconArrowsMinimize } from "@tabler/icons-react";
 import { shallow } from "zustand/shallow";
 import { accountFetch } from "../lib/accountFetch";
 import { acpMessagePartKey, foldAcpMessage } from "../lib/nativeOutput";
-import { sessions } from "../lib/sessionList";
+import { isSelectedChat, sessions } from "../lib/sessionList";
+import { rootSourceMatches } from "../lib/rootText";
 import { normalizeMessage, type MessageInput } from "../lib/turnOutcome";
 import { toolPatchFields } from "../lib/toolPatch";
 import { savedToolRowKey } from "../lib/versionedTool";
+import { toolReadKey } from "../lib/toolIdentity";
 import { useSessionStore, type Message, type ToolHistoryReadScope } from "../stores/sessionStore";
 
 export const SAVED_DETAIL_TIMEOUT_MS = 30_000;
@@ -29,7 +31,7 @@ export function parseSavedMessage(value: unknown, seq?: number): MessageInput {
 const noSavedReadSubscription = () => () => {};
 
 type SavedGet = (url: string | undefined) => Promise<unknown>;
-type ReadOptions = { publish?: boolean; enabled?: boolean; restartOnReconnect?: boolean };
+type ReadOptions = { publish?: boolean; enabled?: boolean; restartOnReconnect?: boolean; selectedOnly?: boolean };
 
 export function useSavedRead(sessionId: string, url: string | undefined, parse: (value: unknown) => MessageInput,
   options: ReadOptions = {}) {
@@ -39,7 +41,7 @@ export function useSavedRead(sessionId: string, url: string | undefined, parse: 
 
 /** One mounted resource owns all its GETs and publishes only a complete result. */
 function useSavedResource<T>(sessionId: string, resolve: (get: SavedGet) => Promise<T>,
-  { publish = false, enabled = true, restartOnReconnect = false, resourceKey }: ReadOptions & { resourceKey?: string }) {
+  { publish = false, enabled = true, restartOnReconnect = false, selectedOnly = false, resourceKey }: ReadOptions & { resourceKey?: string }) {
   // An old subscription can still read during the successor's first commit.
   // Share snapshots only within the same selector.
   const getScope = useMemo(() => {
@@ -114,7 +116,8 @@ function useSavedResource<T>(sessionId: string, resolve: (get: SavedGet) => Prom
       if (state.accountGeneration !== scope.account || state.messageWindows[sessionId] !== scope.messageWindow) controller.abort();
       // A manual tool read belongs to its connection only while in flight.
       // Keep a verified body for the lifetime of this row in the same view.
-      else if (operation.observation && (state.connected !== context.connected || !sessions.current(operation.observation))) {
+      else if ((selectedOnly && !isSelectedChat(sessionId, state)) ||
+          (operation.observation && (state.connected !== context.connected || !sessions.current(operation.observation)))) {
         controller.abort();
         setConnectionRevision(revision => revision + 1);
       }
@@ -145,7 +148,7 @@ function useSavedResource<T>(sessionId: string, resolve: (get: SavedGet) => Prom
       if (current()) setDetail((previous) => ({ owner: identity,
         body: body ?? (previous.owner === identity ? previous.body : null), error, busy: false }));
     }
-  }, [currentResource, identity, resolve, publish, canPublish, scope, sessionId, restartOnReconnect]);
+  }, [currentResource, identity, resolve, publish, canPublish, scope, sessionId, restartOnReconnect, selectedOnly]);
   const publicationScope = useCallback((): ToolHistoryReadScope | undefined =>
     canPublish() ? read.current?.scope : undefined, [canPublish]);
   return { body: detail.owner === identity ? detail.body : null,
@@ -180,7 +183,7 @@ export function useMessageDetail(sessionId: string, detailRef?: string | null, s
   { toolKey, enabled = true }: { toolKey?: string; enabled?: boolean } = {}) {
   const parse = useCallback((value: unknown) => {
     const body = parseSavedMessage(value, seq);
-    if (toolKey !== undefined && (toolKey !== savedToolRowKey(body) || body.session_id != null && body.session_id !== sessionId)) {
+    if (toolKey !== undefined && (toolKey !== toolReadKey(body) || body.session_id != null && body.session_id !== sessionId)) {
       throw new Error("The saved message does not match this call.");
     }
     return body;
@@ -195,9 +198,37 @@ interface MessageDetailsProps {
 }
 
 export function MessageDetails(props: MessageDetailsProps) {
+  if (props.message.root_text && props.message.body_state === "preview") return <RootMessageDetails {...props} />;
   return props.message.acpMessageParts
     ? <AcpMessageDetails {...props} parts={props.message.acpMessageParts} />
     : <SingleMessageDetails {...props} />;
+}
+
+function RootMessageDetails(props: MessageDetailsProps) {
+  const { sessionId, message } = props;
+  const selected = useSessionStore(state => isSelectedChat(sessionId, state));
+  const span = message.root_text!;
+  const source = message.runtime_metadata?.record?.source;
+  const detail = useSavedResource(sessionId, async get => {
+    const body = parseSavedMessage(await get(messageUrl(sessionId, message.seq, message.detail_ref)), message.seq);
+    const actual = body.runtime_metadata?.record?.source;
+    const purpose = body.runtime_metadata?.record?.text_purpose;
+    const prefix = span.truncated ? message.content!.slice(0, -1) : message.content!;
+    if (body.role !== "assistant" || body.type !== "text" || body.body_state === "preview" ||
+        body.session_id != null && body.session_id !== sessionId || body.identity_unavailable ||
+        !rootSourceMatches(body.runtime_metadata, span) || body.tool_input?.root_block_seq !== span.block_seq ||
+        body.tool_input.acp_session_message || body.root_text?.truncated ||
+        body.detail_ref != null && body.detail_ref !== message.detail_ref ||
+        (purpose !== "progress" && purpose !== "final_answer") || actual?.kind !== "acp" ||
+        (!message.identity_unavailable && (source?.kind !== "acp" || source.session_id !== actual.session_id ||
+          source.input_group_id !== actual.input_group_id)) || typeof body.content !== "string" ||
+        new TextEncoder().encode(body.content).length !== span.end || !body.content.startsWith(prefix)) {
+      throw new Error("The saved message does not match this text block.");
+    }
+    return body;
+  }, { enabled: selected, selectedOnly: true, restartOnReconnect: true,
+    resourceKey: JSON.stringify([message.seq, message.detail_ref, span.request_id, span.attempt_id, span.block_seq, span.end]) });
+  return <MessageDetailView {...props} detail={detail} />;
 }
 
 function AcpMessageDetails({ parts, ...props }: MessageDetailsProps & { parts: Message[] }) {
@@ -228,7 +259,7 @@ function AcpMessageDetails({ parts, ...props }: MessageDetailsProps & { parts: M
 function SingleMessageDetails(props: MessageDetailsProps) {
   const { sessionId, message, toolRecord } = props;
   const detail = useMessageDetail(sessionId, message.detail_ref, message.seq ?? undefined,
-    { toolKey: toolRecord && savedToolRowKey(toolRecord), enabled: message.body_state === "preview" });
+    { toolKey: toolRecord && toolReadKey(toolRecord), enabled: message.body_state === "preview" });
   return <MessageDetailView {...props} detail={detail} />;
 }
 

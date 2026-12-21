@@ -3,6 +3,7 @@
 from collections import Counter
 
 from ..mcp_result import model_result_bytes as model_result_bytes
+from . import source_confirmations
 from .line_coordinates import LineCoordinates
 from .model_response import fit_prefix, presentation
 from .store import WikiError
@@ -11,7 +12,7 @@ from .store import WikiError
 # Transport framing and a client's later context/output limits are separate.
 COMPACT_READ_MAX_BYTES = 32768
 COMPACT_ERROR_LIMIT = 3
-DOCUMENT_FIELDS = ("id", "path", "revision", "title", "kind", "quality", "characters", "stale")
+DOCUMENT_FIELDS = ("id", "path", "revision", "text_revision", "title", "kind", "quality", "characters", "stale", "error")
 INDEX_FIELDS = ("freshness", "index_epoch", "index_checked_at", "pending_changes", "index_status", "observer_mode")
 
 
@@ -35,7 +36,8 @@ def compact_document(document):
         warnings["limitations_count"] = len(limitations)
         if len(limitations) > 3 or any(len(str(item)) > 240 for item in limitations[:3]):
             warnings["limitations_truncated"] = True
-    sources = Counter(ref.get("status") for ref in metadata.get("source_refs", []) if ref.get("status") in {"changed", "missing", "unknown"})
+    sources = Counter(ref["status"] for ref in metadata.get("source_refs", [])
+                      if ref.get("status") in source_confirmations.REVIEW_STATUSES)
     if sources:
         warnings["sources"] = dict(sources)
     if warnings:
@@ -74,7 +76,7 @@ def compact_read(document, view="compact"):
             "content": passage, "end": document["start"] + length,
             "line_end": lines.line(length),
             "next_start": document["start"] + length if shortened else document["next_start"],
-            "status": "partial" if shortened else "ok", "response_budget_exhausted": shortened,
+            "status": document.get("status", "partial" if shortened else "ok"), "response_budget_exhausted": shortened,
         }
 
     return _fit(build, len(content))

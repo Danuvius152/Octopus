@@ -7,7 +7,7 @@ from pathlib import PurePosixPath
 
 from . import format as document_format
 from . import portable_metadata, resolver
-from .extract import extract
+from .extract import extract, transient_failure
 from .references import ParsedReference, candidate_keys, source_reference
 
 TABLES = {
@@ -75,12 +75,21 @@ def entries(metadata):
     return result
 
 
+def _source_text(path, raw):
+    # Settlement can archive an oversized external write. Source evidence
+    # needs the original text projection, never the HTML navigation tree.
+    return extract(raw, PurePosixPath(path).suffix.lower(), include_anchors=False)
+
+
 def metadata(db, doc_id, path, raw, management):
     if raw is None:
         return {}
-    extracted = extract(raw, PurePosixPath(path).suffix.lower())
-    text, result = extracted["text"], extracted["metadata"]
-    parsed = document_format.parse(text)
+    extracted = _source_text(path, raw)
+    return projected_metadata(db, doc_id, extracted, document_format.parse(extracted["text"]), management)
+
+
+def projected_metadata(db, doc_id, extracted, parsed, management):
+    """Keep source projection separate from the extractor's own metadata."""
     retained = {}
     if parsed.error:
         previous = db.execute("SELECT metadata FROM documents WHERE id=?", (doc_id,)).fetchone()
@@ -88,7 +97,7 @@ def metadata(db, doc_id, path, raw, management):
             old = json.loads(previous[0])
             if not old.get("frontmatter_error") or old.get("frontmatter_retained_from"):
                 retained = {key: old[key] for key in ("sources", "x_wiki") if key in old}
-    return _metadata(parsed, result, management, retained)
+    return _metadata(parsed, extracted["metadata"].copy(), management, retained)
 
 
 def _metadata(parsed, result, management, retained):
@@ -293,7 +302,7 @@ def _legacy_selection(db, selected, path, raw, management):
     """Prove the discrepancy from retained bytes without editing the old observation."""
     if raw is None:
         return False
-    extracted = extract(raw, PurePosixPath(path).suffix.lower())
+    extracted = _source_text(path, raw)
     parsed = document_format.legacy_empty_header(extracted["text"])
     if parsed is None:
         return False
@@ -439,8 +448,18 @@ def index(db, row, metadata):
     wanted = entries(metadata)
     head = db.execute("SELECT * FROM source_binding_head WHERE source_doc=?", (row["id"],)).fetchone()
     active = observation(db, head["observation_id"]) if head and head["observation_id"] else None
-    if head and head["pending_plan"]:
-        pending = json.loads(head["pending_plan"])
+    pending = json.loads(head["pending_plan"]) if head and head["pending_plan"] else None
+    # A failed extraction cannot disprove the declarations for these exact
+    # bytes. A staged write or restore owns its own evidence before the head.
+    proof = pending if pending is not None else active
+    if transient_failure(row["quality"], metadata):
+        if pending and pending.get("unknown_current"):
+            # This placeholder has no declarations yet. Sealing an empty list
+            # would let a retry resolve historical paths against today's vault.
+            return []
+        if proof and proof["source_doc"] == row["id"] and proof["revision"] == row["revision"]:
+            wanted = proof["entries"]
+    if pending is not None:
         if pending.get("unknown_current"):
             pending = plan(db, row["id"], row["path"], row["revision"], wanted,
                            pending["context"], prior={"entries": []}, historical=True)

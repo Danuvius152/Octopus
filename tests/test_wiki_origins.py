@@ -14,6 +14,7 @@ import pytest
 from server.wiki import origins, schema
 from server.wiki.history import WikiHistory, atomic
 from server.wiki.store import WikiError, WikiStore, revision
+from tests.wiki_app import journal_delete
 
 
 @pytest.fixture
@@ -278,30 +279,22 @@ def test_unobserved_human_edit_then_trash_restore_retains_bytes_and_invalid_payl
     doc, state, raw, _ = opaque_origin(history)
     edited = raw + b"A human edit before deletion.\n"
     history.store.path("note.md").write_bytes(edited)
-    trash_root = tmp_path / "trash"
-    archive = trash_root / "saved"
-    archive.mkdir(parents=True)
-    (archive / "info.json").write_text(json.dumps({"path": "note.md"}))
+    journal = history.state / "external-change.json"
     with history.locked():
         before = history.capture_external(["note.md"])
         if stale_claim:
             before["note.md"]["origin_state"] = state
-        deletion = {"version": 2, "source_binding_protocol": 1,
-                    "id": uuid.uuid4().hex, "before": before,
-                    "paths": ["note.md"], "actor": "human", "reason": "delete",
-                    "trash_root": str(trash_root)}
-        journal = external_journal(history, deletion)
-        history.store.path("note.md").rename(archive / "file")
+        archive, deletion = journal_delete(history, before, tmp_path / "trash")
         history.recover()
         assert not journal.exists()
         with history.store.connect() as db:
             if stale_claim:
                 db.execute("UPDATE app_trash SET origin_state=?", (json.dumps(state),))
-            restored = dict(db.execute("SELECT * FROM app_trash WHERE trash_id='saved'").fetchone())
+            restored = dict(db.execute("SELECT * FROM app_trash WHERE trash_id=?", (archive.name,)).fetchone())
         entry = {"version": 2, "source_binding_protocol": 1,
                  "id": uuid.uuid4().hex, "before": history.capture_external(["note.md"]),
                  "paths": ["note.md"], "actor": "human", "reason": "trash/restore",
-                 "restored": restored, "trash_id": "saved"}
+                 "restored": restored, "trash_id": archive.name}
         external_journal(history, entry)
         (archive / "file").rename(history.store.path("note.md"))
     history.recover()

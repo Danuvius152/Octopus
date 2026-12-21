@@ -30,6 +30,50 @@ async def test_compact_without_native_history_is_refused_without_message_or_wiki
     assert await manager.db.load_messages(session.id) == []
 
 
+@pytest.mark.parametrize("message,legacy_mode", [
+    ("/wiki\nmaintain Library/a.md", "maintain"), ("\ufeff/wiki\nmaintain Library/a.md", None),
+    ("/wiki\nmaintain\ufeff", "auto"), ("/wiki\n维护\ufeff ", "auto"),
+    ("/wiki maintain\ufeff", "auto"), ("\ufeff/wiki维护 Library/One.md", None),
+])
+async def test_command_replays_only_the_original_pre_upgrade_receipt(client, tmp_path, monkeypatch, message, legacy_mode):
+    from dataclasses import replace
+
+    manager = api.session_manager
+    agent = await manager.db.get_system_agent()
+    session = await manager.create_session(agent["id"], "Pre-upgrade", str(tmp_path), backend="codex")
+    starts = hold_model_runs(manager, monkeypatch)
+    context = admit(session_id=session.id, request_id="old-request", user_id=session.user_id,
+                    prompt="/wiki maintain Library/a.md")
+    old = replace(context, trusted_request=message, mode=legacy_mode or "auto",
+                  sources=context.sources if legacy_mode else (),
+                  maintenance=replace(context.maintenance, required_selections=(message,) if legacy_mode == "maintain" else ()))
+    payload = {"content": message, "attachment_ids": [], "attachments": [], "wiki_mode": legacy_mode,
+               "knowledge": encode(old), "trusted_request": message, "source": "human", "delivery_id": None,
+               "work_id": "old-work", "order": 1, "question_session_id": None, "question_id": None, "priority": False}
+    await manager.db.admit_client_submission(
+        session.id, "old-client", input_digest(payload), "old-request", payload=payload,
+        receipt={"accepted": True, "disposition": "accepted"},
+    )
+    await manager.db.complete_client_submission(
+        session.id, "old-request", owner="old-request", state="withdrawn", reason="withdrawn",
+    )
+    url = f"/api/sessions/{session.id}/submissions"
+    original = {"client_request_id": "old-client", "content": message, "expected_backend": "codex"}
+    retry = (await client.post(url, json=original)).json()
+    assert retry["request_id"] == "old-request" and retry["input"]["content"] == message
+    conflict = (await client.post(url, json=original | {"content": message + "x"})).json()
+    assert conflict["code"] == "submission_conflict"
+    changed = (await client.post(url, json=original | {"wiki_mode": "read"})).json()
+    assert changed["code"] == "submission_conflict"
+    assert not manager.dispatch_snapshot(session.id)["items"] and starts.empty()
+    if "\n" not in message:
+        return  # Fresh valid commands are exercised at the WS entry.
+    refused = (await client.post(url, json=original | {"client_request_id": "fresh"})).json()
+    assert refused["accepted"] is False and "first line" in refused["message"]
+    assert await manager.db.get_client_submission(session.id, "fresh") is None
+    assert not manager.dispatch_snapshot(session.id)["items"] and starts.empty()
+
+
 async def accepted_read_input(manager, session, *, damage=None):
     """An accepted current read input keeps its original payload and digest."""
     context = admit(session_id=session.id, request_id="old-request", user_id=session.user_id,

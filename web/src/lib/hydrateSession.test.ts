@@ -232,6 +232,11 @@ it.each(["claude-code", "codex"].flatMap((backend) => [false, true].map((newAtte
   }
 );
 
+function failedTaskIds() {
+  const failures = useSessionStore.getState().bgTaskReadFailures.s;
+  return failures && Array.from(failures.keys());
+}
+
 const backgroundTask = (id: string, fields: Partial<BgTask> = {}) => ({ id, session_id: "s", status: "completed", command: "echo", description: null, started_at: "start", completed_at: "finish",
   output_preview: "", has_output: false, preview_truncated: false, delivery_disposition: "unknown", delivery_error: "Old admission error", ...fields } as BgTask);
 
@@ -248,7 +253,7 @@ it.each([200, 503])("another task's newer HTTP %s cannot prevent this detail fro
   expect(useSessionStore.getState().bgTasks.s.find((row) => row.id === "a")).toMatchObject({
     output_preview: "Complete original output", delivery_disposition: null, delivery_error: null,
   });
-  expect(useSessionStore.getState().bgTaskReadFailures.s).toEqual(status === 503 ? ["b"] : undefined);
+  expect(failedTaskIds()).toEqual(status === 503 ? ["b"] : undefined);
 });
 
 it.each([false, true])("a list fills final output across an execution event while respecting delivery events (%s)", async (delivery) => {
@@ -300,7 +305,7 @@ it("a newer same-task failure owns only the error surface, leaving older success
   fresh.resolve(new Response("Unavailable", { status: 503 })); await newer;
   old.resolve(json(backgroundTask("a", { output_preview: "Saved output", delivery_error: null, delivery_disposition: null }))); await older;
   expect(useSessionStore.getState().bgTasks.s[0]).toMatchObject({ output_preview: "Saved output", delivery_error: null });
-  expect(useSessionStore.getState().bgTaskReadFailures.s).toEqual(["a"]);
+  expect(failedTaskIds()).toEqual(["a"]);
 });
 
 it.each([false, true])("a newer list only supersedes detail errors for tasks it returns (covered=%s)", async (covered) => {
@@ -319,9 +324,9 @@ it.each([false, true])("a newer list only supersedes detail errors for tasks it 
   await loadBgTaskSnapshot("s");
   detail.resolve(new Response(null, { status: 503 }));
   await older;
-  expect(useSessionStore.getState().bgTaskReadFailures.s).toEqual(covered ? undefined : [task.id]);
+  expect(failedTaskIds()).toEqual(covered ? undefined : [task.id]);
   await loadBgTaskSnapshot("s");
-  expect(useSessionStore.getState().bgTaskReadFailures.s).toEqual(covered ? undefined : [task.id]);
+  expect(failedTaskIds()).toEqual(covered ? undefined : [task.id]);
   await loadBgTaskSnapshot("s");
   expect(useSessionStore.getState().bgTaskReadFailures.s).toBeUndefined();
   retry.resolve(json(task));

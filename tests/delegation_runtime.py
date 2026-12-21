@@ -52,8 +52,7 @@ async def notification_runtime(tmp_path, monkeypatch, octopus_write_consumers):
         scope = verify(next(entry.credential for entry in context.mcp_servers if entry.key == "bg"))
         assert scope is not None
         starts.append((scope, context))
-        command = peer.argv(scope.session_id, str(tmp_path / f"{scope.run_lease_id}.result"))
-        return command, {"cwd": context.working_dir}
+        return peer.render(scope.session_id, str(tmp_path / f"{scope.run_lease_id}.result"), cwd=context.working_dir)
 
     monkeypatch.setattr(harness, "profile", process_profile(
         harness.profile, binary=sys.executable,

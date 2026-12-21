@@ -29,10 +29,37 @@ const result = (call: string, taskId: string): Message => ({
 });
 
 beforeEach(() => {
-  useSessionStore.setState({ token: "token", messages: {}, bgTasks: {}, delegations: {}, subagents: {}, lastAppliedSeq: {} });
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "token" }, true);
   vi.stubGlobal("fetch", vi.fn(async () => new Response("[]", { status: 200 })));
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+
+it("keeps both sides of a paired preview and rejects the wrong attempt at either full read", async () => {
+  const runtime_metadata = metadata("paired");
+  const call: Message = { role: "assistant", type: "tool_use", tool_name: "Bash", seq: 1, runtime_metadata,
+    body_state: "preview", detail_ref: "/api/sessions/parent/messages/1", tool_input: { command: "short" } };
+  const settlement: Message = { role: "tool", type: "tool_result", seq: 2, runtime_metadata,
+    body_state: "preview", detail_ref: "/api/sessions/parent/messages/2", content: "short output" };
+  const input = { ...call, body_state: "inline", tool_input: { command: "original command" } };
+  const output = { ...settlement, body_state: "inline", content: "original output" };
+  const other = { ...runtime_metadata, attempt_id: "different" };
+  vi.stubGlobal("fetch", vi.fn()
+    .mockResolvedValueOnce(Response.json({ ...input, runtime_metadata: other }))
+    .mockResolvedValueOnce(Response.json(input))
+    .mockResolvedValueOnce(Response.json({ ...output, runtime_metadata: other }))
+    .mockResolvedValueOnce(Response.json(output)));
+  const [row] = nativeChatMessages([call, settlement]);
+  render(<MessageBubble sessionId="parent" message={row} />);
+  for (const name of [/Bash/, /Result/]) {
+    fireEvent.click(screen.getByRole("button", { name }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("does not match");
+    fireEvent.click(screen.getByRole("button", { name: "Retry full message" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  }
+  expect(await screen.findByText("original output")).toBeVisible();
+  expect(screen.getByText("original command", { selector: "pre" })).toBeVisible();
+  expect(fetch).toHaveBeenCalledTimes(4);
+});
 
 it.each(["live", "history"])("binds identical bg commands and repeated provider IDs correctly in %s order", async (mode) => {
   const old = toolUse("call-old");
@@ -86,7 +113,7 @@ it.each([false, true])("uses the cold-window settlement for the background card 
         detail_ref: "/api/sessions/parent/messages/2" }] }) },
   ] });
   useSessionStore.getState().setBgTasks("parent", [task("actual", "running")]);
-  useSessionStore.setState({ bgTaskReadFailures: { parent: ["actual"] } });
+  useSessionStore.getState().setAuxiliaryTaskFailure("parent", "actual", "Could not read summary");
   const [view] = nativeChatMessages(useSessionStore.getState().messages.parent);
   render(<><MessageBubble sessionId="parent" message={view} /><SessionAuxiliaryNotice sessionId="parent" /></>);
   expect(screen.getByTitle("Cancel this background task")).toBeVisible();
@@ -155,7 +182,7 @@ it.each(["reference", "standalone", "live"])("shares the original result and def
   if (variant === "live") handleWsMessage({ type: "tool_result", session_id: "parent", seq, runtime_metadata,
     output: "Preview of saved settlement", ...deferred });
   useSessionStore.getState().setBgTasks("parent", [running]);
-  useSessionStore.setState({ bgTaskReadFailures: { parent: [taskId] } });
+  useSessionStore.getState().setAuxiliaryTaskFailure("parent", taskId, "Could not read summary");
   vi.mocked(fetch).mockImplementation(async (url) => url === `${ref}?view=browser`
     ? Response.json({ role: "tool", type: "tool_result", seq: 2, content: "Saved settlement",
       runtime_metadata: { ...runtime_metadata, receipt: { kind: "bg", task_id: taskId } } })

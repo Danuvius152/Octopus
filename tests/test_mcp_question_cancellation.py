@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -92,7 +93,9 @@ async def test_agy_ask_post_stream_loss_retires_the_original_relay_calls(
     config.write_text(json.dumps({"url": f"http://127.0.0.1:{api.port}/mcp/ask/mcp",
                                   "bearer": token, "setup_timeout": 3}))
     script = Path(__file__).resolve().parents[1] / "server/harness/_agy_ask_stdio.py"
-    worker = StdioServerParameters(command=sys.executable, args=[str(script), str(config)])
+    worker = StdioServerParameters(command=sys.executable, args=[
+        str(script), str(config), hashlib.sha256(config.read_bytes()).hexdigest(),
+    ])
     try:
         async with stdio_client(worker) as (read, write), ClientSession(read, write) as mcp:
             await mcp.initialize()

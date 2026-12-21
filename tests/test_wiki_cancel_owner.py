@@ -194,6 +194,10 @@ async def test_failed_bg_cleanup_still_cancels_and_joins_every_original_resource
     job = jobs.maintain("cleanup-failure", "", "Review both", ["Library/first.md", "Library/second.md"], None, [], "human")
     job = jobs.update(job["id"], status="running")
     first = job_execution.prepare(jobs, job, job["items"][:1], "first-session", "first-request")
+    # Another admission requires a known original outcome. Cancellation still
+    # has to drain both scopes, including cleanup left by the settled request.
+    job_execution.transition(jobs, job["id"], first, "settled",
+                             terminal={"request_id": "first-request", "status": "success"})
     job = jobs.get(job["id"])
     job_execution.prepare(jobs, job, job["items"][1:], "second-session", "second-request")
     entered, release = asyncio.Event(), asyncio.Event()

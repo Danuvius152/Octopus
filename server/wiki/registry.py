@@ -30,6 +30,11 @@ from .store import WikiError, WikiStore
 logger = logging.getLogger(__name__)
 
 
+def _recovery_failure(error: BaseException) -> WikiError:
+    status = 409 if isinstance(error, WikiError) and error.status == 409 else 503
+    return WikiError(f"Wiki recovery failed; durable evidence retained: {error}", status)
+
+
 @dataclass(eq=False)
 class Construction:
     owner: str | None
@@ -479,7 +484,7 @@ class WikiRegistry:
                     return existing
                 failure = self._recovery_results.get((str(state), config["vault_id"]))
                 if failure is not None:
-                    raise WikiError(f"Wiki recovery failed; durable evidence retained: {failure}", 503) from failure
+                    raise _recovery_failure(failure) from failure
                 if outer_account or outer_history:
                     raise WikiError("Prepare the current Wiki Store before entering locked work", 503)
                 waiting = next((entry for entry in self._constructing if entry.owner == user_id
@@ -491,7 +496,7 @@ class WikiRegistry:
             if not waiting.finished.wait(30):
                 raise WikiError("Wiki recovery is still running; ordinary access remains closed", 503)
             if waiting.failure is not None and not waiting.revoked and waiting.config == config:
-                raise WikiError(f"Wiki recovery failed; durable evidence retained: {waiting.failure}", 503) from waiting.failure
+                raise _recovery_failure(waiting.failure) from waiting.failure
             return self._store(user_id)
         candidate = None
         retire = []
@@ -513,9 +518,8 @@ class WikiRegistry:
             candidate = WikiStore(Path(config["root"]), state, config["vault_id"], on_construct=acquired,
                                   health=self.health, defer_recovery=True)
             with candidate.connect() as db:
-                protocols.require(db, "registration")
-                db.execute("INSERT OR IGNORE INTO wiki_protocols VALUES('registration_config',1)")
-                protocols.require(db, "registration_config")
+                protocols.require_store_reader(db)
+                protocols.require_registration(db)
             self._prepare_store(candidate, permit)
             with account, self.registration_lock(user_id), self._lock:
                 self._require_construction(permit)
@@ -566,9 +570,14 @@ class WikiRegistry:
         key = (str(candidate.state.resolve()), config["vault_id"])
         if key in self._recovery_results:
             if error := self._recovery_results[key]:
-                raise WikiError(f"Wiki recovery failed; durable evidence retained: {error}", 503) from error
+                raise _recovery_failure(error) from error
+            # A later application writer may have left a pending intent
+            # after this vault's successful recovery was cached.
             with candidate.connect() as db:
+                withdrawing = protocols.require_store_reader(db)
                 checked = db.execute("SELECT checked_at FROM index_state WHERE singleton=1").fetchone()[0]
+            if withdrawing or protocols.external_pending(candidate.state):
+                WikiHistory(candidate).recover()
             if checked is None:
                 candidate.refresh()
             return

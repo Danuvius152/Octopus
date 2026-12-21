@@ -528,6 +528,34 @@ async def test_stderr_drains_literal_json_escape_at_reader_boundary(tmp_path, ca
         assert fields["detail"].endswith("[redacted]\tvisible") and fields["region"] == "east"
 
 
+async def test_vendor_and_proxy_header_context_in_stderr(tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    marked = "synthetic-quote-" * 60
+    diagnostic = (
+        "datadogapikey=" + "synthetic-vendor-" * 600
+        + "\nProxy-Authorization: Token " + "synthetic-proxy-" * 600
+        + "\nAuthorization: Digest username=\"alice\", response=\"" + marked + "\""
+        + "\nCookie: \"mode=dark\"; session_id=" + marked
+        + "\nDenied region=east\n"
+        + json.dumps({"detail": "Proxy-Authorization: Token " + marked, "region": "north"}) + "\n"
+        + json.dumps({"Cookie": marked, "region": "after-cookie", "retry_count": 47}) + "\n"
+        + json.dumps({"X-Vendor-Api-Key": marked, "region": "after-vendor"}) + "\n"
+    )
+    (tmp_path / "diagnostic.txt").write_text(diagnostic)
+    script = ('import sys; from pathlib import Path; sys.stderr.write(Path("diagnostic.txt").read_text()); '
+              'print(\'{"type":"result"}\', flush=True)')
+    run = Harness(_profile(script)).create_run(RunConfig(mcp_servers=[]))
+    try:
+        await run.start("diagnostic", str(tmp_path))
+        await asyncio.wait_for(_collect(run), 5)
+    finally:
+        await run.stop()
+    for text in (caplog.text, run.stderr_text):
+        assert "Denied region=east" in text and "[redacted]" in text
+        assert "north" in text and "after-cookie" in text and "after-vendor" in text and "retry_count" in text
+        assert not any(part in text for part in ("synthetic-vendor", "synthetic-proxy", "synthetic-quote"))
+
+
 async def test_cookie_json_credentials_never_reach_stderr_logs_or_tail(tmp_path, caplog):
     caplog.set_level(logging.INFO)
     value = "name='opaque-cookie-first-" * 1000 + '"opaque-cookie-tail'

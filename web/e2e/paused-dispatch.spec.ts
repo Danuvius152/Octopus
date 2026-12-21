@@ -2,11 +2,12 @@ import { accountToken, enterAccountCredentials } from "./current-account";
 import { expect, test, type Page } from "./test";
 import { systemAgentId } from "./system-agent";
 
-test("real idle Stop and Resume synchronize dispatch pause across browser clients", async ({ page, context, request }) => {
+test("idle Stop is refused and a targeted Stop and Resume synchronize both clients", async ({ page, context, request }) => {
   const api = "http://localhost:8765/api";
   const headers = { Authorization: `Bearer ${accountToken()}` };
   const created = await request.post(`${api}/sessions`, {
-    headers, data: { agent_id: await systemAgentId(request, `${api}/sessions`, headers), name: `Idle remote dispatch ${Date.now()}`, backend: "codex" },
+    headers, data: { agent_id: await systemAgentId(request, `${api}/sessions`, headers), name: `Remote dispatch ${Date.now()}`,
+      backend: "codex", model: "fixture-steering" },
   });
   expect(created.ok()).toBeTruthy();
   const session = await created.json();
@@ -38,13 +39,25 @@ test("real idle Stop and Resume synchronize dispatch pause across browser client
         resolve();
       };
     }), { sessionId: session.id, snapshot });
-    await expect(page.getByText("Paused · 0 pending")).toBeVisible();
-    await expect(observer.getByText("Paused · 0 pending")).toBeVisible();
     const readPause = async () => {
       const response = await request.get(`${api}/sessions/${session.id}`, { headers });
       expect(response.ok()).toBeTruthy();
       return (await response.json()).dispatch_state.paused;
     };
+    await expect.poll(() => page.evaluate(() => {
+      const { frames } = (window as unknown as { dispatchProbe: { frames: Record<string, unknown>[] } }).dispatchProbe;
+      return frames.find(frame => frame.type === "command_receipt" && frame.operation === "interrupt");
+    })).toMatchObject({ accepted: false, code: "stale_command" });
+    expect(await readPause()).toBe(false);
+
+    // The offline peer keeps a real request open. Stop must name that target.
+    const composer = page.locator(".chat-input-bar");
+    await composer.locator("textarea").fill("Wait for the helper");
+    await composer.getByRole("button", { name: "Send message", exact: true }).click();
+    await expect(composer.getByRole("button", { name: "Send to running turn", exact: true })).toBeVisible();
+    await composer.getByRole("button", { name: "Stop", exact: true }).click();
+    await expect(page.getByText("Paused · 0 pending")).toBeVisible();
+    await expect(observer.getByText("Paused · 0 pending")).toBeVisible();
     await expect.poll(readPause).toBe(true);
     await page.getByRole("button", { name: "Resume processing" }).click();
     await expect.poll(readPause).toBe(false);
@@ -53,7 +66,8 @@ test("real idle Stop and Resume synchronize dispatch pause across browser client
     await expect.poll(() => page.evaluate((sessionId: string) => {
       const probe = (window as unknown as { dispatchProbe: { frames: Record<string, unknown>[] } }).dispatchProbe;
       return probe.frames.filter((frame) => frame.type === "dispatch_state" && frame.session_id === sessionId)
-        .map((frame) => (frame.dispatch_state as { paused: boolean }).paused);
+        .map((frame) => (frame.dispatch_state as { paused: boolean }).paused)
+        .filter((paused, index, states) => paused !== (states[index - 1] ?? false));
     }, session.id)).toEqual([true, false]);
   } finally {
     await page.evaluate(() => {

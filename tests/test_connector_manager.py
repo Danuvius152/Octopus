@@ -5,7 +5,6 @@ lock that refreshes exactly once under concurrency), and agent enablement."""
 from __future__ import annotations
 
 import asyncio
-import sqlite3
 import time
 from datetime import UTC, datetime
 
@@ -22,6 +21,7 @@ from server.crypto import decrypt
 from server.database import Database
 from server.oauth_providers import OAuthTokenSet
 from server.users import UserManager
+from tests.connector_runtime import capture_rejected_secret
 
 ACCESS_TOKEN = "test-access-4f50fcb687c9436fa736685c97f93634"
 REFRESH_TOKEN = "test-refresh-e2f103670a924731a943dd879a72ef18"
@@ -210,6 +210,8 @@ async def test_owned_rotation_shutdown_keeps_received_response_and_observes_fail
             "BEGIN SELECT RAISE(ABORT, 'rotated token save rejected'); END"
         )
         await database.conn.commit()
+        rejected = capture_rejected_secret(monkeypatch, database.conn, installation["id"],
+                                           original, ACCESS_TOKEN, REFRESH_TOKEN, ROTATED_TOKEN)
     entered, release = asyncio.Event(), asyncio.Event()
     refresh = provider.refresh
 
@@ -235,19 +237,23 @@ async def test_owned_rotation_shutdown_keeps_received_response_and_observes_fail
             assert manager.drain_blockers()
             assert await database.get_connector_installation(installation["id"])
             monkeypatch.setattr(connector_manager, "_REFRESH_SHUTDOWN_SECONDS", shutdown_budget)
-        stopping = asyncio.create_task(database.close() if closing == "db_close" else manager.shutdown())
+        stopping = asyncio.create_task(manager.shutdown() if closing == "timeout" else database.close())
         await asyncio.sleep(0)  # The actual owner joins the outstanding rotation.
         assert not stopping.done()
         release.set()
         if closing == "save_failure":
-            with pytest.raises(RuntimeError, match="during shutdown") as failed:
+            with pytest.raises(RuntimeError, match="connection kept open") as failed:
                 await asyncio.wait_for(stopping, 2)
-            assert isinstance(failed.value.__cause__, sqlite3.IntegrityError)
+            assert "during shutdown" in str(failed.value.__cause__)
+            assert len(rejected) == 1 and rejected[0] != original
             diagnostic = "\n".join(record.getMessage() for record in caplog.records
                                    if record.name == "server.connector_manager")
             assert "sqlite3.IntegrityError" in diagnostic
             assert "rotated token save rejected" in diagnostic
             assert "_save_refresh_result" in diagnostic
+            for encrypted in (original, rejected[0]):
+                assert encrypted[32:64] not in caplog.text
+            assert failed.value.__cause__.__cause__ is None
             assert not any(secret in caplog.text for secret in (ACCESS_TOKEN, REFRESH_TOKEN, ROTATED_TOKEN, "csec"))
             assert await database.get_connector_secret(installation["id"]) == original
             assert not (await database.get_connector_installation(installation["id"]))["needs_reconnect"]

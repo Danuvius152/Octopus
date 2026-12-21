@@ -115,6 +115,9 @@ class _ExecutionModelState:
 class _NativeModelState:
     scope: _NativeModelScope
     directory_revision: str
+    # A switch learns the default model only after launch. A refresh in
+    # this context fences its incidental result even if the refresh fails.
+    refresh_generation: object = field(default_factory=object)
     current: tuple[float, NativeModelDefaults] | None = None
     execution: _ExecutionModelState | None = None
     # Only cached and in-flight target observations keep confirmations alive.
@@ -186,8 +189,6 @@ class Harness:
             self._processes.require_probe_available(probe_resource)
 
         async def collect(before_spawn: Callable[[str], None] | None = None) -> ModelSettings:
-            observer = asyncio.current_task()
-            assert observer is not None
             try:
                 with self._processes.admit(timeout, probe_resource=probe_resource) as operation:
                     if track_retirement is not None:
@@ -202,9 +203,7 @@ class Harness:
                     raise failure
                 return catalog
             except RetirementUnconfirmed as error:
-                # The execution timer has withdrawn its own cancellation here.
-                if error.cancellation is not None and observer.cancelling() > operation.initial_cancellations:
-                    raise error.cancellation
+                error.propagate_cancellation(operation)
                 if failure := probe_exit_error((operation.retired,)):
                     raise failure from error
                 raise HarnessOneshotError("timeout", "The model probe exited at the cleanup deadline. Retry now.") from error
@@ -299,16 +298,26 @@ class Harness:
         cached_defaults = native.current if native.scope in self._native_model_defaults else None
         if native_defaults_only and cached_defaults is not None:
             return with_cached_defaults(ModelSettings())
-        cached = self._model_settings_cache.get(key)
+        # An ACP default request and an explicit selection of that model
+        # must see the same controls, including a reduced effort list.
+        host_lookup = self.backend == "antigravity-cli" and model == ""
+        lookup_key = (*context, native.current[1].model) if host_lookup and native.current else key
+        cached = self._model_settings_cache.get(lookup_key)
         if not refresh and cached is not None and cached[0] > time.monotonic():
             observed = cached[1]
-            if not superseded_refusal(observed) and (observed.refused or host_pair_matches(observed.catalog)):
+            if observed.refused:
+                if not host_lookup and not superseded_refusal(observed):
+                    return observed.catalog
+            elif host_pair_matches(observed.catalog):
                 return observed.catalog
         if cached_only:
             return with_cached_defaults(self.model_settings(credential))
 
         async def publish(active: _ModelDiscoveryState) -> ModelSettings:
             launched_at = time.monotonic()
+            if refresh:
+                native.refresh_generation = object()
+            generation = native.refresh_generation
             execution = None
 
             def capture_probe_launch(executable: str) -> None:
@@ -330,19 +339,54 @@ class Harness:
                 defaults = NativeModelDefaults(catalog.default_model, catalog.default_reasoning_effort)
                 self._remember_native_model_defaults(native, launched_at, defaults, execution=execution)
                 catalog.native_evidence = self._native_evidence(execution, launched_at, defaults)
+            initial, catalog.initial_catalog = catalog.initial_catalog, None
+            if (catalog.default_model and generation is native.refresh_generation
+                    and native.current is not None and native.current[0] == launched_at
+                    and launched_at >= active.published_at):
+                initial_key = (*context, catalog.default_model)
+                previous = self._model_settings_cache.get(initial_key)
+                pending = self._model_discovery_states.get(initial_key)
+                if catalog.withdrawn_default:
+                    # An in-progress save rechecks this key before commit.
+                    if previous is not None and previous[1].launched_at <= launched_at:
+                        del self._model_settings_cache[initial_key]
+                    if pending is not None:
+                        pending.published_at = max(pending.published_at, launched_at)
+                    if host := self._model_discovery_states.get((*context, "")):
+                        host.published_at = max(host.published_at, launched_at)
+                # Unchanged controls retain their original lifetime. A new
+                # effort list must also disqualify a pending save of the old one.
+                elif initial is not None and (
+                    previous is None or previous[0] <= launched_at or previous[1].refused
+                    or not host_pair_matches(previous[1].catalog)
+                    or previous[1].catalog.efforts_for(initial.default_model) != initial.efforts_for(initial.default_model)
+                ):
+                    initial.native_evidence = catalog.native_evidence
+                    record(initial_key, initial, launched_at, pending)
+            target_key = (*context, catalog.default_model) if host_lookup and catalog.default_model else key
+            record(target_key, catalog, launched_at, active)
+            return catalog
+
+        def record(target_key: _ModelKey, catalog: ModelSettings, launched_at: float,
+                   active: _ModelDiscoveryState | None = None) -> None:
             observation = _ModelObservation(catalog, launched_at)
             catalog.directory_revision = native.directory_revision
+            # An incomplete effort can explain a failed preview, but cannot
+            # replace good controls. A complete target refusal can.
+            authoritative = catalog.unverified_control is None and (
+                catalog.models_verified is True or catalog.catalog_error is None
+            )
 
             def project() -> ModelSettings:
                 verify_revision()
                 if catalog.remaining_ms is not None and not catalog.remaining_ms():
                     raise HarnessOneshotError("unavailable", "Model verification expired. Check the current settings again.")
-                latest = self._model_settings_cache.get(key)
-                if (catalog.models_verified is True and latest is None
+                latest = self._model_settings_cache.get(target_key)
+                if (authoritative and catalog.models_verified is True and latest is None
                         or (latest is not None and latest[1].launched_at > observation.launched_at and latest[1].catalog != catalog)
                         or superseded_refusal(observation)):
                     raise HarnessOneshotError("unavailable", "The model directory changed during verification. Try again.")
-                if model and observation.refused and not host_pair_matches(catalog):
+                if target_key[3] and observation.refused and not host_pair_matches(catalog):
                     # The refusal still applies to the explicit target. Its
                     # model list and options belong to a superseded snapshot.
                     assert native.current is not None
@@ -357,20 +401,24 @@ class Harness:
                 return catalog
 
             catalog.current_projection = project
-            # A complete ACP reply can disconfirm a target while still
-            # providing valid native defaults. A CLI fallback cannot.
-            authoritative = catalog.models_verified is True or catalog.catalog_error is None
-            if authoritative and observation.launched_at >= active.published_at:
+            if authoritative and (active is None or observation.launched_at >= active.published_at):
                 # Refresh generations isolate callers. Only a newer
                 # authoritative observation can displace the evidence.
-                active.published_at = observation.launched_at
-                previous = self._model_settings_cache.get(key)
+                if active is not None:
+                    active.published_at = observation.launched_at
+                # The two request forms have separate producers. Preserve
+                # ordering even if this cache entry is evicted before the
+                # other producer finishes.
+                if self.backend == "antigravity-cli" and target_key[3] == catalog.default_model and catalog.default_model:
+                    alias = target_key if host_lookup else (*context, "")
+                    if other := self._model_discovery_states.get(alias):
+                        other.published_at = max(other.published_at, launched_at)
+                previous = self._model_settings_cache.get(target_key)
                 if previous is None or observation.launched_at >= previous[1].launched_at:
-                    _remember(self._model_settings_cache, key, observation, observed_at=observation.launched_at)
-                    expires = self._model_settings_cache[key][0]
+                    _remember(self._model_settings_cache, target_key, observation, observed_at=observation.launched_at)
+                    expires = self._model_settings_cache[target_key][0]
                     catalog.observed_at = launched_at
                     catalog.remaining_ms = lambda: remaining_ms(expires)
-            return catalog
 
         return await self._model_discovery_flight(
             key, (flight_authority, native_defaults_only), publish, refresh=refresh, directory_fd=directory_fd,
@@ -589,7 +637,7 @@ class Harness:
         capture = None
         if config is not None and config.user_id is not None and profile.model_discovery_identity is not None:
             capture = partial(self._capture_model_defaults, owner=config.user_id, credential=config.credential_id)
-        return HarnessRun(profile, config, capture_model_defaults=capture, short_processes=self._processes)
+        return HarnessRun(profile, config, capture_model_defaults=capture)
 
     def _capture_model_defaults(
         self, directory: os.stat_result, identity: Hashable, binding: Hashable | None, started: float, *,
@@ -831,6 +879,11 @@ class Harness:
             raise HarnessOneshotError("not_found", f"{binary} CLI not found") from error
         except LaunchConfigurationError as error:
             raise HarnessOneshotError("configuration", str(error)) from error
+        except RetirementUnconfirmed as error:
+            error.propagate_cancellation(operation)
+            raise HarnessOneshotError(
+                "exit_unconfirmed", "Could not confirm that the text helper stopped.",
+            ) from error
         except ManagedExecutionTimeout as error:
             raise HarnessOneshotError("timeout", "one-shot call timed out") from error
 

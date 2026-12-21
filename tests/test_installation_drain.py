@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from contextlib import asynccontextmanager, closing
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -24,7 +25,13 @@ from server.bg_tasks import BgTaskManager
 from server.config import settings
 from server.database import Database
 from server.delegations import DelegationManager
-from server.harness import Harness, OneshotAdapter, OneShotContext, get_harness
+from server.harness import (
+    Harness,
+    HarnessOneshotError,
+    OneshotAdapter,
+    OneShotContext,
+    get_harness,
+)
 from server.harness.registry import _REGISTRY
 from server.installation_admission import InstallationAdmission
 from server.service_health import ServiceHealth
@@ -34,7 +41,6 @@ from server.wiki import jobs as wiki_jobs
 from server.wiki.registry import WikiRegistry
 from server.wiki.store import WikiError
 from tests.accounts import create_account
-from tests.harness_profiles import oneshot_with_builder
 
 
 @pytest.fixture
@@ -222,37 +228,61 @@ async def test_handoff_observes_original_oauth_task_then_seals_login_admission(i
         await manager.shutdown()
 
 
-@pytest.mark.parametrize("interruption", ["cancelled", "timeout"])
+@pytest.mark.parametrize("interruption", ["cancel", "cancel_twice", "execution_timeout"])
 async def test_oneshot_unknown_keeps_original_process_in_handoff_drain(
     installation, tmp_path, monkeypatch, interruption, short_process_shutdown,
 ):
     from dataclasses import replace
 
+    from server import process_groups
+    from server.harness.private_settings import PrivateSettings
+
     running = installation
     spawn = asyncio.create_subprocess_exec
+    wait_group_exit = process_groups.wait_group_exit
     created = asyncio.get_running_loop().create_future()
     release = asyncio.Event()
+    timed_out = interruption == "execution_timeout"
 
     async def late_handle(*argv, **kwargs):
         process = await spawn(*argv, **kwargs)
-        created.set_result(process)
-        await release.wait()
+        created.set_result((process, Path(argv[3])))
+        if not timed_out:
+            await release.wait()
         return process
 
+    async def late_exit(pid, **kwargs):
+        await wait_group_exit(pid, **kwargs)
+        await release.wait()
+
+    def argv(ctx):
+        return [sys.executable, "-c", "import time; time.sleep(60)", "settings"], {
+            "cwd": str(tmp_path), "private_settings": PrivateSettings(3, {"env": {}}),
+        }
+
     monkeypatch.setattr(asyncio, "create_subprocess_exec", late_handle)
+    monkeypatch.setattr(process_groups, "wait_group_exit", late_exit)
     harness = Harness(replace(get_harness("codex").profile, binary=sys.executable,
-        oneshot=oneshot_with_builder(get_harness("codex").profile, lambda ctx: ([sys.executable, "-c", "import time; time.sleep(60)"], {"cwd": str(tmp_path)}))))
+        oneshot=OneshotAdapter.strict(argv, str)))
     monkeypatch.setitem(_REGISTRY, "codex", harness)
-    calling = asyncio.create_task(harness.run_oneshot(OneShotContext(prompt="original")))
-    process = await asyncio.wait_for(created, 2)
+    calling = asyncio.create_task(harness.run_oneshot(OneShotContext(prompt="original"), timeout=0 if timed_out else 90))
+    process, settings_path = await asyncio.wait_for(created, 2)
     try:
-        calling.cancel("first cancellation")
-        await asyncio.sleep(0)
-        if interruption == "cancelled":
-            calling.cancel("second cancellation")
-        with pytest.raises(RuntimeError, match="retirement.*unconfirmed"):
-            await asyncio.wait_for(asyncio.shield(calling), 3)
-        assert process.returncode is None
+        if timed_out:
+            with pytest.raises(HarnessOneshotError) as failed:
+                await asyncio.wait_for(calling, 3)
+            assert failed.value.code == "exit_unconfirmed"
+            assert process.returncode is not None
+        else:
+            calling.cancel("first cancellation")
+            await asyncio.sleep(0)
+            if interruption == "cancel_twice":
+                calling.cancel("second cancellation")
+            with pytest.raises(asyncio.CancelledError, match="first cancellation"):
+                async with asyncio.timeout(3):
+                    await calling
+            assert process.returncode is None
+        assert settings_path.is_file()
         refused = await running.client.post("/api/installation/quiesce", json={"request_id": str(uuid4())})
         assert refused.status_code == 409
         assert any("harness" in reason for reason in refused.json()["blockers"])
@@ -261,6 +291,7 @@ async def test_oneshot_unknown_keeps_original_process_in_handoff_drain(
         async with asyncio.timeout(2):
             while harness.drain_blockers():
                 await asyncio.sleep(0)
+        assert not settings_path.parent.exists()
         accepted = await running.client.post("/api/installation/quiesce", json={"request_id": str(uuid4())})
         assert accepted.status_code == 200
         with pytest.raises(Exception, match="closing|shutting down"):
@@ -298,8 +329,9 @@ async def test_failed_oneshot_cleanup_remains_a_handoff_blocker(installation, tm
         ), lambda output: output),))
     monkeypatch.setitem(_REGISTRY, "codex", harness)
     try:
-        with pytest.raises(RuntimeError, match="retirement.*unconfirmed"):
+        with pytest.raises(HarnessOneshotError) as failed:
             await harness.run_oneshot(OneShotContext(prompt="original"))
+        assert failed.value.code == "exit_unconfirmed"
         refused = await installation.client.post("/api/installation/quiesce", json={"request_id": str(uuid4())})
         assert refused.status_code == 409
         assert any("harness" in reason for reason in refused.json()["blockers"])

@@ -9,6 +9,7 @@ changed.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any
 
 from .applications import require_application_writable
@@ -80,8 +81,10 @@ class BgTasksMixin(DatabaseBase):
         timeout_seconds: int | None = None,
         work_id: str | None = None,
         knowledge_context: str | None = None,
+        *,
+        before_commit: Callable[[], None] | None = None,
     ) -> None:
-        async with self.transaction(write=True) as tx:
+        async with self.transaction(write=True, before_commit=before_commit) as tx:
             await require_application_writable(tx, session_id)
             await tx.execute(
                 "INSERT INTO bg_tasks "

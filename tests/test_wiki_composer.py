@@ -20,6 +20,14 @@ CASES = json.loads(
 
 @pytest.mark.parametrize("case", CASES)
 def test_wiki_command_cases(case):
+    if case.get("verifyPath"):
+        # The envelope alone cannot confirm an exact filename.
+        assert explicit_mode(case["message"]) == "maintain"
+        return
+    if case["mode"] == "rewrite":
+        with pytest.raises(ValueError, match="first line"):
+            explicit_mode(case["message"])
+        return
     assert explicit_mode(case["message"]) == case["mode"]
 
 
@@ -28,11 +36,11 @@ def test_read_cancels_maintenance_and_keeps_shared_lookup(case):
     assert explicit_mode(case["message"], "read") == "read"
 
 
-async def submit_composer(runtime, monkeypatch, tmp_path, message, selection):
+async def submit_composer(runtime, monkeypatch, tmp_path, message, selection, *, rewrite=False):
     manager, db, bearer = runtime
     agent = await db.get_system_agent()
     session = await manager.create_session(agent['id'], 'Wiki composer', str(tmp_path), backend='codex')
-    hold_model_runs(manager, monkeypatch)
+    starts = hold_model_runs(manager, monkeypatch)
     payload = {'type': 'send_message', 'session_id': session.id, 'content': message,
                "expected_backend": "codex", 'client_request_id': 'wiki-composer-input'}
     if selection is not None:
@@ -41,12 +49,38 @@ async def submit_composer(runtime, monkeypatch, tmp_path, message, selection):
         async with connection(manager, bearer) as browser:
             await browser[0].put({'type': 'websocket.receive', 'text': json.dumps(payload)})
             receipt = await receipt_frame(browser[1], 'submission')
+            if rewrite:
+                assert receipt['accepted'] is False and 'first line' in receipt['message'], receipt
+                assert await db.get_client_submission(session.id, 'wiki-composer-input') is None
+                assert not manager.dispatch_snapshot(session.id)["items"] and starts.empty()
+                return
             assert receipt['accepted'] is True, receipt
             assert receipt['client_request_id'] == 'wiki-composer-input'
             return receipt['input']
     finally:
         await manager.interrupt(session.id)
         await manager.await_session_execution(session.id, timeout=2)
+
+
+@pytest.mark.parametrize("message", [c["message"] for c in CASES if c["mode"] == "rewrite"])
+async def test_websocket_rejects_split_command_before_admission(runtime, monkeypatch, tmp_path, message):
+    await submit_composer(runtime, monkeypatch, tmp_path, message, None, rewrite=True)
+
+
+@pytest.mark.parametrize("case", [c for c in CASES if c.get("verifyPath") and c["mode"] == "maintain"])
+async def test_websocket_confirms_literal_path_before_acceptance(runtime, monkeypatch, tmp_path, case):
+    from server.wiki.registry import registry
+
+    _, db, _ = runtime
+    agent = await db.get_system_agent()
+    vault = tmp_path / "vault"
+    message = case["message"]
+    path = vault / message.splitlines()[0].split(" ", 2 if message.startswith("/wiki ") else 1)[-1]
+    path.parent.mkdir(parents=True)
+    path.write_text("# Selected\n")
+    registry.configure(agent["user_id"], vault, agent["id"])
+    accepted = await submit_composer(runtime, monkeypatch, tmp_path, message, None)
+    assert accepted["wiki_mode"] == "maintain" and accepted["content"] == message
 
 
 async def test_websocket_cancelled_maintenance_keeps_shared_lookup(runtime, monkeypatch, tmp_path):
@@ -97,3 +131,9 @@ async def test_websocket_chinese_maintenance_uses_trusted_intent_and_respects_ca
     accepted = await submit_composer(runtime, monkeypatch, tmp_path, message, selection)
     assert accepted['content'] == message
     assert accepted['wiki_mode'] == ('read' if selection == 'read' else 'maintain')
+
+
+@pytest.mark.parametrize("message", ["/wiki maintain\ufeff", "\ufeff/wiki维护 Library/a.md", "/wiki维护\ufeff"])
+async def test_bom_command_admission_uses_current_mode(runtime, monkeypatch, tmp_path, message):
+    result = await submit_composer(runtime, monkeypatch, tmp_path, message, None)
+    assert result["content"] == message and result["wiki_mode"] == "maintain"

@@ -103,7 +103,14 @@ export function ConnectorsPage({
     && useSessionStore.getState().accountGeneration === instance.accountGeneration
     && useSessionStore.getState().token === instance.token;
 
+  const retireLogin = () => {
+    operation.current?.retire();
+    operation.current = null;
+    setFlow({ kind: "idle" });
+  };
+
   const beginForm = (): FormInstance => {
+    retireLogin();
     const instance = { accountGeneration, token, clientIdEdited: false, saving: false };
     formInstance.current = instance;
     setBusy(false);
@@ -120,9 +127,7 @@ export function ConnectorsPage({
 
   const resetDialog = () => {
     backToCatalog();
-    operation.current?.retire();
-    operation.current = null;
-    setFlow({ kind: "idle" });
+    retireLogin();
     setInstallationError(null);
     setClientId("");
     setClientSecret("");

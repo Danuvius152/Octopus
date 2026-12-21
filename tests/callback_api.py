@@ -137,6 +137,7 @@ async def start_callback_api(
     overrides: dict[Any, Any] | None = None,
     exception_handlers: dict[Any, Any] | None = None,
     readiness_token: str | None = None,
+    middleware: Any = None,
 ) -> CallbackApi:
     """Serve `routers` plus (by default) every MCP namespace on a free port.
 
@@ -155,6 +156,8 @@ async def start_callback_api(
 
     _seize_sse_shutdown_latch()
     app = FastAPI(exception_handlers=exception_handlers or {})
+    if middleware is not None:
+        middleware(app)
     for router in routers:
         app.include_router(router)
     app.dependency_overrides.update(overrides or {})

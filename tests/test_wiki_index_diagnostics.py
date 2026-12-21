@@ -12,7 +12,7 @@ store = navigation.store
 write = navigation.write
 
 
-@pytest.mark.parametrize("entry", ["health", "search", "documents"])
+@pytest.mark.parametrize("entry", ["health", "search", "documents", "index_errors"])
 def test_error_count_and_sample_share_snapshot_while_writer_repairs_documents(store, monkeypatch, entry):
     write(store, "healthy.md", "# Needle\nHealthy evidence.\n")
     paths = [f"broken-{number}.md" for number in range(4)]
@@ -45,18 +45,24 @@ def test_error_count_and_sample_share_snapshot_while_writer_repairs_documents(st
         operation = partial(store.index_state, error_limit=3)
     elif entry == "search":
         operation = partial(store.search, "Needle", view="compact")
+    elif entry == "index_errors":
+        operation = partial(store.index_errors, "owner", limit=3)
     else:
         operation = partial(store.documents, view="compact")
 
     result = operation()
     assert commits == [True]
     assert result["index_error_count"] == 4
-    assert result["index_errors"] == before[:3]
-    assert result["index_errors_truncated"] is True
+    if entry == "index_errors":
+        assert [item["path"] for item in result["items"]] == paths[:3]
+        assert result["next_offset"] == 3 and result["next_cursor"]
+    else:
+        assert result["index_errors"] == before[:3]
+        assert result["index_errors_truncated"] is True
     assert result["index_status"] == "partial"
     following = operation()
     assert following["index_error_count"] == 0
-    assert following["index_errors"] == []
+    assert following["items" if entry == "index_errors" else "index_errors"] == []
     assert not following.get("index_errors_truncated", False)
     assert following["index_status"] == "ready"
 

@@ -40,15 +40,16 @@ test("settled Wiki success leaves chat activity, with outputs still reachable af
     await openSession(page, session.name);
     const activity = page.locator('[data-wiki-job="job-1"]');
     await expect(activity).toHaveAttribute("data-status", "running");
-    change({ status: "completed", effects: { recorded: 1, applied: 1, index_pending: 1 } });
-    await expect(activity).toContainText("Content saved; indexing remains pending");
-    change({ effects: { recorded: 1, applied: 1, index_pending: 0 }, outcome_count: 1,
+    change({ status: "completed", current_index_pending: 1, effects: { recorded: 1, applied: 1, index_pending: 1 } });
+    await expect(activity).toContainText("Indexing is unconfirmed for one or more saved versions");
+    change({ current_index_pending: 0, effects: { recorded: 2, applied: 2, index_pending: 1 }, outcome_count: 1,
       outcome_refs: [{ doc_id: "document", path: "Library/note.md", revision: "a".repeat(64) }] });
     await expect(activity).toHaveCount(0);
     const history = page.getByRole("button", { name: "Completed maintenance (1 loaded)" });
     await expect(history).toHaveAttribute("aria-expanded", "false");
     await history.click();
     await expect(activity).toHaveAttribute("data-status", "completed");
+    await expect(activity).toContainText("Earlier versions without confirmed indexing (1) are covered");
     await activity.getByText("Saved outputs (1)").click();
     await expect(activity).toContainText("Library/note.md");
     await activity.getByRole("button", { name: "Task details" }).click();

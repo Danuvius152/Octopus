@@ -92,7 +92,7 @@ def resolve_edges(db, row, metadata, *, targets=None):
     parent = PurePosixPath(row["path"]).parent.as_posix()
     targets = targets if targets is not None else resolver.TargetDocuments(db)
     parsed = format.parse(row["text"])
-    targets.anchors(row, parsed=parsed)
+    targets.remember_parse(row, parsed)
     refs = [(ParsedReference.restore(entry["reference"]), entry.get("recorded_revision"), entry.get("label"), resolved)
             for entry, resolved in source_bindings.index(db, row, metadata)]
     refs.extend((reference, None, None, resolver.resolve(db, reference, parent, source_doc=row["id"], documents=targets))
@@ -106,13 +106,25 @@ def resolve_edges(db, row, metadata, *, targets=None):
 
 def dependencies(db, doc_id):
     result = []
-    rows = db.execute("SELECT e.*,d.path,d.revision,json_extract(d.metadata,'$.resource_error') AS resource_error FROM wiki_edges e LEFT JOIN documents d ON d.id=e.target_doc WHERE e.source_doc=? AND e.relation='derived_from' ORDER BY e.ordinal", (doc_id,)).fetchall()
+    rows = db.execute("""SELECT e.*,d.path,d.revision,d.quality,
+        json_extract(d.metadata,'$.resource_error') AS resource_error,
+        json_extract(d.metadata,'$.pipeline_version') AS pipeline_version,
+        json_extract(d.metadata,'$.format_version') AS format_version,
+        json_extract(d.metadata,'$.html_body_version') AS html_body_version
+        FROM wiki_edges e LEFT JOIN documents d ON d.id=e.target_doc
+        WHERE e.source_doc=? AND e.relation='derived_from' ORDER BY e.ordinal""", (doc_id,)).fetchall()
     confirmations = source_confirmations.read(db, [doc_id]) if rows else {}
+    observation = source_bindings.current(db, doc_id) if rows else None
     for row in rows:
         confirmation = confirmations.get((doc_id, row["ordinal"]))
-        status = source_confirmations.status(row["status"], row["recorded_revision"], row["revision"], confirmation)
+        status = source_confirmations.status(row["status"], row["recorded_revision"], row["revision"], confirmation,
+                                             path=row["path"], metadata=dict(row), quality=row["quality"])
         resource = {"resource_error": row["resource_error"]} if row["resource_error"] else {}
-        result.append({"doc": row["target_doc"], "path": row["path"], "resource": row["resource"], "id": row["label"], "revision": row["recorded_revision"], "current_revision": None if resource else row["revision"], "location": row["location"], "status": "version_unknown" if resource else status, **(confirmation or {}), **resource})
+        occurrence = observation["entries"][row["ordinal"]]["occurrence_id"] if observation else None
+        result.append({"doc": row["target_doc"], "path": row["path"], "resource": row["resource"],
+                       "occurrence": occurrence, "id": row["label"], "revision": row["recorded_revision"],
+                       "current_revision": None if resource else row["revision"], "location": row["location"],
+                       "status": "version_unknown" if resource else status, **(confirmation or {}), **resource})
     return result
 
 
@@ -134,6 +146,12 @@ def graph(store, doc_id, offset=0, limit=100, cursor=None, *, model_response=Fal
     if model_response:
         from .model_response import fit_prefix, presentation
 
+        # Edges carry the relationships. Repeating whole heading trees and
+        # source lists here can crowd out even the first edge.
+        for node in nodes:
+            metadata = node["metadata"]
+            node["metadata"] = {key: metadata[key] for key in ("resource_error",) if key in metadata}
+            node.pop("pages")
         header = presentation(result)
 
         def build(count):

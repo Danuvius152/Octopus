@@ -16,7 +16,8 @@ mockChatTest("Stop keeps returns paused through correction and reconnect until e
     { request_id: "agent-return", operation: "message" as const, source: "delegation", summary: "Child agent returned", priority: false },
   ];
   const snapshots = {
-    initial: { generation: "browser-service", revision: 1, paused: false, active_request_id: "original", active_operation: "message" as const, items: pending },
+    initial: { generation: "browser-service", revision: 1, paused: false, active_request_id: "original",
+      stop_target: { kind: "request", request_id: "original", attempt_id: "attempt-original", revision: 1 }, active_operation: "message" as const, items: pending },
     paused: { generation: "browser-service", revision: 2, paused: true, active_request_id: null, active_operation: null, items: pending },
     correcting: { generation: "browser-service", revision: 3, paused: true, active_request_id: "correction", active_operation: "message" as const, items: pending },
     corrected: { generation: "browser-service", revision: 4, paused: true, active_request_id: null, active_operation: null, items: pending },

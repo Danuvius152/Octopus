@@ -3,12 +3,13 @@
 import base64
 import json
 
+from . import source_confirmations
 from .maintenance_contract import digest
 from .store import WikiError
 
 MAX_BYTES = 4096
 ACTION_FIELDS = ('doc', 'path', 'resource', 'revision', 'current_revision', 'location', 'status',
-                 'confirmed_revision', 'confirmed_location', 'confirmation_receipt_id')
+                 'occurrence', 'confirmed_revision', 'confirmed_location', 'confirmation_receipt_id')
 
 
 def _entry(reference, ordinal, document):
@@ -78,6 +79,21 @@ def page(store, document, user_id, *, cursor=None, limit=8):
             'dependency_generation': generation, 'next_cursor': continuation(end)}
 
 
+def submitted_sources(job_id, sources):
+    """Keep complete locators in submission order within one worker briefing."""
+    items = []
+    # Budget for the longer JSON boolean, including the detail pointer.
+    summary = {'items': items, 'total': len(sources), 'truncated': False,
+               'jobs': {'job_id': job_id, 'view': 'full'}}
+    for source in sources[:8]:
+        items.append({key: source[key] for key in ('doc', 'resource', 'path', 'revision', 'location') if key in source})
+        if len(json.dumps({'submitted_sources': summary}, ensure_ascii=False).encode()) > MAX_BYTES:
+            items.pop()
+            break
+    summary['truncated'] = len(items) < len(sources)
+    return json.dumps({'submitted_sources': summary}, ensure_ascii=False)
+
+
 def review_context(jobs, document, observation):
     """Preserve the admitted baseline separately from execution-time sources."""
     baseline = None
@@ -91,7 +107,7 @@ def review_context(jobs, document, observation):
         reasons.append('first_review')
     elif baseline.get('output_revision') != document['revision']:
         reasons.append('article_changed')
-    if any(ref.get('status') in {'changed', 'missing', 'unknown', 'version_unknown'}
+    if any(ref.get('status') in source_confirmations.REVIEW_STATUSES
            for ref in document['metadata'].get('source_refs', [])):
         reasons.append('direct_sources_need_review')
     return {'observed': {key: observation[key] for key in ('revision', 'baseline_receipt_id', 'dependency_generation')},

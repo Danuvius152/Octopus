@@ -18,6 +18,7 @@ import agyOutcomes from "../lib/agyAnswerOutcomeReplay.json";
 import { applyTranscript } from "../lib/transcript";
 import { handleWsMessage } from "../hooks/useWebSocket";
 import { nativeChatMessages } from "../lib/nativeOutput";
+import { deferred } from "../test-support/deferred";
 
 afterEach(cleanup);
 
@@ -1120,6 +1121,44 @@ describe("saved message previews", () => {
   afterEach(() => vi.unstubAllGlobals());
   const preview = { role: "assistant" as const, type: "text", seq: 7, content: "Saved preview…",
     body_state: "preview" as const, detail_ref: "/api/sessions/original/messages/7" };
+
+  it.each(["saved", "degraded"])("only replaces a %s AGY root preview with its complete original row while still viewing the session", async kind => {
+    useSessionStore.setState({ token: "reader", activeSessionId: "original", mainView: "chat" });
+    const attempt = { request_id: "request", attempt_id: "attempt" };
+    const row: Message = { ...preview, content: "中……", tool_input: { root_block_seq: 3 },
+      runtime_metadata: { ...attempt, record: { version: 1, text_purpose: "progress", source: {
+        kind: "acp", session_id: "root", root_session_id: "root", input_group_id: "1",
+      } } }, root_text: { ...attempt, block_seq: 3, start: 0, end: 10, prefix_bytes: 6, truncated: true } };
+    const full = { role: "assistant", type: "text", seq: 7, content: "中…🎋", tool_input: row.tool_input,
+      runtime_metadata: row.runtime_metadata };
+    const late = deferred<Response>();
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ ...full, tool_input: { root_block_seq: 2 } }))
+      .mockResolvedValueOnce(Response.json({ ...full, content: "中…" }))
+      .mockResolvedValueOnce(Response.json({ ...full, content: "错…🎋" }))
+      .mockResolvedValueOnce(Response.json({ ...full, session_id: "other" }))
+      .mockReturnValueOnce(late.promise).mockResolvedValueOnce(Response.json(full));
+    vi.stubGlobal("fetch", fetch);
+    const shown = kind === "degraded" ? { ...row, type: "notice", identity_unavailable: true,
+      runtime_metadata: undefined, tool_input: undefined } : row;
+    const view = render(<MessageBubble sessionId="original" message={shown} />);
+    const open = () => fireEvent.click(view.getByRole("button", { name: "View full message" }));
+    for (let i = 0; i < 4; i++) {
+      open();
+      expect(await view.findByRole("alert")).toHaveTextContent(/does not match/);
+      expect(view.getByText("中……")).toBeVisible();
+    }
+    open();
+    act(() => useSessionStore.getState().setActiveSessionId("other"));
+    await act(async () => late.resolve(Response.json(full)));
+    expect(view.queryByText(full.content)).toBeNull();
+    act(() => useSessionStore.getState().setActiveSessionId("original"));
+    open();
+    expect(await view.findByText(full.content)).toBeVisible();
+    view.rerender(<MessageBubble sessionId="original" message={{ ...shown, content: "中…",
+      root_text: { ...row.root_text!, prefix_bytes: 3 } }} />);
+    expect(view.getByText(full.content)).toBeVisible();
+    expect(fetch.mock.calls.map(([path]) => path)).toEqual(Array(6).fill(preview.detail_ref + "?view=browser"));
+  });
 
   it("loads only on expansion, retains preview on failure and retries the full GET", async () => {
     useSessionStore.setState({ token: "preview-token" });

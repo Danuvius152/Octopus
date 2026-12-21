@@ -4,15 +4,18 @@ import asyncio
 import hashlib
 import json
 
+import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from server.browser_messages import event_view
 from server.deps import get_session_manager, get_user_manager
 from server.fork_helpers import render_replay_history
 from server.models import MessageContent
 from server.routers.sessions import router
 from tests.native_app_server import (
     ROOT,
+    child_end,
     child_start,
     inject,
     item,
@@ -31,6 +34,69 @@ def command(identifier, output, stage):
         "id": identifier, "type": "commandExecution", "command": f"run-{identifier}", "cwd": "/tmp",
         "commandActions": [{"type": "unknown", "command": f"run-{identifier}"}], "status": "completed",
         "processId": "original-process", "durationMs": 123, "exitCode": 0, "aggregatedOutput": output}}}
+
+
+@pytest.mark.parametrize("long_path", [False, True])
+async def test_late_thread_label_survives_a_stalled_writer_and_257_completed_turns(
+    native_runtime, tmp_path, monkeypatch, long_path,
+):
+    manager, database, session, _, starts, events = native_runtime
+    receipt = await start_output(native_runtime)
+    run = session._run.backend
+    path = "/root/" + "a" * (65536 - 13) + "/worker" if long_path else "/root/worker"
+    turns = [f"round-{i}" for i in range(257)]
+    for offset in range(0, len(turns), 64):
+        batch = turns[offset:offset + 64]
+        inject(tmp_path, *(child_end(turn=turn) for turn in batch))
+        async with asyncio.timeout(10):
+            while not any(e.get("native_turn_id") == batch[-1] for e in events):
+                assert run.collection_error is None
+                await asyncio.sleep(.01)
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    append = database.append_message
+
+    async def gated_append(**kwargs):
+        if kwargs.get("tool_use_id") == "hold" and kwargs.get("type") == "tool_result":
+            entered.set()
+            await release.wait()
+        return await append(**kwargs)
+
+    monkeypatch.setattr(database, "append_message", gated_append)
+    try:
+        inject(tmp_path, command("hold", "", "started"), command("hold", "ok", "completed"))
+        await asyncio.wait_for(entered.wait(), 3)
+        inject(tmp_path, {"method": "item/completed", "params": {"threadId": ROOT, "turnId": "turn-1", "item": {
+            "type": "subAgentActivity", "id": "late", "kind": "started",
+            "agentThreadId": "child", "agentPath": path}}},
+            item(ROOT, "turn-1", "answer", "Root answer"), terminal())
+        await until(lambda: run.collection_error is not None or run._provider_terminal is not None)
+        assert run.collection_error is None
+        assert sum(event.type == "subagent" for event, _ in run._event_queue) == 1
+    finally:
+        release.set()
+    await wait_dispatch_idle(manager, session.id)
+    saved = await database.read_session_result(session.id, receipt["request_id"])
+    assert len(starts) == 1 and saved.outcome.status == "success" and saved.fragments == ("Root answer",)
+    assert not saved.outcome.recording_issues
+    messages = await database.load_messages(session.id)
+    creation, = [r for r in messages if r["type"] == "tool_result" and r["tool_use_id"] == "late"]
+    assert creation["tool_input"]["native_item"]["agentPath"] == path
+    history = [r["tool_input"] for r in messages if r["type"] == "native_subagent"]
+    live = [e for e in events if e["type"] == "subagent"]
+    label = history[-1]["agent_path"]
+    assert len(json.dumps(label)) <= 512
+    if long_path:
+        assert label.startswith("/root/") and label.endswith("/worker") and "…" in label
+    else:
+        assert label == path
+    for rows in (history, live, [event_view(e) for e in live]):
+        original = {r["native_turn_id"]: r["card_id"] for r in rows if not r.get("agent_path")}
+        assert set(original) == set(turns) and len(set(original.values())) == len(turns)
+        refreshed = [r for r in rows if r.get("agent_path") == label]
+        assert len(refreshed) == len(turns)
+        assert {r["native_turn_id"]: r["card_id"] for r in refreshed} == original
+        assert all(r["parent_thread_id"] == ROOT and r["status"] == "completed" and not r["steps"] for r in refreshed)
 
 
 async def test_large_log_preview_pressure_second_tool_and_committed_final_share_original_run(native_runtime, tmp_path, monkeypatch):

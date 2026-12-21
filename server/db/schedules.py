@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from ..knowledge import require_open
+from ..mcp_identity import McpScope, scope_is_live
 from ..models import ScheduleRunOutcome
 from ..schedule_ai import interval_trigger, local_timezone, validate_run_at
 from .agents import require_agent_not_deleting
@@ -22,6 +23,7 @@ from .base import DatabaseBase
 from .transaction import Transaction
 
 if TYPE_CHECKING:
+    from ..database import Database
     from ..knowledge import AdmittedRequest
 
 
@@ -143,18 +145,61 @@ async def _read_for_edit(tx: Transaction, schedule_id: str, expected: dict | Non
     return current
 
 
+@dataclass(frozen=True)
+class ScheduleCaller:
+    """The authenticated account or original runtime, never part of a saved definition."""
+
+    db: Database
+    user_id: str
+    agent_id: str | None
+    scope: McpScope | None
+    token_hash: str | None
+
+    def check_live(self) -> None:
+        if self.scope is not None and not scope_is_live(self.scope):
+            raise ScheduleChangedError("The requesting run is no longer active")
+
+
 @dataclass
 class _DefinitionGuard:
-    """Validate the effective timing and original work again in the COMMIT task."""
+    """Lock ownership with the definition, then check volatile grants and timing at COMMIT."""
 
     request: AdmittedRequest | None
+    caller: ScheduleCaller | None
+    grant: Callable[[], dict | None] | None = None
     run_at: str | None = None
     timezone: str | None = None
     check_interval: bool = False
     interval_seconds: object = None
 
+    async def authorize(self, tx: Transaction, agent_id: str, origin: str | None = None, *,
+                        creating: bool = False, enabling: bool = False) -> None:
+        caller = self.caller
+        if caller is None:
+            return  # Internal scheduler operations have no REST caller.
+        self.grant = await caller.db.viewer_run_grant_in(tx, caller.user_id, caller.token_hash)
+        agent = await tx.fetch_one("SELECT archived FROM agents WHERE id=? AND user_id=?", (agent_id, caller.user_id))
+        if (agent is None or (caller.agent_id is not None and agent_id != caller.agent_id)
+                or ((creating or enabling) and agent[0])):
+            raise ScheduleChangedError("Schedule agent is no longer available")
+        # The caller must still exist. Only an existing plan may fall back
+        # to a fresh conversation when its original destination is gone.
+        source = caller.scope.session_id if caller.scope is not None else None
+        for session_id in {source, origin} - {None}:
+            target = await tx.fetch_one(
+                "SELECT user_id, agent_id FROM sessions WHERE id=? AND fork_status IS NOT 'reverting'", (session_id,),
+            )
+            if target is None and session_id != source and not creating:
+                continue
+            if target is None or tuple(target) != (caller.user_id, agent_id):
+                raise ScheduleChangedError("Schedule target changed")
+
     def validate(self) -> None:
         require_open(self.request)
+        if self.caller is not None:
+            self.caller.check_live()
+            if self.grant is None or self.grant() is None:
+                raise ScheduleChangedError("Schedule authorization expired")
         if self.check_interval:
             interval_trigger(self.interval_seconds, now=datetime.now(UTC), tz=self.timezone or local_timezone())
         if self.run_at is not None:
@@ -180,6 +225,7 @@ class SchedulesMixin(DatabaseBase):
         wiki_mode: str | None = None,
         knowledge_context: str | None = None,
         request: AdmittedRequest | None = None,
+        caller: ScheduleCaller | None = None,
         require_future: bool = False,
     ) -> None:
         """Persist a schedule. Recurrence is one of `interval_seconds`, `cron`
@@ -187,11 +233,12 @@ class SchedulesMixin(DatabaseBase):
         `origin_session_id`, when set, is the session the `/schedule` command was
         typed in — fires append into it instead of a throwaway session."""
         guard = _DefinitionGuard(
-            request, run_at=run_at if require_future else None, timezone=timezone,
+            request, caller, run_at=run_at if require_future else None, timezone=timezone,
             check_interval=interval_seconds is not None or not (cron or run_at), interval_seconds=interval_seconds,
         )
         async with self.transaction(write=True, before_commit=guard.validate) as tx:
             await require_agent_not_deleting(tx, agent_id)
+            await guard.authorize(tx, agent_id, origin_session_id, creating=True)
             guard.validate()
             await tx.execute(
                 "INSERT INTO schedules (id, agent_id, origin_session_id, name, prompt, "
@@ -308,12 +355,14 @@ class SchedulesMixin(DatabaseBase):
             return cursor.rowcount == 1
 
     async def delete_schedule(self, schedule_id: str, *, expected: dict | None = None,
-                              request: AdmittedRequest | None = None) -> None:
-        guard = _DefinitionGuard(request)
+                              request: AdmittedRequest | None = None, caller: ScheduleCaller | None = None) -> None:
+        guard = _DefinitionGuard(request, caller)
         async with self.transaction(write=True, before_commit=guard.validate) as tx:
-            guard.validate()
+            require_open(request)
             if expected is not None:
                 await _read_for_edit(tx, schedule_id, expected)
+                await guard.authorize(tx, expected["agent_id"])
+            guard.validate()
             await tx.execute("DELETE FROM schedules WHERE id = ?", (schedule_id,))
 
     async def repoint_schedules_origin(
@@ -340,16 +389,21 @@ class SchedulesMixin(DatabaseBase):
 
     async def update_schedule(self, schedule_id: str, *, expected: dict | None = None,
                               request: AdmittedRequest | None = None,
+                              caller: ScheduleCaller | None = None,
                               require_future: bool = False, **fields: Any) -> dict[str, Any] | None:
         updates = {k: v for k, v in fields.items() if k in _EDITABLE_DEFINITION}
         if not updates:
             return None
-        guard = _DefinitionGuard(request, run_at=updates.get("run_at") if require_future else None)
+        guard = _DefinitionGuard(request, caller, run_at=updates.get("run_at") if require_future else None)
         async with self.transaction(write=True, before_commit=guard.validate) as tx:
             require_open(request)
             current = await _read_for_edit(tx, schedule_id, expected)
             if current is None:
                 return None
+            # A paused definition can retain an invalid destination for repair.
+            # Any edit leaving it runnable must still authorize that destination.
+            origin = current["origin_session_id"] if updates.get("enabled", current["enabled"]) else None
+            await guard.authorize(tx, current["agent_id"], origin, enabling=bool(updates.get("enabled")))
             if "enabled" in updates:
                 updates["enabled"] = int(updates["enabled"])
                 if updates["enabled"]:

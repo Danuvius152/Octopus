@@ -10,14 +10,11 @@ from pathlib import Path
 
 import pytest
 
-from server.config import settings
-from server.database import Database
 from server.wiki import origins, source_bindings
 from server.wiki.app_bridge import begin
 from server.wiki.history import WikiHistory, atomic
-from server.wiki.registry import registry
 from server.wiki.store import WikiError, WikiStore, revision
-from tests.accounts import create_account
+from tests.wiki_app import sapphire as sapphire
 
 
 @pytest.fixture
@@ -159,6 +156,15 @@ def test_retirement_tombstone_immediately_wins_over_an_unremoved_old_manifest(hi
     assert error.value.status == 410
 
 
+def test_rejected_proposals_do_not_displace_real_versions(history):
+    first = history.write("note.md", b"first", None, "human", "create")
+    history.write("note.md", b"current", first["revision"], "human", "edit")
+    for n in range(11):
+        history.record("note.md", b"current", f"proposal {n}".encode(), "agent", "refused", "rejected")
+    history.cleanup()
+    assert history.read_blob(first["revision"]) == b"first"
+
+
 def test_unresolved_conflict_90_days_resolved_candidate_and_management_expiry(history):
     receipt = history.write("note.md", b"original", None, "human", "create")
     with pytest.raises(WikiError):
@@ -178,6 +184,17 @@ def test_unresolved_conflict_90_days_resolved_candidate_and_management_expiry(hi
         ).fetchall()
         assert all(tuple(row) == (None, None) for row in states)
     assert history.store.path("note.md").read_bytes() == b"original"
+
+
+def test_restore_resolves_rejected_proposal_and_releases_unused_bytes(history):
+    first = history.write("note.md", b"original", None, "human", "create")
+    rejected = history.record("note.md", b"original", b"proposal", "agent", "refused", "rejected")
+    current = history.write("note.md", b"later", first["revision"], "human", "edit")
+    history.restore(rejected["id"], current["revision"], "before", "human")
+    history.cleanup()
+    assert history.store.path("note.md").read_bytes() == b"original"
+    assert not (history.blobs / rejected["after_hash"]).exists()
+    assert history.read_blob(current["revision"]) == b"later"
 
 
 def test_resolved_candidate_loses_special_protection(history):
@@ -310,33 +327,6 @@ def test_gc_and_restore_blob_read_share_the_same_lock(history, monkeypatch):
     assert history.store.path("note.md").read_bytes() == b"original"
 
 
-@pytest.fixture
-async def sapphire(tmp_path, monkeypatch):
-    database = Database(":memory:")
-    await database.initialize()
-    owner, _ = await create_account(database, extra_roots=[tmp_path])
-    agent = await database.get_system_agent(owner["id"])
-    app_dir = tmp_path / "sapphire"
-    app_dir.mkdir()
-    root = tmp_path / "sapphire.data" / "vaults" / "obv" / "repo"
-    root.mkdir(parents=True)
-    data = tmp_path / "sapphire.data"
-    (data / "registry.json").write_text(json.dumps({"vaults": [{"id": "obv"}]}))
-    monkeypatch.setattr(settings, "wiki_dir", str(tmp_path / "state"))
-    registry.configure(owner["id"], root, agent["id"], "sapphire")
-    store = registry.store(owner["id"])
-    (root / "note.md").write_bytes(b"original")
-    (root / "unchanged.md").write_bytes(b"unrelated text")
-    (root / "huge.pdf").write_bytes(b"unread PDF")
-    (root / "video.mp4").write_bytes(b"unread video")
-    store.refresh()
-    try:
-        yield {"id": "sapphire", "app_dir": str(app_dir), "user_id": owner["id"]}, WikiHistory(store)
-    finally:
-        registry.close()
-        await database.close()
-
-
 async def test_sapphire_save_only_captures_modified_text_and_never_reads_attachments(
     sapphire, monkeypatch
 ):
@@ -361,6 +351,7 @@ async def test_sapphire_save_only_captures_modified_text_and_never_reads_attachm
     monkeypatch.setattr(os, "walk", observe_walk)
     body = json.dumps({"path": "note.md", "content": "edited"}).encode()
     mutation = await begin(row, "POST", "save", {"vault": "obv"}, body)
+    await mutation.confirm_dispatch()
     history.store.path("note.md").write_bytes(b"edited")
     await mutation.finish()
     assert {file.name for file in history.blobs.iterdir()} == {
@@ -431,6 +422,7 @@ async def test_sapphire_rename_delete_restore_preserve_identity_and_owned_additi
         {"vault": "obv"},
         json.dumps({"path": "note.md", "to": "renamed.md"}).encode(),
     )
+    await rename.confirm_dispatch()
     history.store.path("note.md").rename(history.store.path("renamed.md"))
     await rename.finish()
     assert history.store.read(original["id"])["path"] == "renamed.md"
@@ -439,6 +431,7 @@ async def test_sapphire_rename_delete_restore_preserve_identity_and_owned_additi
     delete = await begin(
         row, "POST", "delete", {"vault": "obv"}, json.dumps({"path": "renamed.md"}).encode()
     )
+    await delete.confirm_dispatch()
     tid = uuid.uuid4().hex
     trash = Path(row["app_dir"] + ".data") / "trash" / "obv" / tid
     trash.mkdir(parents=True)
@@ -473,6 +466,7 @@ async def test_sapphire_rename_delete_restore_preserve_identity_and_owned_additi
     history.store.path("renamed.md").unlink()
     history.store.refresh()
     restore = await begin(row, "POST", "restore", {"vault": "obv"}, json.dumps({"id": tid}).encode())
+    await restore.confirm_dispatch()
     (trash / "file").rename(history.store.path("renamed.md"))
     (trash / "info.json").unlink()
     trash.rmdir()
@@ -493,6 +487,7 @@ async def test_sync_partial_failure_records_only_actual_text_changes_and_crash_r
     mutation = await begin(
         row, "POST", "git", {"vault": "obv"}, json.dumps({"action": "sync"}).encode()
     )
+    await mutation.confirm_dispatch()
     history.store.path("note.md").write_bytes(b"merge succeeded; push failed")
     # Simulate a process restart after journaling, before final journal unlink.
     await asyncio.to_thread(mutation._finish)

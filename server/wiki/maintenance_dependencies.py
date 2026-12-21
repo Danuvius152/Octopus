@@ -39,7 +39,10 @@ def read(db, documents):
         db.execute("DELETE FROM maintenance_requested_bindings")
         db.executemany("INSERT INTO maintenance_requested_bindings VALUES(?)", [(value,) for value in identifiers])
         bindings = {row["requested_id"]: dict(row) for row in db.execute("""SELECT wanted.id AS requested_id,b.*,
-            d.path AS target_path,d.revision AS target_revision
+            d.path AS target_path,d.revision AS target_revision,d.quality,
+            json_extract(d.metadata,'$.pipeline_version') AS pipeline_version,
+            json_extract(d.metadata,'$.format_version') AS format_version,
+            json_extract(d.metadata,'$.html_body_version') AS html_body_version
             FROM maintenance_requested_bindings wanted LEFT JOIN source_bindings b ON b.id=wanted.id
             LEFT JOIN documents d ON d.id=b.target_doc""")}
         edges = {(row["source_doc"], row["ordinal"]): dict(row) for row in db.execute("""SELECT e.*
@@ -60,8 +63,9 @@ def read(db, documents):
                 recorded = recorded if isinstance(recorded, str) else None
                 policy = binding["policy"]
                 confirmation = confirmations.get((identifier, entry["ordinal"]))
-                status = source_confirmations.status(policy, recorded, binding["target_revision"], confirmation)
-                if reference.relation == "derived_from" and status in {"changed", "missing", "version_unknown", "unknown"}:
+                status = source_confirmations.status(policy, recorded, binding["target_revision"], confirmation,
+                                                     path=binding["target_path"], metadata=binding, quality=binding["quality"])
+                if reference.relation == "derived_from" and status in source_confirmations.REVIEW_STATUSES:
                     warnings[status] = warnings.get(status, 0) + 1
                 # Locator/reference evidence and the *current* proof are distinct
                 # from the old unresolved fields inside the immutable observation.

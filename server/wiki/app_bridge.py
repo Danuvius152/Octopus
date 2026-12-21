@@ -13,7 +13,8 @@ from starlette.datastructures import QueryParams
 
 from ..aio import complete_cleanup
 from ..app_proxy import own_response
-from .history import WikiHistory, atomic, history_text, sync_directory
+from . import app_trash, protocols
+from .history import WikiHistory, atomic, history_text
 from .registry import registry
 from .storage import file_effect
 from .store import WikiError, read_document_bytes, require_document_bytes
@@ -30,7 +31,7 @@ logger = logging.getLogger(__name__)
 def drain_blockers() -> tuple[str, ...]:
     if _pending or _preparations or _active:
         return ("preparation, file effect or unconfirmed journal cleanup",)
-    if any((state / "external-change.json").exists() for _owner, state in registry.states()):
+    if any(protocols.external_pending(state) for _owner, state in registry.states()):
         return ("unconfirmed external-change journal",)
     return ()
 
@@ -94,6 +95,7 @@ class AppMutation:
         self.body = body or {}
         self.borrow, self.lease = borrow, lease
         self.user_id = user_id
+        self.use = None
         self._finish_lock = asyncio.Lock()
         _active.add(self)
 
@@ -113,8 +115,16 @@ class AppMutation:
         use.add_cleanup(self._retire_effect)
         try:
             client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0))
+            await self._publish_phase("sending")
             response = await use.send(client, request)
             close_response = own_response(use, response)
+            # Sapphire rejects input and revision conflicts before writing.
+            # Persist that decision before awaiting the body. A server error
+            # leaves the effect unknown, just like a missing response.
+            if response.is_client_error:
+                await self._publish_phase("rejected")
+            elif response.is_success and (self.reason != "delete" or response.status_code != 200):
+                await self.confirm_dispatch()
             await response.aread()
             await use.release_cleanup(close_response)
             # aread decodes; validators for the compressed representation no
@@ -133,7 +143,7 @@ class AppMutation:
                     raise WikiError("Application returned an invalid mutation receipt", 502)
             if endpoint == "save" and response.status_code == 409:
                 await self.conflict(self.body)
-            if endpoint == "delete" and response.is_success:
+            if endpoint == "delete" and response.status_code == 200:
                 await self.receipt(receipt)
             if response.status_code == 202:
                 job_id = receipt.get("id")
@@ -147,6 +157,29 @@ class AppMutation:
         except BaseException:
             await use.finish()
             raise
+
+    async def confirm_dispatch(self):
+        """Transfer an accepted operation to its durable recovery path."""
+        await self._publish_phase("dispatched")
+
+    async def _publish_phase(self, phase):
+        """A send intent alone cannot prove dispatch after process loss."""
+        async with self._finish_lock:
+            if self.handle.closed:
+                raise WikiError("Application mutation retired before dispatch", 409)
+            if self.before is not None:
+                def publish():
+                    with self.history.under_existing_lock(self.handle, self.lease):
+                        self._update_intent(phase=phase)
+
+                await complete_cleanup(asyncio.to_thread(publish))
+
+    def _update_intent(self, **fields):
+        self._require_journal()
+        updated = self.before | fields
+        with file_effect(self.history.store.health):
+            atomic(self.journal, json.dumps(updated).encode())
+        self.before = updated
 
     async def _retire_effect(self):
         if self.use.dispatched and not self._settled:
@@ -191,6 +224,14 @@ class AppMutation:
                 with self.history.under_existing_lock(self.handle, self.lease):
                     if self.before is not None:
                         self._require_journal()
+                        if self.before.get("phase") == "rejected" and relative not in self.before["before"]:
+                            # The draft needs history ownership, but has no
+                            # live document. Never borrow a later occupant.
+                            return self.history.record(
+                                relative, None, content.encode(), self.actor,
+                                "Sapphire save revision conflict", "conflict",
+                                document_id=uuid.uuid4().hex, management=None, before_management=None,
+                            )
                     return self.history.record(
                         relative,
                         read_document_bytes(path, label=relative) if path.is_file() else None,
@@ -205,16 +246,19 @@ class AppMutation:
     def _finish(self):
         with self.history.under_existing_lock(self.handle, self.lease):
             if self.before is not None:
-                self._journal_changes()
+                if self.before.get("phase") == "sending":
+                    if self.use.dispatched:
+                        # The transport hook is an abort obligation only.
+                        # No response reached us. Leave recovery evidence.
+                        self._require_journal()
+                        return
+                    self._update_intent(phase="prepared")
+                if self.before.get("phase") in {"prepared", "rejected"}:
+                    self.history.withdraw_external(self.before)
+                    return
+                self._require_journal()
+                self.history.settle_external(self.before)
             self.history.store.synchronize()
-
-    def _journal_changes(self):
-        self._require_journal()
-        self.history.finish_external(self.before)
-        self._require_journal()
-        with file_effect(self.history.store.health):
-            self.journal.unlink(missing_ok=True)
-            sync_directory(self.journal.parent)
 
     def _require_journal(self):
         self.history.read_external(expected=self.before)
@@ -231,12 +275,12 @@ class AppMutation:
 
         def remember():
             with self.history.under_existing_lock(self.handle, self.lease):
-                self._require_journal()
                 trash_id = payload.get("id")
-                if isinstance(trash_id, str) and re.fullmatch(r"[a-f0-9]{32}", trash_id):
-                    self.before["trash_id"] = trash_id
-                    with file_effect(self.history.store.health):
-                        atomic(self.journal, json.dumps(self.before).encode())
+                if app_trash.valid_id(trash_id) and self.before["before"]:
+                    proof = app_trash.receipt(self.before, trash_id)
+                    self._update_intent(phase="dispatched", delete_receipt=proof)
+                else:
+                    raise app_trash.conflict("terminal reply lacks an exact item or original document")
 
         await complete_cleanup(asyncio.to_thread(remember))
 
@@ -365,6 +409,7 @@ async def _begin(app_row, method, endpoint, query, body=b""):
     borrow = history.store.borrow()
     lease = borrow.__enter__()
     handle = None
+    mutation = None
     try:
         handle = (state / "vault.lock").open("a+b")
         while True:
@@ -379,8 +424,7 @@ async def _begin(app_row, method, endpoint, query, body=b""):
 
         def prepare():
             with history.under_existing_lock(handle, lease):
-                if journal.exists():
-                    raise WikiError("An earlier application mutation needs explicit recovery before another write", 409)
+                history.require_settled()
                 try:
                     payload = json.loads(body)
                     if not isinstance(payload, dict):
@@ -389,18 +433,18 @@ async def _begin(app_row, method, endpoint, query, body=b""):
                     payload = {}
                 paths = []
                 restored = None
-                trash_root = Path(app_row["app_dir"] + ".data") / "trash" / str(vault)
-                trash_id = payload.get("id")
+                restore_input = None
+                trash_root = Path(app_row["app_dir"] + ".data").resolve() / "trash" / str(vault)
+                trash_id = payload.get("id") if endpoint == "restore" else None
                 if endpoint == "git":
                     paths = None if payload.get("action") in {"pull", "sync"} else []
                 elif endpoint == "restore":
-                    if isinstance(trash_id, str) and re.fullmatch(
-                        r"[a-f0-9]{32}", trash_id
-                    ):
+                    if app_trash.valid_id(trash_id):
                         info = trash_root / trash_id / "info.json"
                         if info.is_file():
-                            relative = json.loads(info.read_text()).get("path")
-                            if isinstance(relative, str) and history_text(relative):
+                            restore_input = app_trash.snapshot(trash_root, trash_id)
+                            relative = restore_input["path"]
+                            if history_text(relative):
                                 history.store.path(relative)
                                 paths.append(relative)
                                 with history.store.connect() as db:
@@ -409,6 +453,7 @@ async def _begin(app_row, method, endpoint, query, body=b""):
                                         (trash_id,),
                                     ).fetchone()
                                     restored = dict(row) if row else None
+                                    app_trash.check_binding(restored, restore_input)
                 else:
                     for key in ("path", "to") if endpoint == "rename" else ("path",):
                         relative = payload.get(key)
@@ -421,13 +466,15 @@ async def _begin(app_row, method, endpoint, query, body=b""):
                     require_document_bytes(payload["content"].encode(), payload["path"])
                 entry = {
                     "id": uuid.uuid4().hex,
-                    "version": 2,
+                    "version": 3,
+                    "phase": "prepared",
                     "source_binding_protocol": 1,
                     "paths": paths,
                     "before": history.capture_external(paths),
                     "actor": f"app:{app_row['id']}",
                     "reason": endpoint,
                     "restored": restored,
+                    "restore_input": restore_input,
                     "trash_id": trash_id,
                     "trash_root": str(trash_root),
                 }
@@ -437,11 +484,23 @@ async def _begin(app_row, method, endpoint, query, body=b""):
 
         # Cancelling an await does not stop a worker thread. Join preparation
         # before releasing its lock, including its final journal rename.
-        before, payload = await complete_cleanup(asyncio.to_thread(prepare))
-        return AppMutation(
-            history, handle, before, journal, f"app:{app_row['id']}", endpoint, payload, borrow, lease, user_id
-        )
+        async def take_ownership():
+            nonlocal mutation
+            before, payload = await asyncio.to_thread(prepare)
+            mutation = AppMutation(
+                history, handle, before, journal, f"app:{app_row['id']}", endpoint, payload, borrow, lease, user_id
+            )
+
+        try:
+            await complete_cleanup(take_ownership())
+        except asyncio.CancelledError:
+            if mutation is not None:
+                await complete_cleanup(mutation.finish())
+            raise
+        return mutation
     except BaseException:
+        if mutation is not None:
+            raise  # The mutation already released its lock and borrow.
         if handle is not None:
             handle.close()
         borrow.__exit__(None, None, None)

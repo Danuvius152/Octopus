@@ -16,6 +16,7 @@ from server.routers.sessions import router
 from server.sessions import SessionManager
 from tests.accounts import create_account
 from tests.harness_profiles import process_profile
+from tests.websocket_client import connection, receipt_frame
 
 
 @pytest.fixture
@@ -264,7 +265,8 @@ async def test_stream_processing_exception_has_one_failed_result(runtime, monkey
     assert history[-1]["content"] == final[0]["content"]
 
 
-async def test_stop_during_recovery_preserves_snapshot_and_allows_a_fresh_request(runtime, monkeypatch):
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_stop_during_recovery_preserves_snapshot_and_allows_a_fresh_request(runtime, monkeypatch, legacy):
     manager, session, client = runtime
     prompts = scripted_cli(monkeypatch, [[
         {"type": "thread.started", "thread_id": "saved-thread"},
@@ -281,11 +283,28 @@ async def test_stop_during_recovery_preserves_snapshot_and_allows_a_fresh_reques
     manager.on_broadcast("backoff-test", capture)
     receipt = await manager.start_message(session.id, "first")
     await asyncio.wait_for(retrying.wait(), 3)
-    snapshot = (await client.get(f"/api/sessions/{session.id}")).json()["messages"]
+    detail = (await client.get(f"/api/sessions/{session.id}")).json()
+    snapshot = detail["messages"]
     assert not any(m["type"] == "result" for m in snapshot)
     marker = next(m for m in snapshot if m["type"] == "recovery" and m["content"]["phase"] == "retrying")
     assert marker["content"]["attempt"] == 1
-    assert await manager.interrupt(session.id)
+    dispatch = detail["dispatch_state"]
+    preparing = next(e["dispatch_state"] for e in live if e["type"] == "dequeued")
+    assert dispatch["stop_target"]["attempt_id"] is None
+    assert dispatch["stop_target"]["revision"] > preparing["revision"]
+    payload = {"type": "interrupt", "session_id": session.id, "generation": dispatch["generation"],
+               "request_id": receipt.request_id, "attempt_id": None, "revision": preparing["revision"]}
+    async with connection(manager, client.headers["authorization"].split()[1]) as (incoming, outgoing, *_):
+        async def send(command, **extra):
+            data = {**payload, "client_command_id": command, **extra}
+            await incoming.put({"type": "websocket.receive", "text": json.dumps(data)})
+            return await receipt_frame(outgoing, "command_receipt")
+
+        for command, extra in (("legacy", {}), ("old", {"stop_target": preparing["stop_target"]})):
+            reply = await send(command, **extra)
+            assert reply["code"] == "stale_command" and not manager.dispatch_snapshot(session.id)["paused"]
+        target = {} if legacy else {"stop_target": dispatch["stop_target"]}
+        assert (await send("current", revision=dispatch["revision"], **target))["accepted"]
     await asyncio.wait_for(receipt.wait(), 5)
     final = [e for e in live if e["type"] == "result"]
     assert len(final) == 1 and final[0]["content"]["status"] == "interrupted"

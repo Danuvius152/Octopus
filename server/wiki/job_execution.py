@@ -18,6 +18,29 @@ def coordinates(reference):
     return tuple(reference.get(key) for key in ("attempt", "session_id", "request_id"))
 
 
+def save_progress(jobs, job_id, attempt, batch, *, release=False):
+    """Merge this worker's items only. A later claim or reread owns its own budget."""
+    updates = {item_key(item): item for item in batch}
+    with jobs.store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        current = jobs.get(job_id, db=db)
+        if current["status"] != "running" or current["attempt"] != attempt:
+            return False
+        for index, prior in enumerate(current["items"]):
+            item = updates.get(item_key(prior))
+            if item is None or item == prior:
+                continue
+            if (prior["status"] not in {"pending", "verifying"}
+                    or prior.get("retry_count", 0) != item.get("retry_count", 0)
+                    or coordinates(prior.get("worker_request", {})) != coordinates(item.get("worker_request", {}))):
+                continue
+            current["items"][index] = item
+        db.execute("UPDATE jobs SET items=?,session_id=?,updated_at=? WHERE id=?",
+                   (job_items.encode(current["items"]), None if release else current["session_id"],
+                    datetime.now(UTC).isoformat(), job_id))
+        return True
+
+
 def is_current(job, reference):
     return (reference.get("attempt") == job["attempt"]
             and any(coordinates(item.get("worker_request", {})) == coordinates(reference) for item in job["items"]))
@@ -48,6 +71,8 @@ def prepare(jobs, job, batch, session_id, request_id):
         if registry.config(jobs.user_id) != jobs.registration:
             raise WikiError("Wiki registration changed before worker admission", 409)
         current = jobs.get(job["id"], db=db)
+        if jobs.unconfirmed(current):
+            raise WikiError("Verify the original unknown execution or effect before another admission", 409)
         if ((current["attempt"], current["status"], current["session_id"])
                 != (job["attempt"], "running", job["session_id"])):
             raise WikiError("Original maintenance attempt changed before worker admission", 409)
@@ -112,7 +137,7 @@ def transition(jobs, job_id, reference, phase, *, recording_state=None, disposit
             if retired:
                 following["retired"] = True
             if phase == "unknown":
-                item["status"] = "attention"
+                item["status"] = "unknown"
                 item["error"] = "Original request admission or result recording is unconfirmed; verify it without rerunning the model"
             item["worker_request"] = following
             changed |= json.dumps(item, ensure_ascii=False, sort_keys=True) != before
@@ -208,6 +233,54 @@ def require_retired(store, job, *, manager=None):
         raise WikiError("Original execution retirement is not proven; inspect the retained evidence", 409)
 
 
+def possible_effects(job):
+    """Keep rejected receipts in history, but exclude them from effect settlement."""
+    return [receipt for receipt in job["receipts"] if receipt["status"] != "rejected"]
+
+
+def pending_index_count(db, job_id, checked=None):
+    """Only a continuous chain to a verified output supersedes an old index.
+
+    The index holds the current document. Keep earlier publications' actual
+    indexed bits, including failures. Walk the original receipts backwards
+    because job_publications.input_revision points to the first job input.
+    """
+    pending = {}
+    expected = {} if checked is None else dict(checked)
+    for row in db.execute("""SELECT p.change_id,r.document_id,p.output_revision,p.indexed,c.after_hash
+            FROM job_publications p JOIN changes c ON c.id=p.change_id
+            LEFT JOIN change_retention r ON r.change_id=p.change_id
+            WHERE p.job_id=? AND c.status='applied' ORDER BY p.rowid""", (job_id,)):
+        doc = row["document_id"]
+        if not row["indexed"]:
+            pending[row["change_id"]] = (doc, row["output_revision"])
+        elif checked is None and doc and row["after_hash"] == row["output_revision"]:
+            # Observation is read-only. Only cancellation can check files
+            # afresh; the card needs a persisted successful index receipt.
+            expected[doc] = row["output_revision"]
+    if not pending:
+        return 0
+    successors = set()
+    for receipt in db.execute("""SELECT o.doc_id,o.change_id,o.input_revision,o.output_revision,
+            CASE WHEN o.change_id IS NULL THEN 'applied' ELSE c.status END AS status
+            FROM operation_receipts o LEFT JOIN changes c ON c.id=o.change_id
+            WHERE o.job_id=? AND c.status IS NOT 'rejected' ORDER BY o.rowid DESC""", (job_id,)):
+        doc = receipt["doc_id"]
+        if doc not in expected:
+            continue
+        if receipt["status"] != "applied" or receipt["output_revision"] != expected[doc]:
+            del expected[doc]
+            continue
+        change = receipt["change_id"]
+        if not change:
+            continue
+        if doc in successors and pending.get(change) == (doc, expected[doc]):
+            del pending[change]
+        successors.add(doc)
+        expected[doc] = receipt["input_revision"]
+    return len(pending)
+
+
 def reconcile_cancelled_effects(jobs, captured, *, manager):
     """Verify accepted effects and repair derived indexing, with no new work.
 
@@ -226,8 +299,8 @@ def reconcile_cancelled_effects(jobs, captured, *, manager):
             raise WikiError("Original cancellation changed before output verification", 409)
         jobs.require_retired(job, manager=manager)
         before = json.dumps(job["items"], ensure_ascii=False)
-        verified = True
-        applied = [receipt for receipt in job["receipts"] if receipt["status"] == "applied"]
+        receipts = possible_effects(job)
+        verified = all(receipt["status"] == "applied" for receipt in receipts)
         for item in job["items"]:
             item.pop("cancellation_effect_error", None)
             if item["status"] == "excluded":
@@ -235,27 +308,26 @@ def reconcile_cancelled_effects(jobs, captured, *, manager):
                 # re-admission has removed this item from result settlement.
                 continue
             if item.get("kind") == "creation":
-                accepted = any(receipt["details"].get("creation_reservation_id") == item["reservation_id"]
-                               or (item.get("doc") and receipt["item_doc"] == item["doc"]
-                                   and receipt["operation"] in MAINTENANCE_OPERATIONS) for receipt in applied)
-                recovered = accepted and jobs.settle_item(job["id"], item)
+                effects = [receipt for receipt in receipts
+                           if receipt["details"].get("creation_reservation_id") == item["reservation_id"]
+                           or (item.get("doc") and receipt["item_doc"] == item["doc"]
+                               and receipt["operation"] in MAINTENANCE_OPERATIONS)]
             elif item.get("doc"):
-                accepted = any(receipt["item_doc"] == item["doc"] for receipt in applied)
-                recovered = accepted and jobs.settle_item(job["id"], item)
+                effects = [receipt for receipt in receipts if receipt["item_doc"] == item["doc"]]
             else:
-                recovered = False
-            if recovered and not item.get("index_complete"):
+                effects = []
+            if any(receipt["status"] != "applied" for receipt in effects):
+                item.update(status="unknown", index_complete=False, error="Original operation has no confirmed applied marker")
+                continue
+            if not effects:
+                if item["status"] in {"unknown", "verifying"}:
+                    jobs.settle_execution(item, recovered=False, unknown=True)
+                continue
+            if jobs.settle_item(job["id"], item) and not item.get("index_complete"):
                 verified = False
 
-        latest = {}
-        for receipt in job["receipts"]:
-            if receipt["doc_id"]:
-                latest[receipt["doc_id"]] = receipt
-            with jobs.store.connect() as db:
-                change = db.execute("SELECT status FROM changes WHERE id=?", (receipt["change_id"],)).fetchone() if receipt["change_id"] else None
-            if receipt["change_id"] and (change is None or change["status"] != "applied"):
-                verified = False
-
+        latest = {receipt["doc_id"]: receipt for receipt in receipts if receipt["doc_id"]}
+        checked = {}
         for receipt in latest.values():
             related = [item for item in job["items"] if item.get("doc") and item["doc"] in {receipt["item_doc"], receipt["doc_id"]}]
             try:
@@ -272,9 +344,8 @@ def reconcile_cancelled_effects(jobs, captured, *, manager):
                 if output["path"] != receipt["path"]:
                     raise WikiError("Original output path or identity changed", 409)
                 with jobs.store.connect() as db:
-                    jobs.store.require_indexed(db, output["path"])
-                    db.execute("UPDATE job_publications SET indexed=1 WHERE job_id=? AND change_id=?",
-                               (job["id"], receipt["change_id"]))
+                    jobs.settle_index(db, job["id"], output)
+                checked[output["id"]] = output["revision"]
                 if receipt["operation"] == "ingest":
                     for item in related:
                         if not jobs.publication(job["id"], item.get("doc")):
@@ -282,14 +353,12 @@ def reconcile_cancelled_effects(jobs, captured, *, manager):
                                         receipt_id=receipt["id"], operation="ingest", index_complete=True)
             except WikiError as exc:
                 verified = False
-                for item in related or job["items"][:1]:
+                for item in related:
                     item.update(index_complete=False, cancellation_effect_error=str(exc))
-                    if item["status"] != "excluded":
+                    if item["status"] not in {"excluded", "unknown"}:
                         item["status"] = "attention"
         with jobs.store.connect() as db:
-            if db.execute("SELECT 1 FROM job_publications p JOIN changes c ON c.id=p.change_id WHERE p.job_id=? AND c.status='applied' AND p.indexed=0 LIMIT 1",
-                          (job["id"],)).fetchone():
-                verified = False
+            verified = verified and pending_index_count(db, job["id"], checked) == 0
         after = json.dumps(job["items"], ensure_ascii=False)
         if after != before:
             with jobs.store.connect() as db:

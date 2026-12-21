@@ -38,6 +38,30 @@ def measured(value, limit=TEXT_RESULT_MAX_BYTES):
         result["response_bytes"] = size
 
 
+def without_diagnostics(value):
+    """Vault-wide errors are paged separately from a specific file or operation."""
+    errors = value.get("index_errors", [])
+    total = value.get("index_error_count", len(errors))
+    return value | {"index_errors": [], "index_error_count": total, "index_errors_truncated": bool(total)}
+
+
+def write_response(value):
+    projected = measured(without_diagnostics(value))
+    if projected["response_bytes"] <= TEXT_RESULT_MAX_BYTES:
+        return projected
+    # Never truncate an identity, range, or source proof. The original receipt
+    # retains its readback map even if the model cannot receive the full plan.
+    fields = ("operation", "job_id", "attempt", "receipt_id", "change_id", "revision", "changed",
+              "index_complete", "status", "code")
+    short = {key: value[key] for key in fields if key in value}
+    short["receipt_truncated"] = True
+    short["readback_complete"] = False
+    short["hint"] = "Inspect this exact receipt in the original job and attempt. Read the entire output at this revision before continuing. Do not repeat the write."
+    if "error" in value:
+        short["error"] = "The file was applied but verification remains incomplete."
+    return measured(short)
+
+
 def fit_prefix(build, count, *, limit=TEXT_RESULT_MAX_BYTES):
     result = measured(build(count), limit)
     if result["response_bytes"] <= limit:

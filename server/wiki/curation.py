@@ -7,10 +7,11 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from . import portable_metadata, resolver
+from . import extract, format, portable_metadata, resolver
+from . import relations as managed_relations
 from .formats import require_markdown_maintenance
 from .history import WikiHistory
-from .links import AnchorProjection, source_span
+from .links import AnchorProjection, HTMLAnchors
 from .references import local_references, path_uri, source_reference
 from .sections import original_text, region, top_offset
 from .store import WikiError, read_document_bytes, require_document_bytes, revision
@@ -129,12 +130,22 @@ class WikiCuration:
                         if not file.is_file():
                             raise WikiError(f"New local link target disappeared: {reference.raw_resource}", 409)
                         if reference.fragment:
+                            if file.suffix.lower() not in extract.TEXT_SUFFIXES:
+                                raise WikiError(f"New local anchor does not exist: {reference.raw_resource}", 422)
                             # Validation proves the current original, rather than
                             # substituting the catalog's extracted body. Retain
                             # only its anchor facts for this validation.
                             if resolved.target not in target_anchors:
-                                body = read_document_bytes(file, label=target["path"]).decode("utf-8-sig")
-                                target_anchors[resolved.target] = AnchorProjection.from_parsed(format.parse(body))
+                                raw = read_document_bytes(file, label=target["path"])
+                                try:
+                                    body, _ = extract.decode(raw)
+                                except extract.UnsupportedEncoding as error:
+                                    raise WikiError(f"Cannot decode anchor target: {target['path']}", 422) from error
+                                target_anchors[resolved.target] = (
+                                    HTMLAnchors(frozenset(format.html_anchors(body)))
+                                    if file.suffix.lower() in {".html", ".htm"}
+                                    else AnchorProjection.from_parsed(format.parse(body))
+                                )
                             anchors = target_anchors[resolved.target]
                     if reference.fragment and anchors.status(reference.fragment) != "resolved":
                         raise WikiError(f"New local anchor does not exist: {reference.raw_resource}", 422)
@@ -183,7 +194,7 @@ class WikiCuration:
                 task,
             )
         except WikiError as exc:
-            if exc.status != 409:
+            if exc.status != 409 or exc.response.get("receipt_id"):
                 raise
             with self.history.locked():
                 target = self.store.path(path)
@@ -270,8 +281,6 @@ class WikiCuration:
 
                 tasks.require_path(task, self.store, path)
                 tasks.require_read(task, self.store, path, expected_revision)
-                for ref in (sources or []) + (relations or []):
-                    tasks.require_source_read(task, self.store, ref)
             source = self.store.read(
                 path, length=1, expected_revision=expected_revision
             )
@@ -280,15 +289,6 @@ class WikiCuration:
 
                 publication = write_context(task, self.store, source)
             require_markdown_maintenance(source["path"])
-            refs = self.sources(sources) if sources is not None else []
-            linked = self.sources(relations or [])
-            for entry, relationship in zip(linked, relations or [], strict=True):
-                with self.store.connect() as db:
-                    text = db.execute("SELECT text FROM documents WHERE id=?", (entry["doc"],)).fetchone()[0]
-                if source_span(text, entry["location"]) is None:
-                    raise WikiError("A relation needs an existing line, heading or block locator", 422)
-                if not relationship["explanation"].strip():
-                    raise WikiError("A relation needs a concrete explanation", 422)
             try:
                 base = read_document_bytes(self.store.path(path), label=path).decode("utf-8")
             except UnicodeError:
@@ -304,19 +304,12 @@ class WikiCuration:
                 )
             previous = json.loads(owned["regions"]) if owned else []
             owned_metadata = json.loads(owned["metadata"]) if owned else {}
+            plan = managed_relations.plan(self, source, base, owned, sources, relations, task, modern=False)
             rendered_base = base
             base = original_text(base, previous)
             offset = top_offset(base)
             additions = []
-            # Omitted sources retain the saved or native evidence. Retained
-            # citations keep their recorded identity/version, even when stale;
-            # validating them as new citations would silently refresh evidence.
-            if sources is None:
-                refs = owned_metadata.get("sources", source["metadata"].get("sources", []))
-            provenance = {
-                "sources": refs + linked,
-                "source_revision": source["revision"],
-            }
+            provenance = {"sources": plan.sources, "source_revision": source["revision"]}
             supplied_points = bool(key_note and key_note.strip())
             if supplied_points and sources is None:
                 if any(
@@ -366,21 +359,7 @@ class WikiCuration:
                 additions.extend(part for part in previous if part["role"] == "aliases")
             elif normalized_aliases:
                 additions.append(region("aliases", "<!-- octopus-aliases " + json.dumps(normalized_aliases, ensure_ascii=False).replace("-->", "--\\u003e") + " -->", {"aliases": normalized_aliases}))
-            if relations is None:
-                additions.extend(part for part in previous if part["role"] == "relations")
-            elif linked:
-                links = []
-                for entry, relationship in zip(linked, relations, strict=True):
-                    links.append(
-                        f"- [[{path_uri(entry['path'])}]]：{relationship['explanation']}"
-                    )
-                additions.append(
-                    region(
-                        "relations",
-                        "## 关联\n\n" + "\n".join(links),
-                        {"sources": linked},
-                    )
-                )
+            additions.extend(plan.additions)
             additions.extend(part for part in previous if part["role"] == "navigation_links")
             head = "".join(
                 part["raw"]
@@ -392,7 +371,12 @@ class WikiCuration:
             )
             text = base[:offset] + head + base[offset:] + tail
             trace = _legacy_trace(rendered_base, base, offset, previous, additions)
+            if plan.yaml_sources is not None:
+                text = format.patch(text, sources=plan.yaml_sources)
+                trace.metadata(text)
+                base = original_text(text, additions)
             metadata = {
+                **plan.metadata,
                 "author": "Weber 整理",
                 "tags": normalized,
                 "aliases": normalized_aliases,
@@ -400,8 +384,6 @@ class WikiCuration:
                 "original_revision": revision(base.encode()),
                 "organized_from_revision": source["revision"],
             }
-            if sources is not None or "sources" in owned_metadata or linked:
-                metadata["sources"] = [ref for ref in refs + linked if ref.get("path") != path]
             self.validate_links(path, text, candidate=text, managed_metadata=metadata)
             management = {
                 "path": path,
@@ -418,9 +400,10 @@ class WikiCuration:
                 reason,
                 management,
                 publication=publication | {"source_doc": source["id"], "source_path": path, "input_revision": source["revision"]} if publication else None,
+                operation="organize",
                 origin_builder=trace.transition(publication, allow_seed=True),
             )
-            return result | {"original_preserved": True, "source_path": path}
+            return result | plan.warnings | {"original_preserved": True, "source_path": path}
 
     def publish(self, path, content, kind, sources, expected_revision, actor, reason, task=None, frontmatter_patch=None, tags=None, aliases=None, item_doc=None, reservation_id=None):
         require_markdown_maintenance(path)

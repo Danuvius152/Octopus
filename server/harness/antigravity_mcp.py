@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -12,23 +13,26 @@ import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Any
 
 from ._agy_mcp_config import (
     EXECUTABLE_CHANGED,
     LAUNCH_MOUNTED,
     LAUNCH_PERMIT,
-    LAUNCH_READY,
     LAUNCH_VERIFIED,
     MIGRATION_REQUIRED,
+    NativeConfigMigrationRequired,
+    check_bridge,
     config_revision,
+    file_revision,
+    inspect_config,
 )
 from .antigravity_execution import (
     AcpExecutionObservation,
-    ObservationMountUnavailable,
     executable_changed,
+    process_matches,
 )
 from .events import HarnessDeadlineExceeded, HarnessPreparationError
-from .managed_process import ManagedExecutionTimeout, ManagedProcesses
 from .profile import (
     MCP_ANSWER_GRACE_SECONDS,
     McpServerEntry,
@@ -46,10 +50,13 @@ _MIGRATION_MESSAGE = (
 )
 
 
-def _write_private_json(path: Path, value: dict) -> None:
+def _write_private_json(path: Path, value: dict) -> tuple[bytes, tuple[int, ...]]:
+    data = json.dumps(value).encode()
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        json.dump(value, stream)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        return data, file_revision(os.fstat(fd))
 
 
 class AntigravityAskSettings:
@@ -62,7 +69,11 @@ class AntigravityAskSettings:
         self._prepared: tuple[Path, dict] | None = None
         self._prepare_by: float | None = None
         self._directory: tempfile.TemporaryDirectory[str] | None = None
-        self.observation: AcpExecutionObservation | None = None
+        self._bridge_revision: tuple[int, ...] | None = None
+        self._executable: PreparedExecutable | None = None
+        self._cwd: Path | None = None
+        self.pid: int | None = None
+        self.script_fd: int | None = None
 
     @classmethod
     def for_turn(cls, wrapper: str | None, context: TurnContext) -> AntigravityAskSettings | None:
@@ -87,33 +98,24 @@ class AntigravityAskSettings:
         return self._directory is not None
 
     async def prepare(self, *, deadline: float | None,
-                      track_retirement: Callable[[asyncio.Future[None]], None],
-                      processes: ManagedProcesses | None) -> None:
-        async def collect(process: asyncio.subprocess.Process) -> tuple[Path, dict]:
-            data, _ = await process.communicate()
-            if process.returncode != 0:
-                if data == MIGRATION_REQUIRED:
-                    raise HarnessPreparationError(_MIGRATION_MESSAGE, error_code=_UNAVAILABLE)
-                raise HarnessPreparationError("Antigravity could not read its native MCP settings.", error_code=_UNAVAILABLE)
-            directory, config = json.loads(data)
-            return Path(directory), config
-
+                      read: Callable[[Callable[[], Any]], Awaitable[Any]]) -> None:
         now = time.monotonic()
         self._prepare_by = now + _SETTINGS_PREPARATION_TIMEOUT
         if deadline is not None:
             self._prepare_by = min(self._prepare_by, deadline)
-        timeout = max(0, self._prepare_by - now)
-        if processes is None:
-            raise RuntimeError("Antigravity MCP preparation requires a Harness short-process owner")
         try:
-            with processes.admit(timeout) as operation:
-                track_retirement(operation.retired)
-                self._prepared = await processes.run(operation, [sys.executable, "-I", str(_SETTINGS_CHECK)], {}, collect,
-                                                      authorize=None, diagnostic_secrets=())
-        except ManagedExecutionTimeout as error:
+            async with asyncio.timeout_at(self._prepare_by):
+                directory, config = await read(inspect_config)
+                self._prepared = Path(directory), config
+        except NativeConfigMigrationRequired as error:
+            raise HarnessPreparationError(_MIGRATION_MESSAGE, error_code=_UNAVAILABLE) from error
+        except TimeoutError as error:
             if deadline is not None and time.monotonic() >= deadline:
                 raise HarnessDeadlineExceeded("The original turn deadline passed") from error
             raise HarnessPreparationError("Antigravity MCP settings preparation timed out.", error_code=_UNAVAILABLE) from error
+        except (OSError, ValueError, RecursionError) as error:
+            raise HarnessPreparationError("Antigravity could not read its native MCP settings.",
+                                          error_code=_UNAVAILABLE) from error
 
     def materialize(self, argv: list[str], *, working_dir: str, executable: PreparedExecutable | None = None) -> list[str]:
         wrapper = shutil.which(self._wrapper)
@@ -127,39 +129,44 @@ class AntigravityAskSettings:
                 raise ValueError("the Antigravity MCP settings were not prepared")
             native_dir, original = self._prepared
             config = {**original, "mcpServers": dict(original.get("mcpServers", {}))}
-            # A fallback launch must preserve the same namespace ownership.
             for key in self._acp_keys:
                 config["mcpServers"].pop(key, None)
-            work = Path(working_dir).resolve()
+            self._cwd = Path(working_dir).resolve()
+            self._executable = executable
             self._directory = tempfile.TemporaryDirectory(prefix="octopus-agy-mcp-")
             private_root = Path(self._directory.name)
             gemini_dir = private_root / "gemini"
             (gemini_dir / "config").mkdir(parents=True, mode=0o700)
             app_data = os.path.relpath(Path.home() / ".gemini/antigravity-cli", gemini_dir)
             guard = private_root / "guard.json"
-            _write_private_json(guard, {
-                "observe": self.observation is not None,
-                "directory": str(native_dir), "cwd": str(work), "revision": config_revision(original),
-                "deadline": self._prepare_by, "executable": executable.path,
-                "executable_revision": executable.revision,
-            })
             overlay = private_root / "overlay"
             overlay.mkdir(mode=0o700)
             entry: dict[str, object]
             if self._timeout < 0:
                 # The stdio child bounds connection preparation on every connection.
                 bridge_config = private_root / "ask.json"
-                _write_private_json(bridge_config, {
+                route, self._bridge_revision = _write_private_json(bridge_config, {
                     "url": self.entry.url, "bearer": self.entry.credential,
                     "setup_timeout": _NATIVE_CONNECTION_TIMEOUT,
                 })
+                # AGY can start the relay long after launch. Bind the exact
+                # bytes in the verified MCP entry without exposing the bearer.
                 entry = {"command": sys.executable,
-                         "args": [str(Path(__file__).with_name("_agy_ask_stdio.py")), str(bridge_config)]}
+                         "args": [str(Path(__file__).with_name("_agy_ask_stdio.py")), str(bridge_config),
+                                  hashlib.sha256(route).hexdigest()]}
             else:
                 entry = {"serverUrl": self.entry.url, "headers": {"Authorization": f"Bearer {self.entry.credential}"}}
             config["mcpServers"][self.entry.key] = dict(entry, timeoutSeconds=self._timeout)
-            _write_private_json(overlay / "mcp_config.json", config)
-        except (OSError, ValueError) as exc:
+            merged = overlay / "mcp_config.json"
+            data, _ = _write_private_json(merged, config)
+            _write_private_json(guard, {
+                "directory": str(native_dir), "cwd": str(self._cwd), "revision": config_revision(original),
+                "deadline": self._prepare_by, "executable": executable.path, "uid": os.geteuid(),
+                "executable_revision": executable.revision, "interpreter": executable.interpreter,
+                "bridge_revision": self._bridge_revision,
+                "size": len(data), "digest": hashlib.sha256(data).hexdigest(),
+            })
+        except (OSError, ValueError, RecursionError) as exc:
             self.close()
             raise HarnessPreparationError("Antigravity could not prepare its private MCP settings.",
                                           error_code=_UNAVAILABLE) from exc
@@ -168,56 +175,67 @@ class AntigravityAskSettings:
                 "--overlay-src", str(overlay), "--tmp-overlay", str(gemini_dir / "config"),
                 "--", executable.path, *argv[1:], "--gemini-dir", str(gemini_dir), "--app-data-dir", app_data]
 
-    def observe_mount(self, argv: list[str]) -> list[str]:
-        assert self._directory is not None and self._prepared is not None and self.observation is not None
-        return self.observation.mount(argv, private=(Path(self._directory.name), self._prepared[0]))
+    def observe_config(self, observer: AcpExecutionObservation) -> None:
+        assert self.pid is not None and self._directory is not None
+        observer.mounted(self.pid, Path(self._directory.name), stdio=self._bridge_revision is not None)
 
     async def confirm_launch(self, process: asyncio.subprocess.Process,
                              admit: Callable[[Callable[[], None]], Awaitable[None]]) -> None:
         assert self._prepare_by is not None and process.stdout is not None and process.stdin is not None
+        assert self._executable is not None and self._cwd is not None and self._directory is not None
         try:
             async with asyncio.timeout_at(self._prepare_by):
-                ready = await process.stdout.readline()
-                if ready == EXECUTABLE_CHANGED:
-                    raise executable_changed(before_mount=True)
-                if ready == MIGRATION_REQUIRED:
-                    raise HarnessPreparationError(_MIGRATION_MESSAGE, error_code=_UNAVAILABLE)
-                if ready != LAUNCH_READY:
-                    raise HarnessPreparationError("Antigravity MCP settings changed before mount or could not be verified.",
-                                                  error_code=_UNAVAILABLE)
-                def write_permit() -> None:
-                    assert self._prepare_by is not None and process.stdin is not None
-                    if time.monotonic() >= self._prepare_by:
-                        raise TimeoutError
-                    process.stdin.write(LAUNCH_PERMIT)
-
-                await admit(write_permit)
                 mounted = await process.stdout.readline()
-                if not mounted and self.observation is not None and self.observation.copies:
-                    raise ObservationMountUnavailable
                 if mounted == EXECUTABLE_CHANGED:
                     raise executable_changed(before_mount=True)
                 if mounted == MIGRATION_REQUIRED:
                     raise HarnessPreparationError(_MIGRATION_MESSAGE, error_code=_UNAVAILABLE)
-                if mounted != LAUNCH_MOUNTED:
-                    raise HarnessPreparationError(
-                        "Antigravity could not verify its private MCP settings in the launch mount.",
-                        error_code=_UNAVAILABLE,
-                    )
-                if self.observation is not None:
-                    await self.observation.confirm_launch(process, admit)
-                    if await process.stdout.readline() != LAUNCH_VERIFIED:
+                if not mounted.startswith(LAUNCH_MOUNTED):
+                    raise ValueError
+                pid, fd = map(int, mounted.removeprefix(LAUNCH_MOUNTED).split())
+                root = Path(f"/proc/{pid}")
+                config = Path(self._directory.name) / "gemini/config"
+                if (pid <= 0 or fd < 3 or os.getpgid(pid) != process.pid
+                        or not (root / "cwd").samefile(self._cwd)
+                        or (root / "root" / config.relative_to("/")).samefile(config)
+                        or not (root / "fd" / str(fd)).samefile(self._executable.path)):
+                    raise ValueError
+                self.pid = pid
+                self.script_fd = fd if self._executable.interpreter else None
+
+                def write_permit() -> None:
+                    assert self._prepare_by is not None and process.stdin is not None
+                    if time.monotonic() >= self._prepare_by:
+                        raise TimeoutError
+                    check_bridge(config.parent.parent, self._bridge_revision)
+                    process.stdin.write(LAUNCH_PERMIT)
+
+                await admit(write_permit)
+                verified = await process.stdout.readline()
+                if verified == EXECUTABLE_CHANGED:
+                    raise executable_changed(before_mount=True)
+                if verified == MIGRATION_REQUIRED:
+                    raise HarnessPreparationError(_MIGRATION_MESSAGE, error_code=_UNAVAILABLE)
+                if verified != LAUNCH_VERIFIED:
+                    raise ValueError
+                # A final helper message precedes exec. Confirm the actual peer
+                # before the caller installs readers or writes initialize.
+                while not process_matches(self._executable, process.pid, pid, self._cwd, self.script_fd):
+                    if process.returncode is not None or process.stdout.at_eof():
                         raise executable_changed(before_mount=True)
+                    await asyncio.sleep(.002)
         except TimeoutError as error:
             raise HarnessPreparationError("Antigravity MCP launch verification timed out.", error_code=_UNAVAILABLE) from error
-
-    def discard_mount(self) -> None:
-        self.observation = None
-        if self._directory is not None:
-            self._directory.cleanup()
-            self._directory = None
+        except (OSError, ValueError) as error:
+            raise HarnessPreparationError(
+                "Antigravity MCP settings changed before mount or could not verify private MCP settings in the launch mount.",
+                error_code=_UNAVAILABLE,
+            ) from error
 
     def close(self) -> None:
         self._prepared = None
+        self._bridge_revision = None
         self._prepare_by = None
-        self.discard_mount()
+        if self._directory is not None:
+            self._directory.cleanup()
+            self._directory = None

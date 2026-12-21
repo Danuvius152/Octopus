@@ -43,10 +43,19 @@ for (const width of [1280, 390]) {
         const input = page.locator(".chat-input-bar textarea");
         await expect(page.getByRole("button", { name: "Use local Wiki for this message" })).toHaveCount(0);
         await expect(page.getByRole("button", { name: "Attach file" })).toBeVisible();
+        for (const draft of ["/wiki\nmaintain Library/A.md", "/wiki 维护\nLibrary/A.md", "/wiki\nmaintain\ufeff"]) {
+          await input.fill(draft);
+          await page.getByRole("button", { name: "Send message" }).click();
+          await expect(page.getByRole("alert").filter({ hasText: /first line/ })).toBeVisible();
+          await expect(input).toHaveValue(draft);
+          expect(sent).toHaveLength(0);
+        }
         const messages = [
           "请结合共享知识解释这个问题",
           "/wiki 查询相关文章",
           "/wiki maintain Library/a.md",
+          "/wiki maintain Library/O'Brien.md\n只复核最后一段",
+          '/wiki maintain "Library/A B.md"\n附加说明',
           "/wiki /wiki maintain 的用法是什么？",
         ];
         for (const [index, message] of messages.entries()) {

@@ -16,7 +16,7 @@ def external_journal(history, paths):
     journal = history.state / "external-change.json"
     with history.locked():
         entry = {
-            "version": 2,
+            "version": 3, "phase": "dispatched",
             "id": uuid.uuid4().hex,
             "source_binding_protocol": 1,
             "before": history.capture_external(paths),

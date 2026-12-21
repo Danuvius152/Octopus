@@ -39,10 +39,12 @@ def controlled_query_cli(monkeypatch, tmp_path, short_process_shutdown):
     )
     harness = get_harness('codex')
     processes = []
+    contexts = []
     spawned = asyncio.Event()
     spawn = asyncio.create_subprocess_exec
 
     def argv(context):
+        contexts.append(context)
         return [sys.executable, '-u', str(script)], {'cwd': context.working_dir}
 
     async def observe_spawn(*args, **kwargs):
@@ -57,7 +59,150 @@ def controlled_query_cli(monkeypatch, tmp_path, short_process_shutdown):
         build_turn_argv=session_turn_argv(harness.profile, argv),
     ))
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', observe_spawn)
-    return SimpleNamespace(processes=processes, script=script, spawned=spawned)
+    cli = SimpleNamespace(processes=processes, script=script, spawned=spawned, contexts=contexts)
+
+    async def check_return(probe, *, cancel=False, launch=""):
+        gate = tmp_path / "release"
+        ready = tmp_path / "ready"
+        cli.script.write_text(
+            "from pathlib import Path\nimport time\n"
+            f"gate = Path({str(gate)!r})\n"
+            "initial = not gate.exists()\n"
+            f"Path({str(ready)!r}).touch()\n"
+            "while not gate.exists(): time.sleep(.01)\n"
+            + cli.script.read_text().replace("'Controlled source answer'", f"{launch!r} if initial else 'Final finding'")
+        )
+        run = asyncio.create_task(collect_evaluation(probe, "Check", case_id="linked", output=tmp_path / "out"))
+        try:
+            async with asyncio.timeout(5):
+                while not ready.exists():
+                    await asyncio.sleep(.01)
+            token = next(entry.credential for entry in cli.contexts[0].mcp_servers if entry.key == "bg")
+            async with httpx.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http:
+                reply = await http.post(f"http://127.0.0.1:{settings.port}/api/sessions/{probe.last_session_id}/bg-tasks",
+                                        json={"command": "sleep 30" if cancel else "sleep .2; printf 'result'"})
+                assert reply.status_code == 201, reply.text
+            gate.touch()
+            if cancel:
+                async with asyncio.timeout(5):
+                    while not probe.linked_returns:
+                        await asyncio.sleep(.01)
+                    run.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await run
+                report = json.loads(next((tmp_path / "out").rglob("report.json")).read_text())
+                assert report["answer"] == "" and report["failure"]["type"] == "CancelledError"
+                assert report["answer_elapsed_seconds"] is None
+                assert not report["cleanup_failures"] and not probe.background.drain_blockers()
+                return
+            path = await asyncio.wait_for(run, 8)
+            report = json.loads(path.read_text())
+            assert report["answer"] == "Final finding"
+            delivery, = report["linked_returns"]
+            assert delivery["delivery_id"] == "bg:" + reply.json()["id"]
+            assert delivery["parent_request_id"] == report["request_id"]
+            assert delivery["request_id"] == report["answer_ref"]["input_request_id"] != report["request_id"]
+            assert len(report["usage_observations"]) == 2
+            assert 0 < report["answer_elapsed_seconds"] <= report["elapsed_seconds"]
+            assert report["normalized_events"][report["answer_ref"]["terminal_event"]]["request_id"] == delivery["request_id"]
+        finally:
+            gate.touch(exist_ok=True)
+            if not run.done():
+                run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+
+    cli.check_return = check_return
+
+    async def confirm_input(manager, sid, actual, request_id, client_id):
+        row = await manager.db.get_submission_for_request(sid, actual)
+        receipt = dict(row["receipt"], request_id=request_id, client_request_id=client_id)
+        await manager.db.admit_client_submission(sid, client_id, row["payload_sha256"], request_id,
+                                                  payload=row["payload"], receipt=receipt)
+        assert await manager.db.claim_client_submission(sid, request_id, actual, "fixture")
+        assert await manager.db.set_steer_delivery(sid, request_id, confirmed=True)
+
+    cli.confirm_input = confirm_input
+    return cli
+
+
+@pytest.mark.parametrize("cancel,launch", [(False, ""), (False, "Started"), (True, "")])
+async def test_only_linked_background_return_can_replace_launch_confirmation(
+    controlled_query_cli, tmp_path, monkeypatch, cancel, launch,
+):
+    registration = dict(source_root=query_support.default_query_root(tmp_path), credential_id="", profile={}, background=True)
+    async with query_probe_context(tmp_path, monkeypatch, registration) as probe:
+        await controlled_query_cli.check_return(probe, cancel=cancel, launch=launch)
+
+
+async def test_cancel_query_joins_confirmed_carrier(controlled_query_cli, tmp_path, monkeypatch):
+    controlled_query_cli.script.write_text("import time\ntime.sleep(30)\n")
+    async with query_probe_context(tmp_path, monkeypatch) as probe:
+        manager = probe.manager
+        start = manager.start_message
+        confirmed = asyncio.Event()
+
+        async def inline(sid, question, *, request_id, **kwargs):
+            receipt = await start(sid, question, request_id="carrier", **kwargs)
+            await controlled_query_cli.confirm_input(manager, sid, receipt.request_id, request_id, request_id)
+            confirmed.set()
+            return replace(receipt, request_id=request_id)
+
+        monkeypatch.setattr(manager, "start_message", inline)
+        call = asyncio.create_task(probe.ask("Question"))
+        try:
+            async with asyncio.timeout(5):
+                await confirmed.wait()
+                await controlled_query_cli.spawned.wait()
+                call.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await call
+            assert not probe.cleanup_failures
+            assert all(process.returncode is not None for process in controlled_query_cli.processes)
+            assert not manager.session_is_executing(manager.get_session(probe.last_session_id))
+        finally:
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+            await manager.cancel_request(probe.last_session_id, "carrier")
+
+
+async def test_evaluation_counts_only_final_mcp_results(tmp_path, monkeypatch):
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    from server import mcp_result
+    from server.mcp_identity import mint
+    from server.wiki.tasks import tasks
+
+    async with query_probe_context(tmp_path, monkeypatch) as probe:
+        session = await probe.manager.create_session(probe.agent_id, "Transport", str(tmp_path))
+        probe.last_session_id = session.id
+        task = tasks.open(session, "read")
+        bearer = mint(session.id, user_id=session.user_id, wiki_task_id=task)
+        base = f"http://127.0.0.1:{settings.port}"
+        try:
+            async with httpx.AsyncClient(headers={"Authorization": f"Bearer {bearer}"}) as http:
+                async with streamable_http_client(f"{base}/mcp/wiki/mcp", http_client=http) as (reader, writer, transport):
+                    async with ClientSession(reader, writer) as peer:
+                        await peer.initialize()
+                        item = {"doc": query_support.PERSONAL, "length": 3}
+                        from tests.wiki_delivery import confirm_receipt
+
+                        for tool, arguments in (("read", item), ("read_many", {"items": [item | {"start": 3}]})):
+                            rpc_id = peer._request_id
+                            result = await peer.call_tool(tool, arguments)
+                            assert not result.isError
+                            identity = dict(transport=hashlib.sha256(transport().encode()).hexdigest(), rpc_id=rpc_id)
+                            confirm_receipt(probe, identity, tool, arguments, result.model_dump(by_alias=True, exclude_none=True))
+                        monkeypatch.setattr(mcp_result, "TEXT_RESULT_MAX_BYTES", 1)
+                        assert (await peer.call_tool("read", item | {"start": 6})).isError
+            assert probe.reads() == [(query_support.PERSONAL, 0, 3), (query_support.PERSONAL, 3, 6)]
+            assert [delivery["wire_call"] for delivery in probe.deliveries] == [0, 1]
+            assert all(call["wire_base64"] and call["wire_complete"] for call in probe.call_trace)
+            assert probe.call_trace[-1]["sdk_result"]["isError"]
+            assert all(delivery["source_utf8"] for delivery in probe.deliveries)
+            assert bearer not in json.dumps(probe.call_trace)
+        finally:
+            tasks.close(task)
 
 
 async def assert_dependencies_available(probe):

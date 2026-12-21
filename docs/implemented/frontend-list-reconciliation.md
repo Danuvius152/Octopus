@@ -197,6 +197,10 @@ A→B→A 不复活；服务代次变化时退休在途旧读并补读。页面�
 
 ## Agent 联合列表
 
+单行 HTTP 写回执先验证完整的 `AgentRead` 结构及既有目标 ID，再由服务端更新时间
+裁决。残缺行不能凭较新时间取代完整行。全集读取仍受调度代次约束。
+共享列表可接纳有效行，表单反馈和导航另核对[原编辑实例](frontend-interaction-state.md#agent-表单实例)。
+
 Zustand 的 `agents` 只保存 live，`archivedAgents` 保存归档；同一次发布按 ID
 合并并搬区，两区互斥。侧栏与选择器只消费 live，All 的展示、计数和 Restore
 共同消费两区，不再由页面另存归档数组。HTTP 完整业务回执、WS 完整行与快照

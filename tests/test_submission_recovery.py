@@ -319,6 +319,7 @@ async def test_retired_report_is_read_only_even_before_dismissal_and_after_reope
                 "WHERE session_id=? AND client_id=?", (sid, client),
             )
         before = await db.get_client_submission(sid, client)
+        await manager.archive_session(sid, replace=False)
     finally:
         await db.close()
 
@@ -331,6 +332,9 @@ async def test_retired_report_is_read_only_even_before_dismissal_and_after_reope
         manager = SessionManager()
         await manager.initialize(db)
         try:
+            if not dismissed:
+                session = await manager.unarchive_session(sid, session.user_id)
+            assert not manager.dispatch_snapshot(sid)["items"]
             async with session_client(manager, bearer=other) as outsider:
                 assert (await outsider.get(detail)).status_code == 404
                 assert (await outsider.get(endpoint)).status_code == 404
@@ -614,6 +618,22 @@ async def test_browser_result_status_uses_committed_terminal(runtime):
     assert status["outcome"]["request_id"] == reply["request_id"]
     assert status["execution"]["recoverable_input"] is False
     assert not (await db.list_recoverable_submissions(session.id))[0]
+    # Emulate a legacy terminal without rewriting its identity or delivery proof.
+    marker = "synthetic-submission-detail-" * 40
+    detail = f"Provider denied\nProxy-Authorization: Basic {marker}\nregion=east"
+    detail += "\n" + json.dumps({"X-Service-Cookie": marker, "count": 47})
+    key = (session.id, reply["request_id"])
+    async with db.transaction() as tx:
+        await tx.execute("UPDATE messages SET content=json_set(content, '$.message', ?) "
+                         "WHERE session_id=? AND terminal_request_id=?", (detail, *key))
+    recovered = await submission_status(manager, session.id, "finished")
+    assert recovered["execution"] == status["execution"]
+    assert recovered["outcome"]["request_id"] == reply["request_id"]
+    assert "synthetic-submission" not in json.dumps(recovered)
+    assert "region=east" in recovered["outcome"]["message"]
+    async with db.transaction(write=False) as tx:
+        raw = await tx.fetch_one("SELECT content FROM messages WHERE session_id=? AND terminal_request_id=?", key)
+    assert json.loads(raw[0])["message"] == detail
 
 
 @pytest.mark.parametrize("committed_before_error", [False, True])

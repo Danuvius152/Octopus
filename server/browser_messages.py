@@ -24,6 +24,10 @@ from .models import (
     MessageRole,
     NativeDetailPage,
     PendingQuestionInfo,
+    RootTextBlock,
+    RootTextCommit,
+    RootTextPreview,
+    RootTextRange,
     SessionDetail,
     SubagentRun,
 )
@@ -85,8 +89,8 @@ def _without_tool_audit_id(session_id: str, view: BrowserMessageContent) -> Brow
         "detail_ref": f"/api/sessions/{quote(session_id, safe='')}/messages/{view.seq}"})
 
 
-def text_preview(value: str, budget: int) -> str:
-    if encoded_size(value) <= budget:
+def text_preview(value: str, budget: int, *, omitted: bool = False) -> str:
+    if not omitted and encoded_size(value) <= budget:
         return value
     low, high = 0, min(len(value), budget)
     while low < high:
@@ -96,6 +100,25 @@ def text_preview(value: str, budget: int) -> str:
         else:
             high = middle - 1
     return value[:low] + "…"
+
+
+def root_text_range(block: RootTextBlock, visible: str, *, start: int, end: int, truncated: bool) -> RootTextRange:
+    prefix = visible[:-1] if truncated else visible
+    return RootTextRange(request_id=block.request_id, attempt_id=block.attempt_id, block_seq=block.block_seq,
+                         start=start, end=end, prefix_bytes=len(prefix.encode()), truncated=truncated)
+
+
+def saved_root_block(message: MessageContent) -> RootTextBlock | None:
+    metadata = message.runtime_metadata
+    number = (message.tool_input or {}).get("root_block_seq")
+    if (type(number) is not int or not 0 <= number < 2**53 or message.type != "text"
+            or message.role != MessageRole.assistant or not isinstance(message.content, str)
+            or not metadata or not metadata.record or not metadata.record.text_purpose):
+        return None
+    source = metadata.record.source
+    if source.kind != "acp" or source.session_id != source.root_session_id or not source.input_group_id:
+        return None
+    return RootTextBlock(request_id=metadata.request_id, attempt_id=metadata.attempt_id, block_seq=number)
 
 
 def _small_fields(value: dict[str, Any], budget: int) -> dict[str, Any]:
@@ -152,7 +175,7 @@ def _body_view(body: Any, kind: str, *, minimal: bool = False) -> Any:
     return None if body is None else _STRUCTURED
 
 
-_CARD_TEXT = ("name", "description", "prompt", "summary", "stop_reason")
+_CARD_TEXT = ("name", "agent_path", "description", "prompt", "summary", "stop_reason")
 _CONTROL_INPUT_TYPES = {"result", "recovery", "question_request", "question_answer", "question_closed", "question_snoozed", "native_subagent"}
 
 
@@ -222,6 +245,8 @@ def _input_parts(
         controls = {key: result.pop(key) for key in (
             "request_context", "attempt_context", "native_steer", "native_steer_group", "async_questions_preview",
         ) if key in result}
+        if acp and kind == "text" and type(result.get("root_block_seq")) is int:
+            controls["root_block_seq"] = result.pop("root_block_seq")
         if acp and kind == "tool_result" and result.get("acp_output") in ("raw_output", "content"):
             controls["acp_output"] = result.pop("acp_output")
         if acp and kind == "tool_patch" and is_tool_patch_capture(result.get("output_capture")):
@@ -251,9 +276,18 @@ def _input_view(
         # The full saved record remains the authority for the entire prompt.
         if native_item_id and kind in ("tool_use", "tool_result"):
             field = "native_item" if "native_item" in display else "item"
-            item = display.get(field)
-            if (isinstance(item, dict) and item.get("id") == native_item_id
-                    and item.get("type") in ("collabAgentToolCall", "subAgentActivity")):
+            candidate = display.get(field)
+            item = candidate if isinstance(candidate, dict) and candidate.get("id") == native_item_id else {}
+            if kind == "tool_use" and item.get("type") == "fileChange":
+                # A single diff can exceed the entire preview budget. Retain
+                # the opening's first path while the full read owns the diff.
+                changes = item.get("changes")
+                if isinstance(changes, list) and changes and isinstance(changes[0], dict):
+                    path = changes[0].get("path")
+                    if isinstance(path, str):
+                        display = {**display, field: {"type": "fileChange", "id": native_item_id,
+                            "changes": [{"path": text_preview(path, budget // 4)}]}}
+            elif item.get("type") in ("collabAgentToolCall", "subAgentActivity"):
                 compact = {key: item[key] for key in ("type", "id", "tool", "kind", "senderThreadId",
                            "receiverThreadIds") if key in item}
                 if isinstance(item.get("prompt"), str):
@@ -354,6 +388,9 @@ def _project_message(
             if derived not in (source["tool_input"] or {}):
                 compared["tool_input"].pop(derived, None)
     preview = compared != source
+    if block := saved_root_block(message):
+        values["root_text"] = root_text_range(block, values["content"], start=0, end=len(source["content"].encode()),
+                                              truncated=values["content"] != source["content"])
     values.update(body_state="preview" if preview else "inline", detail_ref=None)
     if message.type == "tool_patch":
         values["tool_patch_omitted"] = _patch_omissions(source["content"], values["content"])
@@ -402,17 +439,26 @@ def _project_message(
                     "detail_ref": f"/api/sessions/{quote(session_id, safe='')}/messages/{view.seq}"})
                 if (size := _message_size(deferred)) <= MESSAGE_BYTES:
                     return deferred, size
-    return _unavailable_message(session_id, message), None
+    return _unavailable_message(session_id, message, view.root_text), None
 
 
-def _unavailable_message(session_id: str, message: MessageContent) -> BrowserMessageContent:
+def _unavailable_message(
+    session_id: str, message: MessageContent, root: RootTextRange | None = None,
+) -> BrowserMessageContent:
     # Provider IDs have no size invariant. Retain the original saved reference
     # when its associations cannot fit within the browser message budget.
-    return BrowserMessageContent(role=message.role, type="notice", seq=message.seq,
+    notice = BrowserMessageContent(role=message.role, type="notice", seq=message.seq,
         body_state="preview", identity_unavailable=True,
         content="This message's identity exceeds browser capacity. Open the full saved message to inspect it."
             + _control_note(message.type, message.content),
         detail_ref=f"/api/sessions/{quote(session_id, safe='')}/messages/{message.seq}" if message.seq is not None else None)
+    if root and message.seq is not None:
+        # Octopus block identity can close the live row even when the ACP
+        # source does not fit. No original bytes were delivered here.
+        notice.root_text = root.model_copy(update={"prefix_bytes": 0, "truncated": True})
+        if _message_size(notice) > MESSAGE_BYTES:
+            notice.root_text = None
+    return notice
 
 
 def _with_tool_context(
@@ -565,6 +611,8 @@ def _window(
 
 def session_view(
     detail: SessionDetail, tool_context: SavedToolContext | None = None, *, acp_invocations: set[int] | None = None,
+    root_text_preview: RootTextPreview | None = None, root_text_commit: RootTextCommit | None = None,
+    root_text_recheck: bool = False,
 ) -> BrowserSessionDetail:
     messages, clipped = _window(detail.id, detail.messages, newest=True, tool_context=tool_context,
                                 acp_invocations=acp_invocations)
@@ -573,6 +621,9 @@ def session_view(
     })
     return BrowserSessionDetail(
         **fields,
+        root_text_preview=root_text_preview,
+        root_text_commit=root_text_commit,
+        root_text_recheck=root_text_recheck,
         messages=messages,
         pending_questions=[question_view(detail.id, question) for question in detail.pending_questions],
         subagents=[subagent_view(child) for child in detail.subagents],
@@ -620,18 +671,25 @@ def native_view(
     )
 
 
-def unavailable_event(event: dict[str, Any], detail_ref: str | None = None) -> dict[str, Any]:
+def unavailable_event(
+    event: dict[str, Any], detail_ref: str | None = None, root: RootTextRange | None = None,
+) -> dict[str, Any]:
     sid, seq = event.get("session_id"), event.get("seq")
-    # A committed question can exceed the identity budget even with an inline
-    # body. Its saved reference depends on persistence, not body truncation.
-    if (detail_ref is None and event.get("type") == "question_request"
+    # Committed questions and root text can exceed the event budget even
+    # with an inline body. Keep their saved references in either case.
+    if (detail_ref is None and (event.get("type") == "question_request" or root is not None)
             and isinstance(sid, str) and type(seq) is int and seq >= 0):
         detail_ref = f"/api/sessions/{quote(sid, safe='')}/messages/{seq}"
-    result = {"type": "browser_unavailable", **({"session_id": sid} if isinstance(sid, str) else {}),
+    result: dict[str, Any] = {"type": "browser_unavailable", **({"session_id": sid} if isinstance(sid, str) else {}),
         "seq": seq if type(seq) is int and seq >= 0 else None,
         "message": "Some event data could not fit this browser view. Read the saved message or refresh session state; unsaved live data is unavailable."
             + _control_note(event.get("type"), event.get("content")),
         "detail_ref": detail_ref, "identity_unavailable": True}
+    if root is not None and detail_ref is not None:
+        result["root_text"] = {**root.model_dump(), "prefix_bytes": 0, "truncated": True}
+        if len(encode_browser_event(result).encode("utf-8")) <= EVENT_BYTES:
+            return result
+        del result["root_text"]
     if len(encode_browser_event(result).encode("utf-8")) > EVENT_BYTES:
         return {"type": "error", "message": "Event identity exceeds browser capacity. Refresh session state to inspect saved data."}
     return result
@@ -644,14 +702,22 @@ def event_view(event: dict[str, Any]) -> dict[str, Any]:
         return result
     if event.get("type") == "session_created":
         return {"type": "session_created", "session_id": event["session_id"]}
-    return unavailable_event(event, result.get("detail_ref"))
+    root = (RootTextRange.model_validate(result["root_text"])
+            if result.get("type") == "assistant_text" and result.get("root_text") else None)
+    return unavailable_event(event, result.get("detail_ref"), root)
 
 
 def _event_view(event: dict[str, Any]) -> dict[str, Any]:
     if event.get("_dispatch_observation"):
         return {key: value for key, value in event.items() if key != "_dispatch_observation"}
     if event.get("type") == "assistant_delta":
-        return {**event, "content": text_preview(event.get("content", ""), 32 * 1024)}
+        original = event.get("content", "")
+        visible = text_preview(original, 32 * 1024)
+        result = {**event, "content": visible}
+        if "root_text" in event and visible != original:
+            span = RootTextRange.model_validate(event["root_text"])
+            result["root_text"] = root_text_range(span, visible, start=span.start, end=span.end, truncated=True).model_dump()
+        return result
     if event.get("type") == "question_snoozed":
         # The existing pending identity already owns the question body. This
         # event only changes its live control facts, never its answer options.
@@ -693,10 +759,12 @@ def _event_view(event: dict[str, Any]) -> dict[str, Any]:
         terminal_request_id=event.get("request_id") if kind == "result" and event.get("terminal") is True else None,
     ))
     if view.identity_unavailable:
-        return unavailable_event(event, view.detail_ref)
+        return unavailable_event(event, view.detail_ref, view.root_text)
     projected = {**event, body_field: view.content, input_field: view.tool_input,
         "runtime_metadata": view.runtime_metadata.model_dump() if view.runtime_metadata else None,
         "body_state": view.body_state, "detail_ref": view.detail_ref, "identity_unavailable": view.identity_unavailable}
+    if view.root_text is not None:
+        projected["root_text"] = view.root_text.model_dump()
     if "tool" in event:
         projected["tool"] = view.tool_name
     if "tool_use_id" in event:

@@ -404,6 +404,32 @@ async def test_command_output_browser_projections_and_full_detail_replay(export_
     assert actual == samples[kind]
 
 
+def test_large_file_change_opening_keeps_its_path_in_history_and_live_preview():
+    from server.browser_messages import event_view, message_view
+    from server.harness.codex_items import item_events
+    from server.models import MessageContent
+
+    patch = json.loads((Path(__file__).parent / "fixtures" / "codex-file-change-result.json").read_text())
+    item = patch["item"]
+    item["status"] = "inProgress"
+    change = item["changes"][0]
+    change["diff"] = "+" * (18 * 1024)
+    opening = item_events("item/started", patch).events[0]
+    metadata = {"request_id": "request", "attempt_id": "attempt", "tool_call_id": "change", "native": {
+        "thread_id": patch["threadId"], "turn_id": patch["turnId"],
+        "root_thread_id": patch["threadId"], "root_turn_id": patch["turnId"], "item_id": item["id"],
+    }}
+    saved = MessageContent.model_validate(dict(role="assistant", type="tool_use", seq=1, tool_name=opening.tool_name,
+        tool_input=opening.tool_input, runtime_metadata=metadata))
+    shown = message_view("s", saved)
+    event = event_view({"type": "tool_use", "session_id": "s", "seq": 1, "tool": opening.tool_name,
+        "input": opening.tool_input, "runtime_metadata": metadata})
+    assert event["input"] == shown.tool_input
+    assert shown.tool_input["item"]["changes"] == [{"path": change["path"]}]
+    assert shown.detail_ref == event["detail_ref"] == "/api/sessions/s/messages/1"
+    assert saved.tool_input["item"]["changes"][0]["diff"] == change["diff"]
+
+
 @pytest.mark.parametrize("oversized", ["diff", "item-id"])
 async def test_file_change_keeps_its_native_type_when_only_the_duplicate_item_exceeds_preview_budget(export_runtime, oversized):
     from server.harness.codex_items import item_events
@@ -556,7 +582,8 @@ async def test_saved_card_externalizes_display_text_before_original_identity(exp
     db, _, session, client, _, _ = export_runtime
     details = {"card_id": "original-card", "task_id": "original-task", "native_thread_id": "original-child",
         "native_turn_id": "original-turn", "status": "failed", "name": "Name " * 20_000,
-        "description": "Description " * 20_000, "steps": [f"step-{index} " * 1_000 for index in range(20)]}
+        "agent_path": "/child" * 20_000, "description": "Description " * 20_000,
+        "steps": [f"step-{index} " * 1_000 for index in range(20)]}
     await db.append_message(session.id, 0, "system", "native_subagent", None, tool_input=details)
     shown = (await client.get(f"/api/sessions/{session.id}?view=browser")).json()["messages"][0]
     assert wire_size(shown) <= 64 * 1024 and not shown["identity_unavailable"]
@@ -564,6 +591,7 @@ async def test_saved_card_externalizes_display_text_before_original_identity(exp
         assert shown["tool_input"][key] == details[key]
     assert shown["tool_input"]["display_truncated"]
     assert wire_size(shown["tool_input"]["name"]) <= 4 * 1024
+    assert wire_size(shown["tool_input"]["agent_path"]) <= 4 * 1024
     assert wire_size(shown["tool_input"]["description"]) <= 4 * 1024
     assert len(shown["tool_input"]["steps"]) == 12
     assert shown["tool_input"]["steps"][-1].startswith("step-19 ")

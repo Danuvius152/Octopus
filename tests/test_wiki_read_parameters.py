@@ -53,6 +53,8 @@ async def test_read_schema_and_real_calls_share_length_bounds(client, tmp_path, 
                 async with ClientSession(read, write) as peer:
                     await peer.initialize()
                     schemas = {tool.name: tool.inputSchema for tool in (await peer.list_tools()).tools}
+                    assert 'expected_text_revision' in schemas['read']['properties']
+                    assert 'expected_text_revision' in schemas['read_many']['$defs']['ReadRequest']['properties']
                     single = schemas['read']['properties']['length']
                     batch = schemas['read_many']['$defs']['ReadRequest']['properties']['length']
                     for field in (single, batch):
@@ -83,6 +85,8 @@ async def test_read_schema_and_real_calls_share_length_bounds(client, tmp_path, 
                         for piece in pieces:
                             assert (piece['start'], piece['end'], piece['content']) == (10, end, text[10:end])
                         assert two['revision'] == one['revision']
+                        assert two['text_revision'] == one['text_revision'] == batch_http.json()['items'][0]['text_revision']
+                        assert json.loads(batch_mcp.content[0].text)['items'][0]['text_revision'] == one['text_revision']
                         assert actual_reads[count:] == [(one['id'], one['revision'], 10, end)] * 4
                         assert len(forwards) == sent + 2
     finally:

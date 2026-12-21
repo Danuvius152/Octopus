@@ -13,7 +13,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
-from functools import partial
+from functools import cached_property, partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -36,11 +36,17 @@ from ..antigravity_output import (
     is_acp_subagent_invocation,
 )
 from ..config import settings
-from ..diagnostics import diagnostic_data, diagnostic_text, safe_diagnostic
+from ..diagnostics import (
+    credential_literals,
+    diagnostic_data,
+    diagnostic_text,
+    safe_diagnostic,
+)
 from ..mcp_identity import McpInputBinding
 from ..models import THINKING_PREVIEW_CHARS, ToolReceipt
 from ..runtime_output_capture import COMMAND_OUTPUT_BYTES, CapturedText
 from ..runtime_records import (
+    ACP_CONFIGURATION_CONTRACT,
     MAX_ACP_STEER_WRITE_ORDER,
     AcpAnswerGroup,
     AcpAnswerSource,
@@ -57,6 +63,7 @@ from ._agy_acp_children import (
     AcpChild,
     AcpChildCapacityExceeded,
     AcpChildren,
+    scoped_file_paths,
 )
 from ._agy_acp_codec import (
     AcpCapabilities,
@@ -141,8 +148,6 @@ RPC_ID_RESERVE = "octopus:" + "0" * 32
 SESSION_ID_RESERVE = "0" * 256
 CHALLENGE_RESERVE = "0" * 48
 ACP_INPUT_FIELD = "octopus_input_token"
-
-STEER_CONTRACT = AcpSteerContract(protocol="acp-v1", recipe="agy-negotiated-v1")
 
 
 def _tool_call_id(update: dict[str, Any]) -> str:
@@ -350,6 +355,8 @@ class _AcpToolCall:
     unclassified: _AcpToolObservation | None = None
     receipts: dict[str, AcpReceiptEvidence] = field(default_factory=dict)
     pending_settlement: AcpToolSettlement | None = None
+    # Both tool patches and late dispatch evidence can publish this call.
+    last_invocation: tuple[str, str, str, str, str, tuple[str, ...]] | None = None
 
     @property
     def complete(self) -> bool:
@@ -652,6 +659,10 @@ class _AcpToolProgress:
         progress = status is not None and status != self.status
         if status is not None:
             self.status = status
+        # A historical root call retains its original status and identity,
+        # including late patches. Its output can never renew a live deadline.
+        if self.child is None and self.source.input_group_id is None:
+            return False
         content = _tool_output_content(update.get("content") or [])
         for key, value in (("rawOutput", update.get("rawOutput")), ("content", content or None)):
             if value is not None:
@@ -822,8 +833,9 @@ def _conversation_client_capabilities() -> dict[str, Any]:
 _DISPATCH_META = "octopus.dev/dispatch"
 
 
-def _invocation_card(io: DriverHost, fields: dict[str, Any], identifier: str, call_id: str, root: str,
-                     dispatched: list[str]) -> HarnessEvent:
+def _invocation_changes(io: DriverHost, call: _AcpToolCall, identifier: str, root: str,
+                        dispatched: list[str]) -> list[HarnessEvent]:
+    fields, call_id = call.fields, call.id
     reported = fields.get("status")
     status = reported if reported in ("failed", "cancelled") else "unknown" if reported == "completed" else "running"
     request, attempt = io.input_identity
@@ -840,12 +852,16 @@ def _invocation_card(io: DriverHost, fields: dict[str, Any], identifier: str, ca
         fallback = ""
     kind = label("TypeName")
     name = label("Role") or kind or fallback or "Antigravity sub-agent"
-    return HarnessEvent(type="subagent", runtime_metadata={"request_id": request, "attempt_id": attempt, "native": None},
+    description = label("Prompt", 1024) or (fallback if name != fallback else "")
+    card = status, name, kind, description, root, tuple(dispatched)
+    if call.last_invocation == card:
+        return []
+    call.last_invocation = card
+    return [HarnessEvent(type="subagent", runtime_metadata={"request_id": request, "attempt_id": attempt, "native": None},
         tool_input={"acp_subagent_invocation": True, "acp_type": kind, "acp_dispatch": dispatched,
                     **({"acp_root": root} if dispatched else {})},
         subagent=SubagentUpdate(task_id=call_id, card_id=call_id, tool_use_id=identifier, tool_call_id=call_id,
-                               status=status, description=label("Prompt", 1024) or (fallback if name != fallback else ""),
-                               name=name))
+                               status=status, description=description, name=name))]
 
 
 @dataclass
@@ -892,6 +908,17 @@ class AcpChildCancelTarget:
     connection_generation: str
     session_id: str
     foreground_revision: int
+
+
+class _AcpSubagents(AcpChildren):
+    """Connection-local streams and budgets for the negotiated subagents protocol."""
+
+    def __init__(self, literals: tuple[str, ...]) -> None:
+        super().__init__()
+        self.root_messages = AcpSessionMessages(literals)
+        self.messages = AcpSessionMessages(literals)
+        self.output: dict[str, _OutputStream] = {}
+        self.tools = _AcpToolIndex(64, EVENT_BUFFER_BYTES // 4)
 
 
 class AntigravityDriver(RunDriver):
@@ -961,9 +988,6 @@ class AntigravityDriver(RunDriver):
         self._standard_children = False
         self._dispatch_evidence = False
         self._form_capable = False
-        self._children = AcpChildren()
-        self._root_messages = AcpSessionMessages()
-        self._child_messages = AcpSessionMessages()
         self._compactions = AcpCompactions()
         self._root_message_limit_reached = False
         self._child_presentation_limit_reached = False
@@ -1001,7 +1025,6 @@ class AntigravityDriver(RunDriver):
         self._opening_answer_group: int | None = None
         self._written_steers: dict[str, int] = {}
         self._output: _OutputStream | None = None
-        self._child_output: dict[str, _OutputStream] = {}
         self._root_tools = _AcpToolIndex(256, EVENT_BUFFER_BYTES)
         # Unbound resume calls may have readable tail patches. They never
         # reserve a live identity or evict a tool from the current prompt.
@@ -1009,12 +1032,22 @@ class AntigravityDriver(RunDriver):
         self._history_incomplete = False
         self._history_detail_omitted = False
         self._subagent_invocations = 0
-        self._child_tools = _AcpToolIndex(64, EVENT_BUFFER_BYTES // 4)
         self._command_tools_observed = False
         self._tool_names: dict[str, tuple[str, str]] = {}
         self._secrets: tuple[str, ...] = ()
         self._activity_scope: Literal["root", "child"] | None = None
         self._activity_coverage_limited = False
+
+    @cached_property
+    def _children(self) -> _AcpSubagents:
+        assert self._standard_children
+        return _AcpSubagents(self._secrets)
+
+    def _child(self, session: str) -> AcpChild | None:
+        return self._children.get(session) if self._standard_children else None
+
+    def _live_tool_indexes(self) -> tuple[_AcpToolIndex, ...]:
+        return (self._root_tools, self._children.tools) if self._standard_children else (self._root_tools,)
 
     @property
     def native_terminal_status(self) -> str | None:
@@ -1046,9 +1079,10 @@ class AntigravityDriver(RunDriver):
         if (item is None or item.rpc_id is None or self._session_id is None or reason is None
                 or self._possibly_joined_steers and tail is None):
             return None
+        works = self._children.works.values() if self._standard_children else ()
         observations_complete = (
             observations_complete and not self._activity_coverage_limited and not self._child_presentation_limit_reached
-            and not any(child.details_truncated for child in self._children.works.values())
+            and not any(child.details_truncated for child in works)
         )
         if reason == "cancelled":
             # The cancellation response belongs to the prompt. The session's
@@ -1059,12 +1093,12 @@ class AntigravityDriver(RunDriver):
             observations_complete = observations_complete and observation_closed
         unsettled_tools = any(
             progress.reused or progress.status not in _TOOL_TERMINAL
-            for index in (self._root_tools, self._child_tools)
+            for index in self._live_tool_indexes()
             for progress in index.progress_by_call.values() if progress.source.input_group_id == item.rpc_id
         )
         unsettled_children = any(
             child.foreground_pending or (child.work is not None and child.confirmed_stop_reason is None)
-            for child in self._children.works.values()
+            for child in works
         ) or self._child_work_pending()
         return AcpResumeExit(
             version=1, root_session_id=self._session_id, connection_generation=self._connection.generation,
@@ -1085,7 +1119,7 @@ class AntigravityDriver(RunDriver):
         return AcpInputGroup(
             version=1, owner_session_id=owner_session_id, root_session_id=item.thread_id, rpc_id=item.rpc_id,
             connection_generation=self._connection.generation, steer_writes=self._written_steers,
-            contract=contract, coverage="covered" if covered else "invalidated",
+            contract=contract, coverage="configuration_covered" if covered else "invalidated",
             agent_name=self._agent_name, agent_version=self._agent_version,
         )
 
@@ -1110,16 +1144,16 @@ class AntigravityDriver(RunDriver):
     def in_flight_work(self) -> str | None:
         latest = 0.0
         label: str | None = None
-        for child in self._children.nodes.values():
+        for child in self._children.nodes.values() if self._standard_children else ():
             if child.foreground_pending and child.last_progress_at > latest:
                 latest, label = child.last_progress_at, f"Child · {child.title}"
-        for index in (self._root_tools, self._child_tools):
+        for index in self._live_tool_indexes():
             for key, progress in index.progress_by_call.items():
                 if progress.reused or progress.status in _TOOL_TERMINAL or not progress.last_progress_at:
                     continue
                 if progress.last_progress_at < latest:
                     continue
-                tool_child = self._children.get(progress.source.session_id)
+                tool_child = self._child(progress.source.session_id)
                 if tool_child is not None and not tool_child.foreground_pending:
                     continue
                 call = index.calls.get(key)
@@ -1135,7 +1169,7 @@ class AntigravityDriver(RunDriver):
         return self._tail_response is not None and self._prompt_id is None and not self._steers
 
     def _child_work_pending(self) -> bool:
-        return any(child.foreground_pending for child in self._children.nodes.values())
+        return self._standard_children and any(child.foreground_pending for child in self._children.nodes.values())
 
     def complete_candidate(self, io: DriverHost) -> ParseOutput:
         return self._maybe_finalize(io)
@@ -1151,7 +1185,7 @@ class AntigravityDriver(RunDriver):
     def child_cancel_target(self, session_id: str) -> AcpChildCancelTarget | None:
         if not self.child_cancel_enabled or self._connection.closed or self._session_id is None or self._replay is not None:
             return None
-        child = self._children.get(session_id)
+        child = self._child(session_id)
         if child is None or not child.can_cancel or child.confirmed_foreground == "idle":
             return None
         return AcpChildCancelTarget(self._connection.generation, session_id, child.foreground_revision)
@@ -1189,6 +1223,8 @@ class AntigravityDriver(RunDriver):
 
     @property
     def can_steer(self) -> bool:
+        if self._steer_contract is None:
+            return False
         host = self._steer_host
         if host is not None and not self._steer_closed:
             self._verify_steer_binding(host)
@@ -1204,6 +1240,8 @@ class AntigravityDriver(RunDriver):
         return None
 
     def invalidate_steering(self) -> None:
+        if self._steer_host is not None:
+            self._steer_host.record_steering_failure("configuration_changed")
         self._steer_invalidated = True
         self._close_steering()
 
@@ -1220,6 +1258,7 @@ class AntigravityDriver(RunDriver):
             io.verify_execution_binding(self._working_dir)
         except HarnessPreparationError:
             self.invalidate_steering()
+            return
         if not self._configuration_current(io):
             self.invalidate_steering()
 
@@ -1254,12 +1293,11 @@ class AntigravityDriver(RunDriver):
         return self._steer_write_order + len(unassigned) >= MAX_ACP_STEER_WRITE_ORDER
 
     def bind_launch(self, context: TurnContext, env: dict[str, str]) -> tuple[str, ...]:
-        self._secrets = tuple(filter(None, (settings.auth_token, *context.mcp_diagnostic_secrets())))
         assert self.mcp_input_binding is not None
-        self._secrets += (self.mcp_input_binding.challenge,)
-        self._root_messages = AcpSessionMessages(self._secrets)
-        self._child_messages = AcpSessionMessages(self._secrets)
-        return self._secrets
+        values = (settings.auth_token, context.credential.secret if context.credential else "",
+                  *context.mcp_diagnostic_secrets(), self.mcp_input_binding.challenge)
+        self._secrets = credential_literals(*values)
+        return values
 
     def validate_replay(self, context: TurnContext) -> None:
         encode_frame(id=RPC_ID_RESERVE, method="session/new", params=_session_params(context, context.working_dir))
@@ -1401,7 +1439,8 @@ class AntigravityDriver(RunDriver):
         self._resuming_root = None
         self._compact_advertised = None
         self._compact_advertisement_seen.clear()
-        self._children = AcpChildren()
+        if self._standard_children:
+            self._children = _AcpSubagents(self._secrets)
         self._resume_updates.clear()
         self._resume_cancellations.clear()
         self._resume_detail_gaps.clear()
@@ -1413,9 +1452,6 @@ class AntigravityDriver(RunDriver):
         self._history_tools.discard_provisional_activity()
         self._history_incomplete = False
         self._history_detail_omitted = False
-        self._child_tools.discard_provisional_activity()
-        self._root_messages = AcpSessionMessages(self._secrets)
-        self._child_messages = AcpSessionMessages(self._secrets)
 
     @property
     def compaction_available(self) -> bool:
@@ -1461,6 +1497,8 @@ class AntigravityDriver(RunDriver):
         assert self._input is not None and self.mcp_input_binding is not None
         compact = context.operation == "compact"
         scope = self._business_scope = io.capture_business_input()
+        if not compact:
+            self._steer_host = io
         try:
             if context.service_tier is not None:
                 label = "fast speed" if context.service_tier == "fast" else "speed"
@@ -1478,7 +1516,11 @@ class AntigravityDriver(RunDriver):
             self._form_capable = isinstance(object_fields(client_capabilities.get("elicitation")).get("form"), dict)
             self.retains_retirement_output = self._standard_children
             response = await self._request(io, "initialize", initialize_params(client_capabilities))
-            capabilities = self._capabilities = AcpCapabilities.read(response)
+            try:
+                capabilities = self._capabilities = AcpCapabilities.read(response)
+            except AcpProtocolError:
+                io.record_steering_failure("capability_missing")
+                raise
             agent = object_fields(response.get("agentInfo"))
             for field, attribute in (("name", "_agent_name"), ("version", "_agent_version")):
                 if isinstance(value := agent.get(field), str):
@@ -1486,6 +1528,7 @@ class AntigravityDriver(RunDriver):
                     setattr(self, attribute, label[:96] or None)
             if (not capabilities.http_mcp or not capabilities.append_system_prompt
                     or (context.resume_id and not capabilities.resume)):
+                io.record_steering_failure("capability_missing")
                 raise AcpProtocolError("Antigravity lacks the required ACP v1 conversation capabilities")
             method: Literal["session/new", "session/resume"] = "session/resume" if context.resume_id else "session/new"
             # Bind the wire identity and initial options in the reader. Later
@@ -1513,6 +1556,8 @@ class AntigravityDriver(RunDriver):
                 eager = not compact and challenge is not None and not self._steer_closed
                 params = _session_params(context, cwd, native_mcp=native_mcp, eager_builtins=eager)
                 routes_bound = eager and bound_mcp_routes(params, context.mcp_servers, native_mcp, scope.connection.run_lease_id)
+                if eager and not routes_bound:
+                    io.record_steering_failure("route_mismatch")
                 return params
 
             try:
@@ -1594,12 +1639,13 @@ class AntigravityDriver(RunDriver):
             # Rewind requires proof that the opening was installed. An optional
             # handoff observation does not change ordinary chat eligibility.
             history_ready = not io.needs_input_history_proof or (capabilities.close and capabilities.load)
+            if not history_ready:
+                io.record_steering_failure("capability_missing")
             if routes_bound and history_ready and not self._steer_closed:
                 configuration = self._steer_configuration
                 if configuration is not None and self._configuration_current(io):
-                    contract = STEER_CONTRACT
+                    contract = ACP_CONFIGURATION_CONTRACT
                     self._steer_revision += 1
-                    self._steer_host = io
                     self._steer_contract = contract
                 else:
                     self.invalidate_steering()
@@ -1696,14 +1742,14 @@ class AntigravityDriver(RunDriver):
             raise SteerNotAccepted("The ACP execution reached its input retention limit", reason_code="steer_retention_limit")
         rpc_id = new_rpc_id()
         session_id = target.provider.session_id
-        challenge = secrets.token_hex(24) if io.mcp_input_available else None
+        challenge = secrets.token_hex(24)
         try:
             wire_prompt = _prompt_params(session_id, text, challenge)
             data = encode_frame(id=rpc_id, method="session/prompt", params=wire_prompt)
         except Exception as error:
             # An encoding refusal has no write slot. Keep the challenge local
             # until the bounded writer accepts responsibility for this input.
-            secret = (challenge,) if challenge else ()
+            secret = (challenge,)
             logger.warning("ACP prompt preparation failed\n%s",
                            diagnostic_text(io.format_exception(error), secrets=secret))
             message = diagnostic_text(str(error), secrets=secret)
@@ -1719,19 +1765,14 @@ class AntigravityDriver(RunDriver):
         commitment = None
 
         def verify_target() -> None:
-            if target != self.active_input_target:
+            # Reading the target checks the current binding and challenge gate
+            # once, synchronously. Re-evaluate it on both sides of persistence.
+            if (self._steers.get(correlation) is not prompt or prompt.evidence.input_id != input_id
+                    or prompt.may_have_written or target != self.active_input_target):
                 raise SteerNotAccepted("The original ACP target is closed")
 
-        def verify_write() -> None:
-            self._verify_steer_binding(io)
-            verify_target()
-            if challenge is not None and not io.mcp_input_available:
-                self.invalidate_steering()
-                raise SteerNotAccepted("The ACP execution no longer permits its input binding")
-
         def register_binding() -> None:
-            if challenge is not None:
-                io.activate_mcp_steer(scope, input_id, challenge)
+            io.activate_mcp_steer(scope, input_id, challenge)
 
         def mark_write() -> None:
             if not self._overlapping_input:
@@ -1749,8 +1790,7 @@ class AntigravityDriver(RunDriver):
             if self._steer_write_order >= MAX_ACP_STEER_WRITE_ORDER:
                 raise SteerNotAccepted("The ACP execution reached its input retention limit", reason_code="steer_retention_limit")
             self._steer_write_order += 1
-            if challenge is not None:
-                self._retain_input_secret(io, challenge)
+            self._retain_input_secret(io, challenge)
             prompt.evidence = prompt.evidence.model_copy(update={
                 "write_order": self._steer_write_order, "steer_contract": self._steer_contract,
             })
@@ -1767,7 +1807,7 @@ class AntigravityDriver(RunDriver):
         try:
             await self._record_input(reserved)
             await io.write_steering_input(scope, data, working_dir=self._working_dir, prepare=prepare_write,
-                                          verify=verify_write, before_write=register_binding, on_write=mark_write)
+                                          verify=verify_target, before_write=register_binding, on_write=mark_write)
         except (Exception, asyncio.CancelledError) as error:
             if prompt.may_have_written:
                 if not isinstance(error, asyncio.CancelledError):
@@ -1795,14 +1835,16 @@ class AntigravityDriver(RunDriver):
     def _retain_input_secret(self, io: DriverHost, challenge: str) -> None:
         self._secrets += (challenge,)
         io.redact_mcp_input_challenge(challenge)
-        for stream in (self._output, *self._child_output.values()):
+        child_streams = self._children.output.values() if self._standard_children else ()
+        for stream in (self._output, *child_streams):
             if stream is not None and stream.redactor is not None:
                 stream.redactor.add_secret(challenge)
         if self._resume_root_redactor is not None:
             self._resume_root_redactor.add_secret(challenge)
         self._compactions.add_secret(challenge)
-        self._root_messages.add_secret(challenge)
-        self._child_messages.add_secret(challenge)
+        if self._standard_children:
+            self._children.root_messages.add_secret(challenge)
+            self._children.messages.add_secret(challenge)
 
     def _mask(self, text: str) -> str:
         return diagnostic_text(text, secrets=self._secrets)
@@ -2094,14 +2136,14 @@ class AntigravityDriver(RunDriver):
                 or source.root_session_id != self._session_id or source.session_id == source.root_session_id):
             return None
         card = event.observation_work.card_id
-        if (stream := self._child_output.get(card)) is not None:
+        if (stream := self._children.output.get(card)) is not None:
             return stream if stream.child_session_id == source.session_id else None
-        if len(self._child_output) >= WORK_OBSERVATION_LIMIT:
+        if len(self._children.output) >= WORK_OBSERVATION_LIMIT:
             return None
         stream = _OutputStream(AcpOutputRedactor(self._secrets,
             max_events=EVENT_BUFFER_COUNT // WORK_OBSERVATION_LIMIT,
             max_bytes=EVENT_BUFFER_BYTES // WORK_OBSERVATION_LIMIT), child_session_id=source.session_id)
-        self._child_output[card] = stream
+        self._children.output[card] = stream
         return stream
 
     def _finish_stream(self, stream: _OutputStream, *, complete: bool,
@@ -2134,11 +2176,13 @@ class AntigravityDriver(RunDriver):
             self._output, complete=complete, answer_complete=answer_complete,
         ) if self._output is not None else []
         self._output = None
-        for _, messages in self._root_messages.finish(complete=lambda _: complete):
-            events.extend(messages)
+        if self._standard_children:
+            for _, messages in self._children.root_messages.finish(complete=lambda _: complete):
+                events.extend(messages)
         events.extend(self._history_tools.finish_settlements())
         events.extend(self._root_tools.finish_settlements())
-        events.extend(self._finish_child_output(complete=complete, disconnected=disconnected))
+        if self._standard_children:
+            events.extend(self._finish_child_output(complete=complete, disconnected=disconnected))
         return [*events, *self._flush_text()]
 
     def _finish_root_text(self) -> list[HarnessEvent]:
@@ -2160,21 +2204,21 @@ class AntigravityDriver(RunDriver):
         def child_complete(child: AcpChild) -> bool:
             return complete and not child.details_truncated and not (disconnected and child.foreground_pending)
 
-        for card, stream in self._child_output.items():
+        for card, stream in self._children.output.items():
             child = self._children.works[card]
             events.extend(self._admit_child_details(child, self._finish_stream(
                 stream, complete=child_complete(child),
             )))
-        self._child_output.clear()
+        self._children.output.clear()
 
         def complete_message(work: NativeWorkRef | None) -> bool:
             return work is not None and child_complete(self._children.works[work.card_id])
 
-        for work, messages in self._child_messages.finish(complete=complete_message):
+        for work, messages in self._children.messages.finish(complete=complete_message):
             assert work is not None
             child = self._children.works[work.card_id]
             events.extend(self._admit_child_message_prefix(child, messages))
-        for settlement in self._child_tools.finish_settlements():
+        for settlement in self._children.tools.finish_settlements():
             assert settlement.observation_work is not None
             events.extend(self._admit_child_details(self._children.works[settlement.observation_work.card_id], [settlement]))
         return events
@@ -2210,7 +2254,7 @@ class AntigravityDriver(RunDriver):
         if root_id is None or not isinstance(session, str):
             return ParseOutput()
         root = session == root_id
-        child = staged_child or (self._children.get(session) if not root else None)
+        child = staged_child or (self._child(session) if not root else None)
         if not root and child is None:
             return ParseOutput()
         update = object_fields(params.get("update"))
@@ -2388,8 +2432,8 @@ class AntigravityDriver(RunDriver):
         cards = self._dispatch_cards(key, prior.fields)
         if not child.dispatch_conflict and (child.work is None or child.work.card_id not in cards):
             return []
-        event = _invocation_card(io, prior.fields, f"{self._connection.generation}:{key[1]}", prior.id, key[0], cards)
-        events = self._ordered_output(io, [event], position=position, activity=False).events
+        changes = _invocation_changes(io, prior, f"{self._connection.generation}:{key[1]}", key[0], cards)
+        events = self._ordered_output(io, changes, position=position, activity=False).events
         events.extend(self._dispatch_changes(key, prior.id, cards, source.input_group_id))
         return events
 
@@ -2408,7 +2452,7 @@ class AntigravityDriver(RunDriver):
 
     def _message_update(self, io: DriverHost, update: dict[str, Any], source: AcpRecordSource, child: AcpChild | None,
                         frame: AcpMessageFrame | None, *, position: NativeFramePosition) -> ParseOutput:
-        messages = self._root_messages if child is None else self._child_messages
+        messages = self._children.root_messages if child is None else self._children.messages
         staged = frame is not None
         if frame is None:
             frame = messages.observe(update, self._progress_source(source, child), self._mask, child.work if child else None)
@@ -2452,7 +2496,7 @@ class AntigravityDriver(RunDriver):
         for child in self._children.works.values():
             if child.announced and not child.presented:
                 events.extend(self._present_work(child, source))
-        if self._child_messages.owner_limit_reached or any(
+        if self._children.messages.owner_limit_reached or any(
                 child.announced and child.work is None for child in self._children.nodes.values()):
             events.extend(self._child_presentation_gap())
         return events
@@ -2476,10 +2520,12 @@ class AntigravityDriver(RunDriver):
         return [event for member in reversed(branch) for event in self._children.present(member, source)]
 
     def _admit_child_details(self, child: AcpChild | None, events: list[HarnessEvent]) -> list[HarnessEvent]:
-        if child is not None and any((event.tool_input or {}).get("text_truncated") is True for event in events):
+        if child is None:
+            return events
+        if any((event.tool_input or {}).get("text_truncated") is True for event in events):
             child.record_detail_loss(stop=False)
         events = self._children.admit_details(child, events)
-        if child is None or not events:
+        if not events:
             return events
         source = events[0].observation_source
         assert isinstance(source, AcpRecordSource)
@@ -2501,14 +2547,13 @@ class AntigravityDriver(RunDriver):
         root_id = self._resuming_root
         if root_id is None or not isinstance(session, str):
             return
-        child = self._children.get(session)
+        child = self._child(session)
         root = session == root_id
         if not root and child is None:
             return
         # Keep activity evidence even when the observation cannot be staged.
         # The matched resume response publishes no activity.
         staged: _AcpToolFrame | AcpMessageFrame | None = None
-        messages = self._root_messages if root else self._child_messages
         kind = update.get("sessionUpdate")
         text = _output_text(update)
         if kind in _OUTPUT_CHUNKS and not text:
@@ -2522,6 +2567,7 @@ class AntigravityDriver(RunDriver):
                 assert not isinstance(tool, ParseOutput)
                 staged = tool
             else:
+                messages = self._children.root_messages if root else self._children.messages
                 staged = messages.observe(update, self._progress_source(source, child), self._mask, child.work if child else None)
             if staged is None:
                 return
@@ -2552,7 +2598,7 @@ class AntigravityDriver(RunDriver):
             )
         if root:
             if isinstance(staged, AcpMessageFrame):
-                messages.discard_staged_frame(staged)
+                self._children.root_messages.discard_staged_frame(staged)
             elif text:
                 self._retain_resume_root_redaction(root_id, text, io.stdout_frame_position)
 
@@ -2597,16 +2643,17 @@ class AntigravityDriver(RunDriver):
                 io.fail_stream("native_output_overflow", "Antigravity resume redaction exceeded the bounded capacity",
                                context={"capacity": "redactor", **(self._resume_redaction_rejection or {})})
             self._resume_redaction_rejection = None
-        for _, messages in self._root_messages.finish_staging():
-            events.extend(messages)
-        for work, messages in self._child_messages.finish_staging(truncated_cards=self._resume_detail_gaps):
-            assert work is not None
-            events.extend(self._admit_child_message_prefix(self._children.works[work.card_id], messages))
+        if self._standard_children:
+            for _, messages in self._children.root_messages.finish_staging():
+                events.extend(messages)
+            for work, messages in self._children.messages.finish_staging(truncated_cards=self._resume_detail_gaps):
+                assert work is not None
+                events.extend(self._admit_child_message_prefix(self._children.works[work.card_id], messages))
         root_source = self._root_observation_source(io)
         for card in self._resume_detail_gaps:
             if card is not None:
                 truncated = self._children.works[card]
-                if child_stream := self._child_output.get(card):
+                if child_stream := self._children.output.get(card):
                     events.extend(self._admit_child_details(truncated, self._finish_stream(child_stream, complete=False)))
                 truncated.record_detail_loss()
                 if coverage := truncated.report_truncation(root_source):
@@ -2653,7 +2700,7 @@ class AntigravityDriver(RunDriver):
                               replayed=replay_position is not None, staged_child=staged_child)
         session = params.get("sessionId")
         subject = update.get("sessionId") if kind == "subagent_update" else session
-        child = self._children.get(subject) if isinstance(subject, str) else None
+        child = self._child(subject) if isinstance(subject, str) else None
         if child is not None:
             if coverage := child.report_truncation(self._root_observation_source(io)):
                 output.events.append(coverage)
@@ -2668,7 +2715,7 @@ class AntigravityDriver(RunDriver):
             if child is not None:
                 child.last_progress_at = progress_at
             if kind in _TOOL_UPDATES and isinstance(session, str):
-                index = self._child_tools if child is not None else self._root_tools
+                index = self._children.tools if child is not None else self._root_tools
                 if (progress := index.progress_by_call.get((session, _tool_call_id(update)))) is not None:
                     progress.last_progress_at = progress_at
         if opening and not output.events and output.activity is None:
@@ -2680,7 +2727,7 @@ class AntigravityDriver(RunDriver):
                       child: AcpChild | None) -> _AcpToolFrame | ParseOutput | None:
         key = source.session_id, _tool_call_id(update)
         start = update.get("sessionUpdate") == "tool_call"
-        index = self._root_tools if child is None else self._child_tools
+        index = self._root_tools if child is None else self._children.tools
         if child is None and (source.input_group_id is None or key in self._history_tools.progress_by_call):
             index = self._history_tools
         prior = index.progress_by_call.get(key)
@@ -2750,7 +2797,7 @@ class AntigravityDriver(RunDriver):
             challenge = inputs.get(ACP_INPUT_FIELD, object_fields(inputs.get("Arguments")).get(ACP_INPUT_FIELD))
             if challenge is not None and io.recognizes_mcp_input_challenge(challenge):
                 progress.has_mcp_input = True
-            progressed = progress.advance(update, partial(self._children.scoped_file_paths, child, self._working_dir)) or prior is None
+            progressed = progress.advance(update, partial(scoped_file_paths, self._child, child, self._working_dir)) or prior is None
         if self._form_capable and prior is not None and (progress.reused or progress.status in _TOOL_TERMINAL):
             io.cancel_native_responses(source.session_id, method="elicitation/create", reason="native_resolved",
                                        form_target=("tool", key[1]))
@@ -2808,7 +2855,7 @@ class AntigravityDriver(RunDriver):
         observed_paths, conflicting_paths = _file_path_claims(path_groups)
         ambiguous_paths = raw_paths != path_groups or conflicting_paths
         if child is not None and observed_paths:
-            ambiguous_paths |= self._children.scoped_file_paths(child, self._working_dir, observed_paths) is None
+            ambiguous_paths |= scoped_file_paths(self._child, child, self._working_dir, observed_paths) is None
         if previous is not None:
             old_kind = previous.fields.get("kind")
             ambiguous_paths |= (
@@ -2924,7 +2971,7 @@ class AntigravityDriver(RunDriver):
         if pending is not None:
             size += event_payload_size(pending)
         current = _AcpToolCall(call_id, tool_name, fields, observed_paths, ambiguous_paths, display, size,
-                               unclassified, receipts, pending)
+                               unclassified, receipts, pending, previous.last_invocation if previous else None)
         reserve = None
         if index is self._history_tools:
             # Before replacing a snapshot or splitting live text, reserve
@@ -2959,7 +3006,7 @@ class AntigravityDriver(RunDriver):
         if child is None and group is not None:
             cards = self._dispatch_cards(frame.key, fields) if invocation else []
             if invocation:
-                events.append(_invocation_card(io, fields, identifier, call_id, frame.key[0], cards))
+                events.extend(_invocation_changes(io, current, identifier, frame.key[0], cards))
             if self._dispatch_evidence:
                 dispatch_events = self._dispatch_changes(frame.key, call_id, cards, group)
         progress.projected = True
@@ -3018,7 +3065,7 @@ class AntigravityDriver(RunDriver):
             def close_written() -> None:
                 replay.phase = "closing"
                 io.cancel_native_responses(replay.session_id)
-                for child in self._children.nodes.values():
+                for child in self._children.nodes.values() if self._standard_children else ():
                     if child.announced:
                         io.cancel_native_responses(child.session_id)
 
@@ -3026,13 +3073,15 @@ class AntigravityDriver(RunDriver):
                 replay.phase = "closed"
 
             def load_started() -> None:
-                self._children.reset_binding()
+                if self._standard_children:
+                    self._children.reset_binding()
                 replay.phase = "loading"
                 self.charge_stdout_frame = AcpHistoryBudget(deadline).charge
 
             def load_failed() -> None:
                 self.charge_stdout_frame = None
-                self._children.reset_binding()
+                if self._standard_children:
+                    self._children.reset_binding()
                 replay.phase = "closed"
 
             def load_finished(result: dict[str, Any]) -> None:
@@ -3122,7 +3171,8 @@ class AntigravityDriver(RunDriver):
         if self._written_steers and connected and not already_closed:
             # The lease and the process still exist at the matched end of the
             # original group. Normal retirement closes both before storage.
-            self._verify_steer_binding(io)
+            with io.steering_check("settlement"):
+                self._verify_steer_binding(io)
             self._steer_interval_covered = not self._steer_invalidated
         complete = succeeded and not already_closed
         incomplete_child_work = complete and not connected and self._child_work_pending()
@@ -3352,13 +3402,13 @@ class AntigravityDriver(RunDriver):
         )
 
     def _form_source(self, origin: str, tool: object) -> AcpFormSource | None:
-        child = self._children.get(origin) if origin != self._session_id else None
+        child = self._child(origin) if origin != self._session_id else None
         if child is not None and not child.foreground_pending:
             return None
         if tool is not None:
             if not isinstance(tool, str) or not tool:
                 return None
-            index = self._child_tools if child is not None else self._root_tools
+            index = self._children.tools if child is not None else self._root_tools
             progress = index.progress_by_call.get((origin, tool))
             if progress is None or progress.reused or progress.status in _TOOL_TERMINAL:
                 return None
@@ -3515,6 +3565,7 @@ class AntigravityDriver(RunDriver):
                 context = {"write_order": previous.write_order}
                 issue = "conflicting_steer_response"
                 if object_fields(obj.get("error")).get("code") == METHOD_NOT_FOUND:
+                    io.record_steering_failure("capability_missing")
                     self._close_steering()
                     # The issue count survives even when all location samples are occupied.
                     issue = "conflicting_steer_method_not_found"
@@ -3578,6 +3629,7 @@ class AntigravityDriver(RunDriver):
                         error_code == METHOD_NOT_FOUND and io.protocol_stream_intact,
                     )
                     if error_code == METHOD_NOT_FOUND:
+                        io.record_steering_failure("capability_missing")
                         self._close_steering()
                     pending = io.pending_mcp_input_authorization(
                         steer.evidence.input_id, for_rejection=error_code == METHOD_NOT_FOUND,
@@ -3641,7 +3693,7 @@ class AntigravityDriver(RunDriver):
             if method in {"session/request_permission", "elicitation/create"}:
                 if request is not None:
                     target = origin is not None and (origin in {self._session_id, self._resuming_root}
-                                                     or self._children.get(origin) is not None)
+                                                     or self._child(origin) is not None)
                     if target and origin is not None:
                         if (method == "session/request_permission" and self._compact_may_have_written
                                 and self._prompt_id is not None and self._compact_tool_activity is None):
@@ -3718,7 +3770,7 @@ class AntigravityDriver(RunDriver):
             return []
         source = self._answer_source()
         events = []
-        for child in self._children.works.values():
+        for child in self._children.works.values() if self._standard_children else ():
             if child.presented:
                 events.append(child.observe(root, source.input_group_id if source is not None else None, close_reason=reason))
                 child.presented = False
