@@ -8,6 +8,7 @@ import {
   IconGitFork,
   IconRefresh,
 } from "@tabler/icons-react";
+import { isImeComposing } from "../lib/composerKeys";
 import { cn } from "../lib/utils";
 
 // A slash command surfaced in the composer autocomplete. The `name`
@@ -113,6 +114,7 @@ interface Props {
   activeIndex: number;
   onSelect: (cmd: SlashCommand) => void;
   onHoverIndex: (index: number) => void;
+  onDismiss?: () => void;
   className?: string;
 }
 
@@ -126,6 +128,7 @@ export function SlashCommandMenu({
   activeIndex,
   onSelect,
   onHoverIndex,
+  onDismiss,
   className,
 }: Props) {
   if (commands.length === 0) return null;
@@ -137,6 +140,13 @@ export function SlashCommandMenu({
       )}
       role="listbox"
       aria-label="Slash commands"
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && !e.defaultPrevented && !isImeComposing(e.nativeEvent)) {
+          e.preventDefault();
+          e.stopPropagation();
+          onDismiss?.();
+        }
+      }}
     >
       {/* The palette announces itself the way the design does: what this is,
           how many matched, and the keys that drive it — so it reads as a

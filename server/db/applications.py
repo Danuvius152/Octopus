@@ -324,6 +324,10 @@ class ApplicationsMixin(DatabaseBase):
                     "user_id", "session_id", "app_dir", "entrypoint"))
                     or not await owner_is_available(tx, row["user_id"])):
                 return None
+            if row["status"] == "building" and completion is None and not preparation_failure:
+                # A metadata edit may save the path while the original build
+                # or its preparation still owns the terminal projection.
+                return None
             sid = row["session_id"]
             binding = await tx.fetch_one("SELECT user_id,app_id FROM sessions WHERE id=?", (sid,))
             if binding is not None and (binding[0] != row["user_id"] or binding[1] not in {None, row["id"]}):
@@ -372,8 +376,6 @@ class ApplicationsMixin(DatabaseBase):
             if preparation_failure and (row["status"] not in {"building", "failed"} or any(
                     row[key] != expected[key] for key in ("status", "error", "updated_at"))):
                 return None
-            if row["status"] == "building" and latest is None and not preparation_failure:
-                return None  # The original creation still owns preparation.
             updates = {key: value for key, value in fields.items() if key in {
                 "status", "error", "last_built_at", "icon_src", "updated_at",
             }}

@@ -1,8 +1,9 @@
 import { useCallback, useSyncExternalStore } from "react";
 import type { WikiJobCard, WikiJobDetail, WikiJobOutput } from "../api";
-import { useSessionStore, wikiJobConfirmationKey } from "../stores/sessionStore";
+import { onSessionForgotten, useSessionStore, wikiJobConfirmationKey } from "../stores/sessionStore";
 import { newSubmissionId } from "./submission";
 import { RequestDeadline } from "./requestDeadline";
+import { errorMessage } from "./utils";
 
 const API = window.location.origin;
 // Match the existing application/schedule list contract. The deadline covers
@@ -66,6 +67,26 @@ interface Reading {
 }
 const loading = new Map<string, Reading>();
 const reads = new Set<AbortController>();
+const sessionDeletions = new Map<string, number>();
+const sessionControllers = new Map<string, Set<AbortController>>();
+
+function sessionCurrent(sessionId: string, deletedAtStart: number): boolean {
+  return (sessionDeletions.get(sessionId) ?? 0) === deletedAtStart;
+}
+
+onSessionForgotten((deletedId) => {
+  sessionDeletions.set(deletedId, (sessionDeletions.get(deletedId) ?? 0) + 1);
+  const pending = loading.get(deletedId);
+  if (pending) {
+    loading.delete(deletedId);
+    pending.controller.abort();
+  }
+  const controllers = sessionControllers.get(deletedId);
+  if (controllers) {
+    sessionControllers.delete(deletedId);
+    for (const controller of controllers) controller.abort();
+  }
+});
 
 export function retireWikiJobs(sessionId: string, observation: Promise<number>): void {
   const pending = loading.get(sessionId);
@@ -82,6 +103,11 @@ useSessionStore.subscribe((state, before) => {
   const serviceChanged = generation !== wikiGeneration(before, state.activeSessionId);
   if (accountChanged) {
     pendingControls.clear();
+    sessionDeletions.clear();
+    for (const controllers of sessionControllers.values()) {
+      for (const controller of controllers) controller.abort();
+    }
+    sessionControllers.clear();
   } else if (dispatchChanged || serviceChanged) {
     // Establishing dispatch retires reads, but preserves matching control identities.
     for (const [key, operation] of pendingControls) {
@@ -97,7 +123,7 @@ useSessionStore.subscribe((state, before) => {
   for (const controller of reads) controller.abort();
 });
 
-function readJson(url: string, scope: ReadScope, signal?: AbortSignal): Promise<{ response: Response; data: unknown }> {
+function readJson(url: string, scope: ReadScope, signal?: AbortSignal, sessionId?: string): Promise<{ response: Response; data: unknown }> {
   return new Promise((resolve, reject) => {
     const controller = new AbortController();
     let finished = false;
@@ -105,6 +131,11 @@ function readJson(url: string, scope: ReadScope, signal?: AbortSignal): Promise<
       if (finished) return;
       finished = true;
       clearTimeout(timer); reads.delete(controller);
+      if (sessionId) {
+        const tracked = sessionControllers.get(sessionId);
+        tracked?.delete(controller);
+        if (tracked && !tracked.size) sessionControllers.delete(sessionId);
+      }
       signal?.removeEventListener("abort", abort);
       if (failure) reject(failure); else resolve(value!);
     };
@@ -115,6 +146,11 @@ function readJson(url: string, scope: ReadScope, signal?: AbortSignal): Promise<
     controller.signal.addEventListener("abort", abort, { once: true });
     signal?.addEventListener("abort", abort, { once: true });
     reads.add(controller);
+    if (sessionId) {
+      let tracked = sessionControllers.get(sessionId);
+      if (!tracked) { tracked = new Set(); sessionControllers.set(sessionId, tracked); }
+      tracked.add(controller);
+    }
     if (signal?.aborted || !scopeIsCurrent(scope)) { abort(); return; }
     void (async () => {
       const response = await fetch(url, { headers: { Authorization: `Bearer ${scope.token}` }, signal: controller.signal });
@@ -167,8 +203,9 @@ async function load(sessionId: string, offset: number, scope: ReadScope, signal?
   if (target) { query.set("job_id", target.job_id); query.set("vault_id", target.vault_id); }
   const state = useSessionStore.getState();
   const atStart = { generation: wikiGeneration(state, sessionId), confirmations: state.wikiJobConfirmations };
-  const { response, data } = await readJson(`${API}/api/sessions/${encodeURIComponent(sessionId)}/wiki-jobs?${query}`, scope, signal);
-  if (signal?.aborted || !scopeIsCurrent(scope)) throw new RetiredWikiRead();
+  const deletedAtStart = sessionDeletions.get(sessionId) ?? 0;
+  const { response, data } = await readJson(`${API}/api/sessions/${encodeURIComponent(sessionId)}/wiki-jobs?${query}`, scope, signal, sessionId);
+  if (signal?.aborted || !scopeIsCurrent(scope) || !sessionCurrent(sessionId, deletedAtStart)) throw new RetiredWikiRead();
   if (!response.ok) throw new Error(`Could not load Wiki maintenance (HTTP ${response.status}).`);
   const cards = cardsFrom(data);
   if (target && cards.some((card) => card.job_id !== target.job_id || card.vault_id !== target.vault_id)) {
@@ -198,6 +235,7 @@ export function refreshWikiJobs(sessionId: string, offset = 0, signal?: AbortSig
     previous.again = true;
     return previous.promise;
   }
+  const deletedAtStart = sessionDeletions.get(sessionId) ?? 0;
   const pending: Reading = { scope, controller: new AbortController(), again: false, promise: Promise.resolve(0) };
   loading.set(sessionId, pending);
   pending.promise = (async () => {
@@ -205,18 +243,19 @@ export function refreshWikiJobs(sessionId: string, offset = 0, signal?: AbortSig
     do {
       pending.again = false;
       count = await load(sessionId, 0, scope, pending.controller.signal);
+      if (!sessionCurrent(sessionId, deletedAtStart)) throw new RetiredWikiRead();
       const state = useSessionStore.getState();
       const dirty = { ...state.wikiJobDirty[sessionId] };
       for (const card of state.wikiJobs[sessionId] ?? []) {
         if (awaitingConfirmation(state, sessionId, card)) dirty[`${card.vault_id}/${card.job_id}`] ??= card;
       }
       for (const target of Object.values(dirty)) {
-        if (loading.get(sessionId) !== pending || !scopeIsCurrent(scope)) return count;
+        if (loading.get(sessionId) !== pending || !scopeIsCurrent(scope) || !sessionCurrent(sessionId, deletedAtStart)) return count;
         await load(sessionId, 0, scope, pending.controller.signal, target);
       }
-      if (loading.get(sessionId) !== pending || !scopeIsCurrent(scope)) break;
+      if (loading.get(sessionId) !== pending || !scopeIsCurrent(scope) || !sessionCurrent(sessionId, deletedAtStart)) break;
     } while (pending.again);
-    if (loading.get(sessionId) === pending) {
+    if (loading.get(sessionId) === pending && sessionCurrent(sessionId, deletedAtStart)) {
       // An empty or stale exact result leaves the accepted task unresolved.
       // Keep GET recovery available even when the list itself returned 200.
       if (wikiJobsAwaitingConfirmation(useSessionStore.getState(), sessionId)) {
@@ -227,7 +266,7 @@ export function refreshWikiJobs(sessionId: string, offset = 0, signal?: AbortSig
     return count;
   })().catch((failure) => {
     if (failure instanceof RetiredWikiRead) return 0;
-    if (loading.get(sessionId) === pending && scopeIsCurrent(scope)) readError(sessionId, failure instanceof Error ? failure.message : "Could not load Wiki maintenance.");
+    if (loading.get(sessionId) === pending && scopeIsCurrent(scope) && sessionCurrent(sessionId, deletedAtStart)) readError(sessionId, errorMessage(failure, "Could not load Wiki maintenance."));
     throw failure;
   }).finally(() => {
     if (loading.get(sessionId) === pending) loading.delete(sessionId);
@@ -239,13 +278,14 @@ export type WikiControlResult = { state: "accepted"; message: string; refresh: P
 
 async function confirmWikiJob(sessionId: string, card: WikiJobCard): Promise<boolean> {
   const current = wikiReadGuard();
+  const deletedAtStart = sessionDeletions.get(sessionId) ?? 0;
   let request = refreshWikiJobs(sessionId);
   const deadline = new RequestDeadline();
   try {
     while (true) {
       // The list owns read errors. Only this task's merge can confirm it.
       const count = await deadline.wait(request.catch(() => 0));
-      if (!current()) return false;
+      if (!current() || !sessionCurrent(sessionId, deletedAtStart)) return false;
       if (!awaitingConfirmation(useSessionStore.getState(), sessionId, card)) return true;
       const pending = loading.get(sessionId);
       if (!pending) return false;
@@ -301,7 +341,8 @@ export async function controlWikiJob(sessionId: string, card: WikiJobCard, actio
   operation.version = Math.max(operation.version, card.state_version);
   pendingControls.set(key, operation);
   const samePage = wikiControlGuard();
-  const current = () => samePage() && (!view || (view.listeners.size > 0 && view.operationId === operation.id));
+  const deletedAtStart = sessionDeletions.get(sessionId) ?? 0;
+  const current = () => samePage() && sessionCurrent(sessionId, deletedAtStart) && (!view || (view.listeners.size > 0 && view.operationId === operation.id));
   const name = actionNames[action];
   if (view) {
     view.operationId = operation.id;
@@ -348,10 +389,10 @@ export async function controlWikiJob(sessionId: string, card: WikiJobCard, actio
     if (!current()) return { state: "obsolete" };
     if (operation.accepted) return accepted();
     if (failure instanceof WikiControlRejection) {
-      void refreshWikiJobs(sessionId).catch(() => {});
+      if (sessionCurrent(sessionId, deletedAtStart)) void refreshWikiJobs(sessionId).catch(() => {});
       throw failure;
     }
-    const reason = failure instanceof Error ? failure.message : "Connection lost.";
+    const reason = errorMessage(failure, "Connection lost.");
     throw new Error(`${reason} Acceptance is unconfirmed.`);
   } finally { deadline.finish(); }
 }
@@ -379,7 +420,7 @@ export function useWikiJobControl(sessionId: string, card: WikiJobCard) {
       await controlWikiJob(sessionId, card, action, options, view);
     } catch (failure) {
       if (page === controlObservation && (before === view.feedback || view.feedback.submitting)) publish(view, {
-        busy: false, error: failure instanceof Error ? failure.message : "Could not update the task.",
+        busy: false, error: errorMessage(failure, "Could not update the task."),
         unconfirmed: view.feedback.busy && !(failure instanceof WikiControlRejection),
       });
     }

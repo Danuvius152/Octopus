@@ -6,32 +6,7 @@ their identity across retries; retired item encodings are rejected.
 
 import copy
 import json
-from typing import Any, Literal, TypedDict
-
-ItemState = Literal["pending", "verifying", "unknown", "done", "attention", "failed", "excluded"]
-ExecutionPhase = Literal["prepared", "accepted", "rejected", "unknown", "settled"]
-
-
-class ExecutionRef(TypedDict, total=False):
-    attempt: int
-    session_id: str
-    request_id: str
-    work_id: str
-    phase: ExecutionPhase
-    recording_state: str
-    disposition: str
-    terminal: dict[str, Any]
-
-
-class JobItem(TypedDict, total=False):
-    version: int
-    status: ItemState
-    doc: str
-    path: str
-    revision: str
-    worker_request: ExecutionRef
-    previous_worker_requests: list[ExecutionRef]
-
+from typing import Any
 
 RETIRED_FIELDS = ("legacy_evidence", "recording_failure", "recording_recovery", "execution_unknown",
                   "index_recovery", "cancelled_before_admission")

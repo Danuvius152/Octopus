@@ -38,7 +38,7 @@ from ..attachments import (
     get_path,
 )
 from ..auth import verify_token
-from ..deps import ScopeUser, SessionMgr, ViewerUser
+from ..deps import AccountId, SessionMgr, ViewerUser
 from ..models import AttachmentMetadata
 from ..sessions import SessionManager
 from ..sessions.base import Session
@@ -129,7 +129,7 @@ async def upload_attachment(
     session_manager: SessionMgr,
     session_id: str,
     request: Request,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ) -> AttachmentMetadata:
     session = _require_session(session_manager, session_id, user_id)

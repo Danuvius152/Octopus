@@ -43,6 +43,22 @@ describe("SignIn", () => {
     stubFetch({ accountsExist: false });
   });
 
+  it("offers ordinary login after account setup commits and browser storage rejects the sign-in", async () => {
+    const calls = stubFetch({ accountsExist: false });
+    const signedIn = vi.fn().mockRejectedValueOnce(new DOMException("Storage unavailable", "UnknownError"));
+    render(<SignIn onSignedIn={signedIn} />);
+    fireEvent.change(await screen.findByLabelText("Setup token"), { target: { value: "proof" } });
+    fireEvent.change(screen.getByLabelText("Username"), { target: { value: "owner" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "password1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Set up Octopus" }));
+
+    await screen.findByText(/account was created/i);
+    expect(screen.queryByLabelText("Setup token")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(signedIn).toHaveBeenCalledTimes(2));
+    expect(calls.map(({ path }) => path)).toEqual(["/api/auth/setup", "/api/auth/login"]);
+  });
+
   it.each(["login", "setup", "register"] as const)("admits only one %s POST across Enter/click, freezes fields and allows retry after rejection", async mode => {
     const replies: ReturnType<typeof deferred<Response>>[] = [];
     vi.stubGlobal("fetch", vi.fn(async (_url: unknown, init?: RequestInit) => {
@@ -76,7 +92,7 @@ describe("SignIn", () => {
     fireEvent.click(button);
     expect(replies).toHaveLength(2);
     await act(async () => replies[1].resolve(Response.json({ token: "current-token" })));
-    expect(signedIn).toHaveBeenCalledExactlyOnceWith("current-token");
+    expect(signedIn).toHaveBeenCalledExactlyOnceWith("current-token", expect.any(Function), "");
   });
 
   it.each(["mode", "mode round trip", "account round trip"])("keeps a successor sign-in locked when an old reply arrives after %s", async transition => {
@@ -99,7 +115,7 @@ describe("SignIn", () => {
     expect(signedIn).not.toHaveBeenCalled();
     expect(currentButton).toBeDisabled();
     await act(async () => replies[1].resolve(Response.json({ token: "current-token" })));
-    expect(signedIn).toHaveBeenCalledExactlyOnceWith("current-token");
+    expect(signedIn).toHaveBeenCalledExactlyOnceWith("current-token", expect.any(Function), "");
   });
 
   it("requires first-account credentials and a setup-only proof", async () => {
@@ -112,7 +128,7 @@ describe("SignIn", () => {
   it("exchanges setup proof without storing it as an account bearer", async () => {
     const calls = stubFetch({ accountsExist: false });
     const seen: string[] = [];
-    render(<SignIn onSignedIn={(t) => seen.push(t)} />);
+    render(<SignIn onSignedIn={(t) => { seen.push(t); }} />);
     await screen.findByLabelText("Setup token");
     fireEvent.change(screen.getByLabelText("Setup token"), {
       target: { value: "  setup-proof  " },
@@ -138,7 +154,7 @@ describe("SignIn", () => {
   it("exchanges the password for the bearer the server issues", async () => {
     const calls = stubFetch({ accountsExist: true });
     const seen: string[] = [];
-    render(<SignIn onSignedIn={(t) => seen.push(t)} />);
+    render(<SignIn onSignedIn={(t) => { seen.push(t); }} />);
     await waitFor(() => expect(screen.getByLabelText("Username")).toBeTruthy());
     fireEvent.change(screen.getByLabelText("Username"), { target: { value: "archer" } });
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "pw" } });
@@ -165,7 +181,7 @@ describe("SignIn", () => {
   it("registers with an invite code", async () => {
     const calls = stubFetch({ accountsExist: true });
     const seen: string[] = [];
-    render(<SignIn onSignedIn={(t) => seen.push(t)} />);
+    render(<SignIn onSignedIn={(t) => { seen.push(t); }} />);
     await waitFor(() => expect(screen.getByLabelText("Username")).toBeTruthy());
     fireEvent.click(screen.getByText("I have an invite code"));
     fireEvent.change(screen.getByLabelText("Invite code"), {

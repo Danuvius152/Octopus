@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Literal
 from .crypto import is_sha256_hexdigest
 
 if TYPE_CHECKING:
+    from .database import Database
     from .db.tool_grants import ToolGrant
     from .models import ToolReceipt
 
@@ -41,6 +42,7 @@ if TYPE_CHECKING:
 # an argument through; and a ContextVar is task-local, so concurrent turns from
 # different sessions cannot observe each other's scope.
 _current: ContextVar[McpScope | None] = ContextVar("octopus_mcp_scope", default=None)
+_tool: ContextVar[tuple[str, str] | None] = ContextVar("octopus_mcp_tool", default=None)
 _closed_works: set[str] = set()
 _run_leases: dict[str, _RunLease] = {}
 
@@ -109,6 +111,30 @@ async def _permitted_lease(scope: McpScope, namespace: str, path: str, name: str
     if _run_leases.get(lease_id) is not lease or not work_is_open(scope.work_id):
         return None
     return lease
+
+
+async def permits_session_tool(scope: McpScope, namespace: str, name: str) -> bool:
+    from .mcp_http import mount_path
+
+    if scope.installation_id is not None:
+        return False
+    path = f"{mount_path(namespace)}/mcp"
+    try:
+        lease = await _permitted_lease(scope, namespace, path, name)
+    except PermissionError:
+        return False
+    return lease is not None and (path, None) in lease.input_routes
+
+
+def session_tool_is_current(scope: McpScope, namespace: str, name: str) -> bool:
+    """Recheck a session operation while committing or initiating its effect."""
+    from .mcp_http import mount_path
+
+    lease = _run_leases.get(scope.run_lease_id or "")
+    return (scope.installation_id is None and lease is not None
+            and (f"{mount_path(namespace)}/mcp", None) in lease.input_routes
+            and (lease.tools is None or lease.tools.permits_published(namespace, name))
+            and _run_leases.get(scope.run_lease_id or "") is lease and scope_is_live(scope))
 
 
 async def prepare_tool_entry(namespace: str, path: str, name: str) -> Callable[[], bool]:
@@ -226,6 +252,12 @@ class McpInputGate:
 
     def still_permits(self, authorization: McpInputAuthorization | None) -> bool:
         return any(value is authorization for value in tuple(self._inputs.values())) and not self.sealed
+
+    def callback_input(self, attempt_id: str, input_id: str) -> McpInputAuthorization | None:
+        if self.sealed:
+            return None
+        return next((authorization for authorization in self._inputs.values()
+                     if authorization.attempt_id == attempt_id and authorization.input_id == input_id), None)
 
     @property
     def opening_input_seen(self) -> bool:
@@ -429,9 +461,9 @@ def _sign(payload: str) -> str:
     ).hexdigest()
 
 
-def _payload(scope: McpScope, *, transport_only: bool = False) -> str:
+def _payload(scope: McpScope, *, transport_only: bool = False, callback: str = "") -> str:
     # The client and the host callback share claims but sign different purposes.
-    purpose = "mcp-transport" if transport_only else "mcp"
+    purpose = callback or ("mcp-transport" if transport_only else "mcp")
     payload = (
         f"{purpose}:{scope.session_id}:{scope.installation_id or ''}:{scope.user_id or ''}"
     )
@@ -461,10 +493,7 @@ def mint(
         raise ValueError("MCP transport credentials require a run lease")
     scope = McpScope(session_id, installation_id, user_id, wiki_task_id, run_lease_id, work_id)
     if run_lease_id or work_id:
-        return ".".join((
-            session_id, installation_id or "", user_id or "", wiki_task_id or "",
-            run_lease_id or "", work_id or "", _sign(_payload(scope, transport_only=transport_only)),
-        ))
+        return _run_bearer(scope, _sign(_payload(scope, transport_only=transport_only)))
     return (
         f"{scope.session_id}.{scope.installation_id or ''}."
         f"{scope.user_id or ''}."
@@ -472,7 +501,14 @@ def mint(
     )
 
 
-def verify(bearer: str | None, *, transport_only: bool = False) -> McpScope | None:
+def _run_bearer(scope: McpScope, signature: str) -> str:
+    return ".".join((
+        scope.session_id, scope.installation_id or "", scope.user_id or "", scope.wiki_task_id or "",
+        scope.run_lease_id or "", scope.work_id or "", signature,
+    ))
+
+
+def verify(bearer: str | None, *, transport_only: bool = False, callback: str = "") -> McpScope | None:
     """Verify one signature purpose. Only MCP mounts accept transport-only signatures.
 
     Returns None rather than raising: an unverifiable bearer is an ordinary
@@ -495,9 +531,83 @@ def verify(bearer: str | None, *, transport_only: bool = False) -> McpScope | No
     )
     if transport_only and not scope.run_lease_id:
         return None
-    if not hmac.compare_digest(signature, _sign(_payload(scope, transport_only=transport_only))):
+    if not hmac.compare_digest(signature, _sign(_payload(scope, transport_only=transport_only, callback=callback))):
         return None
     return scope
+
+
+@contextmanager
+def entered_tool(namespace: str, name: str) -> Iterator[None]:
+    """The host adapter may sign callbacks for the tool that passed entry."""
+    token = _tool.set((namespace, name))
+    try:
+        yield
+    finally:
+        _tool.reset(token)
+
+
+def connector_bearer(method: str) -> str | None:
+    scope, tool = current_scope(), _tool.get()
+    if not scope or not scope.run_lease_id or not scope.installation_id or not tool:
+        return None
+    namespace, name = tool
+    effect = _call_effect.get()
+    authorization = effect.authorization if effect is not None else None
+    attempt_id = authorization.attempt_id if authorization is not None else ""
+    input_id = authorization.input_id if authorization is not None else ""
+    purpose = f"connector:{method}:{namespace}:{name}:{attempt_id}:{input_id}"
+    return ".".join((namespace, name, attempt_id, input_id, _run_bearer(scope, _sign(_payload(scope, callback=purpose)))))
+
+
+@dataclass(frozen=True)
+class ConnectorCallback:
+    scope: McpScope
+    namespace: str
+    name: str
+    tools: ToolGrant
+    rejection_receipt: bool
+    authorization: McpInputAuthorization | None
+
+    def _live(self) -> bool:
+        lease = _run_leases.get(self.scope.run_lease_id or "")
+        return (lease is not None and lease.tools is self.tools and scope_is_live(self.scope)
+                and (lease.input_gate is None or lease.input_gate.still_permits(self.authorization)))
+
+    def check(self) -> None:
+        """Recheck under the grant writer lock, including before a rejection commits."""
+        if not self._live() or not self.tools.permits(
+            self.namespace, self.scope.installation_id, self.name, rejection_receipt=self.rejection_receipt,
+        ):
+            raise PermissionError("Connector callback is no longer authorized")
+
+    async def authorized(self) -> bool:
+        return (await self.tools.db.permits_tool(
+                    self.tools, self.namespace, self.scope.installation_id, self.name, rejection_receipt=self.rejection_receipt,
+                )
+                and self._live())
+
+
+def verify_connector(bearer: str, method: str, installation_id: str, db: Database) -> ConnectorCallback | None:
+    from .mcp_http import mount_path
+
+    parts = bearer.split(".", 4)
+    if len(parts) != 5:
+        return None
+    namespace, name, attempt_id, input_id, signed = parts
+    scope = verify(signed, callback=f"connector:{method}:{namespace}:{name}:{attempt_id}:{input_id}")
+    if not scope or not scope.user_id or scope.installation_id != installation_id or not scope.run_lease_id:
+        return None
+    lease = _run_leases.get(scope.run_lease_id)
+    if (not lease or not lease.owns(scope) or not lease.tools or lease.tools.db is not db
+            or lease.tools.user_id != scope.user_id
+            or (f"{mount_path(namespace)}/mcp", installation_id) not in lease.input_routes):
+        return None
+    authorization = None
+    if lease.input_gate is not None:
+        authorization = lease.input_gate.callback_input(attempt_id, input_id)
+        if authorization is None:
+            return None
+    return ConnectorCallback(scope, namespace, name, lease.tools, method == "POST", authorization)
 
 
 def current_scope() -> McpScope | None:

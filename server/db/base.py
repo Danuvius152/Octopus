@@ -92,21 +92,6 @@ class DatabaseLockAdmission:
                 deadline.reschedule(0)
 
 
-def _load_json_list(raw: Any) -> list[Any]:
-    """A JSON-list column as a list, whatever shape the column is in.
-
-    Columns like `agents.subagents` are additive: rows that predate them read
-    back NULL, and a hand-edited row can hold anything. A decode failure
-    degrades to "none defined" rather than breaking the agent.
-    """
-    if not raw:
-        return []
-    try:
-        value = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
-        return []
-    return value if isinstance(value, list) else []
-
 class DatabaseBase:
     """Connection, transactions and format preparation — everything the domain
     mixins stand on.
@@ -205,11 +190,12 @@ class DatabaseBase:
     def owns_connection(self, connection: aiosqlite.Connection) -> bool:
         return not self._closed and self._conn is connection and self.health.cause is None
 
-    async def permits_tool(self, grant: ToolGrant, namespace: str, installation_id: str | None, tool: str) -> bool:
+    async def permits_tool(self, grant: ToolGrant, namespace: str, installation_id: str | None, tool: str,
+                           *, rejection_receipt: bool = False) -> bool:
         # SQLite can have committed while its acknowledgement is still in
         # flight. Order entry after publication, without running tools here.
         async with self._write_lock:
-            return grant.permits(namespace, installation_id, tool)
+            return grant.permits(namespace, installation_id, tool, rejection_receipt=rejection_receipt)
 
     def drain_blockers(self) -> tuple[str, ...]:
         if self._conn is None or self._write_owner or self._write_lock.locked() or self._agent_memory_lock.locked() or self.configuration_lock.locked():
@@ -298,22 +284,26 @@ class DatabaseBase:
                         self.health.fail(failure)
                     raise
                 else:
+                    publishing = tuple(grant for grant, selection in changes if selection != grant.current)
                     try:
-                        await tx.finish()
-                        # Invalidate only outstanding worker handoffs. The writer
-                        # lock keeps rechecks behind either commit or rollback.
-                        for grant, selection in changes:
-                            if selection != grant.current:
+                        try:
+                            await tx.finish()
+                            # Workers outside this database must see the fence
+                            # before COMMIT and until the new grant is published.
+                            for grant in publishing:
                                 grant.invalidate_pending_entries()
-                        refusal = await tx.commit(before_commit)
-                    except BaseException as failure:
-                        self.health.fail(failure)
-                    if refusal is not None:
-                        raise refusal
-                    for grant, selection in changes:
-                        grant.committed(selection)
-                    if tx.cancelled is not None:
-                        raise tx.cancelled
+                            refusal = await tx.commit(before_commit)
+                        except BaseException as failure:
+                            self.health.fail(failure)
+                        if refusal is not None:
+                            raise refusal
+                        for grant, selection in changes:
+                            grant.committed(selection)
+                        if tx.cancelled is not None:
+                            raise tx.cancelled
+                    finally:
+                        for grant in publishing:
+                            grant.finish_publication()
         finally:
             self._write_owner = None
             self._write_lock.release()

@@ -16,7 +16,7 @@ export async function postArchive(id: string, token: string, replace: boolean, d
   try {
     if (!deadline.active) return { state: "unknown" };
     return await deadline.wait((async (): Promise<ArchiveReply> => {
-      const response = await accountFetch(`${window.location.origin}/api/sessions/${id}/archive${replace ? "" : "?replace=false"}`, {
+      const response = await accountFetch(`${window.location.origin}/api/sessions/${encodeURIComponent(id)}/archive${replace ? "" : "?replace=false"}`, {
         method: "POST", headers: { Authorization: `Bearer ${token}` }, signal: deadline.signal,
       });
       if (response.status === 204) return { state: "archived", successor: null, result: null };

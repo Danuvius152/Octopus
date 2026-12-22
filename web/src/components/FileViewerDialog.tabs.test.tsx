@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import type { ComponentProps } from "react";
+import { useEffect, useRef, type ComponentProps } from "react";
 import { useSessionStore } from "../stores/sessionStore";
 import { deferred } from "../test-support/deferred";
 import { FileViewerDialog } from "./FileViewerDialog";
@@ -14,11 +14,25 @@ const pdfRenderer = vi.hoisted(() => ({
 }));
 vi.mock("./pdfRenderer", () => pdfRenderer);
 const renderSource = vi.hoisted(() => vi.fn());
+const sourceInstances = vi.hoisted(() => ({
+  nextId: 0,
+  history: [] as { id: number; raw: string; highlight: boolean; language: string | null }[],
+}));
 vi.mock("./FileSourceView", async (importOriginal) => {
   const source = await importOriginal<typeof import("./FileSourceView")>();
   return {
     ...source,
     FileSourceView: function TrackedSourceView(props: ComponentProps<typeof source.FileSourceView>) {
+      const idRef = useRef<number | null>(null);
+      if (idRef.current === null) idRef.current = ++sourceInstances.nextId;
+      useEffect(() => {
+        sourceInstances.history.push({
+          id: idRef.current!,
+          raw: props.raw,
+          highlight: props.highlight,
+          language: props.language,
+        });
+      });
       renderSource(props.raw);
       return <source.FileSourceView {...props} />;
     },
@@ -1910,6 +1924,55 @@ describe("text file tabs", () => {
     } finally {
       if (oldToken === null) localStorage.removeItem("octopus_token");
       else localStorage.setItem("octopus_token", oldToken);
+    }
+  });
+
+  it("P3-04: remounts FileSourceView on reload, edit path, and Reading/Source toggles without mutating raw, highlight, or language on one instance", async () => {
+    sourceInstances.history.length = 0;
+    const files = documentRead({ "a.md": "# Version 1\n", "b.py": "print(1)\n" });
+    files.meta("b.py", () => metadata("b.py", root, `${root}/b.py`, `${root}/b.py`, { path: ".", path_id: root }, "code"));
+    openReader("a.md");
+    await screen.findByRole("heading", { name: "Version 1" });
+
+    // Toggle Reading -> Source -> Reading -> Source
+    fireEvent.click(screen.getByRole("button", { name: "Source" }));
+    await waitFor(() => expect(sourceInstances.history.length).toBeGreaterThanOrEqual(1));
+    fireEvent.click(screen.getByRole("button", { name: "Reading" }));
+    fireEvent.click(screen.getByRole("button", { name: "Source" }));
+    // Reload file with new content
+    const nextBody = deferred<Response>();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      const path = url.searchParams.get("path") ?? "";
+      if (url.pathname.endsWith("/meta")) {
+        return metadata(path, root, `${root}/${path}`, `${root}/${path}`, { path: ".", path_id: root }, path.endsWith(".py") ? "code" : "markdown");
+      }
+      if (path === "a.md") return nextBody.promise;
+      return new Response("print(2)\n");
+    }));
+    fireEvent.click(screen.getByRole("button", { name: "Reload file" }));
+    await act(async () => nextBody.resolve(new Response("# Version 2\n")));
+    await screen.findByRole("heading", { name: "Version 2" });
+    fireEvent.click(screen.getByRole("button", { name: "Source" }));
+    await waitFor(() => expect(sourceInstances.history.some((e) => e.raw === "# Version 2\n")).toBe(true));
+
+    // Edit path to switch language/highlight from markdown to python
+    fireEvent.click(screen.getByRole("button", { name: "Edit path" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "File path" }), { target: { value: "b.py" } });
+    fireEvent.click(screen.getByRole("button", { name: "Open file" }));
+    await waitFor(() => expect(sourceInstances.history.some((e) => e.language === "python")).toBe(true));
+
+    // Every FileSourceView instance kept immutable (raw, highlight, language) throughout its lifetime.
+    const byInstance = new Map<number, Set<string>>();
+    for (const entry of sourceInstances.history) {
+      const key = JSON.stringify([entry.raw, entry.highlight, entry.language]);
+      const set = byInstance.get(entry.id) ?? new Set<string>();
+      set.add(key);
+      byInstance.set(entry.id, set);
+    }
+    expect(byInstance.size).toBeGreaterThanOrEqual(4);
+    for (const variants of byInstance.values()) {
+      expect(variants.size).toBe(1);
     }
   });
 });

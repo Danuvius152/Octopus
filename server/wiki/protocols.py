@@ -98,11 +98,12 @@ def set_withdrawal(db, active):
 EXTRACTION_RECEIPTS = 2
 COMMAND_NOTES = 3
 SOURCE_OWNERSHIP = 4
+HISTORY_FILE_EFFECTS = 5
 
 
 def _registration_version(db):
     row = db.execute("SELECT version FROM wiki_protocols WHERE name='registration_config'").fetchone()
-    if row is None or row[0] not in (1, EXTRACTION_RECEIPTS, COMMAND_NOTES, SOURCE_OWNERSHIP):
+    if row is None or row[0] not in (1, EXTRACTION_RECEIPTS, COMMAND_NOTES, SOURCE_OWNERSHIP, HISTORY_FILE_EFFECTS):
         raise unavailable()
     require(db, "registration_config", row[0])
     return row[0]
@@ -110,7 +111,7 @@ def _registration_version(db):
 
 def advance_registration(db, minimum):
     """Raise the reader requirement in the transaction writing the new fact."""
-    if not db.in_transaction or minimum not in (EXTRACTION_RECEIPTS, COMMAND_NOTES, SOURCE_OWNERSHIP):
+    if not db.in_transaction or minimum not in (EXTRACTION_RECEIPTS, COMMAND_NOTES, SOURCE_OWNERSHIP, HISTORY_FILE_EFFECTS):
         raise unavailable()
     if _registration_version(db) < minimum:
         db.execute("UPDATE wiki_protocols SET version=? WHERE name='registration_config'", (minimum,))
@@ -121,15 +122,16 @@ def require_management(db, management):
     """Check a recovery payload before it can replace a managed note."""
     from .relations import ownership
 
-    if management and ownership(json.loads(management["metadata"])):
-        require(db, "registration_config", SOURCE_OWNERSHIP)
+    if management and ownership(json.loads(management["metadata"])) and _registration_version(db) < SOURCE_OWNERSHIP:
+        raise unavailable()
 
 
 def require_registration(db):
     """Registered readers must honor both source receipts and job restrictions."""
-    from . import maintenance_inputs, relations, source_confirmations
+    from . import history_restore, maintenance_inputs, relations, source_confirmations
 
     version = _registration_version(db)
+    history_restore.require_receipts(db, version >= HISTORY_FILE_EFFECTS)
     # History includes prepared changes. A deleted or cleared note can have
     # its only remaining attribution in a preimage or the application trash.
     for (metadata,) in db.execute("""

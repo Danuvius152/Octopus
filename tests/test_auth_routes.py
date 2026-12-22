@@ -836,10 +836,7 @@ async def test_credential_changes_refuse_bad_selected_credentials_without_fallba
     selected = await _credential_to_refuse(users, owner["id"], refusal)
     valid = await users.issue_token(peer["id"])
     if refusal == "mcp":
-        # The same signed scope authenticates on a runtime-aware route.
-        identity = await c.get("/api/auth/identity", headers=_bearer(selected))
-        assert identity.status_code == 200
-        assert identity.json()["user_id"] == owner["id"]
+        assert (await c.get("/api/auth/identity", headers=_bearer(selected))).status_code == 401
 
     headers, params = _selected_credential_request(source, selected, valid)
     response = await c.post(

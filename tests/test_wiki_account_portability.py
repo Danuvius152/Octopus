@@ -309,12 +309,14 @@ async def transferable_wiki(tmp_path, monkeypatch):
     vault = home / "vault"
     vault.mkdir()
     (vault / "attachment.PDF").write_bytes(b"%PDF-retained-original\x00\xff\n")
+    (vault / "original.md").write_text("# Knowledge\n\nEarlier version.\n")
     registry = WikiRegistry()
     try:
         registry.configure(owner["id"], vault, agent["id"])
         store = registry.store(owner["id"])
         history = WikiHistory(store)
-        receipt = history.write("original.md", b"# Knowledge\n\nPortable knowledge.\n", None, "human", "create")
+        previous = store.read("original.md")["revision"]
+        receipt = history.write("original.md", b"# Knowledge\n\nPortable knowledge.\n", previous, "human", "edit")
         state = store.state
     finally:
         registry.close()
@@ -338,11 +340,12 @@ async def test_html_receipt_survives_transfer_but_continuation_and_old_reader_do
         source = store.read("source.htm")
         note = ("---\nsources:\n  - {resource: source.htm, location: L2, revision: '"
                 + source["revision"] + "'}\n---\n# Scope\n")
-        WikiHistory(store).write("scope.md", note.encode(), None, "human", "Create dependency")
+        (vault / "scope.md").write_text(note)
         document = store.read("scope.md")
         assert document["stale"]
         # A previous writer accepted an empty expected revision and saved it verbatim.
         with store.connect() as db:
+            protocols.require(db, "registration_config", 1)
             observation = source_bindings.current(db, document["id"])
             entry = observation["entries"][0]
             legacy = operations.record(db, doc_id=document["id"], path=document["path"],
@@ -668,7 +671,7 @@ async def test_transfer_keeps_settled_outcome_without_reconstructing_missing_ter
 
 
 async def test_relation_ownership_survives_restore_and_account_transfer(transferable_wiki, tmp_path, monkeypatch):
-    from server.wiki import protocols
+    from server.wiki import history_restore, protocols
     from server.wiki.curation import WikiCuration
     from server.wiki.store import WikiError
 
@@ -699,6 +702,15 @@ async def test_relation_ownership_survives_restore_and_account_transfer(transfer
         restored = history.restore(added["change_id"], added["revision"], "before", "human")
         assert (vault / path).read_text() == manual
         with store.connect() as db:
+            assert protocols.require_registration(db) == 5
+            with pytest.raises(WikiError, match="incompatible"):
+                protocols.require(db, "registration_config", 4)
+            db.execute("SAVEPOINT damaged_restore")
+            db.execute("UPDATE operation_receipts SET details='{}' WHERE id=?", (restored["receipt_id"],))
+            with pytest.raises(WikiError, match="incompatible"):
+                protocols.require_registration(db)
+            db.execute("ROLLBACK TO damaged_restore")
+            db.execute("RELEASE damaged_restore")
             db.execute("BEGIN IMMEDIATE")
             payload = db.execute("SELECT after_state FROM change_management WHERE change_id=?", (added["change_id"],)).fetchone()[0]
             for location in ("history", "trash"):
@@ -722,8 +734,38 @@ async def test_relation_ownership_survives_restore_and_account_transfer(transfer
                 db.execute("ROLLBACK TO damaged")
                 db.execute("RELEASE damaged")
             db.rollback()
-        history.restore(added["change_id"], restored["revision"], "after", "human")
+        with monkeypatch.context() as fault:
+            fault.setattr(WikiHistory, "settle_restore", lambda *args, **kwargs: False)
+            with pytest.raises(WikiError, match="awaits verification"):
+                history.restore(added["change_id"], restored["revision"], "after", "human")
+            store.refresh()
+            with pytest.raises(ValueError, match="unfinished writes"):
+                export_account(config, user, tmp_path / "pending.zip", home=home)
+        history.recover()
         assert len(store.read(path)["metadata"]["source_refs"]) == 1
+        independent, raw = "independent.md", b"# Created document"
+        first = history.write(independent, raw, None, "human", "Separate creation")
+        history.write(independent, None, first["revision"], "human", "Remove")
+        reason = history_restore.selection_reason(first["change_id"], "after")
+
+        def interrupt(*args, **kwargs):
+            raise RuntimeError("Interrupted before settling ordinary save")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(history, "status", interrupt)
+            with pytest.raises(RuntimeError, match="before settling ordinary save"):
+                history.write(independent, raw, None, "human", reason)
+        pending = history.history(independent)["items"][0]["id"]
+        with store.connect() as db:
+            receipt = db.execute("SELECT id,doc_id,operation,details FROM operation_receipts WHERE change_id=?",
+                                 (pending,)).fetchone()
+            assert receipt["operation"] == "save"
+        history.recover()
+        assert history.history(independent)["items"][0]["status"] == "applied"
+        assert store.read(independent)["id"] == receipt["doc_id"]
+        with store.connect() as db:
+            receipts = [tuple(row) for row in db.execute("SELECT * FROM operation_receipts WHERE operation='restore' ORDER BY rowid")]
+            assert len(receipts) == 2
         archive = tmp_path / "account.zip"
         export_account(config, user, archive, home=home)
         with store.connect() as db:
@@ -738,6 +780,14 @@ async def test_relation_ownership_survives_restore_and_account_transfer(transfer
     registry = WikiRegistry()
     try:
         store = registry.store(user)
+        with store.connect() as db:
+            assert protocols.require_registration(db) == 5
+            assert receipts == [tuple(row) for row in db.execute(
+                "SELECT * FROM operation_receipts WHERE operation='restore' ORDER BY rowid")]
+            actual = db.execute("SELECT id,doc_id,operation,details FROM operation_receipts WHERE change_id=?",
+                                (pending,)).fetchone()
+            assert tuple(actual) == tuple(receipt)
+        assert store.read(independent)["id"] == receipt["doc_id"]
         organize(store, [])
         assert not store.read(path)["metadata"]["source_refs"]
         assert store.path(path).read_text().endswith(manual)

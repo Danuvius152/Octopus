@@ -403,7 +403,7 @@ export function ForkDialog({
     (async () => {
       try {
         const res = await fetch(
-          `${API_URL}/api/sessions/${sessionId}/fork-preview?rewind_to_msg_seq=${selectedSeq}`,
+          `${API_URL}/api/sessions/${encodeURIComponent(sessionId)}/fork-preview?rewind_to_msg_seq=${selectedSeq}`,
           { headers, signal }
         );
         if (!current()) return;
@@ -446,7 +446,7 @@ export function ForkDialog({
     setCreating(true);
     setError(null);
     try {
-      const res = await fetch(`${API_URL}/api/sessions/${sessionId}/fork`, {
+      const res = await fetch(`${API_URL}/api/sessions/${encodeURIComponent(sessionId)}/fork`, {
         method: "POST",
         headers,
         body: JSON.stringify({

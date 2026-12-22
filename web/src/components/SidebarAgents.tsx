@@ -247,7 +247,7 @@ export function SidebarAgents() {
     const post = new ArchiveDeadline();
     try {
       const reply = await post.wait((async () => {
-        const res = await fetch(`${API}/api/agents/${agentId}/sessions`, {
+        const res = await fetch(`${API}/api/agents/${encodeURIComponent(agentId)}/sessions`, {
           method: "POST",
           signal: post.signal,
           headers: { ...headers, "Content-Type": "application/json" },

@@ -53,6 +53,16 @@ class WikiError(Exception):
         self.response = response or {}
 
 
+class RestorePublicationPending(WikiError):
+    def __init__(self, change_id: str, receipt_id: str) -> None:
+        super().__init__("History restore effect awaits verification", 409,
+                         response={"change_id": change_id, "receipt_id": receipt_id})
+
+
+_PUBLISHED_BINDING = """(i.file_key<>'' OR EXISTS(
+    SELECT 1 FROM documents d WHERE d.id=i.id AND d.path=i.path))"""
+
+
 class DocumentTooLarge(WikiError):
     def __init__(self, path: str) -> None:
         super().__init__(
@@ -74,6 +84,26 @@ def read_document_bytes(path: Path, *, label: str | None = None) -> bytes:
         if os.fstat(handle.fileno()).st_size > MAX_DOCUMENT_BYTES:
             raise DocumentTooLarge(label or path.name)
         return require_document_bytes(handle.read(MAX_DOCUMENT_BYTES + 1), label or path.name)
+
+
+def read_regular_document(path: Path | str, *, label: str, dir_fd: int | None = None) -> tuple[bytes, os.stat_result]:
+    """Observe a bounded regular file through one nonblocking handle."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    with os.fdopen(descriptor, "rb") as handle:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode):
+            raise WikiError("The target is not a regular file", 409)
+        if before.st_size > MAX_DOCUMENT_BYTES:
+            raise DocumentTooLarge(label)
+        raw = require_document_bytes(handle.read(MAX_DOCUMENT_BYTES + 1), label)
+        after = os.fstat(descriptor)
+        if observation_stamp(before) != observation_stamp(after):
+            raise WikiError("The target changed while reading", 409)
+        return raw, after
+
+
+def observation_stamp(observed: os.stat_result) -> tuple[int, int, int, int, int]:
+    return observed.st_dev, observed.st_ino, observed.st_size, observed.st_mtime_ns, observed.st_ctime_ns
 
 
 def file_revision(path: Path) -> str:
@@ -543,8 +573,11 @@ class WikiStore:
                 # for recovery without indexing or acknowledging them.
                 self.events.queued.merge(self.events.drain())
                 return
+            recovered: set[str] = set()
+            restore_pending = False
             if external is None:
                 history.require_settled()
+                recovered, restore_pending = history.recover_restores()
             else:
                 history.read_external(expected=external)
             self._idle_clean = False
@@ -553,6 +586,7 @@ class WikiStore:
             try:
                 events = self.pending_changes(removed_paths=removed_paths)
                 changed = events.paths
+                changed.update(recovered)
                 source_plans = source_plans or {}
                 changed.update(source_plans)
                 with self.connect() as db:
@@ -567,7 +601,7 @@ class WikiStore:
                             self.events.journal.mark_applied(db, events.receipts)
                 if not changed:
                     self.acknowledge_changes()
-                    if not self.events.has_pending_work():
+                    if external is None and not restore_pending and not self.events.has_pending_work():
                         self._idle_clean_db_stat = self._db_stat()
                         self._idle_clean = True
                     return
@@ -600,7 +634,15 @@ class WikiStore:
                             current = db.execute("SELECT signature FROM documents WHERE path=?", (relative,)).fetchone()
                             stat = target.stat()
                             if relative in source_plans or relative in events.written or current is None or current[0] != f"{stat.st_mtime_ns}:{stat.st_size}:v3":
-                                self._index(db, relative, finalize=False, source_policy=source_plans.get(relative))
+                                try:
+                                    self._index(db, relative, finalize=False, source_policy=source_plans.get(relative))
+                                except RestorePublicationPending:
+                                    # Incidental observations do not belong to
+                                    # the application journal's publication.
+                                    if relative in source_plans:
+                                        raise
+                                    restore_pending = True
+                                    continue
                     for relative in sorted(paths):
                         target = self.observed_path(relative)
                         if target is None or not target.is_file() or any(part.startswith(".") for part in PurePosixPath(relative).parts):
@@ -611,7 +653,7 @@ class WikiStore:
                     if self.events.journal is not None:
                         self.events.journal.mark_applied(db, events.receipts)
                 self.acknowledge_changes()
-                if not self.events.has_pending_work():
+                if external is None and not restore_pending and not self.events.has_pending_work():
                     self._idle_clean_db_stat = self._db_stat()
                     self._idle_clean = True
             except ObservationUnavailable:
@@ -772,8 +814,16 @@ class WikiStore:
     def identity(self, db, relative, stat) -> str:
         key = self.file_key(stat)
         identity = db.execute(
-            "SELECT id,file_key FROM document_identities WHERE path=?", (relative,)
+            f"SELECT i.id,i.file_key,{_PUBLISHED_BINDING} AS published FROM document_identities i WHERE i.path=?",
+            (relative,),
         ).fetchone()
+        if identity is None or not identity["file_key"]:
+            from .history_restore import require_unreserved_file
+
+            require_unreserved_file(db, relative, stat)
+        if identity is not None and not identity["published"]:
+            self.detach_path(db, relative)
+            identity = None
         if identity is None:
             candidates = [
                 row
@@ -998,10 +1048,12 @@ class WikiStore:
     @vault_read
     def refresh(self) -> None:
         from . import materials
+        from .history import WikiHistory
 
         self.invalidate_idle_clean()
         if not self.root.is_dir() or self.root.is_symlink():
             raise WikiError("Vault unavailable; existing index retained", 503)
+        _, restore_pending = WikiHistory(self).recover_restores()
         # Receipt must commit independently before any application transaction.
         queued = self.pending_changes()
         with self.connect() as db:
@@ -1049,7 +1101,10 @@ class WikiStore:
                             or not extraction_rules.current(relative, {"format_version": old[6],
                                 "html_body_version": old[7], "pipeline_version": old[9]})
                             or (not asset_reason(relative) and (old[2] is None or old[3] != materials.ownership(old[4], old[8])))):
-                        self._index(db, relative, finalize=False)
+                        try:
+                            self._index(db, relative, finalize=False)
+                        except RestorePublicationPending:
+                            continue
             # Discover moves before detaching missing paths. This also covers
             # missing files when only the durable ledger survived a rebuild.
             for row in db.execute("SELECT path FROM document_identities WHERE path IS NOT NULL").fetchall():
@@ -1065,7 +1120,7 @@ class WikiStore:
                 self.events.journal.mark_applied(db, queued.receipts)
         self.acknowledge_changes()
         self.events.needs_reconciliation = bool(self.events.error)
-        if not self.events.has_pending_work():
+        if not restore_pending and not self.events.has_pending_work():
             self._idle_clean_db_stat = self._db_stat()
             self._idle_clean = True
 
@@ -1136,40 +1191,64 @@ class WikiStore:
         with self.connect() if db is None else contextlib.nullcontext(db) as db:
             refs = catalog.dependencies(db, row["id"])
             metadata["source_refs"] = refs
+            observations: dict[str, tuple[str | None, str | None, bool]] = {}
             for ref in refs:
                 source_id = ref.get("doc") or ""
                 # A missing durable ID must stay missing; a reused path is not its source.
                 identified = bool(re.fullmatch(r"[0-9a-f]{32}", source_id))
                 source = db.execute(
-                    "SELECT revision,path,signature FROM documents WHERE "
+                    "SELECT path FROM documents WHERE "
                     + ("id=?" if identified else "path=?"),
                     (source_id if identified else source_id or ref.get("path"),),
                 ).fetchone()
-                current = source["revision"] if source else None
+                current = None
+                unreadable = False
                 if source:
-                    try:
-                        file = self.path(source["path"])
-                        stat = file.stat()
-                        if (
-                            f"{stat.st_mtime_ns}:{stat.st_size}:v3"
-                            != source["signature"]
-                        ):
-                            current = stat_revision(stat) if file.suffix.lower() == ".pdf" else revision(read_document_bytes(file, label=source["path"]))
-                    except DocumentTooLarge:
-                        current = None
-                        ref["resource_error"] = "document_too_large"
-                    except (OSError, WikiError):
-                        current = None
-                if source:
+                    # Equal size and mtime do not establish a text revision.
+                    # Share one live observation across repeated occurrences.
+                    path = source["path"]
+                    if path not in observations:
+                        try:
+                            file = self.path(path)
+                            if file.suffix.lower() == ".pdf":
+                                observed = file.stat(follow_symlinks=False)
+                                if not stat.S_ISREG(observed.st_mode):
+                                    raise WikiError("The source is not a regular file", 409)
+                                digest = stat_revision(observed)
+                            else:
+                                data, observed = read_regular_document(file, label=path)
+                                if observation_stamp(observed) != observation_stamp(file.stat(follow_symlinks=False)):
+                                    raise WikiError("The source changed while reading", 409)
+                                digest = revision(data)
+                            observations[path] = digest, None, False
+                        except DocumentTooLarge:
+                            observations[path] = None, "document_too_large", True
+                        except (FileNotFoundError, NotADirectoryError):
+                            observations[path] = None, None, False
+                        except (OSError, WikiError):
+                            observations[path] = None, None, True
+                    current, resource_error, unreadable = observations[path]
+                    ref.pop("resource_error", None)
+                    if resource_error:
+                        ref["resource_error"] = resource_error
                     ref["path"] = source["path"]
                     for original in metadata.get("sources", []):
                         if original.get("doc") == source_id:
                             original["path"] = source["path"]
                 if ref.get("resource_error"):
                     ref["status"], current = "version_unknown", None
-                elif current != ref["current_revision"]:
-                    ref["status"] = source_confirmations.status(ref["status"], ref.get("revision"), current,
-                        ref if "confirmed_revision" in ref else None, path=ref.get("path"))
+                elif unreadable and ref["status"] not in {"external", "unknown"}:
+                    ref["status"] = "version_unknown"
+                elif current != ref["current_revision"] and ref["status"] not in {"external", "unknown"}:
+                    checked = source_confirmations.reviewed_revision(ref.get("revision"), ref)
+                    if current is None:
+                        ref["status"] = "missing"
+                    elif not checked or checked == current or not is_maintainable_text(ref["path"]):
+                        # Nothing in the retained projection proves that these
+                        # live bytes have usable extraction under current rules.
+                        ref["status"] = "version_unknown"
+                    else:
+                        ref["status"] = "changed"
                 ref["current_revision"] = current
                 if source_confirmations.is_stale(ref):
                     stale = True
@@ -1413,4 +1492,7 @@ class WikiStore:
         with self.connect() if db is None else contextlib.nullcontext(db) as connection:
             alias = connection.execute("SELECT doc_id FROM uid_aliases WHERE uid=?", (doc.casefold(),)).fetchone()
             identifier = alias[0] if alias else doc
-            return connection.execute("SELECT id,path FROM document_identities WHERE id=?", (identifier,)).fetchone() or connection.execute("SELECT id,path FROM document_identities WHERE path=?", (doc,)).fetchone()
+            return connection.execute(f"""SELECT i.id,CASE WHEN {_PUBLISHED_BINDING} THEN i.path END AS path
+                FROM document_identities i WHERE i.id=?""", (identifier,)).fetchone() or connection.execute(
+                f"SELECT i.id,i.path FROM document_identities i WHERE i.path=? AND {_PUBLISHED_BINDING}", (doc,)
+            ).fetchone()

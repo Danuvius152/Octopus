@@ -28,7 +28,11 @@ from server.routers import connectors as routes
 from server.users import UserManager
 from tests.accounts import create_account
 from tests.callback_api import start_callback_api
-from tests.connector_runtime import capture_rejected_secret
+from tests.connector_runtime import (
+    capture_rejected_secret,
+    connector_entry,
+    connector_run,
+)
 from tests.connector_runtime import metrics as metrics
 
 
@@ -55,7 +59,17 @@ class GitHub:
         else:
             bearer = await users.issue_token(self.owner)
         self.client.headers["Authorization"] = f"Bearer {bearer}"
-        self.monkeypatch.setenv("OCTOPUS_AUTH_TOKEN", bearer)
+
+    async def enable(self):
+        agent = await self.db.get_system_agent(self.owner)
+        await self.manager.set_agent_connector(agent["id"], self.iid, True, self.owner)
+
+    async def call(self, operation="list_repos", *args):
+        agent = await self.db.get_system_agent(self.owner)
+        async with connector_run(self.db, agent) as entries:
+            entry = next(item for item in entries if item.installation_id == self.iid)
+            with connector_entry(entry, operation):
+                return await getattr(github, operation)(*args)
 
     async def install(self, token="old", refresh="original", expiry=None, scopes=None):
         grant = OAuthTokenSet(token, refresh, expiry if expiry is not None else time.time() + 10,
@@ -132,7 +146,7 @@ async def gh(tmp_path, monkeypatch):
         try:
             peer.iid = (await peer.install())["id"]
             monkeypatch.setenv("OCTOPUS_API_BASE", "http://host")
-            monkeypatch.setenv("OCTOPUS_INSTALLATION_ID", peer.iid)
+            await peer.enable()
 
             def callback(method, url, **kw):
                 kw.pop("timeout")
@@ -215,7 +229,7 @@ async def loopback(monkeypatch):
             await peer.open()
             try:
                 peer.iid = (await peer.install())["id"]
-                monkeypatch.setenv("OCTOPUS_INSTALLATION_ID", peer.iid)
+                await peer.enable()
                 yield peer
             finally:
                 await peer.db.close()
@@ -230,7 +244,7 @@ async def test_lost_rotation_survives_next_tool_restart_and_account_move(loopbac
     gh.drop = True
 
     async def check_tool():
-        output = await github.list_repos()
+        output = await gh.call()
         await gh.assert_blocked(original, stamp)
         assert gh.valid == "refresh-1" and gh.submitted == ["original"] and gh.resources == []
         assert "rotation" in output and "unconfirmed" in output and "reconnect" in output
@@ -260,7 +274,7 @@ async def test_lost_rotation_survives_next_tool_restart_and_account_move(loopbac
     await check_tool()
     assert (await gh.install("replacement", "other", time.time() + 3600))["id"] == gh.iid
     assert await gh.db.connector_grant_state(gh.iid, gh.owner, stamp) == "obsolete"
-    assert not (await github.list_repos()).startswith("Error:")
+    assert not (await gh.call()).startswith("Error:")
     assert gh.resources == ["Bearer replacement"] and gh.submitted == ["original"]
 
 
@@ -288,12 +302,12 @@ async def test_window_concurrent_waiters_and_two_committed_rotations(gh, monkeyp
 
     gh.refresh = rotate
     for _ in range(2):
-        await github.list_repos()
+        await gh.call()
         now += 1
     assert gh.submitted == [] and gh.resources == ["Bearer old"] * 2
     for n in (1, 2):
         gh.resources.clear()
-        outputs = await asyncio.gather(*(github.list_repos() for _ in range(4)))
+        outputs = await asyncio.gather(*(gh.call() for _ in range(4)))
         assert not any(output.startswith("Error:") for output in outputs)
         assert gh.submitted == ["original", "refresh-1"][:n]
         assert gh.resources == [f"Bearer access-{n}"] * 4
@@ -332,12 +346,12 @@ async def test_unknown_consumption_blocks_reuse(gh, status, body, hint, caplog):
         return httpx.Response(status, json={**body, "error_description": "raw-private"})
 
     gh.refresh = refresh
-    first = await github.list_repos()
+    first = await gh.call()
     assert hint in first.lower() and "unconfirmed" in first and "reconnect" in first
     await gh.assert_blocked(original, stamp)
     await gh.db.close()
     await gh.open()
-    second = await github.list_repos()
+    second = await gh.call()
     assert "unconfirmed" in second and gh.submitted == ["original"] and not gh.resources
     await gh.assert_blocked(original, stamp)
     assert "raw-private" not in first + second + caplog.text
@@ -358,14 +372,14 @@ async def test_connect_failure_sends_nothing_until_a_new_call(loopback, monkeypa
         return await connect(*args, **kwargs)
 
     monkeypatch.setattr(anyio, "connect_tcp", dial)
-    first = await github.list_repos()
+    first = await gh.call()
     assert "temporary" in first and "unconfirmed" not in first
     assert attempts == [gh.port] and not gh.submitted and not gh.resources and gh.valid == "original"
     assert not gh.manager.drain_blockers()
     assert await gh.grant() == (original, stamp)
     assert await gh.db.connector_grant_state(gh.iid, gh.owner, stamp) == "current"
     assert (await gh.row())["last_refresh_error_code"] is None
-    assert await github.list_repos() == "[]"
+    assert await gh.call() == "[]"
     assert attempts == [gh.port, gh.port] and gh.submitted == ["original"] and gh.resources == ["Bearer access-1"]
     assert not gh.manager.drain_blockers()
 
@@ -378,11 +392,11 @@ async def test_uncertain_transport_never_reuses_original(gh, failure, caplog):
         return httpx.Response(200, json=pair(1))
 
     gh.refresh = refresh
-    first = await github.list_repos()
+    first = await gh.call()
     assert "temporary" in first and not gh.resources
     assert "unconfirmed" in first
     assert (await gh.row())["last_refresh_error_code"] == "github_rotation_unconfirmed"
-    await github.list_repos()
+    await gh.call()
     assert not gh.resources and gh.submitted == ["original"]
     assert "raw-private" not in caplog.text + first
 
@@ -402,7 +416,7 @@ async def test_slow_rotation_finishes_inside_callback_read_deadline(loopback, mo
         return send(transport, request)
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", accelerated)
-    output = await github.list_repos()
+    output = await gh.call()
     if drop:
         assert "unconfirmed" in output and "reconnect" in output and not gh.resources
     else:
@@ -419,9 +433,9 @@ async def test_exchange_deadline_preserves_uncertain_grant(gh, monkeypatch):
 
     gh.refresh = stall
     monkeypatch.setattr(provider, "GITHUB_REFRESH_SECONDS", 0.1)
-    output = await asyncio.wait_for(github.list_repos(), 3)
+    output = await asyncio.wait_for(gh.call(), 3)
     assert "temporary" in output and "unconfirmed" in output and "reconnect" in output
-    assert "unconfirmed" in await github.list_repos()
+    assert "unconfirmed" in await gh.call()
     assert gh.submitted == ["original"] and not gh.resources
 
 
@@ -430,7 +444,7 @@ async def test_callback_timeout_does_not_claim_a_rotation_outcome(gh, monkeypatc
         raise httpx.ReadTimeout("private-diagnostic")
 
     monkeypatch.setattr(httpx, "get", timeout)
-    output = await github.list_repos()
+    output = await gh.call()
     assert "timed out" in output and "Connectors" in output and "private-diagnostic" not in output
     assert "rejected" not in output and not gh.resources
 
@@ -441,8 +455,8 @@ async def test_explicit_bad_refresh_token_requires_reconnect(gh, status):
         return httpx.Response(status, json={"error": "bad_refresh_token"})
 
     gh.refresh = refresh
-    for _ in range(2):
-        assert "reconnect" in await github.list_repos()
+    assert "reconnect" in await gh.call()
+    assert "http_401" in await gh.call()
     row = await gh.row()
     assert row["needs_reconnect"] and row["last_refresh_error_code"] == "bad_refresh_token"
     assert gh.submitted == ["original"] and not gh.resources
@@ -471,16 +485,16 @@ async def test_original_401_only_rejects_current_unmarked_grant(gh, order, monke
         return httpx.Response(400, json={"error": "bad_refresh_token"})
 
     gh.resource = reject_resource
-    call = asyncio.create_task(github.list_repos())
+    call = asyncio.create_task(gh.call())
     renewal = None
     try:
         await asyncio.wait_for(sent.wait(), 3)
         now += 100
         if order == "lost":
-            assert "unconfirmed" in await github.list_repos()
+            assert "unconfirmed" in await gh.call()
         elif order == "blocked":
             gh.refresh = denied
-            renewal = asyncio.create_task(github.list_repos())
+            renewal = asyncio.create_task(gh.call())
             await asyncio.wait_for(rotating.wait(), 3)
         elif order == "replace":
             await gh.install("replacement", "new", now + 3600)
@@ -489,13 +503,17 @@ async def test_original_401_only_rejects_current_unmarked_grant(gh, order, monke
         before = await gh.row()
         reject.set()
         output = await asyncio.wait_for(call, 3)
-        expected = {"first": "applied", "replace": "obsolete", "delete": "gone"}.get(order, "rotation_unconfirmed")
-        assert gh.receipts == [{"disposition": expected}]
+        expected = {"first": "applied", "replace": "obsolete"}.get(order, "rotation_unconfirmed")
+        if order == "delete":
+            assert gh.receipts == [{"detail": "Invalid token"}]
+            assert "could not be confirmed" in output
+        else:
+            assert gh.receipts == [{"disposition": expected}]
         if order == "first":
-            assert "reconnect" in await github.list_repos()
+            assert "http_401" in await gh.call()
         else:
             assert await gh.row() == before
-        if expected == "rotation_unconfirmed":
+        if order != "delete" and expected == "rotation_unconfirmed":
             assert "rejected" in output and "unconfirmed" in output and "reconnect" in output
             await metrics.drain()
             events = await (await metrics.conn.execute(
@@ -508,7 +526,7 @@ async def test_original_401_only_rejects_current_unmarked_grant(gh, order, monke
             else:
                 await gh.db.close()
                 await gh.open()
-                assert "unconfirmed" in await github.list_repos()
+                assert "unconfirmed" in await gh.call()
                 rows = (await gh.client.get("/api/connectors")).json()
                 assert rows[0]["last_refresh_error_code"] == "github_rotation_unconfirmed"
         assert gh.resources == ["Bearer old"]
@@ -522,15 +540,15 @@ async def test_original_401_only_rejects_current_unmarked_grant(gh, order, monke
 async def test_only_same_identity_reauthorization_recovers(gh):
     agent = await gh.db.get_system_agent(gh.owner)
     await gh.manager.set_agent_connector(agent["id"], gh.iid, True, gh.owner)
-    assert "unconfirmed" in await github.list_repos()
+    assert "unconfirmed" in await gh.call()
     await gh.manager.update_installation(gh.iid, gh.owner, label="edited", enable_by_default=True)
     for code in ("", "broken", "other"):
         assert (await gh.reconnect(code))["status"] != "success"
-        assert "unconfirmed" in await github.list_repos()
+        assert "unconfirmed" in await gh.call()
     assert (await gh.reconnect("fresh"))["installation_id"] == gh.iid
     assert (await gh.row())["enable_by_default"]
     assert [i.id for i in await gh.manager.enabled_installations_for_agent(agent["id"])] == [gh.iid]
-    await github.list_repos()
+    await gh.call()
     assert gh.resources == ["Bearer fresh"] and gh.submitted == ["original"]
 
 
@@ -539,16 +557,16 @@ async def test_legacy_and_expired_without_refresh(gh, unusable):
     agent = await gh.db.get_system_agent(gh.owner)
     await gh.manager.set_agent_connector(agent["id"], gh.iid, True, gh.owner)
     await gh.install("legacy", None, 0)
-    await github.list_repos()
+    await gh.call()
     await gh.install("expired", unusable, time.time() - 1)
-    assert "reconnect" in await github.list_repos()
+    assert "reconnect" in await gh.call()
     row, = (await gh.client.get("/api/connectors")).json()
     assert row["needs_reconnect"] and row["id"] == gh.iid
     assert gh.resources == ["Bearer legacy"] and not gh.submitted
     assert (await gh.reconnect("fresh"))["installation_id"] == gh.iid
     assert not (await gh.row())["needs_reconnect"]
     assert [i.id for i in await gh.manager.enabled_installations_for_agent(agent["id"])] == [gh.iid]
-    assert await github.list_repos() == "[]"
+    assert await gh.call() == "[]"
     assert gh.resources == ["Bearer legacy", "Bearer fresh"] and not gh.submitted
 
 
@@ -575,7 +593,7 @@ async def test_list_masks_only_the_original_rotation_and_notifies_its_account(gh
     gh.refresh = refresh
     session_manager.on_broadcast("rotation", notify, gh.owner)
     session_manager.on_broadcast("other-rotation", other, "unrelated")
-    pending = asyncio.create_task(github.list_repos())
+    pending = asyncio.create_task(gh.call())
     try:
         await asyncio.wait_for(started.wait(), 3)
         assert (await gh.row())["last_refresh_error_code"] == "github_rotation_unconfirmed"
@@ -609,7 +627,7 @@ async def test_list_masks_only_the_original_rotation_and_notifies_its_account(gh
                     return await original(*args, **kwargs)
 
                 monkeypatch.setattr(UserManager, "data_key_for", hold_later)
-                later = asyncio.create_task(github.list_repos())
+                later = asyncio.create_task(gh.call())
                 try:
                     await asyncio.wait_for(entered.wait(), 3)
                     fresh = (await gh.client.get("/api/connectors")).json()
@@ -629,6 +647,29 @@ async def test_list_masks_only_the_original_rotation_and_notifies_its_account(gh
         await asyncio.gather(pending, return_exceptions=True)
         session_manager.remove_broadcast("rotation")
         session_manager.remove_broadcast("other-rotation")
+
+
+async def test_host_callback_losing_its_run_cannot_reserve_rotation(gh, monkeypatch):
+    from server.mcp_identity import revoke_run, verify
+    from tests.sqlite_support import gate_sql
+
+    before = await gh.row()
+    stamp = await gh.grant()
+    agent = await gh.db.get_system_agent(gh.owner)
+    async with connector_run(gh.db, agent) as entries:
+        entry, = entries
+        ready, release = gate_sql(monkeypatch, gh.db, lambda sql: sql.startswith(
+            "UPDATE connector_installations SET last_refresh_error_code="))
+        with connector_entry(entry, "list_repos"):
+            call = asyncio.create_task(github.list_repos())
+        try:
+            await asyncio.wait_for(ready.wait(), 3)
+            revoke_run(verify(entry.credential).run_lease_id)
+        finally:
+            release.set()
+        assert "http_401" in await call
+    assert await gh.row() == before and await gh.grant() == stamp
+    assert not gh.submitted and not gh.resources
 
 
 async def test_reservation_commit_precedes_send_and_backup_preserves_it(gh, monkeypatch, tmp_path):
@@ -660,7 +701,7 @@ async def test_reservation_commit_precedes_send_and_backup_preserves_it(gh, monk
     await gh.db.close()
     gh.path = backup
     await gh.open()
-    assert "unconfirmed" in await github.list_repos()
+    assert "unconfirmed" in await gh.call()
     assert gh.submitted == ["original"] and not gh.resources
 
 
@@ -724,11 +765,11 @@ async def test_untrusted_commit_stops_generation_then_recovers_from_disk(gh, mon
         key = await UserManager(gh.db).data_key_for(gh.owner)
         tokens = json.loads(decrypt(saved, key))
         assert (tokens["access_token"], tokens["refresh_token"]) == ("access-1", "refresh-1")
-        assert await github.list_repos() == "[]"
+        assert await gh.call() == "[]"
         assert gh.resources == ["Bearer access-1"]
     else:
         await gh.assert_blocked(original, stamp)
-        assert "unconfirmed" in await github.list_repos() and not gh.resources
+        assert "unconfirmed" in await gh.call() and not gh.resources
     assert not gh.manager.drain_blockers()
     assert gh.submitted == ([] if cut == "before-send" else ["original"])
 
@@ -748,7 +789,7 @@ async def test_waiter_does_not_deliver_a_superseded_shared_token(gh, monkeypatch
 
     gh.refresh = refresh
     monkeypatch.setattr(gh.db, "connector_grant_state", hold_delivery)
-    call = asyncio.create_task(github.list_repos())
+    call = asyncio.create_task(gh.call())
     try:
         await asyncio.wait_for(checking.wait(), 3)
         if change == "delete":
@@ -833,11 +874,11 @@ async def test_rotation_owner_survives_waiters_and_checks_authority(gh, change, 
 
 async def test_local_configuration_failure_keeps_next_call_eligible(gh):
     await gh.manager.set_client_creds("github", "cid", "  ")
-    assert "configuration" in await github.list_repos()
+    assert "configuration" in await gh.call()
     assert not gh.manager.drain_blockers()
     assert not gh.submitted and (await gh.row())["last_refresh_error_code"] is None
     await gh.manager.set_client_creds("github", "cid", "secret")
-    assert "unconfirmed" in await github.list_repos()
+    assert "unconfirmed" in await gh.call()
     assert gh.submitted == ["original"]
 
 
@@ -851,7 +892,7 @@ async def test_resource_attempts_after_rotation(gh, operation):
 
     gh.refresh, gh.resource = refresh, busy
     args = {"list_repos": (), "create_issue": ("org/project", "title"), "comment": ("org/project", 1, "body")}
-    output = await getattr(github, operation)(*args[operation])
+    output = await gh.call(operation, *args[operation])
     if operation != "list_repos":
         assert "outcome_unknown" in output
     assert gh.submitted == ["original"]
@@ -868,7 +909,7 @@ async def test_github_rejection_does_not_publish_provider_content(gh, metrics, c
 
     gh.refresh, gh.resource = refresh, rejected
     args = {"list_repos": (), "create_issue": ("org/project", "title"), "comment": ("org/project", 1, "body")}
-    output = await getattr(github, operation)(*args[operation])
+    output = await gh.call(operation, *args[operation])
     assert gh.resources == ["Bearer access-1"] and gh.submitted == ["original"]
     await metrics.drain()
     events = await (await metrics.conn.execute("SELECT kind, error_code, detail FROM events")).fetchall()
@@ -898,7 +939,7 @@ async def test_failed_local_save_respects_current_grant(gh, monkeypatch, caplog,
     rejected = capture_rejected_secret(monkeypatch, gh.db.conn, gh.iid, old, refresh_token, new, rotated, original)
 
     async def check_tool():
-        output = await github.list_repos()
+        output = await gh.call()
         assert "unconfirmed" in output and "reconnect" in output
         await gh.assert_blocked(original, stamp)
         assert gh.submitted == [refresh_token] and not gh.resources
@@ -914,7 +955,7 @@ async def test_failed_local_save_respects_current_grant(gh, monkeypatch, caplog,
                 await resume.wait()
 
         session_manager.on_broadcast("failed-save", pause_notice, gh.owner)
-        pending = asyncio.create_task(github.list_repos())
+        pending = asyncio.create_task(gh.call())
         try:
             await asyncio.wait_for(notifying.wait(), 3)
             assert gh.manager.drain_blockers()
@@ -929,7 +970,7 @@ async def test_failed_local_save_respects_current_grant(gh, monkeypatch, caplog,
         assert "unknown" in outputs and "reconnect" not in outputs
         assert not gh.resources and not gh.manager.drain_blockers()
         assert await gh.db.connector_grant_state(gh.iid, gh.owner, stamp) == "obsolete"
-        assert await github.list_repos() == "[]"
+        assert await gh.call() == "[]"
         assert gh.resources == ["Bearer fresh"] and gh.submitted == [refresh_token]
     else:
         outputs = await check_tool()

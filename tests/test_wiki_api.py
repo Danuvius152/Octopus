@@ -739,6 +739,44 @@ async def test_explicit_image_read_returns_original_bytes_and_rejects_other_asse
     assert escape.status_code == 404
 
 
+async def test_image_callback_checks_wiki_mount_and_current_tool_policy(client, tmp_path):
+    from uuid import uuid4
+
+    from server.db.tool_grants import ToolGrant
+    from server.mcp_identity import mint, register_run, revoke_run
+    from server.wiki.tasks import tasks
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    png = b"\x89PNG\r\n\x1a\noriginal-image"
+    (vault / "image.png").write_bytes(png)
+    config = await configure(client, vault)
+    manager = wiki_api.session_manager
+    db = manager.db
+    session = await manager.create_session(config["curator_agent_id"])
+    task_id = tasks.open(session, "read")
+    grant = ToolGrant(db, session.agent_id, session.user_id, frozenset({"wiki", "bg"}), lambda: None, lambda: True)
+    await db.capture_run_agent(grant)
+    lease, other = uuid4().hex, uuid4().hex
+    register_run(lease, session.id, session.user_id, None, tools=grant, input_routes=frozenset({("/mcp/wiki/mcp", None)}))
+    register_run(other, session.id, session.user_id, None, tools=grant, input_routes=frozenset({("/mcp/bg/mcp", None)}))
+    headers = {"Authorization": f"Bearer {mint(session.id, user_id=session.user_id, wiki_task_id=task_id, run_lease_id=lease)}"}
+    try:
+        allowed = await client.get("/api/wiki/image", params={"path": "image.png"}, headers=headers)
+        assert allowed.status_code == 200 and allowed.content == png
+        outside_mount = mint(session.id, user_id=session.user_id, wiki_task_id=task_id, run_lease_id=other)
+        assert (await client.get("/api/wiki/image", params={"path": "image.png"},
+                                 headers={"Authorization": f"Bearer {outside_mount}"})).status_code == 403
+        await db.update_agent(session.agent_id, tool_deny="mcp__wiki__inspect_image")
+        denied = await client.get("/api/wiki/image", params={"path": "image.png"}, headers=headers)
+        assert denied.status_code == 403
+        assert (await client.get("/api/wiki/info", headers=headers)).status_code == 200
+    finally:
+        revoke_run(lease)
+        revoke_run(other)
+        tasks.close(task_id)
+
+
 async def test_graph_calculates_reverse_wikilinks_without_rewriting_existing_notes(
     client, tmp_path
 ):
@@ -790,6 +828,135 @@ async def test_multiformat_reading_preserves_originals_and_records_quality(
     assert pdf.json()["content"] == ""
     assert pdf.json()["quality"] == "excluded"
     assert (vault / "扫描.pdf").read_bytes() == pdf_original
+
+
+@pytest.mark.parametrize("authority", ["owner", "worker", "worker_disabled"])
+async def test_same_byte_write_rechecks_original_authority_before_commit(client, tmp_path, monkeypatch, authority):
+    import asyncio
+    from contextlib import nullcontext
+
+    from server.deps import get_user_manager
+    from server.wiki import registry
+    from server.wiki.history import WikiHistory
+    from server.wiki.tasks import tasks
+    from tests.wiki_job_runtime import active_worker
+
+    path = "Library/article.md"
+    content = "# Article\n\nKeep the original evidence.\n"
+    vault = tmp_path / "vault"
+    (vault / "Library").mkdir(parents=True)
+    (vault / path).write_text(content)
+    config = await configure(client, vault)
+    manager = get_user_manager()
+    bearer = client.headers["Authorization"].removeprefix("Bearer ")
+    owner = await manager.resolve_token(bearer, touch=False)
+    store = registry.store(owner["id"])
+    document = store.read(path)
+    loop = asyncio.get_running_loop()
+    record = WikiHistory._record
+    body = {"path": path, "expected_revision": document["revision"], "reason": "Recheck authority"}
+
+    async with (active_worker(config, [path], client=client) if authority != "owner" else nullcontext()) as worker:
+        def revoke_after_record(history, *args, **kwargs):
+            result = record(history, *args, **kwargs)
+            if result["reason"] == body["reason"]:
+                if authority == "worker_disabled":
+                    asyncio.run_coroutine_threadsafe(manager.set_disabled(owner["id"], True), loop).result(timeout=5)
+                elif worker:
+                    tasks.close(worker.scope.wiki_task_id)
+                else:
+                    asyncio.run_coroutine_threadsafe(manager.revoke_token(bearer), loop).result(timeout=5)
+            return result
+
+        monkeypatch.setattr(WikiHistory, "_record", revoke_after_record)
+        if worker:
+            read = await client.get("/api/wiki/read", headers=worker.headers, params={"doc": path})
+            assert read.status_code == 200, read.text
+            result = await client.post("/api/wiki/organize", headers=worker.headers,
+                                       json=body | {"reuse_existing_summary": True})
+        else:
+            result = await client.put("/api/wiki/document", json=body | {"content": content})
+        assert result.status_code == 403, result.text
+        if authority == "worker_disabled":
+            assert tasks.resolve(worker.scope) is worker.task
+            await manager.set_disabled(owner["id"], False)
+
+    history = WikiHistory(store)
+    history.recover()
+    assert history.history(path)["items"] == []
+    assert store.read(path)["content"] == content
+    assert "author" not in store.read(path)["metadata"]
+
+
+async def test_worker_same_byte_organization_resumes_only_its_index(client, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from server.mcp_identity import mint
+    from server.wiki.history import WikiHistory
+    from server.wiki.jobs import WikiJobs
+    from server.wiki.store import WikiError
+    from server.wiki.tasks import tasks
+    from tests.wiki_job_runtime import Curator, process
+
+    path = "Library/article.md"
+    content = "# Article\n\nKeep the original evidence.\n"
+    vault = tmp_path / "vault"
+    (vault / "Library").mkdir(parents=True)
+    (vault / path).write_text(content)
+    config = await configure(client, vault)
+    status = WikiHistory.status
+    jobs = WikiJobs((await wiki_api.session_manager.db.get_system_agent())["user_id"])
+    job = jobs.maintain("same-byte-index", "", "Review the existing points", [path], None, [], "human")
+    job_id = job["id"]
+
+    def unavailable(*args, **kwargs):
+        raise WikiError("Index interrupted", 503)
+
+    class InterruptedIndexCurator(Curator):
+        async def _events(self, session_id, prompt, **kwargs):
+            self.turns += 1
+            original = jobs.get(job_id)["items"][0]["worker_request"]
+            assert (original["session_id"], original["request_id"]) == (session_id, kwargs["request_id"])
+            session = SimpleNamespace(id=session_id, user_id=jobs.user_id, agent_id=config["curator_agent_id"])
+            token = tasks.open(session, "maintain", request_id=kwargs["request_id"])
+            headers = {"Authorization": "Bearer " + mint(session_id, user_id=jobs.user_id, wiki_task_id=token)}
+            try:
+                read = await client.get("/api/wiki/read", headers=headers, params={"doc": path})
+                assert read.status_code == 200, read.text
+                document = read.json()
+                with monkeypatch.context() as fault:
+                    def stop_before_index(history, change_id, value, *, transaction=None):
+                        status(history, change_id, value, transaction=transaction)
+                        if transaction is not None and value == "applied":
+                            fault.setattr(history.store, "require_indexed", unavailable)
+
+                    fault.setattr(WikiHistory, "status", stop_before_index)
+                    result = await client.post("/api/wiki/organize", headers=headers, json={
+                        "path": path, "expected_revision": document["revision"],
+                        "reason": "Reuse the existing points", "reuse_existing_summary": True,
+                    })
+                assert result.status_code == 503, result.text
+                self.receipt = result.json()
+                assert not self.receipt["index_complete"] and self.receipt["receipt_id"]
+                assert self.receipt["revision"] == document["revision"]
+                assert jobs.publication(job_id, document["id"], original)["indexed"] == 0
+                for key, wrong in {"session_id": "another-session", "request_id": "another-request",
+                                   "attempt": original["attempt"] + 1}.items():
+                    assert jobs.publication(job_id, document["id"], original | {key: wrong}) is None
+                yield {"type": "result", "content": "Index interrupted after commit", "is_error": False}
+            finally:
+                tasks.close(token)
+
+    curator = InterruptedIndexCurator(jobs)
+    completed = await process(jobs, job, curator)
+    assert completed["status"] == "completed" and curator.turns == 1
+    for _ in range(2):
+        item = jobs.get(job_id)["items"][0]
+        assert jobs.recover_publication(job_id, item)
+        assert item["status"] == "done" and item["receipt_id"] == curator.receipt["receipt_id"]
+        assert item["output_change_id"] == curator.receipt["change_id"] and item["index_complete"]
+        assert jobs.publication(job_id, item["doc"], item["worker_request"])["indexed"] == 1
+    assert (vault / path).read_text() == content
 
 
 async def test_conflicting_edits_are_retained_and_restore_creates_a_new_history_entry(
@@ -1260,10 +1427,13 @@ async def test_worker_only_organizes_assigned_notes_and_rejects_writing_related_
 async def test_bound_app_token_can_edit_only_its_registered_wiki(
     client, tmp_path, monkeypatch
 ):
+    import asyncio
     from datetime import UTC, datetime
 
     from server.applications import ApplicationManager, app_scope_token
+    from server.deps import get_user_manager
     from server.routers import applications as app_routes
+    from server.wiki.history import WikiHistory
 
     vault = tmp_path / "vault"
     vault.mkdir()
@@ -1361,6 +1531,27 @@ async def test_bound_app_token_can_edit_only_its_registered_wiki(
             },
         )
         assert edited.status_code == 200, edited.text
+        user_manager = get_user_manager()
+        body = {"path": "note.md", "content": "# 主库\n人工更新", "expected_revision": edited.json()["revision"],
+                "reason": "app owner disabled during preparation"}
+        owner = (await manager.get_application("sapphire"))["user_id"]
+        loop = asyncio.get_running_loop()
+        record = WikiHistory._record
+
+        def disable_owner(history, *args, **kwargs):
+            result = record(history, *args, **kwargs)
+            if result["reason"] == body["reason"]:
+                asyncio.run_coroutine_threadsafe(user_manager.set_disabled(owner, True), loop).result(timeout=5)
+            return result
+
+        with monkeypatch.context() as fault:
+            fault.setattr(WikiHistory, "_record", disable_owner)
+            refused = await client.put("/apps/sapphire/wiki/document", headers=app_headers, json=body)
+        assert refused.status_code == 401, refused.text
+        await user_manager.set_disabled(owner, False)
+        recent = await client.get("/apps/sapphire/wiki/history", headers=app_headers, params={"path": "note.md"})
+        assert recent.status_code == 200, recent.text
+        assert [item["id"] for item in recent.json()["items"]] == [edited.json()["change_id"]]
         oversized = await client.get(
             "/apps/sapphire/wiki/read?doc=note.md&length=1000000", headers=app_headers
         )
@@ -1893,11 +2084,11 @@ async def test_schedule_contract_requires_live_scope_or_verified_human_intent_at
         headers=plain,
         json={"prompt": "/wiki maintain 整理", "interval_seconds": 3600},
     )
-    assert rejected.status_code == 403, rejected.text
+    assert rejected.status_code == 401, rejected.text
     ordinary = await client.post(
         endpoint, headers=plain, json={"prompt": "一般检查", "interval_seconds": 3600}
     )
-    assert ordinary.status_code == 403, ordinary.text
+    assert ordinary.status_code == 401, ordinary.text
     human = await client.post(
         endpoint,
         headers=client.headers,
@@ -1919,13 +2110,13 @@ async def test_schedule_contract_requires_live_scope_or_verified_human_intent_at
             headers=scoped,
             json={"prompt": "整理", "wiki_mode": "maintain", "interval_seconds": 3600},
         )
-        assert escalated.status_code == 403
+        assert escalated.status_code == 401
         read = await client.post(
             endpoint,
             headers=scoped,
             json={"prompt": "查证", "wiki_mode": "read", "interval_seconds": 3600},
         )
-        assert read.status_code == 403, read.text
+        assert read.status_code == 401, read.text
         # A task-only token cannot invent the committed request/run contract.
         # Real live caller inheritance is exercised by knowledge_schedules.
     finally:

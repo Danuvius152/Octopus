@@ -5,6 +5,7 @@ import { useSessionStore } from "../stores/sessionStore";
 import { connectorInstallations, installationWarning, rotationUnconfirmed } from "../lib/connectorInstallations";
 import { connectorCatalog } from "../lib/connectorCatalog";
 import { ConnectorOAuthOperation, type ConnectorOAuthFlow } from "../lib/connectorOAuth";
+import { validateConnectorSetupUrl } from "../lib/externalUrls";
 import { PageHeader } from "./PageHeader";
 import { Button } from "./ui/button";
 import {
@@ -80,6 +81,9 @@ export function ConnectorsPage({
   // The redirect URI to register with a provider — what the browser is hitting.
   const browserRedirect = `${window.location.origin}${REDIRECT_PATH}`;
   const setupEntry = catalog.find((c) => c.kind === setupKind);
+  const safeSetupUrl = setupEntry?.setup_url
+    ? validateConnectorSetupUrl(setupEntry.kind, setupEntry.setup_url)
+    : null;
 
   useEffect(() => {
     if (formInstance.current && !currentForm(formInstance.current)) {
@@ -148,7 +152,10 @@ export function ConnectorsPage({
 
   // --- configure a built-in connector's OAuth client ----------------------
 
+  const oauthPending = flow.kind === "waiting" || flow.kind === "cancelling";
+
   const openSetup = async (kind: string) => {
+    if (oauthPending) return;
     const instance = beginForm();
     setSetupKind(kind);
     setClientId("");
@@ -203,6 +210,7 @@ export function ConnectorsPage({
     );
 
   const removeCustom = async (kind: string) => {
+    if (oauthPending) return;
     const original = useSessionStore.getState();
     setInstallationError(null);
     try {
@@ -423,6 +431,9 @@ export function ConnectorsPage({
               {flow.kind === "cancelling" && (
                 <p className="text-sm text-muted-foreground">Confirming connection cancellation…</p>
               )}
+              {flow.kind === "confirming" && (
+                <p className="text-sm text-muted-foreground">Confirming connections…</p>
+              )}
               {flow.kind === "error" && (
                 <p className="text-sm text-destructive">{flow.message}</p>
               )}
@@ -450,8 +461,9 @@ export function ConnectorsPage({
                     </div>
                     {c.custom && (
                       <button
-                        className="btn-connector-remove text-muted-foreground hover:text-destructive"
+                        className="btn-connector-remove text-muted-foreground hover:text-destructive disabled:pointer-events-none disabled:opacity-50"
                         title="Remove connector"
+                        disabled={oauthPending}
                         onClick={() => removeCustom(c.kind)}
                       >
                         <IconX size={15} />
@@ -461,7 +473,7 @@ export function ConnectorsPage({
                       <Button
                         size="sm"
                         className="btn-connector-connect"
-                        disabled={flow.kind === "waiting" || flow.kind === "starting" || flow.kind === "cancelling"}
+                        disabled={flow.kind === "starting" || oauthPending || flow.kind === "confirming"}
                         onClick={() => connect(c.kind)}
                       >
                         Connect
@@ -471,6 +483,7 @@ export function ConnectorsPage({
                         size="sm"
                         variant="secondary"
                         className="btn-connector-setup"
+                        disabled={oauthPending}
                         onClick={() => openSetup(c.kind)}
                       >
                         Set up
@@ -484,7 +497,9 @@ export function ConnectorsPage({
                 variant="ghost"
                 size="sm"
                 className="btn-connector-add-custom self-start"
+                disabled={oauthPending}
                 onClick={() => {
+                  if (oauthPending) return;
                   beginForm();
                   setCustom({ ...blankCustom });
                   setView("custom");
@@ -513,14 +528,20 @@ export function ConnectorsPage({
                   </ol>
                 )}
                 {setupEntry?.setup_url && (
-                  <a
-                    href={setupEntry.setup_url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="connector-setup-link inline-block text-sm text-primary hover:underline"
-                  >
-                    Open {setupEntry.display_name} developer settings ↗
-                  </a>
+                  safeSetupUrl ? (
+                    <a
+                      href={safeSetupUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="connector-setup-link inline-block text-sm text-primary hover:underline"
+                    >
+                      Open {setupEntry.display_name} developer settings ↗
+                    </a>
+                  ) : (
+                    <p role="alert" className="text-xs text-destructive">
+                      Invalid developer settings URL hidden.
+                    </p>
+                  )
                 )}
                 {redirectBox(setupRedirect)}
                 <div className="space-y-1.5">

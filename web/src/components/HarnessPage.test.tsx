@@ -118,7 +118,7 @@ it.each(["pending", "success", "error", "cancelled"].flatMap((state) =>
   });
   fireEvent.click(screen.getByText("Sign in to Claude Code or Codex"));
   const before = listReads;
-  await act(async () => { finish({ state, verification_url: "https://old.example.test", user_code: "OLD-CODE", message: "Old failure", credential: null }); });
+  await act(async () => { finish({ state, verification_url: "https://auth.openai.com/codex/device", user_code: "OLD-CODE", message: "Old failure", credential: null }); });
   expect(screen.getByRole("heading", { name: "Add a credential" })).toBeVisible();
   expect(screen.getByRole("button", { name: /Codex.*Sign in with ChatGPT/ })).toBeVisible();
   expect(screen.queryByText(/OLD-CODE|Old failure/)).not.toBeInTheDocument();
@@ -336,7 +336,7 @@ it.each(["claude-code", "codex", "already_completed"])("%s keeps completed sign-
   vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
     const path = String(url);
     if (init?.method === "POST") writes++;
-    if (path.endsWith("/oauth/start")) return Response.json({ login_id: "login", device_url: "https://example.test" });
+    if (path.endsWith("/oauth/start")) return Response.json({ login_id: "login", device_url: "https://claude.ai/oauth/authorize" });
     if (path.endsWith("/codex/start")) return Response.json({ login_id: "login" });
     if (path.endsWith("/oauth/complete") || path.endsWith("/codex/login/status")) {
       completed = true;
@@ -373,7 +373,7 @@ it("a delayed sign-in list confirmation cannot close a later dialog or restore i
   let completed = false;
   vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL) => {
     const path = String(url);
-    if (path.endsWith("/oauth/start")) return Response.json({ login_id: "login", device_url: "https://example.test" });
+    if (path.endsWith("/oauth/start")) return Response.json({ login_id: "login", device_url: "https://claude.ai/oauth/authorize" });
     if (path.endsWith("/oauth/complete")) { completed = true; return Response.json(historical); }
     return completed ? confirmation.promise : Response.json([]);
   }));
@@ -395,7 +395,7 @@ it("login confirmation follows a deletion's newer read without replaying sign-in
   let completed = false, reads = 0, logins = 0;
   vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
     const path = String(url);
-    if (path.endsWith("/oauth/start")) return Response.json({ login_id: "login", device_url: "https://example.test" });
+    if (path.endsWith("/oauth/start")) return Response.json({ login_id: "login", device_url: "https://claude.ai/oauth/authorize" });
     if (path.endsWith("/oauth/complete")) { logins++; completed = true; return Response.json(row); }
     if (init?.method === "DELETE") return Response.json({ deleted: true });
     if (completed && ++reads === 1) return stale.promise;
@@ -421,7 +421,7 @@ it("sign-in confirmation has one total deadline even when auth-expired starts a 
   let completed = false;
   vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL) => {
     const path = String(url);
-    if (path.endsWith("/oauth/start")) return Response.json({ login_id: "login", device_url: "https://example.test" });
+    if (path.endsWith("/oauth/start")) return Response.json({ login_id: "login", device_url: "https://claude.ai/oauth/authorize" });
     if (path.endsWith("/oauth/complete")) { completed = true; return Response.json({ id: "saved" }); }
     if (!completed) return Response.json([]);
     const wait = deferred<Response>(); waits.push(wait); return wait.promise;
@@ -441,7 +441,7 @@ it("waits again with the original Claude request and confirms current credential
   const requests: unknown[] = [];
   vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
     const path = String(url);
-    if (path.endsWith("/oauth/start")) return Response.json({ login_id: "original-login", device_url: "https://example.test/login" });
+    if (path.endsWith("/oauth/start")) return Response.json({ login_id: "original-login", device_url: "https://claude.ai/oauth/authorize" });
     if (path.endsWith("/oauth/complete")) {
       requests.push(JSON.parse(String(init?.body)));
       if (requests.length === 1) throw new TypeError("Response lost after commit");
@@ -466,7 +466,7 @@ it.each(["cancelled", "already_completed", "unconfirmed"])("consumes the explici
   const cancelled: unknown[] = [];
   vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
     const path = String(url);
-    if (path.endsWith("/oauth/start")) return Response.json({ login_id: "original-login", device_url: "https://example.test/login" });
+    if (path.endsWith("/oauth/start")) return Response.json({ login_id: "original-login", device_url: "https://claude.ai/oauth/authorize" });
     if (path.endsWith("/oauth/cancel")) {
       cancelled.push(JSON.parse(String(init?.body)));
       committed = status === "already_completed";
@@ -491,7 +491,7 @@ it.each(["complete", "cancel"])("closing only ends Claude observation and a late
   let cancellations = 0;
   vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL) => {
     const path = String(url);
-    if (path.endsWith("/oauth/start")) return Response.json({ login_id: "original-login", device_url: "https://example.test/login" });
+    if (path.endsWith("/oauth/start")) return Response.json({ login_id: "original-login", device_url: "https://claude.ai/oauth/authorize" });
     if (path.endsWith("/oauth/cancel")) cancellations++;
     if (path.endsWith(`/oauth/${operation}`)) return new Promise<Response>((resolve) => { finish = resolve; });
     return Response.json([]);
@@ -509,7 +509,7 @@ it.each(["complete", "cancel"])("closing only ends Claude observation and a late
 it("does not show a completion error from a retired account", async () => {
   let fail!: (reason: Error) => void;
   vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL) => {
-    if (String(url).endsWith("/oauth/start")) return Response.json({ login_id: "original-login", device_url: "https://example.test/login" });
+    if (String(url).endsWith("/oauth/start")) return Response.json({ login_id: "original-login", device_url: "https://claude.ai/oauth/authorize" });
     if (String(url).endsWith("/oauth/complete")) return new Promise<Response>((_, reject) => { fail = reject; });
     return Response.json([]);
   }));
@@ -518,4 +518,31 @@ it("does not show a completion error from a retired account", async () => {
   await act(async () => { useSessionStore.getState().setToken("different-account"); fail(new TypeError("Old account failure")); });
   expect(screen.queryByText(/Old account failure/)).toBeNull();
   expect(useSessionStore.getState().credentials).toEqual([]);
+});
+
+it.each([
+  "javascript:alert(1)",
+  "data:text/html,<script>alert(1)</script>",
+  "file:///etc/passwd",
+  "https://attacker.test/oauth/authorize",
+])("rejects invalid Claude login URL %s without rendering a link and cancels login", async (badUrl) => {
+  let cancels = 0;
+  vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(url);
+    if (path.endsWith("/oauth/start")) return Response.json({ login_id: "bad-claude-login", device_url: badUrl });
+    if (path.endsWith("/oauth/cancel")) {
+      cancels++;
+      expect(JSON.parse(String(init?.body))).toEqual({ login_id: "bad-claude-login" });
+      return Response.json({ status: "cancelled" });
+    }
+    return Response.json([]);
+  }));
+  await act(async () => { render(<HarnessPage onToggleSidebar={() => {}} />); });
+  fireEvent.click(screen.getByText("Sign in to Claude Code or Codex"));
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: /Claude Code.*Sign in with Anthropic/ })); });
+  expect(screen.getByText(/Invalid Claude sign-in URL returned by server/)).toBeVisible();
+  expect(screen.queryByRole("link")).toBeNull();
+  expect(cancels).toBe(1);
+  expect(screen.getByRole("button", { name: "Back" })).toBeVisible();
+  expect(screen.getAllByRole("button", { name: "Close" }).length).toBeGreaterThan(0);
 });

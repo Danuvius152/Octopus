@@ -4,9 +4,9 @@ import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 
-from ..auth import verify_token
+from ..auth import session_tool, verify_token
 from ..db.base import DatabaseBusy
 from ..db.schedules import (
     ScheduleCaller,
@@ -15,7 +15,7 @@ from ..db.schedules import (
     ScheduleFire,
     ScheduleNotFound,
 )
-from ..deps import CurrentUser, ScopeUser, SessionMgr
+from ..deps import AuthenticatedAccount, CurrentUser, ScopeUser, SessionMgr
 from ..knowledge import (
     AdmittedRequest,
     KnowledgeContext,
@@ -96,8 +96,13 @@ async def require_schedule_agent(caller: ScheduleCaller, agent_id: str) -> None:
         raise HTTPException(404, "Agent not found")
 
 
+_SCHEDULE_TOOL = {"GET": "list", "POST": "create", "PATCH": "update", "DELETE": "delete"}
+
+
 async def schedule_caller(
-    session_manager: SessionMgr, user_id: ScopeUser = None, bearer: str = Depends(verify_token),
+    request: Request,
+    session_manager: SessionMgr, user_id: ScopeUser = None,
+    bearer: str = Depends(session_tool("schedule", _SCHEDULE_TOOL)),
 ) -> ScheduleCaller:
     if user_id is None:
         raise HTTPException(401, "Invalid token")
@@ -107,10 +112,15 @@ async def schedule_caller(
     if scope.user_id != user_id or not scope_is_live(scope):
         raise HTTPException(401, "Invalid token")
     agent_id = _session_agent_id(session_manager, scope.session_id, user_id, scope)
-    return ScheduleCaller(_get_db(), user_id, agent_id, scope, None)
+    return ScheduleCaller(_get_db(), user_id, agent_id, scope, None, _SCHEDULE_TOOL[request.method])
 
 
-Caller = Annotated[ScheduleCaller, Depends(schedule_caller)]
+async def account_schedule_caller(account: AuthenticatedAccount, _: str = Depends(verify_token)) -> ScheduleCaller:
+    return ScheduleCaller(_get_db(), account.user["id"], None, None, account.token_hash)
+
+
+Caller = Annotated[ScheduleCaller, Depends(account_schedule_caller)]
+SessionCaller = Annotated[ScheduleCaller, Depends(schedule_caller)]
 
 
 def schedule_edit(caller: ScheduleCaller, session_manager: SessionManager, prompt: str, *,
@@ -467,7 +477,7 @@ async def _owned_row(schedule_id: str, user_id: str | None, agent_id: str | None
 async def list_session_schedules(
     session_manager: SessionMgr,
     session_id: str,
-    caller: Caller,
+    caller: SessionCaller,
 ):
     agent_id = _session_agent_id(session_manager, session_id, caller.user_id, caller.scope)
     rows = await caller.db.load_schedules(caller.user_id, agent_id=agent_id)
@@ -480,7 +490,7 @@ async def list_session_schedules(
     status_code=status.HTTP_201_CREATED,
 )
 async def create_session_schedule(
-    caller: Caller,
+    caller: SessionCaller,
     session_manager: SessionMgr,
     session_id: str,
     req: AgentScheduleRequest,
@@ -510,7 +520,7 @@ async def create_session_schedule(
     "/{session_id}/schedules/{schedule_id}", response_model=ScheduleInfo
 )
 async def update_session_schedule(
-    caller: Caller,
+    caller: SessionCaller,
     session_manager: SessionMgr,
     session_id: str,
     schedule_id: str,
@@ -527,7 +537,7 @@ async def update_session_schedule(
     status_code=status.HTTP_204_NO_CONTENT,
 )
 async def delete_session_schedule(
-    caller: Caller,
+    caller: SessionCaller,
     session_manager: SessionMgr,
     session_id: str,
     schedule_id: str,

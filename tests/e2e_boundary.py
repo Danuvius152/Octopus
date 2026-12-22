@@ -20,7 +20,10 @@ OFFLINE_CLI = Path(__file__).with_name("e2e_offline_cli.py").resolve()
 OFFLINE_ARGV = [sys.executable, str(OFFLINE_CLI)]
 
 
-def install(audit_path: Path, *, agy_binary: Path | None = None, codex_binary: Path | None = None):
+def install(
+    audit_path: Path, *, agy_binary: Path | None = None, codex_binary: Path | None = None,
+    app_binary: Path | None = None,
+):
     agy_commands = (
         ["acp", "--process-per-session", "--dangerously-skip-permissions"],
         ["--output-format", "json", "models"],
@@ -58,6 +61,8 @@ def install(audit_path: Path, *, agy_binary: Path | None = None, codex_binary: P
         if event in {"subprocess.Popen", "os.posix_spawn", "os.exec"}:
             executable, argv = args[:2]
             check_process(executable, argv)
+            if app_binary is not None and os.fsdecode(executable) == str(app_binary):
+                record("offline_dispatch")
         elif event in {"os.system", "os.fork", "os.forkpty"}:
             refuse("process_dispatch")
         elif event == "socket.connect":
@@ -69,6 +74,8 @@ def install(audit_path: Path, *, agy_binary: Path | None = None, codex_binary: P
         executable = os.fsdecode(executable)
         arguments = list(argv)
         if executable == sys.executable and arguments == OFFLINE_ARGV:
+            return
+        if app_binary is not None and executable == str(app_binary) and arguments == [executable]:
             return
         if (codex_binary is not None and executable == str(codex_binary)
                 and arguments[:2] == [executable, "app-server"] and len(arguments) % 2 == 0
@@ -86,9 +93,11 @@ def install(audit_path: Path, *, agy_binary: Path | None = None, codex_binary: P
     async_exec = asyncio.create_subprocess_exec
 
     async def guarded_exec(*argv, **kwargs):
-        check_process(kwargs.get("executable") or argv[0], argv)
+        executable = kwargs.get("executable") or argv[0]
+        check_process(executable, argv)
         process = await async_exec(*argv, **kwargs)
-        record("offline_dispatch")
+        if app_binary is None or os.fsdecode(executable) != str(app_binary):
+            record("offline_dispatch")
         return process
 
     async def guarded_shell(*args, **kwargs):

@@ -373,8 +373,13 @@ class ConnectorContext:
     def ready(self) -> bool:
         return bool(self.api_base and self.auth_token and self.installation_id)
 
-    def _headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self.auth_token}"}
+    def _headers(self, method: str) -> dict[str, str]:
+        from ...mcp_identity import connector_bearer
+
+        token = connector_bearer(method) if _host.scope() else self.auth_token
+        if not token:
+            raise ConnectorTokenError("Connector tool requires an active Run", kind="permission", code="run_required")
+        return {"Authorization": f"Bearer {token}"}
 
     def token_info(self) -> dict[str, Any]:
         """Read token and definition together, scoped to the same installation."""
@@ -384,7 +389,7 @@ class ConnectorContext:
         try:
             r = httpx.get(
                 f"{self.api_base}/api/connectors/{self.installation_id}/token",
-                headers=self._headers(),
+                headers=self._headers("GET"),
                 timeout=self._token_timeout,
             )
         except httpx.ReadTimeout:
@@ -424,13 +429,15 @@ class ConnectorContext:
                 f"{self.api_base}/api/connectors/{self.installation_id}"
                 "/mark-needs-reconnect",
                 json={"grant_stamp": stamp},
-                headers=self._headers(),
+                headers=self._headers("POST"),
                 timeout=_HTTP_TIMEOUT,
             )
             if response.status_code == 200:
                 disposition = response.json().get("disposition")
                 if disposition in {"applied", "obsolete", "gone", "rotation_unconfirmed"}:
                     return disposition
+        except ConnectorTokenError:
+            return None
         except (ValueError, AttributeError) as error:
             logger.warning("Invalid connector rejection receipt: %s", error)
         except httpx.HTTPError as e:

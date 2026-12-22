@@ -115,7 +115,7 @@ it("resets the continuous fault segment only after a complete valid pending resp
 });
 
 it("keeps healthy pending authorization open beyond thirty seconds", async () => {
-  status = async () => Response.json({ state: "pending", verification_url: "https://example.test/authorize", user_code: "VALID" });
+  status = async () => Response.json({ state: "pending", verification_url: "https://auth.openai.com/codex/device", user_code: "VALID" });
   await start();
   await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
   expect(reads).toBe(31);
@@ -206,4 +206,33 @@ it("cancels the status observation when its account retires", async () => {
   expect(screen.queryByText("Retired error")).toBeNull();
   await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
   expect(reads).toBe(1);
+});
+
+it.each([
+  "javascript:alert(1)",
+  "data:text/html,<script>alert(1)</script>",
+  "file:///etc/passwd",
+  "https://attacker.test/codex/device",
+])("rejects invalid Codex verification URL %s without rendering a link and cancels login", async (badUrl) => {
+  let cancels = 0;
+  vi.stubGlobal("fetch", vi.fn(async (url: unknown, init?: RequestInit) => {
+    const path = String(url);
+    if (path.endsWith("/codex/start")) return Response.json({ login_id: "original-login" });
+    if (path.endsWith("/codex/original-login/status")) {
+      reads++;
+      return Response.json({ state: "pending", verification_url: badUrl, user_code: "BAD-CODE" });
+    }
+    if (path.endsWith("/codex/cancel")) {
+      cancels++;
+      expect(JSON.parse(String(init?.body))).toEqual({ login_id: "original-login" });
+      return new Response(null, { status: 204 });
+    }
+    return Response.json([]);
+  }));
+  await start();
+  expect(screen.getByText(/Invalid Codex sign-in URL returned by server/)).toBeVisible();
+  expect(screen.queryByRole("link")).toBeNull();
+  expect(cancels).toBe(1);
+  expect(screen.getByRole("button", { name: "Back" })).toBeVisible();
+  expect(screen.getAllByRole("button", { name: "Close" }).length).toBeGreaterThan(0);
 });

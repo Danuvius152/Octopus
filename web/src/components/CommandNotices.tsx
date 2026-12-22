@@ -1,11 +1,13 @@
+import { useShallow } from "zustand/react/shallow";
 import { useSessionStore } from "../stores/sessionStore";
 
 const labels: Record<string, string> = { interrupt: "Stop", answer_question: "Answer", cancel_compact: "Cancel compaction" };
 
 export function CommandNotices({ sessionId }: { sessionId: string }) {
-  const commands = useSessionStore((s) => s.controlCommands);
+  const sessionCommands = useSessionStore(
+    useShallow((s) => Object.values(s.controlCommands).filter((c) => c.sessionId === sessionId))
+  );
   const dismiss = useSessionStore((s) => s.dismissControlCommand);
-  const sessionCommands = Object.values(commands).filter((c) => c.sessionId === sessionId);
   if (sessionCommands.length === 0) return null;
   return <div className="px-4 text-xs space-y-1" aria-label="Command confirmations">
     {sessionCommands.map((command) => <div key={command.id}

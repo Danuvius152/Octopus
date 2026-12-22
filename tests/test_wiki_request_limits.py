@@ -59,6 +59,29 @@ async def test_final_writer_retains_all_inherited_path_restrictions(client, tmp_
         tasks.close(token)
 
 
+async def test_maintenance_aliases_keep_original_turn_selection_limits(client, tmp_path):
+    token, task, _, headers = await open_turn(
+        client, tmp_path, limit=MaintenanceLimit(True, ("/wiki maintain Library/x.md",)),
+    )
+    try:
+        jobs = WikiJobs(task.user_id)
+        selected = jobs.store.read("Library/x.md")
+        outside = jobs.store.read("Library/y.md")
+        aliases = [selected["path"], selected["id"], selected["metadata"]["uid"]]
+        request = {"idempotency_key": "limited-aliases", "scope": "Review the selected original"}
+        refused = await client.post("/api/wiki/maintain", headers=headers, json=request | {
+            "paths": [*aliases, outside["metadata"]["uid"]],
+        })
+        assert refused.status_code == 403, refused.text
+        accepted = await client.post("/api/wiki/maintain", headers=headers, json=request | {"paths": aliases})
+        assert accepted.status_code == 200, accepted.text
+        job = jobs.get(accepted.json()["id"])
+        assert job["payload"]["request"]["paths"] == aliases
+        assert [item["doc"] for item in job["items"]] == [selected["id"]]
+    finally:
+        tasks.close(token)
+
+
 async def test_agent_definition_target_edit_is_enforced_by_the_actual_final_writer(client, tmp_path):
     owner = (await wiki_api.session_manager.db.get_system_agent())["user_id"]
     existing = admit(session_id="origin", request_id="r", user_id=owner, prompt="Normal task")

@@ -50,9 +50,9 @@ def _legacy_trace(text, base, offset, previous, additions):
 
 
 class WikiCuration:
-    def __init__(self, store):
+    def __init__(self, store, *, require_write=None):
         self.store = store
-        self.history = WikiHistory(store)
+        self.history = WikiHistory(store, require_write=require_write)
 
     def sources(self, sources):
         result = []

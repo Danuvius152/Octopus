@@ -1031,6 +1031,35 @@ async def test_explicit_cancel_stops_owned_bg_and_late_tool_call_is_rejected(wor
     assert not (tmp_path / "late").exists()
 
 
+async def test_bg_cancel_rechecks_original_run_after_task_lookup(work_runtime, monkeypatch):
+    from server.mcp_identity import revoke_run
+
+    manager, delegations, parent, starts = work_runtime
+    rec = await delegations.start_delegation(parent_session_id=parent.id, agent_name="Worker", request="held work")
+    context = await starts.get()
+    scope = await wait_live_scope(context)
+    entry = next(entry for entry in context.mcp_servers if entry.key == "bg")
+    headers = {"Authorization": f"Bearer {entry.credential}"}
+    path = f"/api/sessions/{rec.delegation_id}/bg-tasks"
+    client = manager.work_test_client
+    created = await client.post(path, headers=headers, json={"command": "sleep 30", "idle_timeout_seconds": 0})
+    assert created.status_code == 201
+    task_id = created.json()["id"]
+    bg = manager.work_test_bg
+    lookup = bg.get_task_summary
+
+    async def lookup_then_retire(*args):
+        summary = await lookup(*args)
+        revoke_run(scope.run_lease_id)
+        return summary
+
+    monkeypatch.setattr(bg, "get_task_summary", lookup_then_retire)
+    url = f"{path}/{task_id}/cancel"
+    assert (await client.post(url, headers=headers)).status_code == 401
+    assert (await client.get(f"{path}/{task_id}")).json()["status"] == "running"
+    assert (await client.post(url)).json()["cancelled"] is True
+
+
 async def test_bg_archive_during_mcp_account_lookup_refuses_start(work_runtime, monkeypatch, tmp_path):
     from server.main import app
     from server.sessions.runtime_types import SessionOwnerUnavailable
@@ -1083,7 +1112,7 @@ async def test_bg_archive_during_mcp_account_lookup_refuses_start(work_runtime, 
         assert session._archive_reservation is not None and not scope_is_live(scope)
         release_lookup.set()
         refused = await asyncio.wait_for(starting, 5)
-        assert refused.status_code == 503, refused.text
+        assert refused.status_code == 401, refused.text
         assert await manager.db.list_bg_tasks_for_session(session.id) == []
         assert not manager.work_test_bg.drain_blockers()
         assert not (tmp_path / "forbidden").exists()
@@ -1241,6 +1270,38 @@ async def test_nested_cancellation_closes_descendants_without_waking_closed_bran
     assert grandchild.state == "cancelled"
     await assert_no_queued_messages(manager, child.delegation_id)
     assert len(manager.dispatch_snapshot(parent.id)["items"]) == 1
+
+
+async def test_nested_list_and_cancel_only_see_original_parent_work(work_runtime):
+    from uuid import uuid4
+
+    from server.mcp_identity import mint, register_run, revoke_run
+
+    manager, delegations, parent, starts = work_runtime
+    await AgentManager(manager.db).create_agent(name="Grandchild", backend="codex", user_id=parent.user_id)
+    child = await delegations.start_delegation(parent_session_id=parent.id, agent_name="Worker", request="held child")
+    context = await starts.get()
+    original = await wait_live_scope(context)
+    grandchild = await delegations.start_delegation(
+        parent_session_id=child.delegation_id, agent_name="Grandchild", request="held grandchild", scope=original,
+    )
+    url = f"/api/sessions/{child.delegation_id}/delegations"
+    client = manager.work_test_client
+    other = uuid4().hex
+    register_run(other, child.delegation_id, parent.user_id, "other-work",
+                 input_routes=frozenset({("/mcp/ask_agent/mcp", None)}))
+    try:
+        denied = {"Authorization": f"Bearer {mint(child.delegation_id, user_id=parent.user_id, run_lease_id=other, work_id='other-work')}"}
+        assert (await client.get(url, headers=denied)).json() == []
+        cancel = f"{url}/{grandchild.delegation_id}/cancel"
+        assert (await client.post(cancel, headers=denied)).status_code == 404
+        assert grandchild.state == "running"
+        entry = next(entry for entry in context.mcp_servers if entry.key == "ask_agent")
+        authorized = {"Authorization": f"Bearer {entry.credential}"}
+        assert [row["work_id"] for row in (await client.get(url, headers=authorized)).json()] == [grandchild.work_id]
+        assert (await client.post(cancel, headers=authorized)).status_code == 200
+    finally:
+        revoke_run(other)
 
 
 async def test_cancelling_parent_work_releases_the_nested_rounds_notification(work_runtime):
@@ -1611,5 +1672,5 @@ async def test_signed_diagnostic_identity_without_a_run_cannot_create_model_work
         headers={"Authorization": f"Bearer {mint(parent.id, user_id=parent.user_id)}"},
         json={"command": f"touch {tmp_path}/unowned"},
     )
-    assert response.status_code == 400
+    assert response.status_code == 401
     assert not (tmp_path / "unowned").exists()

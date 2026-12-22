@@ -11,6 +11,7 @@ from server.connectors.gmail import GmailOAuthProvider
 from server.mcp_servers.connectors import custom, github, gmail
 from server.oauth_providers import OAuthTokenSet
 from server.routers import connectors as routes
+from tests.connector_runtime import connector_entry, connector_run
 from tests.test_connector_manager import (
     clean_registry as clean_registry,
 )
@@ -67,8 +68,8 @@ async def test_each_consumer_reports_only_its_own_grant(client, monkeypatch, con
     inst = await manager.complete_install(kind="grant-test", token_set=OAuthTokenSet("A", None, time.time() + 3600), user_id=owner)
     loop = asyncio.get_running_loop()
     monkeypatch.setenv("OCTOPUS_API_BASE", "http://test")
-    monkeypatch.setenv("OCTOPUS_AUTH_TOKEN", client.headers["Authorization"].removeprefix("Bearer "))
-    monkeypatch.setenv("OCTOPUS_INSTALLATION_ID", inst["id"])
+    agent = await manager.db.get_system_agent(owner)
+    await manager.set_agent_connector(agent["id"], inst["id"], True, owner)
     before = None
     calls = []
 
@@ -102,7 +103,9 @@ async def test_each_consumer_reports_only_its_own_grant(client, monkeypatch, con
     original_client = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original_client(**kw, transport=httpx.MockTransport(resource)))
     tool = github.list_repos if consumer is github else gmail.list_labels if consumer is gmail else lambda: custom.request("GET", "/items")
-    output = await tool()
+    async with connector_run(manager.db, agent) as entries:
+        with connector_entry(entries[0]):
+            output = await tool()
     assert calls == (["Bearer A", "Bearer B"] if change == "concurrent" else ["Bearer A"])
     after = await manager.db.get_connector_installation(inst["id"])
     if change == "none":

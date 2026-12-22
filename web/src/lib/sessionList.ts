@@ -1,6 +1,6 @@
 import { createStore } from "zustand/vanilla";
 import { accountFetch } from "./accountFetch";
-import { useSessionStore, type SessionInfo } from "../stores/sessionStore";
+import { onSessionForgotten, useSessionStore, type SessionInfo } from "../stores/sessionStore";
 import type { ListEventSource } from "./applicationList";
 import { unreadList, type ListReadState, type RefreshResult } from "./listState";
 import type { DispatchState } from "./sessionDispatch";
@@ -8,6 +8,7 @@ import { SessionRestorations } from "./sessionRestorations";
 import { ArchiveDeadline } from "./sessionArchive";
 import { AgentChatCreations } from "./agentChatCreations";
 import { RequestDeadline } from "./requestDeadline";
+import { errorMessage } from "./utils";
 import type { SessionArchiveResult, SessionPresence } from "../api";
 
 
@@ -85,13 +86,22 @@ export class SessionList {
   // Provisional identities only until the inclusive confirmation succeeds.
   // They never filter incoming rows or claim deletion by themselves.
   private unconfirmedMissing = new Set<string>();
+  // Connection/account-scoped set of confirmed deletions so late WS frames
+  // cannot resurrect slices on the same socket. Not a permanent tombstone.
+  private deletedInConnection = new Set<string>();
   // A list status can arrive before the full dispatch snapshot. It orders
   // list projections only and must never supply a Stop or steer target.
   private statusOrder = new Map<string, Pick<DispatchState, "generation" | "revision">>();
   private unsubscribe: () => void;
+  private unsubscribeForgotten: () => void;
 
   constructor() {
+    this.unsubscribeForgotten = onSessionForgotten((id) => this.invalidateTarget(id));
     this.unsubscribe = useSessionStore.subscribe((state, before) => {
+      if (this.deletedInConnection.size && (state.sessions !== before.sessions || state.archivedSessions !== before.archivedSessions)) {
+        for (const row of state.sessions) this.deletedInConnection.delete(row.id);
+        for (const row of state.archivedSessions) this.deletedInConnection.delete(row.id);
+      }
       const account = state.accountGeneration !== before.accountGeneration || state.token !== before.token;
       if (!account && state.dispatchGeneration === before.dispatchGeneration) return;
       for (const [id, order] of this.statusOrder) {
@@ -108,11 +118,14 @@ export class SessionList {
         this.deletions.setState({}, true);
         this.archiveBatch.setState(this.archiveBatch.getInitialState());
         this.unconfirmedMissing.clear();
+        this.deletedInConnection.clear();
         this.socket = null; this.connection++; this.engaged = false; this.archivedRequested = false;
         useSessionStore.setState({ sessions: [], archivedSessions: [], sessionSuccessors: {}, sessionRead: unreadList() });
       } else if (this.engaged) this.invalidate();
     });
   }
+
+  isDeletedInConnection(id: string): boolean { return this.deletedInConnection.has(id); }
 
   get connectionGeneration(): number { return this.connection; }
 
@@ -171,6 +184,7 @@ export class SessionList {
     this.engaged = true;
     if (source.socket !== this.socket) {
       this.retire({ state: "obsolete" }); this.socket = source.socket; this.connection++;
+      this.deletedInConnection.clear();
       useSessionStore.setState({ bgTaskReadFailures: {} });
     }
     this.invalidate();
@@ -178,6 +192,7 @@ export class SessionList {
   disconnect(source: ListEventSource): void {
     if (source.socket !== this.socket) return;
     this.socket = null; this.connection++; this.dirty = false;
+    this.deletedInConnection.clear();
     useSessionStore.setState({ bgTaskReadFailures: {} });
     this.retire({ state: "obsolete" }); this.state({ stale: true });
   }
@@ -332,7 +347,7 @@ export class SessionList {
   private fail(read: Read, error: unknown): void {
     if (this.active !== read) return;
     if (!this.current(read)) { this.retire({ state: "obsolete" }); return; }
-    const message = error instanceof Error ? error.message : "Could not load sessions";
+    const message = errorMessage(error, "Could not load sessions");
     this.retire({ state: "failed", message }); this.state({ error: message });
     // start() consumed this read's demand. An invalidation that arrived
     // afterward still owns a follow-up, even if the older read failed.
@@ -353,6 +368,7 @@ export class SessionList {
   ): void {
     const before = useSessionStore.getState();
     const nextRows = new Map([...sessions, ...archivedSessions].map((row) => [row.id, row]));
+    for (const id of nextRows.keys()) this.deletedInConnection.delete(id);
     // A sparse event can precede the original row. Absence in a partial list
     // is not deletion; an inclusive confirmation retires missing identities.
     const sessionSuccessors = Object.fromEntries(Object.entries(links).filter(([from, to]) =>
@@ -444,6 +460,7 @@ export class SessionList {
     { archivedId, deadline, includeArchived = !!archivedId, active }: CreatedOptions = {},
   ): Promise<boolean> {
     if (active?.() === false || deadline && !deadline.active) return false;
+    this.deletedInConnection.delete(info.id);
     if (archivedId && !this.archiveObservationCurrent(archivedId, observation)) {
       this.canConfirm(observation, true);
       return false;
@@ -514,6 +531,7 @@ export class SessionList {
   }
   announced(id: string, info?: SessionInfo): void {
     if (this.closed) return;
+    this.deletedInConnection.delete(id);
     const { sessions, archivedSessions } = useSessionStore.getState();
     // A read may already have observed this identity with newer fields or membership.
     if (sessions.some((row) => row.id === id) || archivedSessions.some((row) => row.id === id)) return;
@@ -526,6 +544,7 @@ export class SessionList {
   }
   restored(info: SessionInfo): void {
     if (!info.id || info.archived) return;
+    this.deletedInConnection.delete(info.id);
     // A restore can arrive after a missed archive, with an unchanged live row.
     this.invalidateTarget(info.id);
     this.row(info);
@@ -813,6 +832,7 @@ export class SessionList {
     return true;
   }
   private forget(id: string): void {
+    this.deletedInConnection.add(id);
     this.invalidateTarget(id);
     this.statusOrder.delete(id);
     this.unconfirmedMissing.delete(id);
@@ -830,9 +850,10 @@ export class SessionList {
     this.deletions.setState({}, true);
     this.archiveBatch.setState(this.archiveBatch.getInitialState());
     this.unconfirmedMissing.clear();
+    this.deletedInConnection.clear();
     this.deletionListeners.clear();
     this.observations.clear();
-    this.closed = true; this.unsubscribe(); this.dirty = false; this.retire({ state: "obsolete" });
+    this.closed = true; this.unsubscribe(); this.unsubscribeForgotten(); this.dirty = false; this.retire({ state: "obsolete" });
   }
 }
 

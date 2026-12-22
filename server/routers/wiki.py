@@ -1,5 +1,6 @@
 """Authenticated knowledge API shared by human clients and task-scoped agents."""
 
+import asyncio
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, Literal
@@ -12,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from ..auth import verify_token
 from ..deps import ScopeUser, SessionMgr
-from ..mcp_identity import McpScope, verify
+from ..mcp_identity import McpScope, permits_session_tool, scope_is_authorized, verify
 from ..wiki import WikiError, registry
 from ..wiki.caller import AppBinding, WikiCaller
 from ..wiki.contracts import (
@@ -85,7 +86,7 @@ async def app_wiki(request: Request, app_id: str, operation: str, session_mgr: S
             kwargs |= body
     except (ValueError, KeyError, ValidationError) as exc:
         raise WikiError(f"Invalid knowledge request: {exc}", 422)
-    # The same handlers enforce task grants when an MCP credential reaches this app path.
+    # The bound application shares the operation handlers with the account API.
     import inspect
 
     if inspect.iscoroutinefunction(function):
@@ -97,6 +98,18 @@ def _mcp_scope(request: Request) -> McpScope | None:
     from .applications import _presented_token
 
     return verify(_presented_token(request))
+
+
+def wiki_tool(name: str):
+    async def authorize(request: Request, token: str = Depends(verify_token)) -> str:
+        scope = verify(token)
+        if scope is not None and scope.run_lease_id is not None:
+            if not await permits_session_tool(scope, "wiki", name):
+                raise WikiError("Wiki tool is unavailable to the original Run", 403)
+            request.state.wiki_tool = name
+        return token
+
+    return authorize
 
 
 def access(
@@ -195,7 +208,7 @@ def documents(
     offset: int = Query(0, ge=0),
     limit: int = Query(30, ge=1, le=100),
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(wiki_tool("list_documents")),
 ):
     task = access(request)
     return registry.store(user_id).documents(
@@ -220,7 +233,7 @@ def graph(
     limit: int = Query(100, ge=1, le=100),
     cursor: str | None = None,
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(wiki_tool("graph")),
 ):
     task = access(request)
     return registry.store(user_id).graph(doc, offset, limit, cursor, model_response=task is not None)
@@ -235,7 +248,7 @@ def maintenance_status(
     limit: int = Query(20, ge=1, le=50),
     cursor: str | None = None,
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(wiki_tool("maintenance_status")),
 ):
     from ..wiki.maintenance_observation import status
 
@@ -248,7 +261,7 @@ async def create_maintenance_selection(
     body: MaintenanceSelectionRequest,
     request: Request,
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(wiki_tool("maintenance_select")),
 ):
     from ..wiki.maintenance_observation import create
 
@@ -263,7 +276,7 @@ def get_maintenance_selection(
     limit: int | None = Query(None, ge=1, le=200),
     cursor: str | None = None,
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(wiki_tool("maintenance_selection")),
 ):
     from ..wiki.maintenance_observation import read
 
@@ -304,12 +317,12 @@ async def configure_wiki(
 def get_config(
     request: Request, user_id: ScopeUser = None, _: str = Depends(verify_token)
 ):
-    access(request)
+    access(request, human_only=True)
     return registry.config(user_id)
 
 
 @router.get("/info")
-def info(request: Request, view: ReadView = "full", user_id: ScopeUser = None, _: str = Depends(verify_token)):
+def info(request: Request, view: ReadView = "full", user_id: ScopeUser = None, _: str = Depends(wiki_tool("info"))):
     from ..wiki.capabilities import CAPABILITIES
     from ..wiki.read_response import COMPACT_ERROR_LIMIT, compact_index
     from ..wiki.retention import POLICY
@@ -348,7 +361,7 @@ def index_errors(
     limit: int = Query(100, ge=1, le=100),
     cursor: str | None = None,
     user_id: ScopeUser = None,
-    token: str = Depends(verify_token),
+    token: str = Depends(wiki_tool("index_errors")),
 ):
     from anyio import from_thread
 
@@ -377,7 +390,7 @@ def index_errors(
 
 
 @router.get("/guide")
-def get_guide(request: Request, module: GuideModule, known_context_digest: str | None = None, user_id: ScopeUser = None, _: str = Depends(verify_token)):
+def get_guide(request: Request, module: GuideModule, known_context_digest: str | None = None, user_id: ScopeUser = None, _: str = Depends(wiki_tool("load_guide"))):
     from ..wiki.workflow import view
 
     task = access(request)
@@ -477,7 +490,7 @@ def search(
     view: Literal["full", "compact"] = "full",
     cursor: str | None = None,
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(wiki_tool("search")),
 ):
     task = access(request)
     result = registry.store(user_id).search(query, limit, offset, kind, include_assets, directory, intent, view, cursor, model_response=task is not None)
@@ -502,7 +515,7 @@ def read(
     source_cursor: str | None = None,
     source_limit: int = Query(8, ge=1, le=20),
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(wiki_tool("read")),
 ):
     from ..wiki.reading import read as read_document
 
@@ -513,7 +526,7 @@ def read(
 
 
 @router.post("/read-many", operation_id="wiki_read_many")
-def read_many(body: ReadBatch, request: Request, user_id: ScopeUser = None, _: str = Depends(verify_token)):
+def read_many(body: ReadBatch, request: Request, user_id: ScopeUser = None, _: str = Depends(wiki_tool("read_many"))):
     from ..wiki.batch_read import read_many
 
     return read_many(registry.store(user_id), body.items, body.budget_chars, access(request),
@@ -525,7 +538,7 @@ def image(
     request: Request,
     path: str,
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(wiki_tool("inspect_image")),
 ):
     access(request)
     store = registry.store(user_id)
@@ -563,12 +576,38 @@ class Edit(BaseModel):
 
 def _wiki_caller(request: Request) -> WikiCaller:
     captured = getattr(request.state, "wiki_caller", None)
-    return captured if captured is not None else WikiCaller(_mcp_scope(request))
+    return captured if captured is not None else WikiCaller(_mcp_scope(request), tool=getattr(request.state, "wiki_tool", None))
 
 
 def _wiki_effects(request: Request, user_id: str | None) -> WikiEffects:
     captured = getattr(request.state, "wiki_effects", None)
     return captured if captured is not None else WikiEffects(user_id, _wiki_caller(request))
+
+
+def _wiki_write_check(request: Request, user_id: str | None, caller: WikiCaller) -> Callable[[], None]:
+    loop = asyncio.get_running_loop()
+
+    async def verify_access():
+        if caller.app_id is not None:
+            from .applications import _application_for_request
+
+            application = await _application_for_request(request, caller.app_id)
+            allowed = application["user_id"] == user_id
+        elif caller.scope is not None:
+            allowed = caller.scope.user_id == user_id
+        else:
+            from ..deps import scope_user_id_for
+            from .applications import _presented_token
+
+            allowed, owner = await scope_user_id_for(_presented_token(request))
+            allowed = allowed and owner == user_id
+        if not allowed or caller.scope is not None and not await scope_is_authorized(caller.scope):
+            raise WikiError("The original Wiki credential is no longer authorized", 403)
+
+    def check():
+        asyncio.run_coroutine_threadsafe(verify_access(), loop).result()
+
+    return check
 
 
 @router.put("/document")
@@ -583,7 +622,8 @@ async def edit_document(
 
     effects = _wiki_effects(request, user_id)
     return await effects.run_sync(edit, user_id, path=body.path, content=body.content, expected_revision=body.expected_revision,
-                                  reason=body.reason, caller=effects.caller)
+                                  reason=body.reason, caller=effects.caller,
+                                  check_access=_wiki_write_check(request, user_id, effects.caller))
 
 
 @router.get("/history")
@@ -595,7 +635,7 @@ def history(
     user_id: ScopeUser = None,
     _: str = Depends(verify_token),
 ):
-    access(request)
+    access(request, human_only=True)
     store = registry.store(user_id)
     store.path(path)
     return WikiHistory(store).history(path, offset, limit)
@@ -674,7 +714,7 @@ async def publish(
     body: Publish,
     request: Request,
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(wiki_tool("publish")),
 ):
     from ..wiki.content_mutations import publish
 
@@ -695,14 +735,14 @@ def get_blocks(
     start: int | None = None,
     tail: int | None = Query(None, ge=1, le=100),
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(wiki_tool("blocks")),
 ):
     task = access(request)
     return WikiCuration(registry.store(user_id)).blocks(doc, view=view, ids=ids, expected_revision=expected_revision, budget_chars=budget_chars, offset=offset, limit=limit, start=start, tail=tail, task=task)
 
 
 @router.post("/revise")
-async def revise_document(body: Revision, request: Request, user_id: ScopeUser = None, _: str = Depends(verify_token)):
+async def revise_document(body: Revision, request: Request, user_id: ScopeUser = None, _: str = Depends(wiki_tool("revise"))):
     from ..wiki.content_mutations import revise
 
     effects = _wiki_effects(request, user_id)
@@ -738,12 +778,13 @@ async def organize(
     body: Organize,
     request: Request,
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(wiki_tool("organize")),
 ):
     from ..wiki.content_mutations import organize
 
     effects = _wiki_effects(request, user_id)
-    return await effects.run_sync(organize, user_id, caller=effects.caller, **body.model_dump())
+    return await effects.run_sync(organize, user_id, caller=effects.caller,
+                                  check_access=_wiki_write_check(request, user_id, effects.caller), **body.model_dump())
 
 
 class Restructure(BaseModel):
@@ -763,7 +804,7 @@ async def restructure(
     body: Restructure,
     request: Request,
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(wiki_tool("restructure")),
 ):
     from ..wiki.content_mutations import restructure
 
@@ -791,7 +832,7 @@ async def maintain(
     body: Maintenance,
     request: Request,
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(wiki_tool("maintain")),
 ):
     from ..wiki.maintenance_admission import submit
 
@@ -814,7 +855,7 @@ async def maintain(
 
 
 @router.post("/maintain-batch")
-async def maintain_batch(body: MaintenanceBatchRequest, request: Request, user_id: ScopeUser = None, _: str = Depends(verify_token)):
+async def maintain_batch(body: MaintenanceBatchRequest, request: Request, user_id: ScopeUser = None, _: str = Depends(wiki_tool("maintain_batch"))):
     from ..wiki.maintenance_admission import submit_batch
 
     effects = _wiki_effects(request, user_id)
@@ -833,6 +874,7 @@ async def curate(
     user_id: ScopeUser = None,
     _: str = Depends(verify_token),
 ):
+    access(request, human_only=True)
     from ..wiki.maintenance_admission import curate
 
     effects = _wiki_effects(request, user_id)
@@ -847,7 +889,7 @@ def list_jobs(
     view: Literal["compact", "full"] = "full",
     idempotency_key: str | None = None,
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(wiki_tool("jobs")),
 ):
     task = access(request)
     return WikiJobs(user_id).list(offset, limit, view=view, idempotency_key=idempotency_key, model_response=task is not None)
@@ -859,7 +901,7 @@ def get_job(
     request: Request,
     view: Literal["compact", "full"] = "full",
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(wiki_tool("jobs")),
 ):
     task = access(request)
     if view not in {"compact", "full"}:
@@ -880,7 +922,7 @@ def job_details(
     offset: int = Query(0, ge=0), limit: int = Query(30, ge=1, le=100),
     user_id: ScopeUser = None, _: str = Depends(verify_token),
 ):
-    access(request)
+    access(request, human_only=True)
     from ..wiki.job_details import detail
 
     return detail(WikiJobs(user_id), job_id, attempt=attempt, offset=offset, limit=limit)
@@ -893,7 +935,7 @@ def job_output(
     length: int = Query(16000, ge=1, le=24000), expected_revision: str | None = None,
     user_id: ScopeUser = None, _: str = Depends(verify_token),
 ):
-    access(request)
+    access(request, human_only=True)
     from ..wiki.job_details import output_page
 
     return output_page(WikiJobs(user_id), job_id, receipt_id, attempt=attempt, view=view,
@@ -906,7 +948,7 @@ async def cancel_job(
     request: Request,
     body: JobControlRequest | None = None,
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(wiki_tool("cancel_job")),
 ):
     from ..wiki.job_controls import control
 
@@ -921,7 +963,7 @@ async def retry_job(
     session_mgr: SessionMgr,
     body: JobControlRequest | None = None,
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(wiki_tool("retry_job")),
 ):
     from ..wiki.job_controls import control
 
@@ -934,6 +976,7 @@ async def verify_job(
     job_id: str, request: Request, body: JobControlRequest,
     user_id: ScopeUser = None, _: str = Depends(verify_token),
 ):
+    access(request, human_only=True)
     from ..wiki.job_controls import control
 
     return await control(user_id, job_id, "verify", body.model_dump(),
@@ -949,6 +992,7 @@ async def readmit_job(
     user_id: ScopeUser = None,
     _: str = Depends(verify_token),
 ):
+    access(request, human_only=True)
     from ..wiki.job_controls import control
 
     return await control(user_id, job_id, "readmit", body.model_dump(), manager=session_mgr,

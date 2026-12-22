@@ -401,7 +401,26 @@ async def test_catalog_reflects_availability(db, clean_registry, provider):
     cat = {c["kind"]: c for c in await m.catalog()}
     assert cat["fakekind"]["available"] is True
     assert cat["fakekind"]["display_name"] == "Fake"
+    assert cat["fakekind"]["authorize_url"] == "https://fake/auth"
     assert cat["noconfig"]["available"] is False
+
+
+@pytest.mark.asyncio
+async def test_catalog_exposes_authorize_url_for_custom_connectors(db, clean_registry):
+    m = ConnectorManager(db)
+    await m.create_custom_connector(
+        kind="linear-test",
+        display_name="Linear Test",
+        authorize_url="https://linear.app/oauth/authorize",
+        token_url="https://api.linear.app/oauth/token",
+        scopes=["read"],
+        pkce=True,
+        api_base="https://api.linear.app/graphql",
+        client_id="cid",
+        client_secret="csec",
+    )
+    cat = {c["kind"]: c for c in await m.catalog()}
+    assert cat["linear-test"]["authorize_url"] == "https://linear.app/oauth/authorize"
 
 
 # --- install ---------------------------------------------------------------

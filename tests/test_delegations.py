@@ -2062,7 +2062,7 @@ async def test_terminated_delegations_ignore_questions(
 
 
 def _seed_pending_question(
-    child_session, question_id: str, questions: list[dict]
+    child_session, work_id: str, question_id: str, questions: list[dict]
 ) -> None:
     """Wire a fake pending question onto a child session without going
     through the full create_pending_question flow (which would need a
@@ -2070,7 +2070,7 @@ def _seed_pending_question(
     from server.session_manager import PendingQuestion
 
     child_session._questions[question_id] = PendingQuestion(
-        question_id=question_id, questions=questions
+        question_id=question_id, questions=questions, work_id=work_id
     )
 
 
@@ -2085,7 +2085,7 @@ async def test_answer_pending_question_happy(models, dm, mgr, db, monkeypatch):
     )
     child = mgr.get_session(rec.delegation_id)
     _seed_pending_question(
-        child, "q-1", [{"question": "X?", "options": [{"label": "A"}, {"label": "B"}]}]
+        child, rec.work_id, "q-1", [{"question": "X?", "options": [{"label": "A"}, {"label": "B"}]}]
     )
 
     # Capture answer_question call shape.
@@ -2120,7 +2120,7 @@ async def test_answer_pending_question_requires_complete_multi_question_batch(
     )
     child = mgr.get_session(rec.delegation_id)
     _seed_pending_question(
-        child,
+        child, rec.work_id,
         "q-1",
         [
             {"question": "first?", "options": [{"label": "A"}]},
@@ -2156,7 +2156,7 @@ async def test_delegated_answers_preserve_multiple_choices_and_stable_question_i
     rec = await dm.start_delegation(parent_session_id=parent.id, agent_name="vera", request="r")
     child = mgr.get_session(rec.delegation_id)
     child.restore_message_state(*await db.message_sequence_state(child.id))
-    _seed_pending_question(child, "batch", [
+    _seed_pending_question(child, rec.work_id, "batch", [
         {"id": "colors", "question": "Colors?", "multiSelect": True, "options": [{"label": "A"}, {"label": "B"}]},
         {"id": "note", "question": "Note?", "options": []},
     ])
@@ -2187,7 +2187,7 @@ async def test_answer_pending_question_rejects_empty_choice(
         parent_session_id=parent.id, agent_name="vera", request="r",
     )
     child = mgr.get_session(rec.delegation_id)
-    _seed_pending_question(child, "q-1", [{"question": "?", "options": []}])
+    _seed_pending_question(child, rec.work_id, "q-1", [{"question": "?", "options": []}])
     with pytest.raises(DelegationError) as ex:
         await dm.answer_pending_question(rec.delegation_id, "   ")
     assert ex.value.status_code == 400
@@ -2242,7 +2242,7 @@ async def test_answer_pending_question_human_race_409(
         parent_session_id=parent.id, agent_name="vera", request="r",
     )
     child = mgr.get_session(rec.delegation_id)
-    _seed_pending_question(child, "q-1", [{"question": "?", "options": []}])
+    _seed_pending_question(child, rec.work_id, "q-1", [{"question": "?", "options": []}])
 
     async def fake_answer(*a, **k):
         return False
@@ -2278,7 +2278,7 @@ async def test_route_answer_happy(models, client, monkeypatch):
     # underlying answer_question to capture.
     child = session_manager.get_session(did)
     _seed_pending_question(
-        child, "q-route", [{"question": "?", "options": [{"label": "Yes"}]}]
+        child, create.json()["work_id"], "q-route", [{"question": "?", "options": [{"label": "Yes"}]}]
     )
 
     async def fake_answer(sid, qid, answers, **kwargs):

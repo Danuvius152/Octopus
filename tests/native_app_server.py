@@ -52,6 +52,12 @@ for line in sys.stdin:
     if method == "initialized":
         continue
     if method == "initialize":
+        if (home / "noisy-catalog").exists():
+            (home / "pid").write_text(str(os.getpid()))
+            for _ in range(256):
+                sys.stderr.buffer.write(b"x" * 65536)
+            sys.stderr.flush()
+            (home / "diagnostics-finished").touch()
         result = {"userAgent":"codex-cli/test"}
     else:
         assert method == "model/list" and frame["params"]["includeHidden"]
@@ -100,8 +106,8 @@ class NativePeer(PrivateModel):
         "control_interrupt_rejected", "control_interrupt_unacknowledged",
     }
 
-    def __init__(self, root, monkeypatch, consumers, request):
-        super().__init__(PEER, monkeypatch, consumers, workspace=root)
+    def __init__(self, root, monkeypatch, request):
+        super().__init__(PEER, monkeypatch, workspace=root)
         self.receipts: dict[int, list[str]] = {}
         self.descriptors = ExitStack()
         request.addfinalizer(self.descriptors.close)
@@ -136,7 +142,7 @@ class NativePeer(PrivateModel):
 
 
 @pytest.fixture
-async def native_runtime(tmp_path, monkeypatch, octopus_write_consumers, request):
+async def native_runtime(tmp_path, monkeypatch, request):
     monkeypatch.setattr("server.harness.codex_rpc.RPC_TIMEOUT", 0.5)
     mode, starts, events = ["normal"], [], []
 
@@ -145,7 +151,7 @@ async def native_runtime(tmp_path, monkeypatch, octopus_write_consumers, request
             "cwd": context.working_dir, "env": {**os.environ, "CODEX_HOME": str(tmp_path / "codex-home")},
         }
 
-    peer = NativePeer(tmp_path, monkeypatch, octopus_write_consumers, request)
+    peer = NativePeer(tmp_path, monkeypatch, request)
     bind = codex_app_server.AppServerDriver.bind_launch
 
     def capture_launch(driver, context, env):

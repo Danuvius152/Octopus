@@ -8,6 +8,7 @@ writing. scripts/check.sh uses that mode as its documentation gate.
 
 from __future__ import annotations
 
+import argparse
 import re
 import sys
 from itertools import pairwise
@@ -93,8 +94,15 @@ def replace_indexes(catalog: str) -> str:
     return catalog
 
 
-def main() -> int:
-    check = "--check" in sys.argv[1:]
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Check whether docs/catalog.md indexes are in sync without writing.",
+    )
+    args = parser.parse_args(argv)
+    check = args.check
     current = CATALOG.read_text()
     wanted = replace_indexes(current)
     if check:

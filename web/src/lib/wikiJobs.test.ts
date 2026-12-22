@@ -328,3 +328,39 @@ it("rechecks completed cards beyond the first page for a retry owned by another 
   expect(useSessionStore.getState().wikiJobs.original.find((card) => card.job_id === old.job_id))
     .toMatchObject({ attempt: 2, state_version: 6, status: "running" });
 });
+
+it("drops a deleted session from shared Wiki confirmations and ignores its late reads while preserving another session", async () => {
+  const card = wikiJob({ state_version: 2, attempt: 1, current_state: "available" });
+  const key = JSON.stringify(["service-a", card.vault_id, card.job_id]);
+  const delayedA = deferred<Response>();
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (String(url).includes("/sessions/original/")) return delayedA.promise;
+    return Response.json([{ ...card, state_version: 3, status: "completed" }]);
+  }));
+  useSessionStore.getState().acceptWikiJob(card, "service-a", 1);
+  useSessionStore.getState().mergeWikiJobs("original", [card], {
+    generation: "service-a", confirmations: useSessionStore.getState().wikiJobConfirmations,
+  });
+  useSessionStore.getState().invalidateWikiJob("other", { vault_id: card.vault_id, job_id: card.job_id, state_version: 3 });
+  expect(useSessionStore.getState().wikiJobConfirmations[key].confirmedBy.has("original")).toBe(true);
+
+  const pendingA = refreshWikiJobs("original");
+  handleWsMessage({ type: "session_deleted", session_id: "original" });
+  delayedA.resolve(Response.json([card]));
+  await pendingA.catch(() => {});
+  handleWsMessage({ type: "wiki_job_changed", session_id: "original", vault_id: card.vault_id, job_id: card.job_id, state_version: 9 });
+
+  const state = useSessionStore.getState();
+  expect(state.wikiJobs.original).toBeUndefined();
+  expect(state.wikiJobDirty.original).toBeUndefined();
+  expect(state.wikiJobReadErrors.original).toBeUndefined();
+  expect(state.wikiJobConfirmations[key]).toBeDefined();
+  expect(state.wikiJobConfirmations[key].confirmedBy.has("original")).toBe(false);
+  expect(state.wikiJobDirty.other).toBeDefined();
+
+  // Switch to the surviving session B and confirm its refresh and confirmation still work.
+  useSessionStore.setState({ activeSessionId: "other" });
+  await refreshWikiJobs("other");
+  expect(useSessionStore.getState().wikiJobs.other[0]).toMatchObject({ state_version: 3, status: "completed" });
+  expect(useSessionStore.getState().wikiJobConfirmations[key].confirmedBy.has("other")).toBe(true);
+});

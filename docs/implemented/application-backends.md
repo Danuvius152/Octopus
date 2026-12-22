@@ -289,8 +289,9 @@ agent can be told it in one line.
 
 The proxy carries the existing app-cookie auth (`_authorized`), buffers the
 request body, streams ordinary backend responses as raw bytes, and forwards the
-method, path, query and a conservative header set. Static app content uses
-`no-store`, with a short cache for the discovered icon. Proxied cache headers
+method, path, query and a conservative header set.
+[Static app content and icons](applications.md#3-serving-the-app) use
+`Cache-Control: no-store`. Proxied cache headers
 pass through except on 404, where the site sets `Cache-Control: no-store`.
 
 The reserved `token` query parameter authenticates to Octopus and is removed

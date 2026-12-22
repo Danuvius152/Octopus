@@ -211,6 +211,7 @@ class ManagedProcesses:
         collection_timeout: float | None = None,
         require_cwd_authorization: bool = False,
         before_spawn: Callable[[str], None] | None = None,
+        discard_stderr: bool = False,
     ) -> T:
         operation.check_launch()
         if type(stream_limit) is not int or not 0 < stream_limit <= _MAX_STREAM_LIMIT:
@@ -281,7 +282,8 @@ class ManagedProcesses:
                 captured = await asyncio.create_subprocess_exec(
                     *launch_argv,
                     stdin=asyncio.subprocess.PIPE if interactive else asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL if discard_stderr else asyncio.subprocess.PIPE,
                     cwd=cwd, env=options["env"], start_new_session=options["start_new_session"], limit=stream_limit,
                 )
             return captured

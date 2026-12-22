@@ -5,7 +5,7 @@
 
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+CDPATH="" cd -- "$(dirname "$0")/.."
 . ./scripts/toolchain-env.sh
 
 if [ "${1:-}" = "--check" ]; then

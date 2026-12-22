@@ -1,4 +1,5 @@
 import { accountFetch as fetch } from "../lib/accountFetch";
+import { formatBytes } from "../lib/utils";
 /**
  * Modal lightbox that renders a file from an authorized source.
  *
@@ -54,6 +55,8 @@ import "./FileViewerDialog.css";
 
 import type { FilePosition, FileResourceDirectory, FileViewerMetadata, ShowMeEditTarget, ShowMeFileErrorResponse, ShowMeResolveResponse } from "../api";
 import { useSessionStore, type FileViewerIntent, type FileViewerOptions } from "../stores/sessionStore";
+import { isImeComposing } from "../lib/composerKeys";
+import { useCopyFeedback } from "../hooks/useCopyFeedback";
 import { cn } from "../lib/utils";
 import { decodeFileReference, filePositionSuffix, parseFilePosition, splitFileLink } from "../lib/filePosition";
 import { documentLinkUrl, readFileReference, type FileReference } from "../lib/fileReference";
@@ -226,12 +229,6 @@ function focusTextarea(field: HTMLTextAreaElement | null) {
   field?.focus();
 }
 
-function formatBytes(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 // Map file extension → highlight.js language hint so the fenced
 // <code> block gets the right grammar. Falls back to autodetection
 // (rehype-highlight) when not in the table.
@@ -342,6 +339,9 @@ export function FileViewerDialog() {
         />
         <DialogPrimitive.Content
           aria-describedby={undefined}
+          onEscapeKeyDown={(event) => {
+            if (isImeComposing(event)) event.preventDefault();
+          }}
           onOpenAutoFocus={(event) => {
             if (!viewer) return;
             const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -818,6 +818,8 @@ function FileViewerInner({ tab, failureDraft, setFailureDraft, reload, retained,
   const setDropNotice = (notice: boolean) =>
     setDraft((current) => current && current.dropNotice !== notice ? { ...current, dropNotice: notice } : current);
   const [copyStatus, setCopyStatus] = useState("");
+  const copySeqRef = useRef(0);
+  useEffect(() => () => { copySeqRef.current++; }, []);
   const [markdownView, setMarkdownView] = useState<{ requested: ReaderTab["position"]; mode: "reading" | "source" }>();
   const [pathExpanded, setPathExpanded] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
@@ -1006,14 +1008,20 @@ function FileViewerInner({ tab, failureDraft, setFailureDraft, reload, retained,
   };
   const copy = async (command = false) => {
     if (!visibleMeta || !canInteract()) return;
+    const seq = ++copySeqRef.current;
     const absolute = visibleMeta.absolute_path;
     const suffix = positionNote === null ? filePositionSuffix(editablePosition) : "";
     const text = command ? `/showme ${JSON.stringify(absolute)} --source ${JSON.stringify(visibleMeta.source)}${suffix}` : absolute;
     try {
+      if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
       await navigator.clipboard.writeText(text);
-      if (canInteract()) setCopyStatus(command ? "Command copied." : "Path copied.");
+      if (copySeqRef.current === seq && canInteract()) {
+        setCopyStatus(command ? "Command copied." : "Path copied.");
+      }
     } catch {
-      if (canInteract()) setCopyStatus(command ? "Couldn't copy the command." : "Couldn't copy the file path.");
+      if (copySeqRef.current === seq && canInteract()) {
+        setCopyStatus(command ? "Couldn't copy the command." : "Couldn't copy the file path.");
+      }
     }
   };
 
@@ -1518,7 +1526,7 @@ const TextBody = memo(function TextBody(props: TextBodyProps & MediaLoadingProps
  * clipboard (not the syntax-highlighted span soup).
  */
 function MarkdownPreBlock({ children, className, ...rest }: HTMLAttributes<HTMLPreElement>) {
-  const [copied, setCopied] = useState(false);
+  const { copied, copy: copyText, reset: resetCopied } = useCopyFeedback(1400);
 
   // Drill into the <code> child to extract language + raw text. children
   // from react-markdown is normally a single React element; we defend
@@ -1538,15 +1546,13 @@ function MarkdownPreBlock({ children, className, ...rest }: HTMLAttributes<HTMLP
     rawText = extractText(codeProps.children);
   }
 
-  const copy = async () => {
+  useEffect(() => {
+    resetCopied();
+  }, [rawText, resetCopied]);
+
+  const copy = () => {
     if (!rawText) return;
-    try {
-      await navigator.clipboard.writeText(rawText);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1400);
-    } catch {
-      // Old browsers w/o clipboard API: ignore silently.
-    }
+    void copyText(rawText);
   };
 
   return (

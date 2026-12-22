@@ -1,5 +1,6 @@
 import { accountFetch as fetch } from "../lib/accountFetch";
 import { isAgentRead } from "../lib/wsEvents";
+import { readPlainJson as json } from "./http";
 /** Typed fetch wrappers for the agent sidebar-pin routes (sidebar-pins.md).
  *
  * The rest of the agent CRUD still talks to `/api/agents` from the
@@ -12,16 +13,6 @@ const API = `${window.location.origin}/api/agents`;
 
 function authHeaders(token: string): HeadersInit {
   return { "Content-Type": "application/json", Authorization: `Bearer ${token}` };
-}
-
-async function json<T>(res: Response): Promise<T> {
-  if (!res.ok) {
-    const body = await res.json().catch(() => null);
-    const detail =
-      body && typeof body.detail === "string" ? body.detail : `HTTP ${res.status}`;
-    throw new Error(detail);
-  }
-  return res.json() as Promise<T>;
 }
 
 /** Only a complete write receipt can compete with a WS row by updated_at. */
@@ -41,7 +32,7 @@ export async function setAgentPinned(
   pinned: boolean
 ): Promise<AgentRead> {
   return readAgentReceipt(
-    await fetch(`${API}/${id}/${pinned ? "pin" : "unpin"}`, {
+    await fetch(`${API}/${encodeURIComponent(id)}/${pinned ? "pin" : "unpin"}`, {
       method: "POST",
       headers: authHeaders(token),
     }),

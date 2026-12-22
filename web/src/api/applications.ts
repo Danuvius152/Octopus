@@ -9,11 +9,6 @@ import { ListWriteError } from "../lib/listState";
 
 const API = window.location.origin;
 
-/** The cookie the server accepts on `/apps/*` — an iframe can't send an
- * Authorization header, and neither can the app's own `<script src>` /
- * `fetch` sub-requests (applications.md §3). */
-export const APP_TOKEN_COOKIE = "octopus_app_token";
-
 function authHeaders(token: string): HeadersInit {
   return { "Content-Type": "application/json", Authorization: `Bearer ${token}` };
 }
@@ -58,7 +53,7 @@ export async function archiveApplication(
   id: string
 ): Promise<ApplicationRead> {
   return json(
-    await fetch(`${API}/api/applications/${id}/archive`, {
+    await fetch(`${API}/api/applications/${encodeURIComponent(id)}/archive`, {
       method: "POST",
       headers: authHeaders(token),
     })
@@ -66,7 +61,7 @@ export async function archiveApplication(
 }
 
 export async function deleteApplication(token: string, id: string, keepFiles: boolean): Promise<void> {
-  const response = await fetch(`${API}/api/applications/${id}?keep_files=${keepFiles}`, {
+  const response = await fetch(`${API}/api/applications/${encodeURIComponent(id)}?keep_files=${keepFiles}`, {
     method: "DELETE", headers: authHeaders(token),
   });
   if (!response.ok) await json(response);
@@ -77,7 +72,7 @@ export async function unarchiveApplication(
   id: string
 ): Promise<ApplicationRead> {
   return json(
-    await fetch(`${API}/api/applications/${id}/unarchive`, {
+    await fetch(`${API}/api/applications/${encodeURIComponent(id)}/unarchive`, {
       method: "POST",
       headers: authHeaders(token),
     })
@@ -93,7 +88,7 @@ export async function setApplicationPinned(
   pinned: boolean
 ): Promise<ApplicationRead> {
   return json(
-    await fetch(`${API}/api/applications/${id}/${pinned ? "pin" : "unpin"}`, {
+    await fetch(`${API}/api/applications/${encodeURIComponent(id)}/${pinned ? "pin" : "unpin"}`, {
       method: "POST",
       headers: authHeaders(token),
     })
@@ -151,7 +146,7 @@ export async function updateApplication(
   body: ApplicationUpdate
 ): Promise<ApplicationRead> {
   return json(
-    await fetch(`${API}/api/applications/${id}`, {
+    await fetch(`${API}/api/applications/${encodeURIComponent(id)}`, {
       method: "PATCH",
       headers: authHeaders(token),
       body: JSON.stringify(body),
@@ -165,7 +160,7 @@ export async function buildApplication(
   prompt: string
 ): Promise<ApplicationRead> {
   return json(
-    await fetch(`${API}/api/applications/${id}/build`, {
+    await fetch(`${API}/api/applications/${encodeURIComponent(id)}/build`, {
       method: "POST",
       headers: authHeaders(token),
       body: JSON.stringify({ prompt }),
@@ -173,21 +168,10 @@ export async function buildApplication(
   );
 }
 
-/** Publish the token to the `/apps` path so the iframe (and everything the
- * app itself loads) authenticates. Same-origin, so a plain document.cookie
- * write is all it takes; `Secure` only when the page is already https, or the
- * browser drops it on plain-http localhost. */
-export function primeAppCookie(token: string): void {
-  const secure = window.location.protocol === "https:" ? "; Secure" : "";
-  document.cookie = `${APP_TOKEN_COOKIE}=${encodeURIComponent(
-    token
-  )}; path=/apps; SameSite=Lax${secure}`;
-}
-
 /** URL of an application's entry document. `v` busts the iframe cache on an
  * explicit reload (the server sends no-store, but a same-src assignment
  * wouldn't re-navigate at all). */
 export function applicationUrl(id: string, version?: number | string): string {
   const q = version === undefined ? "" : `?v=${encodeURIComponent(String(version))}`;
-  return `${API}/apps/${id}/${q}`;
+  return `${API}/apps/${encodeURIComponent(id)}/${q}`;
 }

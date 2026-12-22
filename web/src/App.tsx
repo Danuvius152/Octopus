@@ -24,15 +24,14 @@ import { useViewportHeight } from "./hooks/useViewportHeight";
 import { loadIdentity } from "./lib/loadIdentity";
 import { RequestDeadline } from "./lib/requestDeadline";
 import { useWebSocket } from "./hooks/useWebSocket";
-import { useSessionStore } from "./stores/sessionStore";
+import { commitBrowserLogin, useSessionStore } from "./stores/sessionStore";
 
 function App() {
   useViewportHeight();
   const token = useSessionStore((s) => s.token);
-  const setToken = useSessionStore((s) => s.setToken);
   const accountGeneration = useSessionStore((s) => s.accountGeneration);
 
-  if (!token) return <SignIn onSignedIn={setToken} />;
+  if (!token) return <SignIn onSignedIn={commitBrowserLogin} />;
 
   return <AuthenticatedApp key={accountGeneration} />;
 }
@@ -67,10 +66,12 @@ function AuthenticatedApp() {
   const sidebarCollapsed = useSessionStore((s) => s.sidebarCollapsed);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [archivedOpen, setArchivedOpen] = useState(false);
+  const [signOutError, setSignOutError] = useState(false);
 
   const signOut = async () => {
     const { token: bearer, accountGeneration } = useSessionStore.getState();
     if (!bearer) return;
+    setSignOutError(false);
     const deadline = new RequestDeadline();
     try {
       // Bound the browser's wait and let the keepalive request continue.
@@ -84,10 +85,15 @@ function AuthenticatedApp() {
     } finally {
       deadline.finish();
     }
-    const current = useSessionStore.getState();
-    if (current.token !== bearer || current.accountGeneration !== accountGeneration) return;
-    current.setToken("");
-    window.location.reload();
+    try {
+      const cleared = await commitBrowserLogin("", () => {
+        const current = useSessionStore.getState();
+        return current.token === bearer && current.accountGeneration === accountGeneration;
+      });
+      if (cleared) window.location.reload();
+    } catch {
+      setSignOutError(true);
+    }
   };
   const toggleSidebar = () => setSidebarOpen(!sidebarOpen);
 
@@ -125,6 +131,7 @@ function AuthenticatedApp() {
         </nav>
 
         <div className="sidebar-account-bar shrink-0 border-t border-gray-300 px-3 py-2.5">
+          {signOutError && <p role="alert" className="mb-2 text-xs text-destructive">Browser storage could not clear this sign-in. Try signing out again.</p>}
           <SidebarAccount
             onSignOut={signOut}
             onOpenSettings={() => setSettingsOpen(true)}

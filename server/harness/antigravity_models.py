@@ -290,8 +290,8 @@ async def _acp_catalog(
         except AcpProtocolError:
             if method == "session/close":
                 raise
-            # An unreadable update blocks reuse from this probe alone. It
-            # cannot revoke an earlier verification or undo a withdrawal.
+            # An unreadable update prevents comparing the startup controls.
+            # It cannot revoke a verification or undo a withdrawal.
             if initial_status == "confirmed":
                 initial_status = "unknown"
             return
@@ -415,9 +415,7 @@ async def _acp_catalog(
             if initial_status == "withdrawn":
                 catalog.withdrawn_default = True
             elif initial_status == "confirmed":
-                # Project the original controls against the final directory.
-                host = AcpModelOptions(Select(initial.model.current, outcome.model.labels), initial.thought)
-                catalog.initial_catalog = host.catalog(initial, initial.model.current)
+                catalog.startup_efforts = tuple(initial.thought.labels) if initial.thought is not None else ()
         return catalog
     except _CatalogLimit:
         # The protocol has stopped. Let the original managed operation bound

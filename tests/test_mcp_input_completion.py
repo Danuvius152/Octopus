@@ -276,7 +276,8 @@ async def test_cancelled_original_input_gap_keeps_raw_records_without_failing_sa
     if variant == "wrong-scope":
         original_scope = verify(token)
         extra_lease = uuid.uuid4().hex
-        register_run(extra_lease, session.id, session.user_id, original_scope.work_id)
+        register_run(extra_lease, session.id, session.user_id, original_scope.work_id,
+                     input_routes=frozenset({("/mcp/ask/mcp", None)}))
         token = mint(session.id, user_id=session.user_id, run_lease_id=extra_lease, work_id=original_scope.work_id)
     api = await start_callback_api(router, overrides={get_session_manager: lambda: manager},
                                    readiness_token=mint("callback-api-readiness", user_id=session.user_id))
@@ -405,7 +406,8 @@ async def test_stop_keeps_original_app_capacity_until_mcp_waiter_cleanup_is_cons
     if unknown_scope:
         original_scope = verify(token)
         extra_lease = uuid.uuid4().hex
-        register_run(extra_lease, sid, session.user_id, original_scope.work_id)
+        register_run(extra_lease, sid, session.user_id, original_scope.work_id,
+                     input_routes=frozenset({("/mcp/ask/mcp", None)}))
         token = mint(sid, user_id=session.user_id, run_lease_id=extra_lease, work_id=original_scope.work_id)
     api = await start_callback_api(router, overrides={get_session_manager: lambda: manager},
                                    readiness_token=mint("callback-api-readiness", user_id=session.user_id))

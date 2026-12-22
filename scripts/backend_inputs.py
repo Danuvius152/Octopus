@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import shlex
 import shutil
 import site
 import stat
@@ -365,10 +367,6 @@ class BackendInputs(WorktreeInputs):
                  if name in files and name not in self.explicit_base_keys}
         return BackendInputs(self.git, files, links, backend_uses_path, {}, self.shared_cases)
 
-    def shared_key(self, selected: set[str], env_key: str) -> str:
-        independent = selected - self.shared_cases - self.dependencies
-        return json_digest([env_key, {name: key for name, key in self.files.items() if name not in independent}])
-
 
 def personal_dotenv(name: str) -> bool:
     return "/" not in name and (name == ".env" or name.startswith(".env.") and name != ".env.example")
@@ -679,22 +677,237 @@ def git_exec_path() -> str:
     return subprocess.check_output(["git", "--exec-path"], text=True, env=probe_environment()).rstrip("\n")
 
 
-def tool_candidates(name: str, search: list[Path]) -> list[dict[str, Any]]:
-    """Record all possible launches in order, including fallbacks after a broken shebang."""
-    candidates = []
-    for directory in search:
-        if path := shutil.which(name, path=str(directory)):
-            launch = Path(path)
-            resolved = launch.resolve(strict=True)
-            tool: dict[str, Any] = {
-                "launch": [path, metadata_identity(launch, follow_symlinks=False)],
-                "target": [str(resolved), metadata_identity(resolved)],
+@dataclass
+class ToolSearch:
+    """Resolve executable launches, shebangs, shell forwarding and venv config."""
+
+    base: Path
+    search: list[Path]
+    verified: bool = True
+
+    def candidates(self, name: str, chain: tuple[Path, ...] = ()) -> list[dict[str, Any]]:
+        directories = [Path()] if "/" in name else self.search
+        return [entry for directory in directories if (entry := self.launch(directory / name, chain))]
+
+    def _shell_forwards(self, script: Path, chain: tuple[Path, ...]) -> list[dict[str, Any]]:
+        forwards: list[dict[str, Any]] = []
+        meta_chars = "$`*?[];|&~()<>"
+        try:
+            with script.open("rb") as stream:
+                body = stream.read(8193)
+        except OSError:
+            self.verified = False
+            return forwards
+        if len(body) > 8192 or b"\0" in body:
+            self.verified = False
+            return forwards
+        lines = body.decode("utf-8", errors="surrogateescape").splitlines()
+        for raw_line in lines:
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            has_exec_word = re.search(r"\bexec\b", stripped) is not None
+            if not re.match(r"exec(?:\s|$)", stripped):
+                if has_exec_word:
+                    # Compound, env-prefixed, or quoted exec cannot be statically verified.
+                    self.verified = False
+                    return forwards
+                continue
+            if stripped.endswith("\\"):
+                self.verified = False
+                return forwards
+            try:
+                tokens = shlex.split(stripped, comments=True)
+            except ValueError:
+                self.verified = False
+                return forwards
+            if not tokens or tokens[0] != "exec":
+                self.verified = False
+                return forwards
+            idx = 1
+            while idx < len(tokens):
+                tok = tokens[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok == "-a":
+                    idx += 2
+                    continue
+                if tok in {"-c", "-l"}:
+                    idx += 1
+                    continue
+                break
+            if idx >= len(tokens):
+                continue
+            cmd = tokens[idx]
+            if any(ch in cmd for ch in meta_chars):
+                self.verified = False
+                return forwards
+            resolved = self.candidates(cmd, chain)
+            if Path(cmd).name == "env" or any(Path(item["target"][0]).name == "env" for item in resolved):
+                self.verified = False
+                return forwards
+            record: dict[str, Any] = {"command": cmd, "targets": resolved}
+            cmd_is_shell = Path(cmd).name in {"sh", "dash", "bash"} or any(
+                Path(item["target"][0]).name in {"sh", "dash", "bash"} for item in resolved
+            )
+            sources: list[dict[str, Any]] = []
+            args = tokens[idx + 1:]
+            seen_script = False
+            for arg in args:
+                if arg.startswith("-") or arg == "$@":
+                    continue
+                if any(ch in arg for ch in meta_chars):
+                    if cmd_is_shell and not seen_script:
+                        self.verified = False
+                        return forwards
+                    continue
+                arg_path = Path(arg)
+                candidate = (
+                    arg_path if arg_path.is_absolute()
+                    else (self.base / arg_path if (self.base / arg_path).is_file() else script.parent / arg_path)
+                )
+                if candidate.is_file():
+                    info = self.launch(candidate, chain, shell_input=True)
+                    if info is not None:
+                        sources.append(info)
+                        target_path = Path(info["target"][0])
+                        if cmd_is_shell and not seen_script:
+                            seen_script = True
+                            if target_path in chain or len(chain) >= 8:
+                                self.verified = False
+                                return forwards
+                            record["forwards"] = self._shell_forwards(target_path, (*chain, target_path))
+                elif cmd_is_shell and not seen_script:
+                    self.verified = False
+                    return forwards
+            if cmd_is_shell and not seen_script:
+                self.verified = False
+                return forwards
+            if sources:
+                record["sources"] = sources
+            forwards.append(record)
+        return forwards
+
+    def launch(self, command: Path, chain: tuple[Path, ...] = (), *, shell_input: bool = False) -> dict[str, Any] | None:
+        path = command if command.is_absolute() else self.base / command
+        try:
+            info = path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError:
+            self.verified = False
+            return None
+        if not stat.S_ISREG(info.st_mode) or not os.access(path, os.R_OK if shell_input else os.X_OK):
+            return None
+        try:
+            target = path.resolve(strict=True)
+            entry: dict[str, Any] = {
+                "launch": [str(path), metadata_identity(path, follow_symlinks=False)],
+                "target": [str(target), metadata_identity(target)],
             }
-            if name == "python3":
-                tool["venv"] = {str(config): file_digest(config) for parent in (launch.parent, launch.parent.parent)
-                                if (config := parent / "pyvenv.cfg").is_file()}
-            candidates.append(tool)
-    return candidates
+            venv_cfg = {
+                str(config): [metadata_identity(config), file_digest(config)]
+                for parent in (path.parent, path.parent.parent)
+                if (config := parent / "pyvenv.cfg").is_file()
+            }
+            if venv_cfg:
+                entry["venv"] = venv_cfg
+            if shell_input:
+                return entry
+            if target in chain or len(chain) >= 8:
+                self.verified = False
+                return entry
+            with path.open("rb") as stream:
+                header = stream.readline(256)
+            if header.startswith(b"\x7fELF"):
+                return entry
+            if not header.startswith(b"#!") or len(header) == 256 or b"\0" in header:
+                self.verified = False
+                return entry
+            fields = re.split(rb"[ \t]+", header[2:].rstrip(b"\n").strip(b" \t"), maxsplit=1)
+            if not fields[0]:
+                self.verified = False
+                return entry
+            interpreter = Path(os.fsdecode(fields[0]))
+            next_chain = (*chain, target)
+            target_info = self.launch(interpreter, next_chain)
+            entry["interpreter"] = target_info
+            if not target_info:
+                return entry
+            resolved = Path(target_info["target"][0])
+            if interpreter.name == "env" or resolved.name == "env":
+                if len(fields) == 2 and re.fullmatch(rb"[a-zA-Z0-9_./+][a-zA-Z0-9_./+-]*", fields[1]):
+                    cmd_name = os.fsdecode(fields[1])
+                    entry["command"] = self.candidates(cmd_name, next_chain)
+                    if Path(cmd_name).name in {"sh", "dash", "bash"}:
+                        entry["forwards"] = self._shell_forwards(target, next_chain)
+                else:
+                    self.verified = False
+            elif len(fields) == 2:
+                if resolved.name in {"sh", "dash", "bash"} and not fields[1].startswith((b"-", b"+")):
+                    source_path = Path(os.fsdecode(fields[1]))
+                    source_info = self.launch(source_path, shell_input=True)
+                    entry["source"] = source_info
+                    if source_info is None:
+                        self.verified = False
+                    else:
+                        entry["forwards"] = self._shell_forwards(Path(source_info["target"][0]), next_chain)
+                else:
+                    self.verified = False
+            elif resolved.name in {"sh", "dash", "bash"}:
+                entry["forwards"] = self._shell_forwards(target, next_chain)
+        except (OSError, RuntimeError, ValueError):
+            self.verified = False
+            return None
+        return entry
+
+
+def venv_installation_metadata(root: Path) -> dict[str, Any] | None:
+    """Fingerprint pyvenv.cfg plus top-level site-packages entries, symlinks and dist-info METADATA."""
+    venv = root / ".venv"
+    if not venv.exists():
+        return None
+    resolved = venv.resolve()
+    cfg = resolved / "pyvenv.cfg"
+    cfg_info = [metadata_identity(cfg), file_digest(cfg)] if cfg.is_file() else None
+    lib_dirs: list[Path] = []
+    lib = resolved / "lib"
+    if lib.is_dir():
+        lib_dirs.append(lib)
+    lib64 = resolved / "lib64"
+    if lib64.is_dir() and not (lib.is_dir() and os.path.samefile(lib, lib64)):
+        lib_dirs.append(lib64)
+    # Keep scanning top-level (plus symlink targets and METADATA contents) so
+    # formal_inputs() avoids walking tens of thousands of .py/.pyc files per check.
+    site_packages: dict[str, str] = {}
+    for base in lib_dirs:
+        for directory in sorted(base.glob("python*/site-packages")):
+            if not directory.is_dir():
+                continue
+            digest = hashlib.sha256()
+            digest.update(str(metadata_identity(directory)).encode())
+            with os.scandir(directory) as children:
+                for child in sorted(children, key=lambda item: item.name):
+                    observed = child.stat(follow_symlinks=False)
+                    digest.update(os.fsencode(child.name) + b"\0")
+                    digest.update(str(stat_identity(observed)).encode())
+                    if stat.S_ISLNK(observed.st_mode):
+                        digest.update(os.fsencode(os.readlink(child.path)) + b"\0")
+                        try:
+                            digest.update(str(metadata_identity(Path(child.path), follow_symlinks=True)).encode())
+                        except OSError:
+                            digest.update(b"dangling\0")
+                    elif child.name.endswith(".dist-info") and stat.S_ISDIR(observed.st_mode):
+                        meta = Path(child.path) / "METADATA"
+                        if meta.is_file():
+                            digest.update(file_digest(meta).encode())
+            site_packages[str(directory.relative_to(resolved))] = digest.hexdigest()
+    return {
+        "path": str(resolved),
+        "pyvenv_cfg": cfg_info,
+        "site_packages": site_packages,
+    }
 
 
 def backend_environment(root: Path, child_environment: dict[str, str], python: dict[str, Any]) -> dict[str, Any]:
@@ -718,21 +931,31 @@ def backend_environment(root: Path, child_environment: dict[str, str], python: d
              or name in {"PATH", "HOME", "TZ", "LANG", "CI", "NODE_OPTIONS", "MCP_TIMEOUT"})
     }
     search = [root / directory for directory in os.get_exec_path(child_environment)]
-    fixture_tools = {name: tool_candidates(name, search) for name in BACKEND_TOOLS}
+    tool_search = ToolSearch(root, search)
+    fixture_tools = {name: tool_search.candidates(name) for name in BACKEND_TOOLS}
     entrypoints = {}
     for name in ("pytest", "mypy"):
         entry = root / ".venv/bin" / name
         if entry.is_file():
             resolved = entry.resolve(strict=True)
-            entrypoints[name] = [str(resolved), file_digest(resolved)]
+            entrypoints[name] = {
+                "resolved": [str(resolved), file_digest(resolved)],
+                "launch": tool_search.launch(entry),
+            }
+    venv_python = root / ".venv/bin/python"
+    python_launch = tool_search.launch(venv_python) if venv_python.is_file() else None
+    if not tool_search.verified:
+        raise ValueError("Cannot verify backend tool executable target")
     directories = (set(map(Path, python["package_directories"])) if "package_directories" in python
                    else python_package_directories())
     python_install = {str(base): metadata_identity(base) for base in sorted(directories)
                       if base.is_dir()}
     return {
         "python": {**python, "executable": [str(executable), file_digest(executable)],
-                   "prefix": str(Path(python["prefix"]).resolve())},
+                   "prefix": str(Path(python["prefix"]).resolve()),
+                   "launch": python_launch},
         "entrypoints": entrypoints, "installed_python": python_install,
+        "venv": venv_installation_metadata(root),
         "installed_frontend": frontend_installation_metadata(root, backend=True),
         "git_configuration": hashlib.sha256(configuration.stdout).hexdigest(),
         "storage": formal_storage(),

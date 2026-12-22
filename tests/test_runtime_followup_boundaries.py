@@ -82,8 +82,13 @@ def test_prepared_mutations_recheck_live_target_and_never_replay_conflict(tmp_pa
                 history.recover()
         assert target.read_bytes() == expected
         with store.connect() as db:
-            receipt = db.execute("SELECT c.status FROM operation_receipts r JOIN changes c ON c.id=r.change_id ORDER BY r.rowid DESC LIMIT 1").fetchone()
-            assert receipt[0] == "conflict"
+            if mode == "restore":
+                latest = db.execute("SELECT status FROM changes ORDER BY rowid DESC LIMIT 1").fetchone()
+                assert latest[0] == "conflict"
+                assert db.execute("SELECT count(*) FROM operation_receipts").fetchone()[0] == 1
+            else:
+                receipt = db.execute("SELECT c.status FROM operation_receipts r JOIN changes c ON c.id=r.change_id ORDER BY r.rowid DESC LIMIT 1").fetchone()
+                assert receipt[0] == "conflict"
             assert db.execute("SELECT count(*) FROM changes WHERE status='prepared'").fetchone()[0] == 0
         assert (history.blobs / revision(expected)).read_bytes() == expected
     finally:

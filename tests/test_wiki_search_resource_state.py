@@ -86,19 +86,21 @@ async def test_search_keeps_the_last_revision_and_resource_state_across_surfaces
         assert "resource_error" not in resource and "error" not in resource
 
 
-async def test_task_search_keeps_fitted_json_on_both_routes(client, surfaces):
+async def test_task_search_keeps_fitted_json_on_its_authorized_route(client, surfaces):
     article, store, consumers = surfaces
     article.write_text("# " + "证据" * 300 + "\n\nCurrent searchable words.\n")
     store.refresh()
-    for base, _ in consumers[:2]:
-        response = await client.get(f"{base}/search", params={"query": "note.md", "view": "compact"},
-                                    headers=consumers[2][1])
-        assert response.status_code == 200, response.text
-        result = response.json()
-        item, = result["items"]
-        assert item["title_truncated"] and item["title"] == "证据" * 120
-        assert model_result_bytes(result) == result["response_bytes"] <= TEXT_RESULT_MAX_BYTES
-        assert result["response_limit_bytes"] == TEXT_RESULT_MAX_BYTES
+    base, headers = consumers[2]
+    params = {"query": "note.md", "view": "compact"}
+    response = await client.get(f"{base}/search", params=params, headers=headers)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    item, = result["items"]
+    assert item["title_truncated"] and item["title"] == "证据" * 120
+    assert model_result_bytes(result) == result["response_bytes"] <= TEXT_RESULT_MAX_BYTES
+    assert result["response_limit_bytes"] == TEXT_RESULT_MAX_BYTES
+    app_base, _ = consumers[1]
+    assert (await client.get(f"{app_base}/search", params=params, headers=headers)).status_code == 401
 
 
 @pytest.mark.parametrize("view", ["full", "compact"])

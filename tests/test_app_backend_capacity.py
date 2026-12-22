@@ -103,6 +103,25 @@ async def test_captured_rebuild_cancels_original_blocked_install_without_waiting
         await asyncio.gather(starting, return_exceptions=True)
 
 
+async def test_rebuild_invalidates_installation_after_the_backend_stops(tmp_path, short_process_shutdown):
+    app = _app(tmp_path, "stopped-before-rebuild", ready=True)
+    supervisor = BackendSupervisor()
+    try:
+        state = await supervisor.ensure_running("stopped-before-rebuild", str(app))
+        await supervisor.stop("stopped-before-rebuild")
+        assert state.installed
+        install = app / "install.sh"
+        install.write_text("#!/bin/sh\ntouch rebuilt-install\n")
+        install.chmod(0o700)
+
+        target = supervisor.capture_rebuild("stopped-before-rebuild")
+        await supervisor.on_rebuild("stopped-before-rebuild", str(app), target=target)
+        assert (await supervisor.ensure_running("stopped-before-rebuild", str(app))).state == RUNNING
+        assert (app / "rebuilt-install").is_file()
+    finally:
+        await supervisor.shutdown()
+
+
 async def test_captured_startup_keeps_its_identity_after_becoming_a_running_process(tmp_path, short_process_shutdown):
     app = _app(tmp_path, "same-startup")
     supervisor = BackendSupervisor()

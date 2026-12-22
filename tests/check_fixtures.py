@@ -21,7 +21,7 @@ PYTEST_CHECKOUT_FILES = (
     ".gitignore", "lefthook.yml", "pyproject.toml", "scripts/check.sh",
     "scripts/check_runner.py", "scripts/check_evidence.py", "scripts/pytest_diagnostics.py", "scripts/pytest_evidence.py",
     "scripts/backend_pytest.py", "scripts/backend_inputs.py", "scripts/backend_ledger.py", "scripts/pytest_capabilities.py",
-    "scripts/backend_staged.py", "scripts/backend_delivery.py", "scripts/check_temp.py", "scripts/staged_source.py",
+    "scripts/backend_staged.py", "scripts/check_temp.py", "scripts/staged_source.py",
     "scripts/vitest_project.py", "scripts/check_test_imports.py",
     "scripts/test-case-imports-baseline.json", "scripts/python_environment.py",
     "scripts/pytest_worker/octopus_pytest_worker.py", "scripts/pytest_worker/sitecustomize.py",
@@ -335,24 +335,6 @@ def contracts_checkout(contracts_template: Path, tmp_path: Path, hook_env: dict[
         assert result.returncode == 0, result.stdout + result.stderr
 
     return root, env, generate
-
-
-def active_failures(data):
-    entries = data["failed"][data["shared_key"]]["entries"]
-    return {item["name"]: {k: v for k, v in item.items() if k != "name"} for item in entries}
-
-
-def assert_only_failure_added(ledger, before, row):
-    expected = json.loads(before)
-    current = json.loads(ledger.read_bytes())
-    [scope] = current["failed"].keys() - expected["failed"].keys()
-    [failure] = current["failed"].pop(scope)["entries"]
-    assert failure["report"] == row["report"] and failure["nodes"] == row["failed_nodes"]
-    if link := row.get("delivery"):
-        assert link["review_only"] and not link["covered"]
-        expected["receipts"].append(vars(runner.DeliveryReference.from_failure(row)))
-        expected["history_sha256"] = runner.json_digest([expected["head"], expected["receipt_head"], expected["receipts"]])
-    assert current == expected
 
 
 def vitest_environment_keys(root: Path) -> tuple[str, ...]:

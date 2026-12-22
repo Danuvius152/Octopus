@@ -7,7 +7,7 @@ from pathlib import PurePosixPath
 from . import format
 from .extract import TEXT_SUFFIXES
 from .links import AnchorProjection, HTMLAnchors, anchor_status, note_name
-from .references import candidate_keys
+from .references import candidate_keys, uid_key
 
 
 @dataclass(frozen=True)
@@ -88,6 +88,7 @@ def resolve(db, reference, parent, *, source_doc=None, overlay=None, check_ancho
         return Resolution(None, reference.diagnostic or reference.namespace, keys)
     overlay_id = overlay["id"] if overlay is not None else None
     overlay_names = names(overlay, overlay["metadata"]) if overlay is not None else set()
+    overlay_uid = uid_key(overlay["metadata"].get("uid")) if overlay is not None else None
     selected: list[str] = []
     for namespace, key in keys:
         if namespace == "doc":
@@ -96,8 +97,11 @@ def resolve(db, reference, parent, *, source_doc=None, overlay=None, check_ancho
                 targets = [key]
         elif namespace == "uid":
             targets = [item[0] for item in db.execute("SELECT doc_id FROM uid_aliases WHERE uid=?", (key,))]
-            if not targets and overlay is not None and overlay["metadata"].get("uid") == key:
-                targets = [overlay_id]
+            if not targets and overlay_uid == key:
+                competing = db.execute("SELECT 1 FROM wiki_uid_claims WHERE uid=? AND doc_id<>? LIMIT 1",
+                                       (key, overlay_id)).fetchone()
+                if competing is None:
+                    targets = [overlay_id]
         else:
             targets = [item[0] for item in db.execute("SELECT doc_id FROM wiki_lookup_names WHERE namespace=? AND key=?", (namespace, key)) if item[0] != overlay_id]
             if (namespace, key) in overlay_names:

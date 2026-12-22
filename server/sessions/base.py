@@ -1325,19 +1325,6 @@ class SessionManagerBase:
 
 
 
-def _guess_mime(filename: str) -> str:
-    """Lightweight MIME guess for replayed attachments.
-
-    Mirrors the upload-time logic in `server.attachments._detect_mime`,
-    but we don't have the client's declared MIME at replay so we always
-    derive from the filename extension.
-    """
-    import mimetypes
-
-    guess, _ = mimetypes.guess_type(filename)
-    return guess or "application/octet-stream"
-
-
 def _split_tool_list(raw: str | None) -> list[str] | None:
     """Parse an agent's newline-separated tool/MCP name list.
 

@@ -1,7 +1,9 @@
 """Source rechecks settle without manufacturing another content change."""
 
 import json
+import os
 import uuid
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -135,6 +137,41 @@ async def test_published_html_reference_and_unversioned_receipt_need_one_explici
         assert db.execute("SELECT details FROM operation_receipts WHERE id=?", (legacy,)).fetchone()[0] == original
 
 
+async def test_live_source_change_does_not_validate_a_legacy_blank_location(client, tmp_path, monkeypatch):
+    from server.wiki import catalog, operations
+
+    note, source = "Library/note.md", "Library/source.md"
+    vault, _, jobs = await maintenance.prepare(client, tmp_path, {
+        note: "---\nsources: [{resource: source.md, revision: old, location: L1}]\n---\n# Note",
+        source: "# Source\nOriginal material.",
+    })
+    store = jobs.store
+    article, target = store.read(note), store.read(source)
+    with store.connect() as db:
+        observed = source_bindings.current(db, article["id"])
+        entry = observed["entries"][0]
+        receipt = operations.record(db, doc_id=article["id"], path=note, before=article["revision"],
+                                    after=article["revision"], operation="confirm_sources", reason="Legacy",
+                                    details={"source_confirmation": {"observation": observed["id"], "checks": [{
+                                        "ordinal": 0, "doc": target["id"], "occurrence": entry["occurrence_id"],
+                                        "binding": entry["binding_id"], "revision": target["revision"], "location": "",
+                                    }]}})
+    assert store.read(note)["metadata"]["source_refs"][0]["status"] == "version_unknown"
+    dependencies = catalog.dependencies
+
+    def edit_after_projection(db, doc_id):
+        refs = dependencies(db, doc_id)
+        (vault / source).write_text("# Source\nDifferent material.")
+        return refs
+
+    monkeypatch.setattr(catalog, "dependencies", edit_after_projection)
+    result = (await maintenance.current_read(client, note)).json()
+    ref = result["metadata"]["source_refs"][0]
+    assert result["stale"] and ref["status"] == "version_unknown"
+    assert ref["confirmation_receipt_id"] == receipt and ref["confirmed_location"] == ""
+    assert ref["current_revision"] != ref["confirmed_revision"] == target["revision"]
+
+
 async def test_confirming_requires_explicit_version_and_location_even_with_empty_heading_slug(client, tmp_path):
     note = "Library/note.md"
     _, _, jobs = await maintenance.prepare(client, tmp_path, {
@@ -176,6 +213,68 @@ async def test_extraction_change_at_receipt_write_rolls_back_confirmation(client
     assert response.status_code == 409, response.text
     with jobs.store.connect() as db:
         assert not db.execute("SELECT id FROM operation_receipts WHERE operation='confirm_sources'").fetchall()
+
+
+@pytest.mark.parametrize("indexed_quality", ["text", "error", "excluded", "oversized", "same_stat"])
+async def test_live_source_revert_requires_metadata_from_the_same_version(client, tmp_path, monkeypatch, indexed_quality):
+    from server.wiki import catalog
+    from server.wiki import store as store_module
+    from server.wiki.store import read_status
+
+    note, source = "Library/note.md", "Library/source.html"
+    confirmed = "<p>Confirmed evidence"
+    vault, config, jobs = await maintenance.prepare(client, tmp_path, {
+        note: "---\nsources: [{resource: source.html, revision: old, location: L1}]\n---\n# Note",
+        source: confirmed,
+        "Library/static/other.txt": "Already watched",
+    })
+    _, receipt = await confirm(client, config, jobs, note, "confirm-original")
+    store = jobs.store
+    original = store.read(source)
+    assert store.read(note)["metadata"]["source_refs"][0]["status"] == "indexed"
+
+    # A move to an asset path produces a real excluded projection for the same
+    # identity. Invalid UTF-8 produces a real extraction error.
+    live = vault / source
+    if indexed_quality == "excluded":
+        destination = vault / "Library/static/source.html"
+        live.rename(destination)
+        live = destination
+    if indexed_quality == "oversized":
+        monkeypatch.setattr(store_module, "MAX_DOCUMENT_BYTES", 512)
+        live.write_bytes(b"x" * 513)
+        store.refresh()
+        ref = store.read(note)["metadata"]["source_refs"][0]
+        assert ref["resource_error"] == "document_too_large" and ref["current_revision"] is None
+    else:
+        if indexed_quality == "same_stat":
+            live.write_text(confirmed.replace("Confirmed", "Different"))
+        else:
+            live.write_bytes(b"\xff" if indexed_quality == "error" else b"<p>Different bytes in the index")
+        indexed = store.read(original["id"])
+        assert indexed["revision"] != original["revision"]
+        expected_quality = "text" if indexed_quality == "same_stat" else indexed_quality
+        assert (read_status(indexed) if indexed_quality == "excluded" else indexed["quality"]) == expected_quality
+
+    dependencies = catalog.dependencies
+
+    def revert_after_projection(db, doc_id):
+        refs = dependencies(db, doc_id)
+        previous = live.stat()
+        live.write_text(confirmed)
+        if indexed_quality == "same_stat":
+            os.utime(live, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+            assert live.stat().st_size == previous.st_size
+        return refs
+
+    with monkeypatch.context() as race:
+        race.setattr(catalog, "dependencies", revert_after_projection)
+        current = (await maintenance.current_read(client, note)).json()
+    ref = current["metadata"]["source_refs"][0]
+    assert current["stale"] and ref["status"] == "version_unknown"
+    assert ref["confirmation_receipt_id"] == receipt["receipt_id"]
+    assert ref["current_revision"] == original["revision"]
+    assert "resource_error" not in ref
 
 
 @pytest.mark.parametrize("change,warning", [("format", "changed"), ("encoding", "version_unknown")])
@@ -511,6 +610,56 @@ async def test_confirmed_source_is_rechecked_against_an_unindexed_disk_edit(clie
     ref = current["metadata"]["source_refs"][0]
     assert edited and current["stale"] and ref["status"] == "changed"
     assert ref["confirmed_revision"] != ref["current_revision"]
+
+
+@pytest.mark.parametrize("unavailable", ["permission", "nonregular"])
+async def test_detail_preserves_confirmation_for_an_unreadable_source(client, tmp_path, monkeypatch, unavailable):
+    if unavailable == "permission" and os.geteuid() == 0:
+        pytest.skip("Needs ordinary POSIX file permissions")
+    from server.wiki import catalog
+
+    note, source = "Library/note.md", "Library/source.html"
+    vault, config, jobs = await maintenance.prepare(client, tmp_path, {
+        note: "---\nsources: [{resource: source.html, revision: old, location: L1}]\n---\n# Note",
+        source: "<p>Confirmed evidence",
+    })
+    _, receipt = await confirm(client, config, jobs, note, "confirm-readable")
+    live = vault / source
+    mode = live.stat().st_mode & 0o777
+    dependencies, opened, descriptor_open = catalog.dependencies, Path.open, os.open
+
+    def lose_access_after_sync(db, doc_id):
+        refs = dependencies(db, doc_id)
+        if unavailable == "permission":
+            live.chmod(0o000)
+        else:
+            live.unlink()
+            os.mkfifo(live)
+        return refs
+
+    def guard_fifo(file, *args, **kwargs):
+        if file == live and live.is_fifo():
+            raise AssertionError("File I/O must reject a nonregular source before blocking")
+        return opened(file, *args, **kwargs)
+
+    def guard_descriptor(file, flags, *args, **kwargs):
+        if file == live and live.is_fifo():
+            assert flags & os.O_NONBLOCK
+        return descriptor_open(file, flags, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(catalog, "dependencies", lose_access_after_sync)
+        fault.setattr(Path, "open", guard_fifo)
+        fault.setattr(os, "open", guard_descriptor)
+        try:
+            current = (await maintenance.current_read(client, note)).json()
+        finally:
+            if unavailable == "permission":
+                live.chmod(mode)
+    ref = current["metadata"]["source_refs"][0]
+    assert current["stale"] and ref["status"] == "version_unknown"
+    assert ref["confirmation_receipt_id"] == receipt["receipt_id"]
+    assert ref["current_revision"] is None
 
 
 async def test_confirmed_unversioned_source_deletion_is_stale_on_every_surface(client, tmp_path):

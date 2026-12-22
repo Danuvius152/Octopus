@@ -1,6 +1,8 @@
 import { cancelConnectorOAuth, pollConnectorOAuth, startConnectorOAuth } from "../api/connectors";
 import type { ConnectorOAuthStatusResponse } from "../api";
+import { connectorCatalog } from "./connectorCatalog";
 import { connectorInstallations } from "./connectorInstallations";
+import { isBuiltinConnectorKind, validateConnectorAuthorizeUrl } from "./externalUrls";
 import { useSessionStore } from "../stores/sessionStore";
 
 export type ConnectorOAuthFlow =
@@ -8,6 +10,7 @@ export type ConnectorOAuthFlow =
   | { kind: "starting" }
   | { kind: "waiting" }
   | { kind: "cancelling" }
+  | { kind: "confirming" }
   | { kind: "error"; message: string };
 
 /** One login owns its original credentials and late receipts, beyond its view. */
@@ -52,6 +55,7 @@ export class ConnectorOAuthOperation {
   private async terminal(result: ConnectorOAuthStatusResponse, cancelledMessage?: string) {
     // An error may also represent a lost local save acknowledgment.
     if (result.status === "success" || result.status === "error") {
+      if (this.attached) this.update({ kind: "confirming" });
       await connectorInstallations.connectionCompleted(this.account);
     }
     if (!this.attached) return;
@@ -65,10 +69,53 @@ export class ConnectorOAuthOperation {
     try {
       // Do not abort this await when the view retires: it may yield the only ID.
       const started = await startConnectorOAuth(this.account.token, kind, { installation_id: installationId });
+      if (typeof started?.login_id !== "string" || !started.login_id.trim()) {
+        throw new Error("Invalid OAuth start response");
+      }
       loginKnown = true;
       if (!this.stopping.signal.aborted) {
-        window.open(started.authorize_url, "_blank", "noopener,noreferrer");
-        this.update({ kind: "waiting" });
+        let configuredAuthorizeUrl = useSessionStore
+          .getState()
+          .connectorCatalog.find((entry) => entry.kind === kind)?.authorize_url;
+        let catalogLookupFailed = false;
+        if (!isBuiltinConnectorKind(kind) && configuredAuthorizeUrl === undefined) {
+          await new Promise<void>((resolve) => {
+            const abort = () => {
+              this.stopping.signal.removeEventListener("abort", abort);
+              resolve();
+            };
+            this.stopping.signal.addEventListener("abort", abort, { once: true });
+            void connectorCatalog.refresh().then(
+              () => {
+                this.stopping.signal.removeEventListener("abort", abort);
+                resolve();
+              },
+              () => {
+                this.stopping.signal.removeEventListener("abort", abort);
+                resolve();
+              },
+            );
+          });
+          configuredAuthorizeUrl = useSessionStore
+            .getState()
+            .connectorCatalog.find((entry) => entry.kind === kind)?.authorize_url;
+          catalogLookupFailed = configuredAuthorizeUrl === undefined;
+        }
+        if (!this.stopping.signal.aborted) {
+          const safeUrl = validateConnectorAuthorizeUrl(kind, started.authorize_url, configuredAuthorizeUrl);
+          if (!safeUrl) {
+            const result = await cancelConnectorOAuth(this.account.token, started.login_id);
+            await this.terminal(
+              result,
+              catalogLookupFailed
+                ? "Could not verify sign-in URL against connector catalog. Local connection cancelled; refresh catalog and try again."
+                : "Invalid sign-in URL returned by server. Local connection cancelled; close or try again.",
+            );
+            return;
+          }
+          window.open(safeUrl, "_blank", "noopener,noreferrer");
+          this.update({ kind: "waiting" });
+        }
       }
       const deadline = Date.now() + 5 * 60 * 1000;
       while (!this.stopping.signal.aborted && Date.now() < deadline) {

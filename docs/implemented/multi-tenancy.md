@@ -38,13 +38,38 @@ FastAPI `UserMgr` dependency (`Depends(get_user_manager)`). Overriding that one
 dependency controls account-token resolution in both paths without setting the
 global manager. Both retain real token resolution from the header, query or App
 cookie. `CurrentUser` requires an active account bearer and returns the account;
-`ScopeUser` returns its ID and also accepts an authorized signed MCP scope.
+`AccountId` projects its ID. Agent, credential, notifier, application, backend,
+account, connector and session management require an account, with existing
+administrator checks on privileged operations. Browser file and attachment
+access also requires an account. Application capabilities retain their own
+application-specific access.
+
+`ScopeUser` also accepts signed runtime callers on shared tool endpoints.
+Session callbacks require the signing session, live work and Run, selected
+mount and permission for the requested operation. They cover session schedules,
+delegation creation, follow-up, listing, cancellation and parent answers,
+background launch, summary listing and cancellation, and question creation
+and polling for that Run. Full background output, answering one's own question,
+closing it and reading the browser result require an account. Later turns may
+still inspect and cancel tasks owned by the same session. Wiki tools, including
+image inspection, require the selected tool permission on the Run in addition
+to the original Wiki task and registration checks. Wiki maintenance admission
+and retry recheck that permission in the transaction that admits the job or subscriber.
+Cancellation verifies the same permission and commits its receipt before closing
+the original worker. An account grant change fences independent workers before
+its database commit. The account writer publishes the resulting selection, or
+restores admission to the previous selection after rollback.
+The Question Owner checks the
+delegated question's child Work. When only the parent may answer, the Owner
+checks the parent's active request against the admitted question return.
+[Connector callbacks](connectors.md#current-contract-and-design-decisions)
+require a separate host signature bound to the selected installation and tool.
 For runs with an MCP input gate, the transport bearer and the host tool's
 REST callback bearer sign distinct purposes over the same scope. REST accepts
 only the callback signature. The gated MCP mount accepts only the transport
 signature and binds that purpose to transport ownership through cleanup.
 Runs without an input gate and standalone diagnostics retain the original
-signature format.
+MCP transport format. Diagnostics alone cannot claim a Run.
 Malformed/revoked tokens and disabled accounts remain refused.
 
 Account authentication selects the bearer once, in header → query → App-cookie

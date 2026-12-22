@@ -82,7 +82,7 @@ export function useSessionFork() {
     const stop = () => { current = false; unsubscribe(); };
     observers.current.add(stop);
     try {
-      const response = await accountFetch(`${window.location.origin}/api/sessions/${sid}/reset`, {
+      const response = await accountFetch(`${window.location.origin}/api/sessions/${encodeURIComponent(sid)}/reset`, {
         method: "POST", headers: { Authorization: `Bearer ${start.token}` },
       });
       if (!response.ok) {
@@ -155,7 +155,7 @@ export function useSessionFork() {
         void (async () => {
           let retry = false;
           try {
-            const response = await accountFetch(`${window.location.origin}/api/sessions/${sid}/duplicate`, {
+            const response = await accountFetch(`${window.location.origin}/api/sessions/${encodeURIComponent(sid)}/duplicate`, {
               method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${start.token}` },
               body: JSON.stringify({ label: intent.label ?? undefined }),
             });

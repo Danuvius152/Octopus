@@ -347,7 +347,7 @@ async def test_ownerless_scope_is_rejected_before_and_after_setup(tmp_path, monk
             owned = await users.create_user(username="owned", password="password2")
             owned_scope = mint("owned-diagnostic-session", user_id=owned["id"])
             client.headers["Authorization"] = "Bearer " + owned_scope
-            assert (await client.get("/api/sessions")).status_code == 200
+            assert (await client.get("/api/sessions")).status_code == 401
             assert (await client.post("/mcp/ask/mcp", json=initialize)).status_code == 200
             bearer = await users.issue_token(owned["id"])
             incoming, _, socket = await connect_ws(manager, bearer)

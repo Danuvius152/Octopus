@@ -834,7 +834,7 @@ def run(args, *, max_bytes: int | None = None, output: Path | None = None) -> in
             result["passed"] = False
             result["errors"].append("Selected login/configuration changed during acceptance")
         report = output / "result.json"
-        report.write_text(json.dumps(result, indent=2) + "\n")
+        atomic_json(report, result)
         if proxy is not None:
             print(traffic_line("run", result["network"]["bytes_from_client"],
                                result["network"]["bytes_from_upstream"]), flush=True)

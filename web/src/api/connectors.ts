@@ -1,4 +1,5 @@
 import { accountFetch as fetch } from "../lib/accountFetch";
+import { readPlainJson as json } from "./http";
 /** Typed fetch wrappers for the /api/connectors routes (connectors.md §5.5).
  *
  * Installations are global; enablement is agent-scoped. The OAuth install is
@@ -22,16 +23,6 @@ const API = window.location.origin;
 
 function authHeaders(token: string): HeadersInit {
   return { "Content-Type": "application/json", Authorization: `Bearer ${token}` };
-}
-
-async function json<T>(res: Response): Promise<T> {
-  if (!res.ok) {
-    const body = await res.json().catch(() => null);
-    const detail =
-      body && typeof body.detail === "string" ? body.detail : `HTTP ${res.status}`;
-    throw new Error(detail);
-  }
-  return res.json() as Promise<T>;
 }
 
 /** Only the original OAuth operation may observe these receipts after sign-out.
@@ -92,7 +83,7 @@ export async function pollConnectorOAuth(
   loginId: string,
   signal?: AbortSignal,
 ): Promise<ConnectorOAuthStatusResponse> {
-  return oauthJson(`/api/connectors/oauth/status/${loginId}`, {
+  return oauthJson(`/api/connectors/oauth/status/${encodeURIComponent(loginId)}`, {
     headers: authHeaders(token),
     signal,
   });
@@ -115,7 +106,7 @@ export async function updateInstallation(
   body: UpdateConnectorRequest
 ): Promise<ConnectorInstallationInfo> {
   return json(
-    await fetch(`${API}/api/connectors/${id}`, {
+    await fetch(`${API}/api/connectors/${encodeURIComponent(id)}`, {
       method: "PATCH",
       headers: authHeaders(token),
       body: JSON.stringify(body),
@@ -124,7 +115,7 @@ export async function updateInstallation(
 }
 
 export async function deleteInstallation(token: string, id: string): Promise<void> {
-  const res = await fetch(`${API}/api/connectors/${id}`, {
+  const res = await fetch(`${API}/api/connectors/${encodeURIComponent(id)}`, {
     method: "DELETE",
     headers: authHeaders(token),
   });
@@ -136,7 +127,7 @@ export async function getOAuthClient(
   kind: string
 ): Promise<ConnectorOAuthClientInfo> {
   return json(
-    await fetch(`${API}/api/connectors/${kind}/oauth-client`, {
+    await fetch(`${API}/api/connectors/${encodeURIComponent(kind)}/oauth-client`, {
       headers: authHeaders(token),
     })
   );
@@ -149,7 +140,7 @@ export async function setOAuthClient(
   clientSecret: string
 ): Promise<ConnectorOAuthClientInfo> {
   return json(
-    await fetch(`${API}/api/connectors/${kind}/oauth-client`, {
+    await fetch(`${API}/api/connectors/${encodeURIComponent(kind)}/oauth-client`, {
       method: "PUT",
       headers: authHeaders(token),
       body: JSON.stringify({ client_id: clientId, client_secret: clientSecret }),
@@ -177,7 +168,7 @@ export async function deleteCustomConnector(
   token: string,
   kind: string
 ): Promise<void> {
-  const res = await fetch(`${API}/api/connectors/custom/${kind}`, {
+  const res = await fetch(`${API}/api/connectors/custom/${encodeURIComponent(kind)}`, {
     method: "DELETE",
     headers: authHeaders(token),
   });

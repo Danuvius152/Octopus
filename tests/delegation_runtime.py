@@ -20,7 +20,7 @@ from tests.harness_profiles import PrivateModel, process_profile, session_turn_a
 
 
 @pytest.fixture
-async def notification_runtime(tmp_path, monkeypatch, octopus_write_consumers):
+async def notification_runtime(tmp_path, monkeypatch):
     database = Database(str(tmp_path / "delegations.sqlite3"))
     await database.initialize()
     owner, _ = await create_account(database, extra_roots=[tmp_path])
@@ -40,7 +40,7 @@ async def notification_runtime(tmp_path, monkeypatch, octopus_write_consumers):
         "while not gate.exists(): time.sleep(.005)\n"
         "print(json.dumps({'type':'turn.completed','usage':{'input_tokens':1,'output_tokens':1}}),flush=True)\n"
     )
-    peer = PrivateModel(model, monkeypatch, octopus_write_consumers)
+    peer = PrivateModel(model, monkeypatch)
     starts, receipts, frames = [], [], []
     questioned = set()
     question_entered, release_question = asyncio.Event(), asyncio.Event()

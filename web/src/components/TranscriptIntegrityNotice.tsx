@@ -10,7 +10,7 @@ export function TranscriptIntegrityNotice({ sessionId }: { sessionId: string }) 
     setDownloading(true);
     setError("");
     try {
-      const response = await fetch(`/api/sessions/${sessionId}/transcript-export`, {
+      const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/transcript-export`, {
         headers: { Authorization: `Bearer ${useSessionStore.getState().token}` },
       });
       if (!response.ok) throw new Error("Could not export this transcript. Try again.");

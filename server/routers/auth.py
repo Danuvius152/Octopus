@@ -21,9 +21,9 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from ..auth import verify_token
 from ..config import settings
 from ..deps import (
+    AccountId,
     AdminUser,
     AuthenticatedAccount,
-    ScopeUser,
     UserMgr,
 )
 from ..models import (
@@ -229,7 +229,7 @@ async def change_password(
 @router.get("/identity", response_model=IdentityResponse)
 async def identity(
     users: UserMgr,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ) -> IdentityResponse:
     """The current account's sidebar label."""
@@ -246,7 +246,7 @@ async def identity(
 
 @router.get("/workspace", response_model=WorkspaceInfo)
 async def workspace(
-    users: UserMgr, user_id: ScopeUser = None, _: str = Depends(verify_token),
+    users: UserMgr, user_id: AccountId = None, _: str = Depends(verify_token),
 ) -> WorkspaceInfo:
     """Where this account may work.
 

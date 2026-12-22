@@ -289,6 +289,41 @@ def writer_runtime(request):
     return request.param, request.getfixturevalue("claude_runtime" if request.param == "claude" else "native_runtime")
 
 
+async def test_assembled_schedule_tool_uses_only_its_live_session(writer_runtime, tmp_path, monkeypatch):
+    from server.routers import schedules
+
+    backend, runtime = writer_runtime
+    manager, db, session = runtime[:3]
+    deps.set_user_manager(UserManager(db))
+    await db.update_agent(session.agent_id, mcp_servers=["schedule"])
+    monkeypatch.setattr(schedules, "_db", db)
+    api = await start_callback_api(schedules.session_router, overrides={deps.get_session_manager: lambda: manager},
+                                   readiness_token=mint("ready", user_id=session.user_id))
+    monkeypatch.setattr(settings, "port", api.port)
+    try:
+        if backend == "claude":
+            (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+            await manager.start_message(session.id, "A")
+            await inputs(tmp_path, 1)
+            await until(lambda: session._steer_open)
+            starts = runtime[3]
+        else:
+            await active_root(runtime, tmp_path)
+            starts = runtime[4]
+        entry, = [e for e in starts[0].mcp_servers if e.key == "schedule"]
+        async with client(entry) as tools:
+            result = await tools.call_tool("list", {})
+            assert not result.isError and result.content[0].text == "No schedules set up for this agent yet."
+            await manager.interrupt(session.id)
+        async with httpx.AsyncClient() as http:
+            response = await http.get(f"http://127.0.0.1:{api.port}/api/sessions/{session.id}/schedules",
+                                      headers={"Authorization": f"Bearer {entry.credential}"})
+            assert response.status_code == 401
+    finally:
+        (tmp_path / "native-finish").touch()
+        await api.stop()
+
+
 @pytest.mark.parametrize("order", ["unbind", "written", "application", "stop-after-requeue"])
 async def test_original_writer_orders_steer_against_revocation(writer_runtime, order, tmp_path, monkeypatch):
     backend, runtime = writer_runtime
@@ -907,9 +942,9 @@ async def test_codex_github_write_receipt_after_slow_rotation(native_runtime, tm
     # fits its own budget, but 34s for the token plus 28s exceeds 60s.
     scale = 0.02
 
-    async def queued_token(*args):
+    async def queued_token(*args, **kwargs):
         await asyncio.sleep(20 * scale)
-        return await get_token(*args)
+        return await get_token(*args, **kwargs)
 
     async def upstream(transport, request):
         if request.url.host == "127.0.0.1":

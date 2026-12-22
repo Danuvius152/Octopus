@@ -168,24 +168,34 @@ def restore_after(store, entry):
     return {relative: raw}
 
 
-def verify_restore_binding(db, entry, moved):
+def verify_restore_binding(db, entry, moved) -> bool:
+    """Return whether the original transfer already committed."""
     item = entry["restore_input"]
     relative = item["path"]
     row = db.execute("SELECT * FROM app_trash WHERE trash_id=?", (entry["trash_id"],)).fetchone()
-    if (dict(row) if row else None) == entry["restored"]:
-        return
-    # A nullable legacy binding can also have been consumed. Require the
-    # exact operation's committed history and the same destination object.
     change = uuid.uuid5(uuid.NAMESPACE_URL, f"{entry['id']}:{relative}").hex
-    replay = db.execute("""
-        SELECT i.id FROM changes c JOIN change_retention r ON r.change_id=c.id
-        JOIN document_identities i ON i.id=r.document_id AND i.path=c.path
-        WHERE c.id=? AND c.status='applied' AND c.reason='restore'
-          AND c.path=? AND c.after_hash=? AND i.file_key=?
-    """, (change, relative, item["hash"], item["file_key"])).fetchone()
-    if (not moved or row or not replay or not entry["restored"]
-            or entry["restored"].get("document_id") not in (None, replay["id"])):
+    committed = db.execute("""
+        SELECT c.status,c.reason,c.actor,c.path,c.before_hash,c.after_hash,
+               r.document_id,i.path AS bound_path,i.file_key
+        FROM changes c LEFT JOIN change_retention r ON r.change_id=c.id
+        LEFT JOIN document_identities i ON i.id=r.document_id
+        WHERE c.id=?
+    """, (change,)).fetchone()
+    if committed is None:
+        if (dict(row) if row else None) != entry["restored"]:
+            raise conflict("restore binding changed")
+        return False
+    # Missing trash rows are valid at first admission and after commit. The
+    # original history determines whether this is a replay in either case.
+    expected_doc = (entry["restored"] or {}).get("document_id")
+    if (not moved or row is not None or committed["status"] != "applied"
+            or committed["reason"] != "restore" or committed["actor"] != entry["actor"]
+            or committed["path"] != relative or committed["before_hash"] is not None
+            or committed["after_hash"] != item["hash"] or committed["bound_path"] != relative
+            or committed["file_key"] != item["file_key"]
+            or expected_doc not in (None, committed["document_id"])):
         raise conflict("restore binding changed")
+    return True
 
 
 def bind_delete(history, entry, before, after):

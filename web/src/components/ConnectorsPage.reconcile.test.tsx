@@ -20,7 +20,7 @@ const deferred = <T = Response,>() => {
   return { promise, resolve };
 };
 function otherRequest(path: string): Response {
-  if (path === "/api/connectors/catalog") return Response.json([{ kind: "fake", display_name: "Fake", available: true }]);
+  if (path === "/api/connectors/catalog") return Response.json([{ kind: "fake", display_name: "Fake", available: true, authorize_url: "https://fake.test/auth" }]);
   if (path === "/api/backends") return Response.json(backendCatalogFixture(["codex"]));
   return Response.json([]);
 }
@@ -83,7 +83,7 @@ it("deleting a custom definition removes all its installations and retires old l
       deleted = true; return Promise.resolve(new Response(null, { status: 204 }));
     }
     if (path === "/api/connectors/catalog") return Promise.resolve(Response.json(deleted ? [] : [
-      { kind: "fake", display_name: "Fake", available: true, custom: true },
+      { kind: "fake", display_name: "Fake", available: true, custom: true, authorize_url: "https://fake.test/auth" },
     ]));
     if (path === "/api/connectors") return deleted ? Promise.resolve(Response.json([rows[2]])) : old.promise;
     return Promise.resolve(otherRequest(path));

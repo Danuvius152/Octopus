@@ -27,7 +27,7 @@ from scripts.backend_inputs import (
     backend_uses_path,
     formal_backend_environment,
 )
-from scripts.backend_ledger import Ledger, read_ledger
+from scripts.backend_ledger import read_whole_gate_pass
 from scripts.backend_pytest import TestCase as PytestCase
 from scripts.backend_pytest import (
     native_cases,
@@ -37,8 +37,6 @@ from scripts.backend_pytest import (
 from scripts.contract_inputs import HOOK_PATHS, SNAPSHOT_PATHS
 from tests.check_fixtures import (
     PROJECT,
-    active_failures,
-    assert_only_failure_added,
     backend_check,
     commit_fixture,
     commit_with_contracts,
@@ -377,8 +375,7 @@ def test_vitest_reporter_invalidates_shared_backend_coverage(pytest_checkout, tm
     shutil.copyfile(PROJECT / "web/tests/vitestEvidence.ts", reporter)
     git(root, env, "add", "--", "web/tests")
     commit_fixture(root, env)
-    selected = {"tests/test_gate.py"}
-    baseline = backend_inputs(root, output=tmp_path / "baseline").shared_key(selected, "same-env")
+    baseline = backend_environment_inputs.json_digest(backend_inputs(root, output=tmp_path / "baseline").files)
 
     if change == "renamed":
         reporter.rename(reporter.with_name("moved.ts"))
@@ -391,11 +388,11 @@ def test_vitest_reporter_invalidates_shared_backend_coverage(pytest_checkout, tm
 
     relevant = change != "unrelated"
     local = backend_inputs(root, output=tmp_path / "local")
-    assert (local.shared_key(selected, "same-env") != baseline) is relevant
+    assert (backend_environment_inputs.json_digest(local.files) != baseline) is relevant
     git(root, env, "add", "-A", "--", "web/tests")
     staged = backend_inputs(root, output=tmp_path / "staged", all_gates=True)
     assert bool(staged.git.staged & staged.git.indexed_inputs(root, backend_uses_path)) is relevant
-    assert (staged.for_ledger().shared_key(selected, "same-env") != baseline) is relevant
+    assert (backend_environment_inputs.json_digest(staged.for_ledger().files) != baseline) is relevant
 
 
 def test_index_link_resolution_decides_skip_versus_reject(pytest_checkout, tmp_path):
@@ -425,139 +422,6 @@ def test_index_link_resolution_decides_skip_versus_reject(pytest_checkout, tmp_p
     assert "tests/fixture" in snap2.staged_differences(root, runner.git_bytes, generated_root="web/dist")
 
 
-def test_cross_head_selection_is_independent_of_local_edits(pytest_checkout, tmp_path):
-    root, env = pytest_checkout
-    first, second = "tests/test_gate.py", "tests/test_other.py"
-    original = "def test_one(): pass\n"
-    (root / first).write_text(original)
-    (root / second).write_text("def test_two(): pass\n")
-    git(root, env, "add", "--", "tests")
-    commit_fixture(root, env)
-
-    def snapshot():
-        return backend_inputs(root, output=tmp_path / "out")
-
-    before = snapshot()
-    ledger = Ledger(before.git.head, "", {first, second}, {name: before.files[name] for name in (first, second)})
-    (root / "notes.md").touch()
-    git(root, env, "add", "--", "notes.md")
-    commit_fixture(root, env)
-    assert ledger.pending(root, snapshot())[1] == ()
-    (root / second).write_text("def test_local(): pass\n")
-    assert ledger.pending(root, snapshot())[1] == (second,)
-    git(root, env, "restore", "--", second)
-    (root / first).write_text("def test_new_revision(): pass\n")
-    git(root, env, "add", "--", first)
-    commit_fixture(root, env)
-    (root / "untracked.md").touch()
-    assert ledger.pending(root, snapshot())[1] == ("tests/",)
-    # Even reverting the changed file locally cannot conceal a revision switch.
-    (root / first).write_text(original)
-    (root / second).write_text("def test_local(): pass\n")
-    git(root, env, "add", "--", second)
-    assert ledger.pending(root, snapshot())[1] == ("tests/",)
-
-
-@pytest.mark.parametrize("rename", [False, True])
-def test_committing_a_verified_removal_preserves_selection(pytest_checkout, tmp_path, rename):
-    root, env = pytest_checkout
-    first, second, moved = "tests/test_gate.py", "tests/test_other.py", "tests/test_moved.py"
-    original = (root / first).read_bytes()
-    (root / second).write_text("def test_other(): pass\n")
-    git(root, env, "add", "--", "tests")
-    commit_fixture(root, env)
-
-    def snapshot():
-        return backend_inputs(root, output=tmp_path / "out")
-
-    def coverage(inputs, files):
-        return Ledger(inputs.git.head, inputs.shared_key(files, "env"), files,
-                      {name: inputs.files[name] for name in files})
-
-    prior = coverage(snapshot(), {first, second})
-    if rename:
-        git(root, env, "mv", "--", first, moved)
-    else:
-        git(root, env, "rm", "--", first)
-    verified = coverage(snapshot(), {second, moved} if rename else {second})
-    commit_fixture(root, env)
-    current = snapshot()
-    assert verified.matches_shared_inputs(current, "env")
-    assert verified.pending(root, current)[1] == ()
-    (root / second).write_text("def test_edited(): pass\n")
-    assert verified.pending(root, snapshot())[1] == (second,)
-    # Restore the pre-commit layout locally. Its old coverage cannot conceal
-    # the removal in HEAD, even when every worktree file matches that record.
-    if rename:
-        (root / moved).unlink()
-    (root / second).write_text("def test_other(): pass\n")
-    (root / first).write_bytes(original)
-    restored = snapshot()
-    assert prior.matches_shared_inputs(restored, "env")
-    assert prior.pending(root, restored)[1] == ("tests/",)
-
-
-def test_local_restore_of_shared_input_cannot_hide_a_revision_switch(pytest_checkout, tmp_path):
-    root, env = pytest_checkout
-    shared = root / "tests/conftest.py"
-    shared.write_text("# old fixture\n")
-    git(root, env, "add", "--", "tests")
-    commit_fixture(root, env)
-    before = backend_inputs(root, output=tmp_path / "out")
-    name = "tests/test_gate.py"
-    ledger = Ledger(before.git.head, before.shared_key({name}, "env"), {name}, {name: before.files[name]})
-    shared.write_text("# new fixture\n")
-    git(root, env, "add", "--", "tests")
-    commit_fixture(root, env)
-    shared.write_text("# old fixture\n")
-    current = backend_inputs(root, output=tmp_path / "out")
-    assert ledger.matches_shared_inputs(current, "env")
-    assert ledger.pending(root, current)[1] == ("tests/",)
-
-
-def test_cross_head_converted_content_is_not_identified_by_its_clean_blob(pytest_checkout, tmp_path):
-    root, env = pytest_checkout
-    name = "tests/test_gate.py"
-    (root / ".gitattributes").write_text(f"{name} text eol=crlf\n")
-    (root / name).write_bytes(b"def test_first(): pass\r\n")
-    git(root, env, "add", "--", ".gitattributes", name)
-    before = backend_inputs(root, output=tmp_path / "out")
-    ledger = Ledger(before.git.head, "", {name}, {name: before.files[name]})
-    commit_fixture(root, env)
-    (root / name).write_bytes(b"def test_second(): pass\r\n")
-    assert ledger.pending(root, backend_inputs(root, output=tmp_path / "out"))[1] == ("tests/",)
-
-
-def test_only_independent_cases_can_be_supplemented_after_cold_publication(pytest_checkout, tmp_path):
-    root, env = pytest_checkout
-    case = "tests/test_session_fork.py"
-    peer = "tests/test_codex_app_server_fork.py"
-    helper = "tests/session_fork_support.py"
-    subprocess_target = "tests/test_account_setup.py"
-    selected = {case, peer, subprocess_target, "tests/test_service_layout.py"}
-    for name in (*selected, helper):
-        (root / name).touch()
-    (root / subprocess_target).write_text("def test_compete(): pass\n")
-    git(root, env, "add", "--", "tests")
-    output = tmp_path / "evidence"
-    initial = backend_inputs(root, output=output, all_gates=True).for_ledger()
-    ledger = Ledger(initial.git.head, initial.shared_key(selected, "env"), selected,
-                    {name: initial.files[name] for name in selected})
-
-    (root / case).write_text("# independent case fix\n")
-    edited = backend_inputs(root, output=output)
-    assert ledger.matches_shared_inputs(edited, "env")
-    assert ledger.pending(root, edited)[1] == (case,)
-
-    (root / case).write_text("")
-    (root / helper).write_text("# shared fixture fix\n")
-    assert not ledger.matches_shared_inputs(backend_inputs(root, output=output), "env")
-
-    (root / helper).write_text("")
-    (root / subprocess_target).write_text("def test_renamed(): pass\n")
-    assert not ledger.matches_shared_inputs(backend_inputs(root, output=output), "env")
-
-
 def test_backend_ledger_rules_and_invalidation_seams(pytest_checkout, tmp_path, monkeypatch):
     root, env = pytest_checkout
     monkeypatch.setattr(runner, "formal_inputs", lambda *_: "fixed-env")
@@ -567,7 +431,6 @@ def test_backend_ledger_rules_and_invalidation_seams(pytest_checkout, tmp_path, 
     commit_fixture(root, env)
 
     calls: list[tuple[str, ...]] = []
-    outcomes: list[set[str]] = []
 
     def fake_native(gate, output, row, snapshot, save, targets, *_):
         calls.append(targets)
@@ -578,10 +441,7 @@ def test_backend_ledger_rules_and_invalidation_seams(pytest_checkout, tmp_path, 
         row["evidence"] = runner.Evidence(row["report"])
         row["evidence"].read(Path(row["report"]))
         files = {"tests/test_gate.py", "tests/test_other.py"} if targets == ("tests/",) else set(targets)
-        if outcomes:
-            files = outcomes.pop(0)
-        selection = {name: runner.FileSelection(snapshot.files[name], [name + "::test_ok"]) for name in files}
-        return runner.NativeBackendResult(selection, {}, can_reuse_files=True, streams_complete=True)
+        return runner.NativeBackendResult(frozenset(files), len(files), {}, streams_complete=True)
 
     monkeypatch.setattr(runner, "run_native_backend", fake_native)
     gate = make_backend_gate(root)
@@ -590,7 +450,7 @@ def test_backend_ledger_rules_and_invalidation_seams(pytest_checkout, tmp_path, 
     # Incompatible ledger version triggers a fresh full run.
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
     ledger_path.write_text('{"version": 99}')
-    assert read_ledger(ledger_path) is None
+    assert read_whole_gate_pass(ledger_path) is None
     assert runner.run_checks(root, [gate], tmp_path / "incompat") == 0
     assert calls == [("tests/",)]
 
@@ -615,33 +475,33 @@ def test_backend_ledger_rules_and_invalidation_seams(pytest_checkout, tmp_path, 
     assert runner.run_checks(root, [gate], tmp_path / "head-docs-only") == 0
     assert len(calls) == 3  # Reused without running pytest.
 
-    # New test-case import is rejected before supplementing.
+    # New test-case import is rejected before running pytest.
     (root / "tests/test_gate.py").write_text("from tests.test_other import test_two\ndef test_v2(): test_two()\n")
     assert runner.run_checks(root, [gate], tmp_path / "bad-import") == 1
     bad_gate = json.loads((tmp_path / "bad-import/results.json").read_text())["gates"][0]
     assert "tests.test_other:test_two" in bad_gate["reason"]
     assert len(calls) == 3
 
-    # Incremental file losing its last selected test triggers pytest-rebuild.
-    (root / "tests/test_gate.py").write_text("import pytest\n@pytest.mark.real\ndef test_live(): pass\n")
-    outcomes.extend([set(), {"tests/test_other.py"}])
-    assert runner.run_checks(root, [gate], tmp_path / "live-only") == 0
-    assert calls[-2:] == [("tests/test_gate.py",), ("tests/",)]
-    rebuilt = json.loads((tmp_path / "live-only/results.json").read_text())["gates"][0]
-    assert rebuilt["reason"] == "an incremental file no longer has selected tests"
-    assert list(json.loads(ledger_path.read_text())["sources"]) == [str(tmp_path / "live-only/pytest-rebuild.xml")]
-    # Subsequent edit to the unselected live file invalidates shared inputs.
-    (root / "tests/test_gate.py").write_text("import pytest\n@pytest.mark.real\ndef test_live(): assert True\n")
-    outcomes.append({"tests/test_other.py"})
-    assert runner.run_checks(root, [gate], tmp_path / "live-edit") == 0
-    assert json.loads((tmp_path / "live-edit/results.json").read_text())["gates"][0]["reason"] == "shared backend inputs changed"
+    # Editing a single independent test file triggers a full rerun (whole-gate model).
+    (root / "tests/test_gate.py").write_text("def test_v3(): pass\n")
+    assert runner.run_checks(root, [gate], tmp_path / "single-file-edit") == 0
+    assert calls[-1] == ("tests/",)
+    single_row = json.loads((tmp_path / "single-file-edit/results.json").read_text())["gates"][0]
+    assert (single_row["action"], single_row["executed_files"], single_row["reused_files"]) == ("run", 2, 0)
+    assert single_row["reason"] == "backend inputs changed"
 
-    # Ledger publication failure preserves pass with cache_warning; next run supplements.
+    # Corrupt ledger automatically triggers a cold run without blocking.
+    ledger_path.write_text("{")
+    assert read_whole_gate_pass(ledger_path) is None
+    assert runner.run_checks(root, [gate], tmp_path / "corrupt-ledger") == 0
+    assert calls[-1] == ("tests/",)
+
+    # Ledger publication failure preserves pass with cache_warning; next run re-runs full gate.
     (root / "tests/test_other.py").write_text("def test_two_b(): pass\n")
     real_atomic = runner.atomic_json
 
     def fail_ledger_publish(path, value, **kwargs):
-        if path.name == "backend.json" and "tests/test_other.py" in value["passed"]:
+        if path.name == "backend.json":
             raise OSError("unwritable ledger")
         return real_atomic(path, value, **kwargs)
 
@@ -652,7 +512,7 @@ def test_backend_ledger_rules_and_invalidation_seams(pytest_checkout, tmp_path, 
     monkeypatch.setattr(runner, "atomic_json", real_atomic)
     assert runner.run_checks(root, [gate], tmp_path / "pub-retry") == 0
     retry_row = json.loads((tmp_path / "pub-retry/results.json").read_text())["gates"][0]
-    assert (retry_row["action"], retry_row["executed_files"]) == ("supplement", 1)
+    assert (retry_row["action"], retry_row["executed_files"]) == ("run", 2)
 
     # Cold --release and linked worktree never share or overwrite the primary worktree ledger.
     before_bytes = ledger_path.read_bytes()
@@ -684,7 +544,7 @@ def test_backend_ledger_rules_and_invalidation_seams(pytest_checkout, tmp_path, 
     assert runner.run_checks(root, [gate], tmp_path / "env-drift", fresh=True) == 1
     drift_report = json.loads((tmp_path / "env-drift/results.json").read_text())
     assert drift_report["inputs_changed"] and drift_report["changed_paths"] == ["tests/test_other.py"]
-    assert not json.loads(ledger_path.read_text())["passed"]
+    assert not ledger_path.exists()
 
     monkeypatch.setattr(runner, "formal_inputs", lambda *_: "fixed-env")
     later_gate = runner.Gate(
@@ -908,12 +768,13 @@ def test_backend_hits_depend_only_on_their_original_attempts(pytest_checkout, tm
 
     original = check("first", [a, b, c])
     (root / a).write_text("def test_ok(): assert True\n")
-    changed = check("edit", [a])
+    changed = check("edit", [a, b, c])
     junit = Path(original["report"])
     data = junit.read_bytes()
     junit.write_bytes(data.replace(b"test_ok", b"test_no"))
     assert junit.stat().st_size == len(data) and junit.read_bytes() != data
-    rebuilt = check("replaced", [b, c])
+    # Editing original report does not affect the newer whole-gate pass.
+    check("still-hit", [])
     read = Path.read_bytes
     reads = []
 
@@ -924,18 +785,18 @@ def test_backend_hits_depend_only_on_their_original_attempts(pytest_checkout, tm
     with monkeypatch.context() as patch:
         patch.setattr(Path, "read_bytes", count_reads)
         hit = check("hit", [])
-    assert set(hit["sources"]) == {changed["report"], rebuilt["report"]}
-    assert reads.count(Path(rebuilt["report"])) == 1
+    assert hit["sources"] == [changed["report"]]
+    assert reads.count(Path(changed["report"])) == 1
     (tmp_path / "hit/results.json").unlink()
     (tmp_path / "first/results.json").unlink()
     check("direct", [])
     Path(changed["execution_context"]).unlink()
-    check("missing", [a])
+    check("missing", [a, b, c])
     ledger = root / ".git/octopus-check/backend.json"
     saved = json.loads(ledger.read_text())
-    del saved["sources"][rebuilt["report"]]["proof"]
+    saved["proof"] = {}
     ledger.write_text(json.dumps(saved))
-    check("unknown", [b, c])
+    check("unknown", [a, b, c])
 
 
 def test_late_timing_change_keeps_native_verdict_without_publishing(pytest_checkout, tmp_path, monkeypatch):
@@ -958,7 +819,7 @@ def test_late_timing_change_keeps_native_verdict_without_publishing(pytest_check
     assert not (root / ".git/octopus-check/backend.json").exists()
 
 
-@pytest.mark.parametrize("phase", ["read", "reuse", "supplement"])
+@pytest.mark.parametrize("phase", ["read", "reuse"])
 def test_original_report_change_prevents_settlement(pytest_checkout, tmp_path, monkeypatch, phase):
     root, _ = pytest_checkout
     monkeypatch.setattr(runner, "__file__", str(root / "scripts/check_runner.py"))
@@ -985,8 +846,6 @@ def test_original_report_change_prevents_settlement(pytest_checkout, tmp_path, m
         output = first
     else:
         assert runner.run_checks(root, [gate], first) == 0
-        if phase == "supplement":
-            peer.write_text("def test_edited(): pass\n")
 
         def remove_after_selection(receipt):
             if receipt["state"] == "incomplete" and receipt["gates"][0]["status"] == "passed":
@@ -1084,11 +943,10 @@ def test_gate(value): assert value != Path({str(failing)!r}).read_text()
     case.write_text("def test_other_input(): pass\n")
     for _ in range(5):
         assert runner.run_checks(root, [gate]) == 0
-    failure = active_failures(json.loads(ledger.read_text()))["tests/test_gate.py"]
+    assert read_whole_gate_pass(ledger) is not None
+    assert (first / "pytest.xml").is_file()
     assert (latest / "pytest.xml").is_file()
-    a, b = ("tests/test_gate.py::test_gate[" + value + "]" for value in ("A", "B"))
-    assert [Path(path).parent for path in failure["phase_reports"][a]["call"]] == [first, latest]
-    assert [Path(path).parent for path in failure["phase_reports"][b]["call"]] == [other]
+    assert (other / "pytest.xml").is_file()
 
     before = set(runs.iterdir())
     saved = ledger.read_bytes()
@@ -1107,8 +965,8 @@ def test_gate(value): assert value != Path({str(failing)!r}).read_text()
     failing.write_text("")
     case.write_text(original)
     assert runner.run_checks(root, [gate]) == 0
-    assert not json.loads(ledger.read_text())["failed"]
-    assert (first / "pytest.xml").exists() and (other / "pytest.xml").exists() and not latest.exists()
+    assert read_whole_gate_pass(ledger) is not None
+    assert (first / "pytest.xml").exists() and (other / "pytest.xml").exists() and (latest / "pytest.xml").exists()
 
 
 def test_default_cleanup_excludes_waiters_and_unfinished_terminals(vitest_checkout, tmp_path, monkeypatch):
@@ -1412,6 +1270,65 @@ def test_formal_backend_reuses_standard_path_aliases(monkeypatch, tmp_path):
     assert runner.formal_inputs(PROJECT, "loadfile") == before
 
 
+def test_formal_backend_tracks_shell_forwarding_target_same_version_and_rejects_dynamic_exec(monkeypatch, tmp_path):
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    link = tmp_path / "active-bun"
+    wrapper = shim / "bun"
+    wrapper.write_text(f'#!/bin/sh\nexec "{link}" "$@"\n')
+    wrapper.chmod(0o755)
+    t1 = tmp_path / "bun-one"
+    t2 = tmp_path / "bun-two"
+    for target in (t1, t2):
+        target.write_text("#!/bin/sh\necho 1.0.0\n")
+        target.chmod(0o755)
+    link.symlink_to(t1)
+    monkeypatch.setenv("PATH", os.pathsep.join((str(shim), *os.get_exec_path())))
+    first = runner.formal_inputs(PROJECT, "loadfile")
+    link.unlink()
+    link.symlink_to(t2)
+    second = runner.formal_inputs(PROJECT, "loadfile")
+    assert first != second
+
+    wrapper.write_text('#!/bin/sh\nexec "$DYNAMIC_BUN" "$@"\n')
+    with pytest.raises(ValueError, match="Cannot verify backend tool executable target"):
+        runner.formal_inputs(PROJECT, "loadfile")
+
+
+def test_formal_backend_tracks_nested_shell_wrapper_and_rejects_fail_open_forms(monkeypatch, tmp_path):
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    outer = shim / "bun"
+    inner = tmp_path / "inner.sh"
+    target = tmp_path / "active-bun"
+    t1, t2 = tmp_path / "bun-one", tmp_path / "bun-two"
+    for item in (t1, t2):
+        item.write_text("#!/bin/sh\necho 1.0.0\n")
+        item.chmod(0o755)
+    target.symlink_to(t1)
+    inner.write_text(f'#!/bin/sh\nexec "{target}" "$@"\n')
+    outer.write_text(f'#!/bin/sh\nexec /bin/sh "{inner}" "$@"\n')
+    outer.chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join((str(shim), *os.get_exec_path())))
+    first = runner.formal_inputs(PROJECT, "loadfile")
+    target.unlink()
+    target.symlink_to(t2)
+    second = runner.formal_inputs(PROJECT, "loadfile")
+    assert first != second
+
+    for body in (
+        "#!/bin/sh\n" + ("# padding\n" * 900) + f'exec "{t1}" "$@"\n',
+        f'#!/bin/sh\ncd /tmp; exec "{t1}" "$@"\n',
+        '#!/bin/sh\nexec ~/bin/bun "$@"\n',
+        '#!/bin/sh\nexec \\\n  /bin/echo "$@"\n',
+        f'#!/bin/sh\nexec env FOO=1 "{t1}" "$@"\n',
+        '#!/bin/sh\nexec /bin/sh "$@"\n',
+    ):
+        outer.write_text(body)
+        with pytest.raises(ValueError, match="Cannot verify backend tool executable target"):
+            runner.formal_inputs(PROJECT, "loadfile")
+
+
 def test_staged_backend_reuses_path_order_independent_of_tool_precedence(pytest_checkout, tmp_path):
     root, env = pytest_checkout
     system_git = shutil.which("git", path=os.defpath)
@@ -1446,8 +1363,8 @@ def test_staged_backend_reuses_path_order_independent_of_tool_precedence(pytest_
 
 
 @pytest.mark.parametrize(("failure", "reason"), [
-    ("os._exit(17)", "workers did not finish normally"),
-    ("assert False", "shared backend inputs changed"),
+    ("os._exit(17)", "named test case"),
+    ("assert False", "backend environment changed"),
 ])
 def test_staged_backend_without_passes_preserves_other_environment_pass(pytest_checkout, tmp_path, failure, reason):
     root, env = pytest_checkout
@@ -1469,10 +1386,7 @@ def test_staged_backend_without_passes_preserves_other_environment_pass(pytest_c
     )
     assert failed.returncode != 0 and row["status"] == "failed"
     assert reason in row["reason"]
-    if failure == "assert False":
-        assert_only_failure_added(ledger, before, row)
-    else:
-        assert ledger.read_bytes() == before
+    assert ledger.read_bytes() == before
     reused, row = backend_check(root, original, tmp_path / "return-to-original", staged=True)
     assert reused.returncode == 0, reused.stdout + reused.stderr
     assert (row["executed_files"], row["reused_files"]) == (0, 1)
@@ -1495,115 +1409,13 @@ def test_backend_plan_does_not_collect_or_create_a_ledger(pytest_checkout, tmp_p
     before = index.stat()
     plan = backend_plan(root, env)
     assert plan["targets"] == ["tests/"] and plan["nodes"] is None
-    assert plan["reused_files"] == [] and plan["reason"] == "no usable backend ledger"
-    assert plan["ledger_head"] is plan["recorded_passes"] is plan["shared_inputs_match"] is None
-    assert plan["reusable_count"] == 0 and plan["latest_failure"] is None
+    assert plan["sources"] == [] and plan["reason"] == "no usable backend ledger"
+    assert plan["ledger_head"] is plan["inputs_match"] is plan["environment_changed"] is plan["capabilities_changed"] is None
+    for removed in ("reused_files", "delivery_parent", "delivery_workers", "reusable_count",
+                    "recorded_passes", "shared_inputs_match", "latest_failure", "gaps"):
+        assert removed not in plan
     assert not marker.exists() and not (root / ".git/octopus-check").exists()
     assert (index.stat().st_ino, index.stat().st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
-
-
-def test_backend_plan_distinguishes_the_active_passes_from_a_later_blocker(pytest_checkout, tmp_path):
-    root, env = pytest_checkout
-    source = root / "tests/test_gate.py"
-    source.write_text("def test_ok(): pass\n")
-    git(root, env, "add", "tests")
-    commit_fixture(root, env)
-    first, _ = backend_check(root, env, tmp_path / "first")
-    assert first.returncode == 0, first.stdout + first.stderr
-    ledger = root / ".git/octopus-check/backend.json"
-    head = json.loads(ledger.read_bytes())["head"]
-    assert head
-    source.write_text("import subprocess, sys\ndef test_child():\n"
-                      "    subprocess.run([sys.executable, '-c', 'pass', 'PRIVATE_ARG'], cwd='.', check=True)\n"
-                      "    assert False\n")
-    git(root, env, "add", "tests")
-    commit_fixture(root, env)
-    changed = {**env, "PYTHONHASHSEED": "41"}
-    for label in ("failure", "retry"):
-        output = tmp_path / label
-        result, row = backend_check(root, changed, output)
-        assert result.returncode == 1 and row["reuse_blocker"] == "unknown write scope"
-
-    def artifacts():
-        return {p: (p.stat().st_mtime_ns, p.read_bytes())
-                for p in [ledger, root / ".git/index", *output.rglob("*")] if p.is_file()}
-
-    before = artifacts()
-    plan = backend_plan(root, changed)
-    assert plan["ledger_head"] == head and plan["recorded_passes"] == 1
-    assert plan["shared_inputs_match"] is False and plan["reusable_count"] == 0
-    assert plan["latest_failure"] == {
-        "report": row["report"], "reuse_blocker": "unknown write scope", "write_reasons": ["command mismatch"],
-    }
-    assert "PRIVATE_ARG" not in json.dumps(plan)
-    assert backend_plan(root, env)["latest_failure"] is None
-    assert artifacts() == before
-    for name in ("pytest-execution-worker-events.jsonl", "pytest-execution-timing.jsonl", "pytest-execution-failures.jsonl"):
-        stream = output / name
-        original = stream.read_bytes()
-        stream.unlink()
-        assert backend_plan(root, changed)["latest_failure"] is None
-        if "worker-events" in name:
-            foreign = (tmp_path / "failure" / name).read_bytes()
-            assert original and original != foreign
-            stream.write_bytes(foreign)
-            assert backend_plan(root, changed)["latest_failure"] is None
-            events = [json.loads(line) for line in original.splitlines()]
-            events[0]["skipped_collectors"] = [["tests/test_gate.py", ["tests/test_gate.py", 1, "skip"]]]
-            stream.write_text("".join(json.dumps(event) + "\n" for event in events))
-            assert backend_plan(root, changed)["latest_failure"] is None
-        stream.write_bytes(original + b"{}\n")
-        assert backend_plan(root, changed)["latest_failure"] is None
-        stream.write_bytes(original)
-        assert backend_plan(root, changed)["latest_failure"] == plan["latest_failure"]
-    damaged = json.loads((output / "results.json").read_bytes())
-    damaged["gates"][0]["reuse_blocker"] = "teardown failed"
-    (output / "results.json").write_text(json.dumps(damaged))
-    assert backend_plan(root, changed)["latest_failure"] is None
-    (output / "results.json").write_text("{}")
-    assert backend_plan(root, changed)["latest_failure"] is None
-
-
-def test_backend_plan_uses_dispatch_order_and_forgets_a_blocker_after_a_crash(
-    pytest_checkout, tmp_path, check_backend, monkeypatch,
-):
-    root, _ = pytest_checkout
-    mode = tmp_path / "mode"
-    (root / "tests/test_gate.py").write_text(f"""
-import os
-from pathlib import Path
-mode = Path({str(mode)!r})
-def test_first():
-    assert mode.read_text() != 'first'
-def test_second():
-    if mode.read_text() == 'crash':
-        os._exit(7)
-    assert mode.read_text() != 'second'
-""")
-    lock = runner.ledger_lock
-
-    def let_other_writer_go_first(path, caller):
-        # The outer runner has published its start time but not acquired
-        # backend.lock. Let the newer runner execute and settle first.
-        monkeypatch.setattr(runner, "ledger_lock", lock)
-        mode.write_text("first")
-        old = check_backend("first", 1)
-        assert old["failed_nodes"] == ["tests/test_gate.py::test_first"]
-        mode.write_text("second")
-        return lock(path, caller)
-
-    monkeypatch.setattr(runner, "ledger_lock", let_other_writer_go_first)
-    new = check_backend("second", 1)
-    assert new["failed_nodes"] == ["tests/test_gate.py::test_second"]
-    gate = make_backend_gate(root)
-    before = runner.backend_plan(gate)
-    assert before["latest_failure"]["report"] == new["report"]
-    mode.write_text("crash")
-    row = check_backend("crash", 1)
-    assert "workers did not finish normally" in row["evidence_error"]
-    after = runner.backend_plan(gate)
-    assert after["latest_failure"] is None
-    assert after["targets"] == before["targets"] and after["gaps"] == before["gaps"]
 
 
 def test_backend_plan_leaves_split_index_untouched(pytest_checkout, tmp_path):
@@ -1660,7 +1472,7 @@ def test_index_time_collision_rechecks_equal_size_edit(vitest_checkout, tmp_path
     source.write_text(source.read_text().replace("one", "two"))
     os.utime(source, ns=(timestamp, timestamp))
     if kind == "backend":
-        assert backend_plan(root, env)["targets"] == [name]
+        assert backend_plan(root, env)["targets"] == ["tests/"]
     output = tmp_path / "staged"
     result = subprocess.run(["./scripts/check.sh", f"--staged-{kind}", "--output", str(output)],
                             cwd=root, env=env, text=True, capture_output=True, timeout=30)
@@ -1674,17 +1486,9 @@ def test_index_time_collision_rechecks_equal_size_edit(vitest_checkout, tmp_path
         assert list(execution["phases"]) == [f"{name}::test_two"]
 
 
-@pytest.mark.parametrize("entry", ["plan", "delivery"])
-def test_cancel_backend_plan_retires_filter_and_removes_probes(pytest_checkout, tmp_path, entry):
+def test_cancel_backend_plan_retires_filter_and_removes_probes(pytest_checkout, tmp_path):
     root, env = pytest_checkout
     command = ["./scripts/check.sh", "--gate", "pytest", "--plan"]
-    if entry == "delivery":
-        (root / "tests/test_peer.py").write_text("def test_peer(): pass\n")
-        cold, _ = backend_check(root, env, tmp_path / "cold", "--release")
-        assert cold.returncode == 1
-        # Verification samples the live tree before consuming the supplied receipts.
-        command = [".venv/bin/python", "-B", "-X", "pycache_prefix=/dev/null", "-m", "scripts.backend_delivery",
-                   str(tmp_path / "cold/results.json"), "plan.json", "supplement/results.json"]
     ready = tmp_path / "filter-pid"
     cache = tmp_path / "cache"
     observed = tmp_path / "filter-observed"
@@ -1753,10 +1557,10 @@ def test_backend_plan_waits_for_writer_without_claiming_old_passes(pytest_checko
         fcntl.flock(writer, fcntl.LOCK_EX)
         waiting = backend_plan(root, env)
         assert waiting["status"] == "waiting" and waiting["targets"] is None
-        assert waiting["reused_files"] == waiting["sources"] == []
+        assert waiting["sources"] == [] and "reused_files" not in waiting
     hit = backend_plan(root, env)
     assert hit["targets"] == [] and hit["nodes"] == 1
-    assert hit["reused_files"] == ["tests/test_gate.py"] and hit["sources"] == [row["report"]]
+    assert hit["sources"] == [row["report"]] and "reused_files" not in hit
     assert artifacts() == before
 
 
@@ -1772,7 +1576,7 @@ def test_backend_resamples_after_preview_and_lock_wait(pytest_checkout, tmp_path
     assert first.returncode == 0, first.stdout + first.stderr
     shared.unlink()
     restored = backend_plan(root, env)
-    assert restored["targets"] == ["tests/"] and restored["changed_paths"]["shared"] is None
+    assert restored["targets"] == ["tests/"] and restored["inputs_match"] is False
     assert restored["changed_paths"]["git"] == []
     shared.write_text("VALUE = 1\n")
     assert backend_plan(root, env)["targets"] == []
@@ -1793,7 +1597,7 @@ def test_backend_resamples_after_preview_and_lock_wait(pytest_checkout, tmp_path
             log, _ = process.communicate(timeout=30)
     assert process.returncode == 0, log
     execution = json.loads((output / "pytest-execution.json").read_text())
-    assert execution["targets"] == ["tests/test_gate.py"]
+    assert execution["targets"] == ["tests/"]
     assert list(execution["phases"]) == ["tests/test_gate.py::test_after_wait"]
 
     (root / "tests/test_new.py").write_text("def test_added(): pass\n")
@@ -1807,37 +1611,10 @@ def test_backend_resamples_after_preview_and_lock_wait(pytest_checkout, tmp_path
     assert committed["changed_paths"]["commits"] == ["helper.py", "tests/test_gate.py", "tests/test_new.py"]
 
 
-def test_backend_plan_explains_mixed_gaps_before_staged_execution(pytest_checkout, tmp_path):
-    root, env = pytest_checkout
-    a, b, c = "tests/test_gate.py", "tests/test_changed.py", "tests/test_ok.py"
-    for name in (b, c):
-        (root / name).write_text("def test_ok(): pass\n")
-    first, failed = backend_check(root, env, tmp_path / "first")
-    assert first.returncode == 1 and failed["counts"]["failed"] == 1
-    (root / b).write_text("def test_changed(): pass\n")
-    git(root, env, "add", "tests")
-    plan = backend_plan(root, env)
-    assert plan["targets"] == [b, a] and plan["reused_files"] == [c]
-    assert plan["recorded_passes"] == 2 and plan["reusable_count"] == 1
-    assert plan["shared_inputs_match"] is True
-    assert plan["latest_failure"] == {"report": failed["report"], "reuse_blocker": None, "write_reasons": []}
-    assert plan["gaps"]["failures"] == [a] and plan["changed_paths"]["selection"] == [b]
-    assert plan["nodes"] is None and "collection" in plan["pending_checks"]
-    result, second = backend_check(root, env, tmp_path / "second", staged=True)
-    assert result.returncode == 1 and second["reused_files"] == 1
-    assert json.loads(Path(second["execution_context"]).read_text())["targets"] == plan["targets"]
-
-    Path(failed["report"]).unlink()
-    missing = backend_plan(root, env)
-    assert missing["targets"] == [a, c] and missing["reused_files"] == [b]
-    assert missing["gaps"]["evidence"] == [c] and missing["sources"] == [second["report"]]
-    assert missing["nodes"] == 4
+# Real git commit backend hook: reuse, full rerun, rejection & cancel
 
 
-# Real git commit backend hook: reuse, supplement, rejection & cancel
-
-
-def test_real_commit_backend_hook_reuses_supplements_and_rejects_partial_staging(pytest_checkout, tmp_path):
+def test_real_commit_backend_hook_reuses_and_rejects_partial_staging(pytest_checkout, tmp_path):
     root, env = pytest_checkout
     (root / "tests/test_gate.py").write_text("def test_green(): pass\n")
     alternate_index = tmp_path / "alternate-index"
@@ -1873,16 +1650,16 @@ def test_real_commit_backend_hook_reuses_supplements_and_rejects_partial_staging
     assert "tests/test_gate.py" in rejected_gate["reason"]
     assert not (out_partial / "pytest-execution.json").exists()
 
-    # Staging the full edit supplements automatically and commits.
+    # Staging the full edit reruns the entire backend gate and commits.
     git(root, env, "add", "--", "tests/test_gate.py")
-    out_supp = tmp_path / "commit-supplement"
-    committed = subprocess.run(command, cwd=root, env={**env, "OCTOPUS_PYTEST_OUTPUT": str(out_supp)},
+    out_rerun = tmp_path / "commit-rerun"
+    committed = subprocess.run(command, cwd=root, env={**env, "OCTOPUS_PYTEST_OUTPUT": str(out_rerun)},
                                text=True, capture_output=True, timeout=30)
     assert committed.returncode == 0, committed.stdout + committed.stderr
-    receipt = json.loads((out_supp / "results.json").read_text())
+    receipt = json.loads((out_rerun / "results.json").read_text())
     assert receipt["index"]["path"] == str(root / ".git/index") and receipt["inputs_changed"] is False
-    [supp_gate] = receipt["gates"]
-    assert (supp_gate["action"], supp_gate["executed_files"]) == ("supplement", 1)
+    [rerun_gate] = receipt["gates"]
+    assert (rerun_gate["action"], rerun_gate["executed_files"], rerun_gate["reused_files"]) == ("run", 1, 0)
 
 
 def test_real_commit_retires_pytest_on_git_cancel_and_revokes_stale_passes(pytest_checkout, tmp_path):
@@ -1930,12 +1707,24 @@ def test_in_progress():
     assert not Path(temporary).exists()
     assert json.loads((output / "results.json").read_text())["state"] == "interrupted"
 
-    # Reverting to the previously passing version still requires rerunning the revoked file.
+    # The cancelled new candidate has no pass; original's pass remains valid only for original.
+    assert backend_plan(root, env)["targets"] == ["tests/"]
+    assert read_whole_gate_pass(root / ".git/octopus-check/backend.json") is not None
+    # Reverting to original restores the exact matching pass.
     test.write_text(original)
-    ledger = read_ledger(root / ".git/octopus-check/backend.json")
-    assert ledger is not None
-    assert "tests/test_gate.py" not in ledger.passed and "tests/test_other.py" in ledger.passed
-    assert ledger.pending(root, backend_inputs(root, output=tmp_path / "after-revert"))[1] == ("tests/test_gate.py",)
+    git(root, env, "add", "--", "tests/test_gate.py")
+    assert backend_plan(root, env)["targets"] == []
+    # Filtered PYTEST_ADDOPTS is rejected before dispatch and leaves the matching pass untouched.
+    rejected_out = tmp_path / "rejected-addopts"
+    rejected_addopts = subprocess.run(
+        ["./scripts/check.sh", "--fresh", "--gate", "pytest", "--output", str(rejected_out)],
+        cwd=root, env={**env, "PYTEST_ADDOPTS": "-k nonexistent"}, text=True, capture_output=True, timeout=30,
+    )
+    assert rejected_addopts.returncode == 1
+    assert read_whole_gate_pass(root / ".git/octopus-check/backend.json") is not None
+    # A matching --fresh run replaces the pass cleanly.
+    res_fresh, row_fresh = backend_check(root, env, tmp_path / "fresh-ok", "--fresh")
+    assert res_fresh.returncode == 0 and row_fresh["action"] == "run"
 
 
 @pytest.mark.parametrize("event", ["publish", "reuse", "final-publish", "final-reuse", "final-skip", "attributes"])
@@ -1962,8 +1751,7 @@ def test_staged_finalization_rejects_late_index_and_attribute_changes(pytest_che
         row["evidence"] = runner.Evidence(row["report"])
         row["evidence"].read(Path(row["report"]))
         name = "tests/test_gate.py"
-        selection = {name: runner.FileSelection(snapshot.files[name], [name + "::test_staged"])}
-        return runner.NativeBackendResult(selection, {}, can_reuse_files=True, streams_complete=True)
+        return runner.NativeBackendResult(frozenset({name}), 1, {}, streams_complete=True)
 
     monkeypatch.setattr(runner, "run_native_backend", fake_native)
     gate = make_backend_gate(root)
@@ -2359,3 +2147,58 @@ def test_contract_hook_preserves_worktree_under_formal_parent_and_local_git_sett
     blocked = run_pre_commit(root, hook_env, "--command", "contracts")
     assert blocked.returncode == 1 and "contracts.ts is STALE" in blocked.stdout + blocked.stderr
     assert "added_field" in blocked.stdout + blocked.stderr and contract.read_bytes() == original
+
+
+def test_whole_gate_pass_rejects_legacy_corrupt_and_partial_edits(pytest_checkout, tmp_path):
+    from scripts.backend_ledger import (
+        WHOLE_GATE_VERSION,
+        WholeGatePass,
+        read_whole_gate_pass,
+    )
+
+    root, env = pytest_checkout
+    (root / "tests/test_peer.py").write_text("def test_peer(): pass\n")
+    git(root, env, "add", "tests")
+    commit_fixture(root, env)
+    inputs = backend_inputs(root, output=tmp_path / "out")
+
+    ledger = tmp_path / "backend.json"
+    assert read_whole_gate_pass(ledger) is None
+    for payload in (
+        "{",
+        "[]",
+        json.dumps({"version": 3, "head": inputs.git.head, "passed": {"tests/test_gate.py": "100644:a"}}),
+        json.dumps({"version": 4, "head": inputs.git.head, "passed": dict(inputs.files), "files": sorted(inputs.files)}),
+        json.dumps({"version": WHOLE_GATE_VERSION, "head": "not-hex", "inputs_sha256": "x", "env_key": "e",
+                    "capabilities": {}, "files": ["tests/test_gate.py"], "nodes": 1, "report": "r", "proof": {}}),
+        json.dumps({"version": WHOLE_GATE_VERSION, "head": inputs.git.head, "inputs_sha256": "x", "env_key": "e",
+                    "capabilities": {"pidfd": "yes"}, "files": ["tests/test_gate.py"], "nodes": 1,
+                    "report": "r", "proof": {}}),
+        json.dumps({"version": WHOLE_GATE_VERSION, "head": inputs.git.head, "inputs_sha256": "x", "env_key": "e",
+                    "capabilities": {}, "files": [], "nodes": 1, "report": "r", "proof": {}}),
+        json.dumps({"version": WHOLE_GATE_VERSION, "head": inputs.git.head, "inputs_sha256": "x", "env_key": "e",
+                    "capabilities": {}, "files": ["tests/test_gate.py"], "nodes": True, "report": "r", "proof": {}}),
+    ):
+        ledger.write_text(payload)
+        assert read_whole_gate_pass(ledger) is None, payload
+
+    valid = WholeGatePass(
+        head=inputs.git.head,
+        inputs_sha256=backend_environment_inputs.json_digest(inputs.files),
+        env_key="env-1",
+        capabilities={"pidfd": True},
+        files=tuple(sorted(k for k in inputs.files if k.startswith("tests/"))),
+        nodes=2,
+        report=str(tmp_path / "pytest.xml"),
+        proof={"artifacts": {}, "settled": "abc"},
+        counts={"total": 2, "passed": 2, "failed": 0, "errors": 0, "skipped": 0},
+    )
+    ledger.write_text(json.dumps(valid.as_json()))
+    loaded = read_whole_gate_pass(ledger)
+    assert loaded == valid
+    assert loaded.matches(inputs, "env-1", {"pidfd": True}) == (True, "all backend inputs covered")
+    assert loaded.matches(inputs, "env-2", {"pidfd": True})[0] is False
+    assert loaded.matches(inputs, "env-1", {"pidfd": False})[0] is False
+    (root / "tests/test_peer.py").write_text("def test_peer(): assert True\n")
+    edited = backend_inputs(root, output=tmp_path / "out")
+    assert loaded.matches(edited, "env-1", {"pidfd": True}) == (False, "backend inputs changed")

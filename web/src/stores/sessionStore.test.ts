@@ -415,4 +415,55 @@ describe("sessionStore", () => {
       expect(useSessionStore.getState().streamingText.s1).toBeUndefined();
     });
   });
+
+  it("forgets session attempts, observations, commands, and only that member of shared Wiki confirmations", () => {
+    const sharedKey = JSON.stringify(["service-a", "vault-1", "job-1"]);
+    const onlyAKey = JSON.stringify(["service-a", "vault-1", "job-2"]);
+    useSessionStore.setState({
+      activeAttempts: {
+        a: { request_id: "r-a", attempt_id: "att-a" },
+        b: { request_id: "r-b", attempt_id: "att-b" },
+      },
+      executionObservations: { a: 3, b: 5 },
+      controlCommands: {
+        "cmd-a": { id: "cmd-a", sessionId: "a", operation: "interrupt", state: "pending" },
+        "cmd-b": { id: "cmd-b", sessionId: "b", operation: "interrupt", state: "failed", message: "keep B" },
+      },
+      wikiJobConfirmations: {
+        [sharedKey]: { accepted: { attempt: 1, state_version: 2, order: 1 }, confirmedBy: new Set(["a", "b"]) },
+        [onlyAKey]: { accepted: { attempt: 1, state_version: 3, order: 2 }, confirmedBy: new Set(["a"]) },
+      },
+      wikiJobDirty: {
+        a: { "vault-1/job-1": { job_id: "job-1", vault_id: "vault-1", state_version: 4 } },
+        b: { "vault-1/job-1": { job_id: "job-1", vault_id: "vault-1", state_version: 4 } },
+      },
+      dispatchGeneration: "service-a",
+      retiredDispatchGenerations: [],
+    });
+
+    useSessionStore.getState().forgetSession("a");
+    const after = useSessionStore.getState();
+    expect(after.activeAttempts.a).toBeUndefined();
+    expect(after.activeAttempts.b).toEqual({ request_id: "r-b", attempt_id: "att-b" });
+    expect(after.executionObservations.a).toBeUndefined();
+    expect(after.executionObservations.b).toBe(5);
+    expect(after.controlCommands["cmd-a"]).toBeUndefined();
+    expect(after.controlCommands["cmd-b"]).toEqual({
+      id: "cmd-b", sessionId: "b", operation: "interrupt", state: "failed", message: "keep B",
+    });
+    expect(after.wikiJobConfirmations[sharedKey].confirmedBy.has("a")).toBe(false);
+    expect(after.wikiJobConfirmations[sharedKey].confirmedBy.has("b")).toBe(true);
+    // Entry must survive even when confirmedBy becomes empty so session B still awaits confirmation.
+    expect(after.wikiJobConfirmations[onlyAKey]).toBeDefined();
+    expect(after.wikiJobConfirmations[onlyAKey].confirmedBy.size).toBe(0);
+    expect(after.wikiJobDirty.a).toBeUndefined();
+    expect(after.wikiJobDirty.b).toBeDefined();
+
+    // Switching dispatch generation must not wipe other sessions' confirmations.
+    after.applyDispatchState("b", {
+      generation: "service-b", revision: 1, paused: false, items: [], active_request_id: null, active_operation: null,
+    });
+    expect(useSessionStore.getState().wikiJobConfirmations[sharedKey].confirmedBy.has("b")).toBe(true);
+    expect(useSessionStore.getState().wikiJobConfirmations[onlyAKey]).toBeDefined();
+  });
 });

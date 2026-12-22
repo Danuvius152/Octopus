@@ -3,6 +3,7 @@
 import json
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -149,7 +150,7 @@ def test_trash_snapshot_rejects_transient_read(tmp_path, monkeypatch, name):
     assert conflict.value.status == 409 and not other.exists()
 
 
-@pytest.mark.parametrize("window", [None, "before", "after", "transient", "transient-same"])
+@pytest.mark.parametrize("window", [None, "before", "after", "transient", "transient-same", "move-out-in"])
 @pytest.mark.parametrize("restored", [None, {"path": "note.md", "document_id": None}])
 def test_current_restore_preserves_nullable_document_identity(history, restored, window, monkeypatch):
     from server.wiki import app_trash
@@ -188,7 +189,7 @@ def test_current_restore_preserves_nullable_document_identity(history, restored,
             assert not db.execute("SELECT 1 FROM changes WHERE status='applied'").fetchone()
             assert not db.execute("SELECT 1 FROM documents WHERE path='note.md'").fetchone()
             assert bool(db.execute("SELECT 1 FROM app_trash").fetchone()) == bool(restored)
-    elif window:
+    elif window in ("before", "after"):
         index = history.store._index
 
         def replace():
@@ -216,6 +217,31 @@ def test_current_restore_preserves_nullable_document_identity(history, restored,
     with history.store.connect() as db:
         assert not db.execute("SELECT 1 FROM app_trash").fetchone()
         first = db.execute("SELECT id FROM document_identities WHERE path='note.md'").fetchone()[0]
+        applied = db.execute("""SELECT t.document_id FROM changes c JOIN change_retention t ON t.change_id=c.id
+                                WHERE c.path='note.md' AND c.status='applied'""").fetchone()
+        assert applied["document_id"] == first
+    if window == "move-out-in":
+        from server.wiki import events
+
+        evidence = journal.read_bytes()
+        target = history.store.path("note.md")
+        outside = history.state / "outside-vault.md"
+        clock = [0.0]
+        with history.locked(), monkeypatch.context() as timeout:
+            timeout.setattr(events, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+            target.rename(outside)
+            assert history.store.events.drain().pending_moves
+            outside.rename(target)
+            clock[0] = 2.0
+            with pytest.raises(WikiError, match="restore binding changed") as failure:
+                history.recover()
+        assert failure.value.status == 409 and journal.read_bytes() == evidence
+        assert target.read_bytes() == raw
+        with history.store.connect() as db:
+            assert db.execute("SELECT path FROM document_identities WHERE id=?", (first,)).fetchone()[0] is None
+            assert not db.execute("SELECT 1 FROM document_identities WHERE path='note.md'").fetchone()
+            assert [row[0] for row in db.execute("SELECT document_id FROM change_retention")] == [first]
+        return
     history.recover()
     assert not journal.exists() and history.store.path("note.md").read_bytes() == raw
     assert history.store.read("note.md")["id"] == first

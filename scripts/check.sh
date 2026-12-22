@@ -23,7 +23,7 @@
 
 set -uo pipefail
 
-cd "$(dirname "$0")/.."
+CDPATH="" cd -- "$(dirname "$0")/.."
 ROOT="$PWD"
 
 # The JS toolchain lives under nvm, not on the default PATH (see AGENTS.md

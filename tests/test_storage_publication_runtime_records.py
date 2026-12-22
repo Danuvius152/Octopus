@@ -853,3 +853,110 @@ async def test_saved_final_reference_retains_provider_root_evidence(versioned_ru
     detail = await get_session(manager, "original", user_id=owner, view="full")
     assert detail.messages[-1].model_dump()["content"] == outcome
     assert verify_storage(installation)["main_format_version"] == CURRENT_VERSION
+
+
+def test_runtime_record_decoding_parses_each_json_column_once(monkeypatch):
+    import json as real_json
+
+    from server import runtime_record_reads as reads
+
+    calls: list[str | bytes] = []
+    orig_loads = real_json.loads
+
+    def counting_loads(s, *args, **kwargs):
+        calls.append(s)
+        return orig_loads(s, *args, **kwargs)
+
+    monkeypatch.setattr(reads.json, "loads", counting_loads)
+
+    # 1. Versioned message with "record" in runtime_metadata
+    meta = real_json.dumps(retained_runtime_metadata(ACP_ROOT, tool="shell"))
+    content = real_json.dumps({"command": "echo hi"})
+    inputs = real_json.dumps({"cwd": "/tmp"})
+    calls.clear()
+    body, source, fields = reads.decode_message_runtime_fields("tool_use", content, meta, inputs)
+    assert body == {"command": "echo hi"}
+    assert source["record"]["source"]["kind"] == "acp"
+    assert fields == {"cwd": "/tmp"}
+    assert calls.count(content) == 1
+    assert calls.count(meta) == 1
+    assert calls.count(inputs) == 1
+
+    # 2. Versioned result message (versioned via final_answer.version, no "record" in metadata)
+    res_meta = real_json.dumps({"request_id": "req-1", "attempt_id": "att-1"})
+    res_content = real_json.dumps({
+        "kind": "outcome", "status": "success", "request_id": "req-1",
+        "final_answer": {"version": 1, "source": ACP_ROOT, "attempt_id": "att-1", "message_seqs": [1]},
+    })
+    res_inputs = real_json.dumps({"attempt_context": {"request_id": "req-1", "attempt_id": "att-1"}})
+    calls.clear()
+    body, source, fields = reads.decode_message_runtime_fields(
+        "result", res_content, res_meta, res_inputs, terminal_request_id="req-1",
+    )
+    assert body["final_answer"]["version"] == 1
+    assert source["request_id"] == "req-1"
+    assert fields["attempt_context"]["request_id"] == "req-1"
+    assert calls.count(res_content) == 1
+    assert calls.count(res_meta) == 1
+    assert calls.count(res_inputs) == 1
+
+    # 3. Legacy non-marked result message with tool_input
+    leg_content = real_json.dumps({"status": "success", "request_id": "req-2"})
+    leg_inputs = real_json.dumps({"note": "ordinary", "extra": [1, 2]})
+    calls.clear()
+    body, source, fields = reads.decode_message_runtime_fields(
+        "result", leg_content, None, leg_inputs, terminal_request_id="req-2",
+    )
+    assert body == {"status": "success", "request_id": "req-2"}
+    assert source is None
+    assert fields == {"note": "ordinary", "extra": [1, 2]}
+    assert calls.count(leg_content) == 1
+    assert calls.count(leg_inputs) == 1
+
+    # 4. runtime_fact_row(..., separate_answer=True) and read_saved_terminal parse metadata/inputs once
+    fact_row = (4, "system", "result", res_content, res_meta, res_inputs, "req-1")
+    calls.clear()
+    fact = reads.runtime_fact_row(fact_row, separate_answer=True)
+    assert fact["runtime_metadata"]["request_id"] == "req-1"
+    assert calls.count(res_meta) == 1
+    assert calls.count(res_inputs) == 1
+
+    saved_row = (4, "system", "result", leg_content, res_meta, leg_inputs, "req-2", 0.0)
+    calls.clear()
+    saved = reads.read_saved_terminal(saved_row, "claude-code")
+    assert saved["runtime_metadata"]["request_id"] == "req-1"
+    assert saved["tool_input"] == {"note": "ordinary", "extra": [1, 2]}
+    assert calls.count(res_meta) == 1
+    assert calls.count(leg_inputs) == 1
+
+    # 5. Negative / boundary preservation
+    dup_meta = '{"request_id":"a","request_id":"b","record":{"version":1}}'
+    with pytest.raises(RuntimeRecordError):
+        reads.decode_message_runtime_fields("text", '"hi"', dup_meta, None)
+
+    nan_content = '{"value":NaN}'
+    with pytest.raises(RuntimeRecordError):
+        reads.decode_message_runtime_fields("tool_use", nan_content, meta, None)
+
+    leg_dup = '{"k":1,"k":2}'
+    leg_body, _, _ = reads.decode_message_runtime_fields("text", leg_dup, None, None)
+    assert leg_body == {"k": 2}
+
+    # Empty string metadata on a versioned result remains rejected.
+    with pytest.raises(ValueError):
+        reads.decode_message_runtime_fields("result", res_content, "", res_inputs, terminal_request_id="req-1")
+
+    # Literal JSON "null" metadata on a versioned result is parsed only once.
+    calls.clear()
+    body, source, fields = reads.decode_message_runtime_fields(
+        "result", res_content, "null", res_inputs, terminal_request_id="req-1",
+    )
+    assert body["final_answer"]["version"] == 1
+    assert source is None
+    assert calls.count("null") == 1
+
+    # native_compaction stays versioned even when runtime_metadata is missing or lacks "record".
+    assert reads.is_versioned_runtime_fields("native_compaction", "{}", None) is True
+    assert reads.is_versioned_runtime_fields("native_compaction", "{}", '{"request_id":"r1"}') is True
+    with pytest.raises(RuntimeRecordError):
+        reads.decode_message_runtime_fields("native_compaction", '{"a":1,"a":2}', None, None)

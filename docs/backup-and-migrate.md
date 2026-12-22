@@ -49,13 +49,31 @@ account's exported rows. A configuration error identifies the Agent and field.
 | Account files | Preserve private agent memory and the same account's `agents/shared-memory/`, ordinary workspace files, attachments, research materials, application code/configuration and `.data`; reinstall rebuildable `.runtime` dependencies |
 | Wiki | Preserve registered vault content, sources/proofs, content history, business identities, job payloads (including optional command notes), and the durable facts needed for query and maintenance, including a registered external vault within the supported home layout |
 | API configuration | Preserve account-stored endpoints/keys and saved credential associations |
-| Connector installations | Preserve the account's installation IDs, metadata, current encrypted grants and Agent enablement links, together with referenced custom definitions and OAuth client configuration. Reconnect updates those existing records; it adds no collection root. |
+| Connector installations | Preserve the account's installation IDs, metadata, current encrypted grants and Agent enablement links, together with referenced custom definitions and associated database-stored OAuth clients. Reconnect updates those existing records. |
 | Chats and native continuity | Exclude old sessions/messages, input receipts and native input evidence, native transcripts/resume state, BG/delegation execution history with diagnostics and BG summaries, and extra external/fork work trees collected solely for old conversations; ordinary files already inside the account's included roots remain included |
 | Schedules and execution | Exclude recurring and one-shot definitions, enablement, pending triggers, active, completed and unconfirmed fire snapshots, original withdrawal evidence, and live process, PID, socket and lease state. Account import has no schedule activation step. |
 | Login state | Exclude model CLI subscription tokens, refresh tokens and authentication caches wherever stored; target credentials require reauthorization. Octopus account password/key material remains included; sign in again on the target |
 | Browser text drafts | Current-tab `sessionStorage` text is browser-local and excluded from account archives and server backups. Import does not collect or restore it; [draft recovery](implemented/input-reliability.md#browser-application-text-drafts) grants no submission or execution authority. |
 | Browser restoration identities | Unresolved archived-session operation IDs and service generations in current-tab `sessionStorage` are excluded from account archives and server backups. They contain no token or text and are not collected or restored on import. Server restoration records last only for their service generation; [original-operation confirmation](implemented/frontend-session-observation.md#归档恢复的原操作确认) requires sealing or actual writer-retirement proof, not copying a browser record to a new installation. |
 | Host network entry | Host-level tunnel binaries, systemd units and proxy settings outside account roots are not account resources. Reinstall them separately; importing an account does not open a public tunnel |
+
+The archive manifest and generated import environment carry only the restore
+paths and account runtime settings in `PATH_SETTINGS` and `_PORTABLE_SETTINGS`.
+Import rejects other manifest configuration keys and validates the transferred
+settings independently of the import process's environment. [Account migration allowlist](../server/portability.py)
+
+Account export omits the source installation's selected dotenv files and managed
+service environment even when they are stored within an included root. If a
+selected dotenv was replaced after settings loaded, export excludes links to
+both files. Ordinary account and application dotenv files still follow the
+account file rules.
+Keep the source database and master key file separate from installation dotenv
+files so each can be collected under its own rules.
+
+Configure installation settings on the target, including host and port, CORS,
+the public URL and tunnel, CLI binaries, setup proof, and Gmail or GitHub OAuth
+client environment values. For account decryption, use the restored key file.
+Any target master key override must match that file.
 
 Account export identifies managed entries under the account's `fork/` by
 their creation marker. Conversation-only copies are excluded. Registered
@@ -113,8 +131,12 @@ must first complete its authorized source-side publication handoff under the
 The Wiki archive preserves the registered reader protocol and per-occurrence
 source confirmations. A vault with a saved maintenance command note requires a
 reader supporting at least registration configuration version 3. Managed
-source ownership requires version 4. Unsettled external changes block
-transfer. Preserve the original journal and follow the [offline procedure](local-wsl.md#review-wiki-delete).
+source ownership requires version 4. Historical restores and ordinary
+creations using file-effect receipts require version 5 from preparation.
+Settled receipts remain in the transferred ledger with their original change,
+intent and effect evidence. Prepared writes and unsettled application file
+changes block transfer. Preserve the original application journal and use
+the [offline procedure](local-wsl.md#review-wiki-delete).
 Keep the original marker when
 restoring or moving the vault. Import changes the registration generation, invalidating
 old `text_revision` continuations. Confirmations retain their binding, original
@@ -295,9 +317,10 @@ import checks that intentionally absent application resources will remain absent
 Ordinary target directories may supply parents, while any undeclared link or
 content at the resource's destination blocks publication.
 
-`<db_path>.import.env` contains the resulting configuration with mode 0600. Start
-a standalone target with `OCTOPUS_ENV_FILE` pointing at that file, or use the
-configuration with the existing managed-service setup procedure. Then verify:
+`<db_path>.import.env` contains the allowlisted configuration with mode 0600.
+Supply any target installation settings separately. Start a standalone target
+with `OCTOPUS_ENV_FILE` pointing at that file, or use the configuration with the
+existing managed-service setup procedure. Then verify:
 
 1. Sign in with the original account password; check the expected account and
    unchanged agent settings, private and shared memory, their relative links
@@ -311,6 +334,11 @@ configuration with the existing managed-service setup procedure. Then verify:
    conversation under a restored agent using its expected credential and verify
    access to memory/Wiki. An unrelated default login or plausible answer alone
    does not prove restoration. Old native thread continuity is not required.
+5. Check the restored connector installations and Agent enablement. If OAuth
+   reports that the connector needs setup, have a target administrator supply
+   the client ID and secret in the service configuration or the connector's
+   setup screen. To reauthorize an existing grant, reconnect the restored
+   installation so it keeps its ID and Agent links.
 
 Keep the source intact until verification completes. Export/import does not
 perform source cleanup or authorize a production migration by itself.
@@ -402,25 +430,33 @@ when verifying a restored installation.
 1. Select compatible code and an empty target. Verify the inventory, required
    roots and master key before creating state. Prepare configuration and explicit
    machine bindings without admitting sessions, observers or schedulers.
-2. After binding, run the [read-only publication verifier](implemented/current-storage-format.md#publication-boundary)
-   with the candidate code and the target's effective settings while writers
-   are still retired. Verify the actual restored database and registered Wiki
-   ledgers before enabling the installation. If it reports a damaged Agent,
-   preserve a consistent backup, correct the field in place under offline
-   ownership, preserve the Agent ID and references, and rerun the verifier on
-   the repaired target.
-3. Preserve unresolved input/effect evidence and let its current owners handle
+2. Keep service, application and external writers stopped after binding. From
+   the candidate revision, call `server.storage_verification.verify_storage`
+   with the target's effective `server.config.Settings`, using the target
+   service account, working directory and configuration sources. It checks the
+   restored primary database and registered global and account Wiki ledgers,
+   including their committed WAL. An absent registration is allowed. A damaged
+   registration, missing ledger or incompatible binding stops verification. See
+   [the storage publication contract](implemented/current-storage-format.md#publication-boundary).
+3. Separately compare the restored file inventory and digests, verify that the
+   retained key can unwrap account keys, and check external paths, symlink
+   targets, extended attributes, directory identities and ownership bindings.
+   Keep the target stopped while any required check fails. If the storage
+   verifier reports a damaged Agent, preserve a consistent backup, correct the
+   field under offline ownership, retain the Agent ID and references, and
+   rerun the verifier on the repaired target.
+4. Preserve unresolved input/effect evidence and let its current owners handle
    recovery. A stopped process does not establish business success. Do not replay
    completed inputs, delegation returns or one-shot schedules.
-4. Establish an explicit activation rule for restored automatic producers. Source
+5. Establish an explicit activation rule for restored automatic producers. Source
    and target schedulers must not run the same restored work concurrently. An
    incomplete restore stays identifiable and closed to business. Preserve this
    installation's manual tunnel policy: no startup enablement or automatic
    restart; only an explicit user request authorizes opening its public entry.
-5. Check accounts, permissions, memory, attachments, fork/external files,
+6. Check accounts, permissions, memory, attachments, fork/external files,
    application state and Wiki identities/history. HTTP health or a loaded page
    is only readiness evidence.
-6. Where native continuity is required, use an isolated validation installation
+7. Where native continuity is required, use an isolated validation installation
    to continue a known session with its expected credential, native identity and
    scoped data access. Reauthentication does not restore missing transcripts;
    expired credentials can independently need reauthorization. This local

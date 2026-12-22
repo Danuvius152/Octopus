@@ -36,19 +36,19 @@ async def accounts(client):
     }
 
 
-async def test_disabling_owner_revokes_signed_mcp_at_the_public_authentication_boundary(accounts):
+async def test_management_rejects_runtime_even_for_enabled_owners(accounts):
     http = accounts["http"]
     owner = accounts["owner"]["id"]
     scoped = {"Authorization": "Bearer " + mint("existing-execution", user_id=owner)}
     peer = {"Authorization": "Bearer " + mint("peer-execution", user_id=accounts["other"]["id"])}
-    assert (await http.get("/api/agents", headers=scoped)).status_code == 200
+    assert (await http.get("/api/agents", headers=scoped)).status_code == 401
     disabled = await http.post(
         f"/api/auth/users/{owner}/disabled", json={"disabled": True}, headers=accounts["admin_headers"],
     )
     assert disabled.status_code == 200, disabled.text
     assert (await http.get("/api/agents", headers=accounts["owner_headers"])).status_code == 401
     assert (await http.get("/api/agents", headers=scoped)).status_code == 401
-    assert (await http.get("/api/agents", headers=peer)).status_code == 200
+    assert (await http.get("/api/agents", headers=peer)).status_code == 401
     assert (await http.get("/api/agents", headers=accounts["other_headers"])).status_code == 200
 
 
@@ -62,24 +62,25 @@ async def test_scope_dependency_keeps_live_runtime_checks_and_current_user_rejec
     http, users = accounts["http"], accounts["users"]
     owner = accounts["owner"]["id"]
     session, lease, work = "dependency-session", "dependency-lease", "dependency-work-" + owner
-    register_run(lease, session, owner, work)
+    await accounts["db"].save_session(session, "scope", "/tmp", "2026-12-21", user_id=owner)
+    register_run(lease, session, owner, work, input_routes=frozenset({("/mcp/ask_agent/mcp", None)}))
     token = mint(session, user_id=owner, run_lease_id=lease, work_id=work)
     headers = {"Authorization": "Bearer " + token}
     try:
-        # Real startup wiring, account rows, signature and live run all admit it.
-        identity = await http.get("/api/auth/identity", headers=headers)
-        assert identity.status_code == 200, identity.text
-        assert identity.json()["user_id"] == owner
+        path = f"/api/sessions/{session}/delegations"
+        assert (await http.get(path, headers=headers)).status_code == 200
+        assert (await http.get(f"/api/sessions/{session}/bg-task-summaries", headers=headers)).status_code == 401
+        assert (await http.get("/api/auth/identity", headers=headers)).status_code == 401
         assert (await http.post("/api/auth/logout", headers=headers)).status_code == 401
         tampered = token[:-1] + ("0" if token[-1] != "0" else "1")
-        assert (await http.get("/api/auth/identity", headers={"Authorization": "Bearer " + tampered})).status_code == 401
+        assert (await http.get(path, headers={"Authorization": "Bearer " + tampered})).status_code == 401
         if retirement == "run":
             revoke_run(lease)
         elif retirement == "work":
             close_work(work)
         else:
             await users.set_disabled(owner, True)
-        assert (await http.get("/api/auth/identity", headers=headers)).status_code == 401
+        assert (await http.get(path, headers=headers)).status_code == 401
     finally:
         revoke_run(lease)
         close_work(work)

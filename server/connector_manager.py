@@ -15,6 +15,7 @@ import logging
 import re
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -37,6 +38,7 @@ from .connectors.registry import all_connectors, get_connector
 from .crypto import decrypt, encrypt, master_key
 from .database import Database
 from .diagnostics import exception_diagnostic
+from .mcp_identity import ConnectorCallback
 from .monitor import Event as _MonEvent
 from .monitor import record as _mon_record
 from .oauth_providers import OAuthTokenSet
@@ -92,6 +94,24 @@ class _GitHubRotation:
     owner: str | None
     stamp: str
     task: asyncio.Task[Any]
+
+
+@dataclass
+class _TokenResolution:
+    waiters: dict[object, ConnectorCallback | None] = field(default_factory=dict)
+    task: asyncio.Task[dict[str, Any]] = field(init=False)
+
+    def require_waiter(self) -> None:
+        """Start a new effect only while an eligible caller still needs it."""
+        for callback in self.waiters.values():
+            if callback is None:
+                return  # An internal caller already owns the operation.
+            try:
+                callback.check()
+            except PermissionError:
+                continue
+            return
+        raise ConnectorTokenError("Connector callback is no longer authorized", kind="permission", code="callback_retired")
 
 
 @dataclass(frozen=True)
@@ -150,7 +170,7 @@ class ConnectorManager:
     def __init__(self, db: Database) -> None:
         self.db = db
         self._locks: dict[str | tuple[str | None, str, str], asyncio.Lock] = {}
-        self._token_tasks: dict[str, asyncio.Task[dict[str, Any]]] = {}
+        self._token_tasks: dict[str, _TokenResolution] = {}
         # Replace the mapping on each boundary so a list read can detect
         # even a whole exchange that started and ended while it was waiting.
         self._rotations: dict[str, _GitHubRotation] = {}
@@ -170,7 +190,7 @@ class ConnectorManager:
     async def shutdown(self) -> None:
         """Join owned rotations before DB close, without cancelling their save."""
         self.begin_shutdown()
-        tasks = tuple(self._token_tasks.values())
+        tasks = tuple(operation.task for operation in self._token_tasks.values())
         if not tasks:
             return
         done, pending = await asyncio.wait(tasks, timeout=_REFRESH_SHUTDOWN_SECONDS)
@@ -328,6 +348,7 @@ class ConnectorManager:
             "available": available,
             "scopes": list(getattr(connector.oauth, "default_scopes", [])),
             "custom": getattr(connector, "is_custom", False),
+            "authorize_url": getattr(connector.oauth, "authorize_url", None) or None,
             "setup_url": getattr(connector, "setup_url", "") or None,
             "setup_steps": list(getattr(connector, "setup_steps", [])),
         }
@@ -370,7 +391,7 @@ class ConnectorManager:
             logger.warning("Could not notify the account of a connector change")
 
     async def get_installation(
-        self, installation_id: str, user_id: str | None = None
+        self, installation_id: str, user_id: str | None = None,
     ) -> dict[str, Any] | None:
         return await self.db.get_connector_installation(installation_id, user_id)
 
@@ -500,17 +521,20 @@ class ConnectorManager:
         stamp: str,
         error_code: str = "auth_rejected",
         user_id: str | None = None,
+        *, before_commit: Callable[[], None] | None = None,
     ) -> GrantDisposition:
         # The GitHub reservation and resource rejection serialize in SQLite.
         # Waiting behind a slow exchange could exhaust the callback deadline.
         installation = await self.db.get_connector_installation(installation_id, user_id)
         if installation and installation["kind"] == "github":
-            return await self._reject_grant(installation_id, user_id, stamp, error_code)
+            return await self._reject_grant(installation_id, user_id, stamp, error_code, before_commit)
         async with self._lock(installation_id):
-            return await self._reject_grant(installation_id, user_id, stamp, error_code)
+            return await self._reject_grant(installation_id, user_id, stamp, error_code, before_commit)
 
-    async def _reject_grant(self, installation_id, user_id, stamp, error_code) -> GrantDisposition:
-        disposition, changed = await self.db.reject_connector_grant(installation_id, user_id, stamp, error_code)
+    async def _reject_grant(self, installation_id, user_id, stamp, error_code, before_commit=None) -> GrantDisposition:
+        disposition, changed = await self.db.reject_connector_grant(
+            installation_id, user_id, stamp, error_code, before_commit=before_commit,
+        )
         # The other half of the Gmail case (§9 G0): the app knew the connector
         # was broken, but nothing counted how long it stayed that way.
         if changed:
@@ -546,7 +570,7 @@ class ConnectorManager:
             raise ConnectorError("connector installation not found")
 
     async def get_access_token(
-        self, installation_id: str, user_id: str | None = None
+        self, installation_id: str, user_id: str | None = None, *, callback: ConnectorCallback | None = None
     ) -> dict[str, Any]:
         """Each authorized waiter joins the installation's original owned work."""
         if self._closing:
@@ -557,12 +581,13 @@ class ConnectorManager:
             raise ConnectorTokenError("connector installation not found", kind="unavailable", code="gone")
         if self._closing:
             raise ConnectorTokenError("Connector manager is shutting down", kind="unavailable", code="shutdown")
-        task = self._token_tasks.get(installation_id)
-        if task is None:
+        operation = self._token_tasks.get(installation_id)
+        if operation is None:
+            operation = _TokenResolution()
             secrets: list[str] = []
-            task = asyncio.create_task(self._owned_token(installation_id, user_id, secrets),
-                                       name=f"connector-token-{installation_id}")
-            self._token_tasks[installation_id] = task
+            operation.task = asyncio.create_task(self._owned_token(installation_id, user_id, secrets, operation),
+                                                 name=f"connector-token-{installation_id}")
+            self._token_tasks[installation_id] = operation
 
             def retired(original: asyncio.Task[dict[str, Any]]) -> None:
                 try:
@@ -573,19 +598,23 @@ class ConnectorManager:
                                      exception_diagnostic(error, secrets=tuple(secrets)))
                 finally:
                     secrets.clear()
-                    if self._token_tasks.get(installation_id) is original:
+                    if self._token_tasks.get(installation_id) is operation:
                         self._token_tasks.pop(installation_id)
 
-            task.add_done_callback(retired)
+            operation.task.add_done_callback(retired)
+        observer = object()
+        operation.waiters[observer] = callback
         result: dict[str, Any] | None
         try:
-            result = await await_owned_task(task)
+            result = await await_owned_task(operation.task)
         except ConnectorError:
             raise
         except Exception:
             if self.db.health.cause is not None:
                 raise
             result = None
+        finally:
+            del operation.waiters[observer]
         if result is None:
             # Recheck outside the exception handler so even a failed read
             # cannot chain the driver's sensitive exception into HTTP logs.
@@ -619,10 +648,10 @@ class ConnectorManager:
             raise ConnectorTokenError(str(error), kind="unavailable", code="account_unavailable") from error
 
     async def _owned_token(
-        self, installation_id: str, user_id: str | None, secrets: list[str],
+        self, installation_id: str, user_id: str | None, secrets: list[str], operation: _TokenResolution,
     ) -> dict[str, Any]:
         try:
-            return await self._get_access_token(installation_id, user_id, secrets)
+            return await self._get_access_token(installation_id, user_id, secrets, operation)
         finally:
             active = self._rotations.get(installation_id)
             if active and active.task is asyncio.current_task():
@@ -632,6 +661,7 @@ class ConnectorManager:
     async def _rotate_github(
         self, provider: GitHubOAuthProvider, creds: tuple[str, str], inst: dict[str, Any],
         stamp: str, old: OAuthTokenSet, secret_key: str, secrets: list[str],
+        *, before_commit: Callable[[], None],
     ) -> tuple[OAuthTokenSet, str]:
         iid, user = inst["id"], inst["user_id"]
         assert old.refresh_token
@@ -639,7 +669,7 @@ class ConnectorManager:
         task = asyncio.current_task()
         assert task is not None
         self._rotations = {**self._rotations, iid: _GitHubRotation(user, stamp, task)}
-        state = await self.db.begin_github_rotation(iid, user, stamp)
+        state = await self.db.begin_github_rotation(iid, user, stamp, before_commit=before_commit)
         if state != "current":
             raise self._github_grant_error(state)
         try:
@@ -667,7 +697,7 @@ class ConnectorManager:
         return new, blob
 
     async def _get_access_token(
-        self, installation_id: str, user_id: str | None, secrets: list[str],
+        self, installation_id: str, user_id: str | None, secrets: list[str], operation: _TokenResolution,
     ) -> dict[str, Any]:
         """Resolve a token, endpoint and rejection stamp under one installation lock.
 
@@ -715,7 +745,9 @@ class ConnectorManager:
                 )
                 creds = await self.resolve_client_creds(inst["kind"]) if near_expiry and ts.refresh_token else None
             if github and not ts.refresh_token and ts.expires_at_epoch and ts.expires_at_epoch <= time.time():
-                disposition = await self._reject_grant(installation_id, user_id, stamp, "expired_without_refresh")
+                disposition = await self._reject_grant(
+                    installation_id, user_id, stamp, "expired_without_refresh", operation.require_waiter,
+                )
                 raise self._github_grant_error("rejected" if disposition == "applied" else disposition)
             if near_expiry and ts.refresh_token:
                 provider = getattr(connector, "oauth", None)
@@ -728,8 +760,14 @@ class ConnectorManager:
                 secrets.append(creds[1])
                 if github:
                     assert isinstance(provider, GitHubOAuthProvider)
-                    ts, blob = await self._rotate_github(provider, creds, inst, stamp, ts, secret_key, secrets)
+                    ts, blob = await self._rotate_github(
+                        provider, creds, inst, stamp, ts, secret_key, secrets, before_commit=operation.require_waiter,
+                    )
                 else:
+                    # Wait behind any grant publication before starting provider I/O.
+                    async with self.db.transaction(write=False):
+                        operation.require_waiter()
+                    operation.require_waiter()
                     try:
                         new_ts = await provider.refresh(
                             client_id=creds[0],

@@ -279,7 +279,7 @@ function SessionModelPickerDialog({ session, open, createInSameDirectory, handof
         return;
       }
       const updated = await deadline.wait((async () => {
-        const url = startNew ? `/api/agents/${session.agent_id}/sessions` : `/api/sessions/${session.id}`;
+        const url = startNew ? `/api/agents/${encodeURIComponent(session.agent_id ?? "")}/sessions` : `/api/sessions/${encodeURIComponent(session.id)}`;
         const res = await accountFetch(url, {
           method: startNew ? "POST" : "PATCH",
           signal: deadline.signal,

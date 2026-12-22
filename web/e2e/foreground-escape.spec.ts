@@ -83,6 +83,13 @@ test("Escape closes foreground controls without stopping the chat until an uncon
     const method = route.request().method();
     let data: unknown;
     if (method === "POST" && path === "/api/auth/login") data = { token: "escape-token" };
+    else if (path === `/api/sessions/${session.id}/showme/resolve` && method === "POST") {
+      return route.fulfill({ json: {
+        metadata: { path: "note.md", absolute_path: "/tmp/note.md", source: "/tmp", canonical_path_id: "note.md",
+          canonical_directory: { path: ".", path_id: "dir" }, kind: "markdown", size: 12 },
+        target: { path: "note.md" },
+      } });
+    }
     else if (method !== "GET") return route.fallback();
     else if (path === "/api/auth/state") data = { accounts_exist: true };
     else if (path === "/api/auth/identity") data = { user_id: "escape-owner", label: "Owner", is_admin: true };
@@ -94,12 +101,16 @@ test("Escape closes foreground controls without stopping the chat until an uncon
     else if (path === `/api/sessions/${session.id}`) data = { ...session, messages: [], next_message_seq: 0,
       oldest_loaded_seq: 0, has_more_messages: false, pending_questions: [], subagents: [], dispatch_state: dispatch,
       active_attempt: { request_id: "escape-request", attempt_id: "escape-attempt" } };
+    else if (path === `/api/sessions/${session.id}/files`) return route.fulfill({ body: "# Preview note", contentType: "text/plain" });
     else if (path === `/api/sessions/${session.id}/submissions`) data = { items: [], next_cursor: null };
     else if (isEmptyChatCollection(path, [session.id])) data = [];
     return data === undefined ? route.fallback() : route.fulfill({ json: data });
   });
   await page.route("**/apps/escape-app/**", route => route.fulfill({ contentType: "text/html", body: "<p>Keyboard fixture</p>" }));
-  await routeMockChatSocket(page, "escape-token", () => {}, (command) => {
+  let sendUnrelatedStatus: ((status: "running" | "idle") => void) | undefined;
+  await routeMockChatSocket(page, "escape-token", (socket) => {
+    sendUnrelatedStatus = (status) => socket.send(JSON.stringify({ type: "status", session_id: "unrelated-probe", status }));
+  }, (command) => {
     const commandId = command.client_command_id;
     if (commands.length || command.type !== "interrupt" || command.session_id !== session.id ||
         command.request_id !== dispatch.active_request_id || command.attempt_id !== "escape-attempt" ||
@@ -132,14 +143,48 @@ test("Escape closes foreground controls without stopping the chat until an uncon
   expect(commands).toEqual([]);
   await input.fill("/mo");
   await expect(page.locator(".slash-menu")).toBeVisible();
+  const slashOption = page.locator('.slash-menu [role="option"]').first();
+  await slashOption.focus();
+  await expect(slashOption).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".slash-menu")).toHaveCount(0);
+  await expect(input).toBeFocused();
+  expect(commands).toEqual([]);
+  await input.fill("/re");
+  await expect(page.locator(".slash-menu")).toBeVisible();
   await input.press("Escape");
   await expect(page.locator(".slash-menu")).toHaveCount(0);
+  expect(commands).toEqual([]);
+  await input.fill("/showme note.md");
+  await input.press("Enter");
+  await expect(page.getByRole("heading", { name: "Preview note" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(input).toBeFocused();
   expect(commands).toEqual([]);
   await input.fill("Preserved draft 中文");
   await input.press("Escape");
   await expect.poll(() => commands.length).toBe(1);
   expect(commands[0]).toMatchObject({ type: "interrupt", session_id: session.id, request_id: "escape-request", attempt_id: "escape-attempt" });
   await expect(input).toHaveValue("Preserved draft 中文");
+
+  // Observe 20 unrelated-session status updates while viewing this chat.
+  await page.evaluate(() => {
+    const target = document.querySelector(".chat-view")!;
+    (window as unknown as { __chatMutations?: number }).__chatMutations = 0;
+    const observer = new MutationObserver((records) => {
+      (window as unknown as { __chatMutations: number }).__chatMutations += records.length;
+    });
+    observer.observe(target, { childList: true, subtree: true, attributes: true, characterData: true });
+    (window as unknown as { __disconnectObserver?: () => void }).__disconnectObserver = () => observer.disconnect();
+  });
+  for (let i = 0; i < 20; i++) sendUnrelatedStatus!(i % 2 === 0 ? "running" : "idle");
+  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  const mutations = await page.evaluate(() => {
+    (window as unknown as { __disconnectObserver?: () => void }).__disconnectObserver?.();
+    return (window as unknown as { __chatMutations?: number }).__chatMutations ?? 0;
+  });
+  expect(mutations).toBe(0);
 
   await page.locator(".application-item", { hasText: "Escape App" }).click();
   const backend = page.getByTitle("Backend process"), iterate = page.locator(".btn-application-iterate");

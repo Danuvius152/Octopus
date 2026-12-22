@@ -296,7 +296,7 @@ class TestServedToolCalls:
         # The tool reached the REST route and relayed its answer. "failed to
         # reach Octopus … timed out" here means the loop was starved by the
         # tool's own blocking call — the bug this pins.
-        assert "not found" in answer
+        assert "Invalid token" in answer
         assert "failed to reach Octopus" not in answer
 
     @pytest.mark.asyncio

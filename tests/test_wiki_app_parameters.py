@@ -497,7 +497,7 @@ async def test_protected_human_mutation_finishes_before_rebinding_can_commit(bou
     account = registry._account_lock(jobs.user_id)
 
     def held_effect(source, target, *args, **kwargs):
-        if Path(target) == destination:
+        if Path(target).resolve() == destination:
             loop.call_soon_threadsafe(entered.set)
             assert release.wait(5), "Original protected write did not resume"
         return replace(source, target, *args, **kwargs)

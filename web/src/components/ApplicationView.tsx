@@ -10,10 +10,7 @@ import {
   IconRefresh,
   IconWand,
 } from "@tabler/icons-react";
-import {
-  applicationUrl,
-  primeAppCookie,
-} from "../api/applications";
+import { applicationUrl } from "../api/applications";
 import { selectSession } from "../lib/selectSession";
 import { applications as applicationList } from "../lib/applicationList";
 import { applicationDraft } from "../lib/applicationDrafts";
@@ -53,7 +50,6 @@ export function ApplicationView({
 }
 
 function ApplicationPane({ onToggleSidebar }: { onToggleSidebar: () => void }) {
-  const token = useSessionStore((s) => s.token);
   const applications = useSessionStore((s) => s.applications);
   const read = useSessionStore((s) => s.applicationReads.live);
   const activeApplicationId = useSessionStore((s) => s.activeApplicationId);
@@ -87,20 +83,17 @@ function ApplicationPane({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const [nonce, setNonce] = useState(0);
   const lastBuiltAt = app?.last_built_at ?? null;
 
-  // The iframe and everything it loads authenticate with this cookie — an
-  // iframe can't carry an Authorization header (applications.md §3). This has
-  // to happen BEFORE the frame element reaches the DOM, because the browser
-  // starts its request the moment it does — earlier than any effect would run.
-  // A memo is the one hook that runs during render; the write is idempotent,
-  // so a render React throws away costs nothing.
-  useMemo(() => {
-    if (token) primeAppCookie(token);
-  }, [token]);
-
   const src = useMemo(
     () => (app ? applicationUrl(app.id, `${lastBuiltAt ?? ""}:${nonce}`) : ""),
     [app, lastBuiltAt, nonce]
   );
+  // Keep the current document if a metadata change makes its entrypoint
+  // unavailable. Reload, build admission and deletion end that presentation.
+  const [openedFrame, setOpenedFrame] = useState<string | null>(null);
+  const showFrame = app && !app.deletion &&
+    (app.status === "ready" || (app.status === "failed" && openedFrame === src));
+  const frameSrc = showFrame ? src : null;
+  if (frameSrc !== openedFrame) setOpenedFrame(frameSrc);
 
   if (!app) {
     return (
@@ -308,18 +301,23 @@ function ApplicationPane({ onToggleSidebar }: { onToggleSidebar: () => void }) {
         <button className="ml-2 underline" onClick={() => draft.text.restore()}>Retry draft check</button>
       </div>}
 
-      <div className="application-frame-wrap flex-1 min-h-0 bg-background relative">
+      <div className="application-frame-wrap flex flex-col flex-1 min-h-0 bg-background relative">
+        {frameSrc && app.status === "failed" && (
+          <p role="alert" className="px-3 py-2 text-xs text-destructive">
+            {app.error || `${app.entrypoint} is missing.`}
+          </p>
+        )}
         {app.deletion ? (
           <div className="p-6 space-y-3" role="alert">
             <p>Application deletion is unfinished.</p>
             <p className="text-sm text-muted-foreground">{app.deletion.error || "Stopping work and cleaning up files…"}</p>
             <Button disabled={busy} onClick={() => void draft.remove(app.deletion!.keep_files)}>Retry deletion</Button>
           </div>
-        ) : app.status === "ready" ? (
+        ) : frameSrc ? (
           <iframe
-            key={src}
-            className="application-frame w-full h-full border-0 bg-white"
-            src={src}
+            key={frameSrc}
+            className="application-frame flex-1 min-h-0 w-full border-0 bg-white"
+            src={frameSrc}
             title={app.name}
             // `allow-same-origin` is deliberate: without it the app gets an
             // opaque origin and localStorage throws, which breaks most small

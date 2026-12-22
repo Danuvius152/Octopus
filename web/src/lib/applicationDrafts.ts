@@ -1,6 +1,7 @@
 import { createStore } from "zustand/vanilla";
 import { applications } from "./applicationList";
 import { textDrafts, type TextDraft } from "./textDrafts";
+import { errorMessage } from "./utils";
 
 const records = new WeakMap<TextDraft, ApplicationDraft>();
 
@@ -18,7 +19,7 @@ class ApplicationDraft {
       await call();
       return this.text.current();
     } catch (error) {
-      if (this.text.current()) this.store.setState({ error: error instanceof Error ? error.message : fallback });
+      if (this.text.current()) this.store.setState({ error: errorMessage(error, fallback) });
       return false;
     } finally {
       if (this.text.current()) this.store.setState({ busy: false });

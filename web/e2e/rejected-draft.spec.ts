@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { accountToken, enterAccountCredentials } from "./current-account";
 import { expect, test } from "./test";
 import { systemAgentId } from "./system-agent";
@@ -131,5 +132,63 @@ test("session-owned uploads preserve the complete draft across conversations", a
     expect((await request.get(`${API}/sessions/${second.id}/attachments/${firstFile.id}`, { headers })).status()).toBe(404);
   } finally {
     for (const session of sessions) await request.delete(`${API}/sessions/${session.id}`, { headers }).catch(() => {});
+  }
+});
+
+test("rejected draft attachment downloads succeed byte-for-byte with zero-delay blob revocation", async ({ page, request }) => {
+  await page.routeWebSocket(/\/ws(?:\?|$)/, (socket) => {
+    const server = socket.connectToServer();
+    socket.onMessage((message) => {
+      const data = JSON.parse(String(message));
+      if (data.type !== "send_message") { server.send(message); return; }
+      socket.send(JSON.stringify({
+        type: "submission",
+        session_id: data.session_id,
+        client_request_id: data.client_request_id,
+        accepted: false,
+        message: "Rejected for download probe.",
+      }));
+    });
+  });
+  const created = await request.post(`${API}/sessions`, {
+    headers,
+    data: { agent_id: await systemAgentId(request, `${API}/sessions`, headers), name: "Download URL probe" },
+  });
+  expect(created.ok()).toBeTruthy();
+  const session = await created.json();
+  const smallBytes = Buffer.from("small rejected draft attachment bytes");
+  const largeBytes = Buffer.alloc(2 * 1024 * 1024);
+  for (let i = 0; i < largeBytes.length; i++) largeBytes[i] = (i * 31 + 7) & 0xff;
+  try {
+    await page.goto("/");
+    await enterAccountCredentials(page);
+    await page.locator(".agent-item", { hasText: "Octo" }).click();
+    await page.locator(".session-item", { hasText: session.name }).click();
+    await expect(page.locator(".conn-status.on")).toBeVisible();
+    await page.locator(".chat-input-bar textarea").fill("Probe downloads");
+    await page.getByTestId("attachment-file-input").setInputFiles([
+      { name: "small.txt", mimeType: "text/plain", buffer: smallBytes },
+      { name: "large.bin", mimeType: "application/octet-stream", buffer: largeBytes },
+    ]);
+    await expect(page.locator(".attachment-pending")).toHaveCount(2);
+    await expect(page.locator(".attachment-pending", { hasText: "uploading" })).toHaveCount(0);
+    await page.getByRole("button", { name: "Send message" }).click();
+    await expect(page.getByText("Rejected for download probe.")).toBeVisible();
+    await page.locator("details summary", { hasText: "Saved draft" }).click();
+
+    for (const [name, expected] of [["small.txt", smallBytes], ["large.bin", largeBytes]] as const) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const downloadPromise = page.waitForEvent("download");
+        await page.getByRole("button", { name: `Download ${name}` }).click();
+        const download = await downloadPromise;
+        expect(await download.failure()).toBeNull();
+        const filePath = await download.path();
+        expect(filePath).toBeTruthy();
+        const actual = readFileSync(filePath!);
+        expect(actual.equals(expected)).toBe(true);
+      }
+    }
+  } finally {
+    await request.delete(`${API}/sessions/${session.id}`, { headers }).catch(() => {});
   }
 });

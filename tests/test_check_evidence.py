@@ -21,11 +21,11 @@ import pytest
 from scripts import backend_inputs as backend_environment_inputs
 from scripts import check_runner as runner
 from scripts import vitest_project
+from scripts.backend_ledger import read_whole_gate_pass
 from scripts.backend_pytest import failure_stream_path
 from scripts.pytest_evidence import failure_details
 from tests.check_fixtures import (
     PROJECT,
-    active_failures,
     backend_check,
     commit_fixture,
     git,
@@ -666,134 +666,89 @@ test("child bun", () => expect(spawnSync("bun", ["--version"]).status).toBe(0));
     assert (tmp_path / "selected").read_text().splitlines() == ["first", "second"]
 
 
-@pytest.mark.parametrize(("layout", "relative"), [
-    ("ownership", "../../probe-bin"),
-    ("linked", "node_modules/child-bin"),
-    ("audit", "../../../probe-bin"),
-    ("shared-audit", "../../shared/.cache/octopus-tests/../../../../probe-bin"),
-    ("ui", "../probe-bin"),
-    ("ui-empty", "../probe-bin"),
-    ("unreachable", "missing/../../../probe-bin"),
-    ("through-bin", "node_modules/.bin/../../../../probe-bin"),
-    ("partition", "evidence/1-chromium-main/../../../../probe-bin"),
-])
-def test_vitest_tooling_child_path_uses_fixture_cwd(vitest_checkout, tmp_path, monkeypatch, layout, relative):
+def test_vitest_tooling_relative_path_runs_cold_without_false_reuse(vitest_checkout, tmp_path, monkeypatch):
     root, _ = vitest_checkout
-    home = tmp_path / "home"
-    cache = tmp_path / "cache"
-    if layout == "linked":
-        # The same Node script starts Vitest from web and runs again inside
-        # the linked fixture. Only the latter interpreter is replaced.
-        outer = tmp_path / "interpreter"
-        outer.write_text(f'#!/bin/sh\nshift\nexec {shlex.quote(shutil.which("node"))} "$@"\n')
-        outer.chmod(0o700)
-    homes = {"ui-empty": "", "shared-audit": "../shared"}
-    monkeypatch.setenv("HOME", homes.get(layout, str(home)))
-    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
-    monkeypatch.setenv("PATH", relative, prepend=os.pathsep)
-    base = cache / "octopus-tests/check-tmp"
-    if layout.startswith("ui"):
-        base = (root / "web" if layout == "ui-empty" else home) / ".cache/octopus-tests"
-    base.mkdir(mode=0o700, parents=True)
-    tool = "node" if layout in {"linked", "partition"} else "bun"
-    entry = root / "web/node_modules/child-bin/node" if layout == "linked" else base / "probe-bin" / tool
-    entry.parent.mkdir()
-    entry.write_text("#!../../interpreter\n" if layout == "linked" else f"#!{relative}/interpreter\n")
-    entry.chmod(0o700)
-    original = backend_environment_inputs.metadata_identity(entry)
-    marker = tmp_path / "observed"
-    (root / "web/tests/child.test.ts").write_text(f"""
-import {{ spawnSync }} from "node:child_process";
-import {{ mkdirSync, mkdtempSync, rmSync, symlinkSync }} from "node:fs";
-import {{ homedir, tmpdir }} from "node:os";
-import {{ join, resolve }} from "node:path";
-import {{ expect, test }} from "vitest";
-test("child tool", () => {{
-  const layout = {json.dumps(layout)};
-  const parent = layout.startsWith("ui") ? join(homedir(), ".cache/octopus-tests") : tmpdir();
-  const work = mkdtempSync(join(parent, "fixture-"));
-  try {{
-    const cwd = layout.endsWith("audit") ? mkdtempSync(join(work, "runner-")) : work;
-    // A previous sibling launched run.ts with the same relative HOME.
-    if (layout === "shared-audit") mkdirSync(join(work, homedir(), ".cache/octopus-tests"), {{recursive: true}});
-    if (layout === "linked") symlinkSync(resolve("node_modules"), join(cwd, "node_modules"));
-    if (layout === "through-bin") mkdirSync(join(cwd, "node_modules/.bin"), {{recursive: true}});
-    if (layout === "partition") mkdirSync(join(cwd, "evidence/1-chromium-main"), {{recursive: true}});
-    expect(spawnSync("{tool}", ["--version"], {{ cwd }}).status).toBe(0);
-  }} finally {{ rmSync(work, {{ recursive: true, force: true }}); }}
-}});
-""")
-    for label, action in (("first", "run"), ("warm", "reuse"), ("second", "run")):
-        if action == "run":
-            interpreter = base / "interpreter" if layout == "linked" else entry.with_name("interpreter")
-            interpreter.write_text(f"#!/bin/sh\necho {label} >> {shlex.quote(str(marker))}\n")
-            interpreter.chmod(0o700)
+    shim = tmp_path / "relative-shim"
+    shim.mkdir()
+    monkeypatch.setenv("PATH", "../../relative-shim", prepend=os.pathsep)
+    gates = make_vitest_gates(root, "tooling")
+    for label in ("first", "second"):
         output = tmp_path / label
-        assert runner.run_checks(root, make_vitest_gates(root, "tooling"), output) == 0
+        assert runner.run_checks(root, gates, output) == 0
         [row] = json.loads((output / "results.json").read_text())["gates"]
-        assert backend_environment_inputs.metadata_identity(entry) == original
-        if layout == "unreachable":
-            assert not marker.exists()
-            assert row["action"] == ("run" if label == "first" else "reuse")
-            continue
-        assert row["action"] == action
-        if label == "second":
-            assert row["environment_changes"] == {"dimensions": ["tools"], "keys": []}
-        assert marker.read_text().splitlines() == (["first", "second"] if label == "second" else ["first"])
+        assert row["action"] == "run" and "relative PATH" in row["reason"]
+    assert not (root / ".git/octopus-check/vitest-tooling.json").exists()
 
 
-@pytest.mark.parametrize(("home", "relative"), [
-    (".", ".cache/octopus-tests/../../../../probe-bin"),
-    ("profile/../user/data", "user/data/.cache/../../../../../probe-bin"),
-    ("../shared", "../shared/.cache/octopus-tests/../../../../probe-bin"),
-])
-def test_vitest_tracks_node_after_runner_creates_cache(vitest_checkout, tmp_path, monkeypatch, home, relative):
-    root, _ = vitest_checkout
-    cache = tmp_path / "cache"
-    monkeypatch.setenv("HOME", home)
-    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
-    monkeypatch.setenv("PATH", relative, prepend=os.pathsep)
-    node = cache / "octopus-tests/check-tmp/probe-bin/node"
-    node.parent.mkdir(parents=True)
-    node.write_text(f"#!{relative}/interpreter\n")
-    node.chmod(0o700)
-    original = backend_environment_inputs.metadata_identity(node)
-    marker = tmp_path / "observed"
-    # Run the real Bun entry through collection. The selected Node interpreter
-    # supplies an empty collection so the runner stops before launching services.
-    (root / "web/tests/child.test.ts").write_text(f"""
-import {{ spawnSync }} from "node:child_process";
-import {{ mkdirSync, mkdtempSync, rmSync, writeFileSync }} from "node:fs";
-import {{ tmpdir }} from "node:os";
-import {{ join }} from "node:path";
-import {{ expect, test }} from "vitest";
-test("collection tool", () => {{
-  const cwd = mkdtempSync(join(tmpdir(), "fixture-"));
-  try {{
-    const bin = join(cwd, "node_modules/.bin");
-    mkdirSync(bin, {{recursive: true}});
-    writeFileSync(join(bin, "playwright"), "#!/usr/bin/env node\\n", {{mode: 0o700}});
-    const result = spawnSync("bun", [{json.dumps(str(PROJECT / "web/e2e/run.ts"))}, "offline"],
-      {{ cwd, encoding: "utf8" }});
-    expect(result.stderr).toContain("No tests found");
-    expect(result.status).toBe(1);
-  }} finally {{ rmSync(cwd, {{ recursive: true, force: true }}); }}
-}});
-""")
-    for label, action in (("first", "run"), ("warm", "reuse"), ("second", "run")):
+def test_vitest_shell_wrapper_exec_tracks_forwarded_target_same_version(vitest_checkout, tmp_path, monkeypatch):
+    root, env = vitest_checkout
+    git(root, env, "add", "--", "web")
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    link = tmp_path / "active-bun"
+    wrapper = shim / "bun"
+    wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(str(link))} "$@"\n')
+    wrapper.chmod(0o700)
+    original = backend_environment_inputs.metadata_identity(wrapper)
+    real_bun = shlex.quote(shutil.which("bun"))
+    monkeypatch.setenv("PATH", str(shim), prepend=os.pathsep)
+    selected = tmp_path / "selected"
+    for name, action in (("first", "run"), ("warm", "reuse"), ("second", "run")):
         if action == "run":
-            interpreter = node.with_name("interpreter")
-            interpreter.write_text(f"#!/bin/sh\necho {label} >> {shlex.quote(str(marker))}\n"
-                                   "echo '{\"errors\":[],\"suites\":[]}'\n")
-            interpreter.chmod(0o700)
-        output = tmp_path / label
-        assert runner.run_checks(root, make_vitest_gates(root, "tooling"), output) == 0
-        [row] = json.loads((output / "results.json").read_text())["gates"]
-        assert backend_environment_inputs.metadata_identity(node) == original
-        assert row["action"] == action
-        if label == "second":
-            assert row["environment_changes"] == {"dimensions": ["tools"], "keys": []}
-        assert marker.read_text().splitlines() == (["first", "second"] if label == "second" else ["first"])
+            target = tmp_path / f"bun-{name}"
+            target.write_text(
+                f'#!/bin/sh\nif [ "$1" = "--version" ]; then echo 1.0.0; exit 0; fi\n'
+                f'echo {name} >> {shlex.quote(str(selected))}\nexec {real_bun} "$@"\n'
+            )
+            target.chmod(0o700)
+            link.unlink(missing_ok=True)
+            link.symlink_to(target)
+        assert backend_environment_inputs.metadata_identity(wrapper) == original
+        output = tmp_path / name
+        assert runner.run_checks(root, make_vitest_gates(root), output, staged=name != "first") == 0
+        rows = json.loads((output / "results.json").read_text())["gates"]
+        assert [row["action"] for row in rows] == [action, action]
+        if name == "second":
+            assert all(row["environment_changes"] == {"dimensions": ["tools"], "keys": []} for row in rows)
+    assert selected.read_text().splitlines() == ["first", "first", "second", "second"]
+
+
+def test_vitest_dynamic_shell_exec_is_unverified_and_refuses_reuse(vitest_checkout, tmp_path, monkeypatch):
+    root, _ = vitest_checkout
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    wrapper = shim / "bun"
+    wrapper.write_text('#!/bin/sh\nexec "$DYNAMIC_BUN" "$@"\n')
+    wrapper.chmod(0o700)
+    monkeypatch.setenv("PATH", str(shim), prepend=os.pathsep)
+    monkeypatch.setenv("DYNAMIC_BUN", shutil.which("bun"))
+    gates = make_vitest_gates(root, "frontend")
+    env_obs = vitest_project.project_environment(root, "frontend", gates[0].argv)
+    assert env_obs.unverified == "tool interpreter"
+
+
+def test_vitest_tooling_tracks_venv_config_and_site_packages(vitest_checkout, tmp_path):
+    import venv
+
+    root, _ = vitest_checkout
+    isolated_venv = tmp_path / "isolated-venv"
+    venv.EnvBuilder(symlinks=True).create(isolated_venv)
+    (root / ".venv").unlink()
+    (root / ".venv").symlink_to(isolated_venv, target_is_directory=True)
+    make_vitest_gates(root)
+    before = vitest_environment_keys(root)
+
+    cfg = isolated_venv / "pyvenv.cfg"
+    cfg.write_text(cfg.read_text().replace("include-system-site-packages = false", "include-system-site-packages = true"))
+    after_cfg = vitest_environment_keys(root)
+    assert after_cfg[0] == before[0]
+    assert after_cfg[1] != before[1]
+
+    [site_packages] = list((isolated_venv / "lib").glob("python*/site-packages"))
+    (site_packages / "fixture_dep.pth").write_text("# changed\n")
+    after_pkg = vitest_environment_keys(root)
+    assert after_pkg[0] == before[0]
+    assert after_pkg[1] != after_cfg[1]
 
 
 def test_vitest_shell_shebang_tracks_external_script_argument(vitest_checkout, tmp_path, monkeypatch):
@@ -805,7 +760,7 @@ def test_vitest_shell_shebang_tracks_external_script_argument(vitest_checkout, t
     shim.chmod(0o700)
     original = backend_environment_inputs.metadata_identity(shim)
     real_bun = shlex.quote(shutil.which("bun"))
-    monkeypatch.setenv("PATH", "../../shim", prepend=os.pathsep)
+    monkeypatch.setenv("PATH", str(shim.parent), prepend=os.pathsep)
     selector = tmp_path / "selector"
     for name, action in (("first", "run"), ("warm", "reuse"), ("second", "run")):
         if action == "run":
@@ -1727,9 +1682,9 @@ if "scripts.check_runner" in sys.orig_argv and {str(output)!r} in sys.orig_argv:
         assert gates["vitest-tooling"]["returncode"] == int(phase == "vitest-failed")
         ledger = root / ".git/octopus-check"
         backend = ledger / "backend.json"
-        assert (backend.exists() and bool(json.loads(backend.read_text())["passed"])) == (phase == "between")
-        if phase == "backend-failed":
-            assert active_failures(json.loads(backend.read_text()))["tests/test_gate.py"]["report"] == gates["pytest"]["report"]
+        assert backend.exists() == (phase == "between")
+        if phase == "between":
+            assert read_whole_gate_pass(backend) is not None
         if phase == "vitest-failed":
             assert_pending_vitest(ledger / "vitest-tooling.json", gates["vitest-tooling"])
         else:
@@ -1797,7 +1752,7 @@ if "scripts.check_runner" in sys.orig_argv and {str(evidence)!r} in sys.orig_arg
     combined_release(root, env, tmp_path / "seed")
     ledger = root / ".git/octopus-check"
     backend, tooling = (ledger / name for name in ("backend.json", "vitest-tooling.json"))
-    assert json.loads(backend.read_text())["passed"] and tooling.is_file()
+    assert read_whole_gate_pass(backend) is not None and tooling.is_file()
 
     fail.touch()
     if fault == "vitest-report":
@@ -1810,8 +1765,7 @@ if "scripts.check_runner" in sys.orig_argv and {str(evidence)!r} in sys.orig_arg
     assert ET.parse(pytest_row["report"]).find(".//testcase/failure") is not None
     assert json.loads(Path(vitest_row["report"]).read_text())["numPassedTests"] == 1
     run_end = Path(vitest_row["diagnostics"]) / "run.json"
-    assert not tooling.exists() and not json.loads(backend.read_text())["passed"]
-    assert active_failures(json.loads(backend.read_text()))["tests/test_gate.py"]["report"] == pytest_row["report"]
+    assert not tooling.exists() and not backend.exists()
     if fault == "source-drift":
         assert shared.read_text() == "2\n"
         assert receipt["inputs_changed"] and receipt["changed_paths"] == ["tests/shared.json"]
@@ -1822,7 +1776,7 @@ if "scripts.check_runner" in sys.orig_argv and {str(evidence)!r} in sys.orig_arg
         assert receipt["inputs_changed"] is False and receipt["evidence_errors"] == []
         assert vitest_row["status"] == "failed" and "run.json" in vitest_row["reason"]
         assert not run_end.exists()
-        assert not json.loads(backend.read_text())["passed"]
+        assert not backend.exists()
         omit_report.unlink()
 
     fail.unlink()
@@ -1926,7 +1880,7 @@ if "scripts.check_runner" in sys.orig_argv and {str(later_out)!r} in sys.orig_ar
         vitest_json_fail = Path(vitest_failed["report"])
         assert ET.parse(junit_fail).find(".//testcase/failure") is not None
         assert json.loads(vitest_json_fail.read_text())["numFailedTests"] == 1
-        assert not json.loads(backend.read_text())["passed"]
+        assert not backend.exists()
         assert_pending_vitest(tooling, vitest_failed)
         for key in ("head", "inputs_sha256", "env_sha256"):
             assert earlier[key] == later[key]

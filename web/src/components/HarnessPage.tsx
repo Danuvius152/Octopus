@@ -25,6 +25,9 @@ import {
 import { Input } from "./ui/input";
 import { Label } from "./ui/label";
 import { modelCredentials } from "../lib/modelCredentials";
+import { validateClaudeLoginUrl, validateCodexVerificationUrl } from "../lib/externalUrls";
+import { RequestDeadline } from "../lib/requestDeadline";
+import { useCopyFeedback } from "../hooks/useCopyFeedback";
 import { backendLabel, hostNativeSignIn, useBackendCatalog, usesHostNativeSignIn } from "../hooks/useBackendCatalog";
 
 const API = `${window.location.origin}/api/credentials`;
@@ -65,6 +68,32 @@ async function friendlyErrorMessage(
   return `Could not ${action} — HTTP ${res.status}`;
 }
 
+async function postWithDeadline<T>(
+  url: string,
+  headers: HeadersInit,
+  body: unknown,
+  action: string,
+): Promise<{ ok: true; data: T } | { ok: false; message: string } | { timeout: true }> {
+  const deadline = new RequestDeadline();
+  try {
+    const result = await deadline.wait((async () => {
+      const res = await fetch(url, {
+        method: "POST",
+        headers,
+        signal: deadline.signal,
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        return { ok: false as const, message: await friendlyErrorMessage(res, action) };
+      }
+      return { ok: true as const, data: await res.json() as T };
+    })());
+    return result ?? { timeout: true };
+  } finally {
+    deadline.finish();
+  }
+}
+
 // The credential dialog is a small state machine spanning two backends:
 //   choose → (Claude: awaiting_code → submitting) | (Codex: device → polling)
 type OAuthRequest = components["schemas"]["OAuthCompleteRequest"];
@@ -100,7 +129,7 @@ export function HarnessPage({
   const [flow, setFlow] = useState<FlowState>({ kind: "idle" });
   const [label, setLabel] = useState("");
   const [code, setCode] = useState("");
-  const [copiedCode, setCopiedCode] = useState(false);
+  const { copied: copiedCode, copy: copyDeviceCode, reset: resetCopiedCode } = useCopyFeedback(1500);
   // Set while re-authorizing an existing credential (harness-credential-reauth.md
   // §5): threads the target id through the login flow so the backend updates
   // that row in place + clears its needs_reconnect flag, instead of minting a
@@ -136,6 +165,7 @@ export function HarnessPage({
     viewGeneration.current++;
     setLabel("");
     setCode("");
+    resetCopiedCode();
     setFlow({ kind: "choose" });
     setOpen(true);
   };
@@ -145,10 +175,10 @@ export function HarnessPage({
     setOpen(false);
     setLabel("");
     setCode("");
-    setCopiedCode(false);
+    resetCopiedCode();
     setReauthId(null);
     setFlow({ kind: "idle" });
-  }, []);
+  }, [resetCopiedCode]);
 
   useEffect(() => useSessionStore.subscribe((state, before) => {
     if (state.accountGeneration !== before.accountGeneration) closeAndReset();
@@ -172,7 +202,7 @@ export function HarnessPage({
     setReauthId(c.id);
     setLabel(c.label);
     setCode("");
-    setCopiedCode(false);
+    resetCopiedCode();
     setOpen(true);
     if (c.backend === "claude-code") {
       void startClaudeLogin();
@@ -187,26 +217,52 @@ export function HarnessPage({
     const current = beginViewRequest();
     setFlow({ kind: "claude_starting" });
     try {
-      const res = await fetch(`${API}/oauth/start`, {
-        method: "POST",
+      const result = await postWithDeadline<{ login_id: string; device_url: string }>(
+        `${API}/oauth/start`,
         headers,
-        body: JSON.stringify({ backend: "claude-code" }),
-      });
-      if (!res.ok) {
-        const message = await friendlyErrorMessage(res, "start login");
-        if (!current()) return;
+        { backend: "claude-code" },
+        "start login",
+      );
+      if (!current()) return;
+      if ("timeout" in result) {
         setFlow({
           kind: "error",
-          message,
+          message: "Starting Claude sign-in timed out after 30 seconds. Refresh credentials before trying again.",
         });
         return;
       }
-      const body: { login_id: string; device_url: string } = await res.json();
-      if (!current()) return;
+      if (!result.ok) {
+        setFlow({ kind: "error", message: result.message });
+        return;
+      }
+      const body = result.data;
+      const safeDeviceUrl = validateClaudeLoginUrl(body.device_url);
+      if (!safeDeviceUrl) {
+        if (typeof body.login_id === "string" && body.login_id) {
+          const cancelled = await postWithDeadline<components["schemas"]["OAuthCancelResponse"]>(
+            `${API}/oauth/cancel`,
+            headers,
+            { login_id: body.login_id },
+            "cancel login",
+          ).catch(() => null);
+          if (!current()) return;
+          if (cancelled && !("timeout" in cancelled) && cancelled.ok && cancelled.data.status === "already_completed") {
+            await confirmSignIn("claude-code", null, true);
+            return;
+          }
+        }
+        if (current()) {
+          setFlow({
+            kind: "error",
+            message: "Invalid Claude sign-in URL returned by server. Close or go back to try again.",
+          });
+        }
+        return;
+      }
       setFlow({
         kind: "claude_awaiting_code",
         loginId: body.login_id,
-        deviceUrl: body.device_url,
+        deviceUrl: safeDeviceUrl,
       });
     } catch (e) {
       if (current()) setFlow({ kind: "error", message: String(e) });
@@ -218,19 +274,26 @@ export function HarnessPage({
     const operation = { kind: "claude_operation" as const, loginId: request.login_id, request };
     setFlow({ ...operation, phase: "submitting" });
     try {
-      const res = await fetch(`${API}/oauth/complete`, {
-        method: "POST",
+      const result = await postWithDeadline<CredentialInfo>(
+        `${API}/oauth/complete`,
         headers,
-        body: JSON.stringify(request),
-      });
-      if (!res.ok) {
-        const message = await friendlyErrorMessage(res, "complete login");
-        if (current()) setFlow({ ...operation, phase: "error", message });
+        request,
+        "complete login",
+      );
+      if (!current()) return;
+      if ("timeout" in result) {
+        setFlow({
+          ...operation,
+          phase: "error",
+          message: "Completing sign-in timed out after 30 seconds. Sign-in outcome is unknown; refresh credentials, wait again, or cancel.",
+        });
         return;
       }
-      const created: CredentialInfo = await res.json();
-      if (!current()) return;
-      await confirmSignIn("claude-code", created.id);
+      if (!result.ok) {
+        setFlow({ ...operation, phase: "error", message: result.message });
+        return;
+      }
+      await confirmSignIn("claude-code", result.data.id);
     } catch (e) {
       if (current()) setFlow({ ...operation, phase: "error", message: String(e) });
     }
@@ -248,12 +311,23 @@ export function HarnessPage({
       request: flow.kind === "claude_operation" ? flow.request : null };
     setFlow({ ...operation, phase: "cancelling" });
     try {
-      const response = await fetch(`${API}/oauth/cancel`, {
-        method: "POST", headers, body: JSON.stringify({ login_id: operation.loginId }),
-      });
-      if (!response.ok) throw new Error(await friendlyErrorMessage(response, "cancel login"));
-      const result: components["schemas"]["OAuthCancelResponse"] = await response.json();
+      const response = await postWithDeadline<components["schemas"]["OAuthCancelResponse"]>(
+        `${API}/oauth/cancel`,
+        headers,
+        { login_id: operation.loginId },
+        "cancel login",
+      );
       if (!current()) return;
+      if ("timeout" in response) {
+        setFlow({
+          ...operation,
+          phase: "error",
+          message: "Cancelling sign-in timed out after 30 seconds. Cancellation outcome is unknown.",
+        });
+        return;
+      }
+      if (!response.ok) throw new Error(response.message);
+      const result = response.data;
       if (result.status !== "cancelled" && result.status !== "already_completed") throw new Error("Login cancellation was not confirmed.");
       if (result.status === "already_completed") await confirmSignIn("claude-code", null, true);
       else setFlow({ kind: "claude_result", message: "Sign-in cancelled." });
@@ -276,27 +350,29 @@ export function HarnessPage({
     const current = beginViewRequest();
     setFlow({ kind: "codex_starting" });
     try {
-      const res = await fetch(`${API}/codex/start`, {
-        method: "POST",
+      const result = await postWithDeadline<{ login_id: string }>(
+        `${API}/codex/start`,
         headers,
-        body: JSON.stringify({
+        {
           label: effectiveLabel,
           reauth_credential_id: reauthCredentialId ?? null,
-        }),
-      });
-      if (!res.ok) {
-        const message = await friendlyErrorMessage(res, "start Codex sign-in");
-        if (!current()) return;
+        },
+        "start Codex sign-in",
+      );
+      if (!current()) return;
+      if ("timeout" in result) {
         setFlow({
           kind: "error",
-          message,
+          message: "Starting Codex sign-in timed out after 30 seconds. Refresh credentials before trying again.",
         });
         return;
       }
+      if (!result.ok) {
+        setFlow({ kind: "error", message: result.message });
+        return;
+      }
       // `start` returns immediately; the URL + code arrive via status polling.
-      const body: { login_id: string } = await res.json();
-      if (!current()) return;
-      setFlow({ kind: "codex_device", loginId: body.login_id, url: "", code: "" });
+      setFlow({ kind: "codex_device", loginId: result.data.login_id, url: "", code: "" });
     } catch (e) {
       if (current()) setFlow({ kind: "error", message: String(e) });
     }
@@ -306,7 +382,11 @@ export function HarnessPage({
   // reports the browser authorization completed (or failed).
   const flowKind = flow.kind;
   const codexLoginId = flow.kind === "codex_device" ? flow.loginId : null;
+  const codexCode = flow.kind === "codex_device" ? flow.code : null;
   const codexObservation = flow.kind === "codex_device" ? flow.observation : undefined;
+  useEffect(() => {
+    resetCopiedCode();
+  }, [flowKind, codexLoginId, codexCode, resetCopiedCode]);
   useEffect(() => {
     if (flowKind !== "codex_device" || !codexLoginId || codexObservation) return;
     let cancelled = false;
@@ -330,7 +410,7 @@ export function HarnessPage({
       const timeout = setTimeout(() => controller.abort(new DOMException("Codex status read timed out", "TimeoutError")), Math.max(0, deadline - Date.now()));
       try {
         return await Promise.race([cancelled, (async () => {
-          const response = await fetch(`${API}/codex/${codexLoginId}/status`, { headers, signal: controller.signal });
+          const response = await fetch(`${API}/codex/${encodeURIComponent(codexLoginId)}/status`, { headers, signal: controller.signal });
           if ([401, 403, 404].includes(response.status)) return { http: response.status };
           if (!response.ok) throw new Error(`Could not read Codex sign-in (HTTP ${response.status}).`);
           const body: components["schemas"]["CodexLoginStatusResponse"] = await response.json();
@@ -373,9 +453,28 @@ export function HarnessPage({
           // Only a complete, valid pending body ends the continuous fault segment.
           failureDeadline = null;
           // Still pending — surface the URL + code as soon as codex emits them.
-          if (body.verification_url && body.user_code) {
-            setFlow(previous => previous.kind === "codex_device" && previous.loginId === codexLoginId
-              ? { ...previous, url: body.verification_url!, code: body.user_code! } : previous);
+          if (body.verification_url) {
+            const safeVerificationUrl = validateCodexVerificationUrl(body.verification_url);
+            if (!safeVerificationUrl) {
+              const cancelDeadline = new RequestDeadline();
+              void cancelDeadline.wait(fetch(`${API}/codex/cancel`, {
+                method: "POST",
+                headers,
+                signal: cancelDeadline.signal,
+                body: JSON.stringify({ login_id: codexLoginId }),
+              })).catch(() => null).finally(() => cancelDeadline.finish());
+              if (current()) {
+                setFlow({
+                  kind: "error",
+                  message: "Invalid Codex sign-in URL returned by server. Close or go back to try again.",
+                });
+              }
+              return;
+            }
+            if (body.user_code) {
+              setFlow(previous => previous.kind === "codex_device" && previous.loginId === codexLoginId
+                ? { ...previous, url: safeVerificationUrl, code: body.user_code! } : previous);
+            }
           }
         }
       } catch {
@@ -397,14 +496,20 @@ export function HarnessPage({
 
   const cancelInflightLogin = async () => {
     if (flow.kind === "codex_device") {
+      const deadline = new RequestDeadline();
       try {
-        await fetch(`${API}/codex/cancel`, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({ login_id: flow.loginId }),
-        });
+        await deadline.wait(
+          fetch(`${API}/codex/cancel`, {
+            method: "POST",
+            headers,
+            signal: deadline.signal,
+            body: JSON.stringify({ login_id: flow.loginId }),
+          }),
+        );
       } catch {
         // best-effort
+      } finally {
+        deadline.finish();
       }
     }
   };
@@ -427,6 +532,9 @@ export function HarnessPage({
   ).length;
   const agentsUsing = (credentialId: string) =>
     agents.filter((a) => a.credential_id === credentialId).map((a) => a.name);
+
+  const safeCodexUrl = flow.kind === "codex_device" ? validateCodexVerificationUrl(flow.url) : null;
+  const safeClaudeUrl = flow.kind === "claude_awaiting_code" ? validateClaudeLoginUrl(flow.deviceUrl) : null;
 
   return (
     <div className="harness-page flex min-h-0 flex-1 flex-col">
@@ -662,7 +770,7 @@ export function HarnessPage({
           )}
 
           {/* Codex — device code displayed; polling for authorization */}
-          {flow.kind === "codex_device" && flow.url && (
+          {flow.kind === "codex_device" && safeCodexUrl && (
             <div className="space-y-4">
               <div>
                 <div className="text-sm text-foreground mb-2">
@@ -671,11 +779,11 @@ export function HarnessPage({
                 </div>
                 <a
                   className="codex-device-url block break-all rounded-md border border-dashed border-border bg-muted/40 px-3 py-2 text-xs font-mono text-primary hover:underline"
-                  href={flow.url}
+                  href={safeCodexUrl}
                   target="_blank"
                   rel="noopener noreferrer"
                 >
-                  {flow.url}
+                  {safeCodexUrl}
                 </a>
               </div>
               <div>
@@ -692,10 +800,9 @@ export function HarnessPage({
                     variant="outline"
                     size="sm"
                     className="btn-copy-code"
+                    aria-label={copiedCode ? "Copied code" : "Copy code"}
                     onClick={() => {
-                      navigator.clipboard?.writeText(flow.code).catch(() => {});
-                      setCopiedCode(true);
-                      setTimeout(() => setCopiedCode(false), 1500);
+                      void copyDeviceCode(flow.code);
                     }}
                   >
                     {copiedCode ? <IconCheck size={16} /> : <IconCopy size={16} />}
@@ -728,14 +835,16 @@ export function HarnessPage({
                   <span className="font-semibold">Step 1.</span>{" "}
                   Open this URL, sign in, then copy the code shown.
                 </div>
-                <a
-                  className="credential-device-url block break-all rounded-md border border-dashed border-border bg-muted/40 px-3 py-2 text-xs font-mono text-primary hover:underline"
-                  href={flow.deviceUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  {flow.deviceUrl}
-                </a>
+                {safeClaudeUrl && (
+                  <a
+                    className="credential-device-url block break-all rounded-md border border-dashed border-border bg-muted/40 px-3 py-2 text-xs font-mono text-primary hover:underline"
+                    href={safeClaudeUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    {safeClaudeUrl}
+                  </a>
+                )}
               </div>
 
               <div>
@@ -787,18 +896,30 @@ export function HarnessPage({
           </p>}
 
           <DialogFooter>
-            {flow.kind === "sign_in_result" && flow.phase === "failed" && (
-              <Button variant="outline" onClick={() => void confirmSignIn(flow.backend, flow.credentialId, flow.alreadyCompleted)}>Refresh credential list</Button>
+            {(flow.kind === "sign_in_result" && flow.phase === "failed"
+              || flow.kind === "error"
+              || flow.kind === "claude_operation" && flow.phase === "error") && (
+              <Button
+                variant="outline"
+                onClick={() => {
+                  if (flow.kind === "sign_in_result") {
+                    void confirmSignIn(flow.backend, flow.credentialId, flow.alreadyCompleted);
+                  } else {
+                    void modelCredentials.refresh();
+                  }
+                }}
+              >
+                Refresh credential list
+              </Button>
             )}
-            {flow.kind === "error" ? (
+            {flow.kind === "error" && (
               <Button variant="outline" onClick={() => setFlow({ kind: "choose" })}>
                 Back
               </Button>
-            ) : (
-              <Button variant="ghost" onClick={() => handleOpenChange(false)}>
-                Close
-              </Button>
             )}
+            <Button variant="ghost" onClick={() => handleOpenChange(false)}>
+              Close
+            </Button>
             {(flow.kind === "claude_awaiting_code" || flow.kind === "claude_operation") && (
               <Button variant="outline" onClick={() => void cancelClaudeLogin()}
                 disabled={flow.kind === "claude_operation" && flow.phase === "cancelling"}>

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Callable
 from typing import Any, Literal
 
 from ..connectors.grants import GITHUB_ROTATION, GrantDisposition, grant_stamp
@@ -42,8 +43,9 @@ class ConnectorsMixin(DatabaseBase):
         async with self.transaction(write=False) as tx:
             return await _grant_state(tx, installation_id, user_id, stamp)
 
-    async def begin_github_rotation(self, installation_id: str, user_id: str | None, stamp: str) -> GrantState:
-        async with self.transaction() as tx:
+    async def begin_github_rotation(self, installation_id: str, user_id: str | None, stamp: str, *,
+                                    before_commit: Callable[[], None] | None = None) -> GrantState:
+        async with self.transaction(before_commit=before_commit) as tx:
             state = await _grant_state(tx, installation_id, user_id, stamp)
             if state == "current":
                 await tx.execute("UPDATE connector_installations SET last_refresh_error_code=? WHERE id=?",
@@ -245,8 +247,9 @@ class ConnectorsMixin(DatabaseBase):
 
     async def reject_connector_grant(
         self, installation_id: str, user_id: str | None, stamp: str, code: str,
+        *, before_commit: Callable[[], None] | None = None,
     ) -> tuple[GrantDisposition, bool]:
-        async with self.transaction(write=True) as tx:
+        async with self.transaction(write=True, before_commit=before_commit) as tx:
             state = await _grant_state(tx, installation_id, user_id, stamp)
             if state in ("gone", "obsolete", "rotation_unconfirmed"):
                 return state, False

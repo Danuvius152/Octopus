@@ -709,31 +709,3 @@ def rebuild_message_relations(db: sqlite3.Connection) -> None:
         raise RuntimeError("Primary database message runtime relations could not be rebuilt")
     db.execute(f"UPDATE {_STATE} SET writing=0,dirty=0 WHERE id=1")
     verify_message_relations(db)
-
-
-def projection_space_estimate(db: sqlite3.Connection) -> int:
-    """Estimate bytes for the relation tables, indexes, construction and WAL."""
-    claims = _select_claims("SELECT * FROM main.messages")
-    key_bytes = " + ".join(f"length(CAST({key} AS BLOB))" for key in (
-        "session_id", "relation", "value", "request", "attempt",
-    ))
-    relations, events = db.execute(f"""
-        WITH claims({_COLUMNS}) AS MATERIALIZED ({claims}),
-        weighted AS (
-            SELECT message_id,relation,request,attempt,64 + {key_bytes} AS bytes
-            FROM (SELECT DISTINCT {_COLUMNS} FROM claims)
-        ), sized_messages AS (
-            SELECT sum(bytes) AS relation_bytes,
-                count(*) FILTER (WHERE relation='call' AND request!='' AND attempt!='') AS calls,
-                coalesce(sum(bytes) FILTER (WHERE relation='call' AND request!='' AND attempt!=''),0) AS call_bytes,
-                count(*) FILTER (WHERE relation IN ('acp_origin','acp_ambiguous_origin')) AS origins,
-                coalesce(sum(bytes) FILTER (WHERE relation IN ('acp_origin','acp_ambiguous_origin')),0) AS origin_bytes
-            FROM weighted GROUP BY message_id
-        )
-        SELECT coalesce(sum(relation_bytes),0),coalesce(sum(call_bytes*origins+origin_bytes*calls),0)
-        FROM sized_messages
-    """).fetchone()
-    # Secondary indexes on WITHOUT ROWID tables can repeat the primary key.
-    # Allow for every declared index, partially filled pages and transient
-    # construction writes in addition to the retained pages.
-    return 3 * (4 * int(relations) + 3 * int(events))

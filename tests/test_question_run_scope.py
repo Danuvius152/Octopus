@@ -74,8 +74,8 @@ async def test_signed_scope_without_selected_run_cannot_create_question(question
         headers={"Authorization": f"Bearer {mint(session.id, user_id=session.user_id)}"},
         json={"questions": QUESTIONS},
     )
-    assert response.status_code == 400
-    assert response.json() == {"detail": "Model run is no longer active"}
+    assert response.status_code == 401
+    assert response.json() == {"detail": "Invalid token"}
     assert not [event for event in events if event["type"] == "question_request"]
     detail = await client.get(f"/api/sessions/{session.id}", headers=client.headers)
     assert detail.json()["pending_questions"] == []
@@ -113,19 +113,19 @@ async def test_live_run_question_has_captured_work_in_history_and_broadcast(ques
     assert await manager.create_pending_question(session.id, QUESTIONS, scope=scope)
 
 
-async def test_http_answer_from_runtime_retains_agent_source(question_runtime):
+async def test_runtime_cannot_answer_or_close_its_own_question(question_runtime):
     manager, session, client, _, _ = question_runtime
     token, scope = await begin_run(question_runtime)
     question_id = await manager.create_pending_question(session.id, QUESTIONS, scope=scope)
-    response = await client.post(f"/api/sessions/{session.id}/questions/{question_id}/answer",
-        headers={"Authorization": f"Bearer {token}"}, json={"answers": [{"selected": ["B"]}]})
-    assert response.status_code == 200
-    detail = (await client.get(f"/api/sessions/{session.id}")).json()
-    saved = next(row for row in detail["messages"] if row["type"] == "question_answer")
-    assert saved["tool_input"]["question_resolution"]["source"] == {
-        "kind": "agent", "user_id": session.user_id, "session_id": session.id,
-        "work_id": "question-work", "run_lease_id": scope.run_lease_id,
-    }
+    path = f"/api/sessions/{session.id}/questions/{question_id}"
+    headers = {"Authorization": f"Bearer {token}"}
+    body = {"answers": [{"selected": ["B"]}]}
+    assert (await client.post(path + "/answer", headers=headers, json=body)).status_code == 401
+    assert (await client.delete(path, headers=headers)).status_code == 401
+    assert (await client.get(path + "/result", headers=headers)).status_code == 401
+    assert manager.has_pending_question(session.id, question_id)
+    assert (await client.post(path + "/answer", json=body)).status_code == 200
+    assert (await client.get(path + "/answer", headers=headers)).status_code == 200
 
 
 async def test_stop_revokes_old_question_scope_without_poisoning_new_request(question_runtime):
@@ -141,6 +141,9 @@ async def test_stop_revokes_old_question_scope_without_poisoning_new_request(que
         headers={"Authorization": f"Bearer {old_token}"}, json={"questions": QUESTIONS},
     )
     assert stale.status_code == 401
+    old = await client.get(f"/api/sessions/{session.id}/questions/{old_question}/answer?structured=true",
+                           headers={"Authorization": f"Bearer {new_token}"})
+    assert old.status_code == 404
     with pytest.raises(ValueError, match="Model run is no longer active"):
         await manager.create_pending_question(session.id, QUESTIONS, scope=old_scope)
     assert len([event for event in events if event["type"] == "question_request"]) == before

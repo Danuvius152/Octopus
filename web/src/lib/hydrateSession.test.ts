@@ -1058,3 +1058,30 @@ it("does not publish a late failure for an unknown target deleted during its rea
   await failure;
   expect(useSessionStore.getState().dispatchUnavailable.unknown).toBeUndefined();
 });
+
+it("decodes dispatch_state once during observeSession complete hydration", async () => {
+  const sessionDispatch = await import("./sessionDispatch");
+  const spy = vi.spyOn(sessionDispatch, "readDispatchState");
+  useSessionStore.setState({ dispatchGeneration: "service" });
+  const http = holdSelectionReads();
+  const read = observeSession("s", "complete");
+  try {
+    http.detail(0, "service", "Single decode detail");
+    http.auxiliary(0, "single");
+    const result = await read.done;
+    expect(result).toEqual(expect.objectContaining({ messages: [expect.objectContaining({ content: "Single decode detail" })] }));
+    await vi.waitFor(() => expectAuxiliaryRows("s", "single"));
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(useSessionStore.getState().dispatchStates.s?.generation).toBe("service");
+  } finally {
+    read.cancel();
+    spy.mockRestore();
+  }
+
+  // Direct calls without pre-decoded dispatch still validate and reject malformed or retired generations.
+  const store = useSessionStore.getState();
+  expect(applySessionSnapshot("s", { id: "s", dispatch_state: { invalid: true } }, store)).toBeNull();
+  expect(store.applyExecutionSnapshot("s", { dispatch_state: { invalid: true } }, store)).toBe(false);
+  useSessionStore.setState({ retiredDispatchGenerations: ["retired-gen"] });
+  expect(applySessionSnapshot("s", { id: "s", dispatch_state: dispatch("retired-gen") }, useSessionStore.getState())).toBeNull();
+});

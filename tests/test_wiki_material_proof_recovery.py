@@ -281,7 +281,7 @@ def test_a_real_metadata_only_source_can_be_retained_as_a_prefix_literal():
     assert material_proof.reconstruct(state, "a" * 32, raw) == source
 
 
-def moved_origin(history, condition="valid"):
+def moved_origin(history, condition="valid", *, move=True):
     path, raw = "Library/source.md", map_tests.source_text(0, "\r\n", "\ufeff").encode()
     created = history.write(path, raw, None, "human", "Create source")
     WikiCuration(history.store).organize(path, created["revision"], "Summary with its condition.", [], [], None,
@@ -296,9 +296,36 @@ def moved_origin(history, condition="valid"):
     with history.locked():
         change = history.write_locked(path, rendered, document["revision"], "human", "Historical source state",
                                       origin_state=state)
-    history.store.path(path).rename(history.store.path("Library/moved.md"))
-    history.store.refresh()
+    if move:
+        history.store.path(path).rename(history.store.path("Library/moved.md"))
+        history.store.refresh()
     return change, document, state, rendered
+
+
+def test_restore_waits_for_an_unobserved_move_before_creating_a_copy(history, monkeypatch):
+    from server.wiki import history_restore
+
+    change, original, state, rendered = moved_origin(history, move=False)
+    target = history.store.path(original["path"])
+    moved = target.with_name("moved.md")
+    read = history_restore.read_preimage
+
+    def move_before_sample(*args):
+        if not moved.exists():
+            target.rename(moved)
+        return read(*args)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(history_restore, "read_preimage", move_before_sample)
+        with pytest.raises(WikiError, match="changed"):
+            history.restore(change["change_id"], None, "after", "human")
+    assert not target.exists() and moved.read_bytes() == rendered
+    assert history.store.read(original["id"])["path"] == "Library/moved.md"
+    history.restore(change["change_id"], None, "after", "human")
+    copy = history.store.read(original["path"])
+    assert copy["id"] != original["id"] and target.read_bytes() == rendered
+    assert map_tests.state_for(history.store, original["id"]) == state
+    assert map_tests.state_for(history.store, copy["id"])["status"] == "invalid"
 
 
 @pytest.mark.parametrize("condition", ["valid", "invalid", "unknown"])
@@ -366,7 +393,7 @@ def test_restore_copy_recovers_its_own_identity_without_revoking_the_moved_sourc
             raise RuntimeError("restore-copy interruption")
         return atomic(path, raw, **kwargs)
 
-    def apply(change_id, value):
+    def apply(change_id, value, *, transaction=None):
         raise RuntimeError("restore-copy interruption")
 
     def reindex(db, path):

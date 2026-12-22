@@ -1,7 +1,6 @@
-import { useMemo, useState } from "react";
+import { useState } from "react";
 
-import { primeAppCookie } from "../api/applications";
-import { useSessionStore, type Application } from "../stores/sessionStore";
+import type { Application } from "../stores/sessionStore";
 import { cn } from "../lib/utils";
 
 const FALLBACK = "🪟";
@@ -18,9 +17,7 @@ const FALLBACK = "🪟";
  *      before this existed.
  *
  * A file is served through `/apps/{id}/…`, versioned by `last_built_at` so a
- * rebuild busts the cache immediately (the server sends a short max-age for
- * exactly this file — without that it re-downloads on every render and
- * flickers).
+ * rebuild requests the updated icon even when its path is unchanged.
  *
  * Rendered with `<img>`, never inlined into the DOM: an SVG's scripts don't
  * execute through an `img` tag, and an app's icon is content we didn't write.
@@ -34,44 +31,27 @@ export function AppIcon({
   size?: "sm" | "lg";
   className?: string;
 }) {
-  const token = useSessionStore((s) => s.token);
-  const [failed, setFailed] = useState(false);
   const tile = cn("tile tile-plain", size === "lg" && "tile-lg", className);
-
-  const isFile = !app.icon && !!app.icon_src && !app.icon_src.startsWith("data:");
-
-  // A file icon is fetched from `/apps/{id}/…`, which authenticates with the
-  // app cookie — an <img> can't carry an Authorization header any more than an
-  // iframe can (applications.md §3). The sidebar shows icons before any app
-  // has been opened, so priming can't be left to ApplicationView. A memo is
-  // the one hook that runs during render, i.e. before the browser starts the
-  // image request; the write is idempotent.
-  useMemo(() => {
-    if (isFile && token) primeAppCookie(token);
-  }, [isFile, token]);
 
   if (app.icon) {
     return <span className={tile}>{app.icon}</span>;
   }
 
-  // A broken or unreadable icon falls back to the glyph rather than leaving a
-  // torn-image placeholder in the sidebar.
-  if (app.icon_src && !failed) {
+  if (app.icon_src) {
     const src = app.icon_src.startsWith("data:")
       ? app.icon_src
-      : `/apps/${app.id}/${app.icon_src}?v=${encodeURIComponent(
-          app.last_built_at ?? "",
-        )}`;
-    return (
-      <img
-        className={cn(tile, "tile-img")}
-        src={src}
-        alt=""
-        aria-hidden
-        onError={() => setFailed(true)}
-      />
-    );
+      : `/apps/${encodeURIComponent(app.id)}/${app.icon_src
+          .split("/")
+          .map(encodeURIComponent)
+          .join("/")}?v=${encodeURIComponent(app.last_built_at ?? "")}`;
+    return <AppIconImage key={src} src={src} tile={tile} />;
   }
 
   return <span className={tile}>{FALLBACK}</span>;
+}
+
+function AppIconImage({ src, tile }: { src: string; tile: string }) {
+  const [failed, setFailed] = useState(false);
+  if (failed) return <span className={tile}>{FALLBACK}</span>;
+  return <img className={cn(tile, "tile-img")} src={src} alt="" aria-hidden onError={() => setFailed(true)} />;
 }

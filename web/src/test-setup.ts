@@ -1,4 +1,11 @@
 import '@testing-library/jest-dom/vitest';
+import { vi } from "vitest";
+
+// Unit tests drive the commit and projection in one document. Chromium tests
+// exercise the actual IndexedDB transaction across independent tabs.
+vi.mock("./lib/browserLoginWrite", () => ({
+  withBrowserLoginWrite: <T,>(write: () => T) => Promise.resolve(write()),
+}));
 
 // jsdom has no text layout. Browser tests supply the real selection rectangles.
 Object.defineProperty(Range.prototype, "getClientRects", { configurable: true, value: () => [] });

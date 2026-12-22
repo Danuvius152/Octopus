@@ -1536,10 +1536,10 @@ async def test_non_acp_readers_refuse_versioned_acp_history_observation(acp_inst
 
 
 @pytest.fixture
-async def installation_peer(acp_peer, monkeypatch, octopus_write_consumers):
+async def installation_peer(acp_peer, monkeypatch):
     # Group installation uses the fixture workspace and its own callback host.
     binary = acp_peer.parent / "agy"
-    peer = PrivateModel(binary, monkeypatch, octopus_write_consumers, workspace=acp_peer)
+    peer = PrivateModel(binary, monkeypatch, workspace=acp_peer)
     for driver in (AntigravityDriver, antigravity_history.AcpHistoryDriver):
         peer.track_driver(monkeypatch, driver, expected=(str(binary), *ACP_ARGS))
     yield

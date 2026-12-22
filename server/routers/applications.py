@@ -50,7 +50,7 @@ from ..applications import (
     resolve_within,
 )
 from ..auth import verify_token
-from ..deps import ScopeUser, SessionMgr
+from ..deps import AccountId, SessionMgr
 from ..models import (
     AppAgentInfo,
     AppAgentReply,
@@ -119,7 +119,7 @@ def _http_error(e: ApplicationError) -> HTTPException:
 @router.get("", response_model=list[ApplicationRead])
 async def list_applications(
     archived: bool = False,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ):
     """Live applications by default; `?archived=true` returns only the
@@ -134,7 +134,7 @@ async def list_applications(
 async def create_application(
     req: ApplicationCreate,
     session_manager: SessionMgr,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ):
     # The owner comes from the agent, so the agent has to be the caller's — the
@@ -155,7 +155,7 @@ async def create_application(
 
 @router.put("/pin-order", response_model=list[ApplicationRead])
 async def reorder_application_pins(
-    req: PinOrderRequest, user_id: ScopeUser = None, _: str = Depends(verify_token)
+    req: PinOrderRequest, user_id: AccountId = None, _: str = Depends(verify_token)
 ):
     """The sidebar order of the pinned applications (sidebar-pins.md).
     Returns every live application, so the caller replaces its list."""
@@ -168,7 +168,7 @@ async def reorder_application_pins(
 
 @router.get("/{app_id}", response_model=ApplicationRead)
 async def get_application(
-    app_id: str, user_id: ScopeUser = None, _: str = Depends(verify_token)
+    app_id: str, user_id: AccountId = None, _: str = Depends(verify_token)
 ):
     try:
         return _read(await _get_manager().get_application(app_id, user_id))
@@ -180,7 +180,7 @@ async def get_application(
 async def update_application(
     app_id: str,
     req: ApplicationUpdate,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ):
     # exclude_unset so omitting a field leaves it untouched while explicitly
@@ -198,7 +198,7 @@ async def update_application(
 async def build_application(
     app_id: str,
     req: ApplicationBuildRequest,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ):
     """Run another build turn in the application's build session."""
@@ -211,7 +211,7 @@ async def build_application(
 
 @router.post("/{app_id}/archive", response_model=ApplicationRead)
 async def archive_application(
-    app_id: str, user_id: ScopeUser = None, _: str = Depends(verify_token)
+    app_id: str, user_id: AccountId = None, _: str = Depends(verify_token)
 ):
     try:
         return _read(await _get_manager().set_archived(app_id, True, user_id))
@@ -221,7 +221,7 @@ async def archive_application(
 
 @router.post("/{app_id}/unarchive", response_model=ApplicationRead)
 async def unarchive_application(
-    app_id: str, user_id: ScopeUser = None, _: str = Depends(verify_token)
+    app_id: str, user_id: AccountId = None, _: str = Depends(verify_token)
 ):
     try:
         return _read(await _get_manager().set_archived(app_id, False, user_id))
@@ -231,7 +231,7 @@ async def unarchive_application(
 
 @router.post("/{app_id}/pin", response_model=ApplicationRead)
 async def pin_application(
-    app_id: str, user_id: ScopeUser = None, _: str = Depends(verify_token)
+    app_id: str, user_id: AccountId = None, _: str = Depends(verify_token)
 ):
     """Put the application in the sidebar, at the bottom of the pinned ones."""
     try:
@@ -242,7 +242,7 @@ async def pin_application(
 
 @router.post("/{app_id}/unpin", response_model=ApplicationRead)
 async def unpin_application(
-    app_id: str, user_id: ScopeUser = None, _: str = Depends(verify_token)
+    app_id: str, user_id: AccountId = None, _: str = Depends(verify_token)
 ):
     """Take the application out of the sidebar. It keeps serving."""
     try:
@@ -255,7 +255,7 @@ async def unpin_application(
 async def delete_application(
     app_id: str,
     keep_files: bool = False,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ):
     try:
@@ -294,18 +294,14 @@ def _presented_token(request: Request) -> str:
 async def _application_for_request(request: Request, app_id: str) -> dict:
     """The authorized application, after checking its owner's current state.
 
-    Three credentials open `/apps/*`, and the answer is which account's rows to
-    look in:
+    Resolve the application's own capability or an account bearer.
 
     * the application's own **scoped token** (`X-Octopus-App-Token`, or as the
       bearer) — the credential a backend script is given so it can reach the
       agent API without ever holding a user's (app-agent-access.md §4). It is
       checked against `app_id`, so app A's token opens nothing of app B's, and
       it needs no owner filter because it already names one application;
-    * an account's session bearer — scoped to that account, so one person's
-      application id is not a URL another person can open;
-    * the install's own token, while this install still has no accounts, which
-      is `None`: nobody owns anything yet (multi-tenancy.md §9).
+    * an account's bearer limits lookup to the account's applications.
     """
     scoped = request.headers.get("x-octopus-app-token") or _presented_token(request)
     user_id = None
@@ -376,20 +372,10 @@ async def _serve(request: Request, app_id: str, path: str) -> Response:
             return redirect
 
     media_type = mimetypes.guess_type(target)[0] or "application/octet-stream"
-    # App content is `no-store`: the whole point is that a rebuild shows up on
-    # reload, and a cached index.html would show yesterday's app.
-    #
-    # The discovered icon is the exception. It's fetched on every render of
-    # every sidebar row, so `no-store` means a re-download and a visible
-    # flicker each time. It's allowed to be briefly stale instead — and the
-    # client appends `?v=<last_built_at>`, so a rebuild busts it immediately.
-    cache = "no-store"
-    if row.get("icon_src") and path.lstrip("/") == row["icon_src"].lstrip("/"):
-        cache = "public, max-age=300"
     return FileResponse(
         target,
         media_type=media_type,
-        headers={"Cache-Control": cache},
+        headers={"Cache-Control": "no-store"},
     )
 
 

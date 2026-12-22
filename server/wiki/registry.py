@@ -17,6 +17,7 @@ from typing import Any
 
 from ..aio import complete_cleanup
 from ..config import settings
+from ..fs_sync import sync_directory
 from ..service_health import ServiceHealth
 from ..service_installation import (
     InstallationError,
@@ -364,15 +365,7 @@ class WikiRegistry:
     @staticmethod
     def _sync_parents(path):
         for parent in (path, *path.parents):
-            WikiRegistry._sync_directory(parent)
-
-    @staticmethod
-    def _sync_directory(path):
-        directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+            sync_directory(parent)
 
     def store(self, user_id: str | None) -> WikiStore:
         return self._store(user_id)

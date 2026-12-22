@@ -300,10 +300,6 @@ class ExecutionEvidence:
                     "worker": getattr(report, "worker_id", None), "index": getattr(report, "item_index", None),
                     "duration_seconds": report.duration,
                     "teardown_error": getattr(report, "octopus_teardown_error", None),
-                    **({"restored": getattr(report, "octopus_restored", None),
-                        "consumers": getattr(report, "octopus_consumers", None),
-                        "write_reason": getattr(report, "octopus_write_reason", None)}
-                       if self.native_backend and hasattr(report, "octopus_restored") else {}),
                 })
 
     def finish_execution(self) -> None:
@@ -409,9 +405,6 @@ class ExecutionEvidence:
         failure = {"nodeid": report.nodeid, "phase": "collection", "worker": getattr(report, "worker_id", None), **details}
         if isinstance(report, pytest.TestReport):
             failure.update(phase=report.when, duration_seconds=report.duration)
-            if self.native_backend and report.when == "call":
-                failure["assertion"] = getattr(report, "octopus_test_assertion", False)
-                failure["test_body"] = getattr(report, "octopus_test_body", False)
             if failure["worker"] is None and hasattr(report, "node"):
                 failure["worker"] = report.node.gateway.id
         self.record_failure(failure)

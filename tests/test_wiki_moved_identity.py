@@ -409,6 +409,39 @@ async def test_reread_restore_follows_its_identity_after_a_later_path_reuse(clie
     assert (root / old).read_bytes() == before_b
 
 
+async def test_reread_restore_cannot_restart_after_its_pending_target_moves(client, tmp_path, monkeypatch):
+    old, moved = "Library/a.md", "Library/moved-a.md"
+    root, _, jobs = await prepare(client, tmp_path, {old: "# A\nOriginal A.\n"})
+    job = jobs.maintain("pending-restore-move", "", "Review A", [old], None, [], "human")
+    job = jobs.update(job["id"], status="running")
+    item = dict(job["items"][0])
+    jobs.reread(job["id"], item, "Review the selected A", attempt=job["attempt"])
+    candidate_id = item["candidate_changes"][-1]
+    (root / old).write_text("# A\nA later version.\n")
+    current = jobs.store.read(item["doc"])
+    history = WikiHistory(jobs.store)
+
+    class Interrupted(BaseException):
+        pass
+
+    def interrupt(*args, **kwargs):
+        raise Interrupted
+
+    with monkeypatch.context() as fault:
+        fault.setattr(history, "apply_restore_file", interrupt)
+        with pytest.raises(Interrupted):
+            history.restore(candidate_id, current["revision"], "before", "human")
+    pending = history.history(old)["items"][0]
+    assert pending["status"] == "prepared"
+    (root / old).rename(root / moved)
+    jobs.store.refresh()
+    assert jobs.store.read(item["doc"])["path"] == moved
+    with pytest.raises(WikiError, match="awaits verification") as refused:
+        history.restore(candidate_id, current["revision"], "before", "human")
+    assert refused.value.response["change_id"] == pending["id"]
+    assert (root / moved).read_bytes() == b"# A\nA later version.\n"
+
+
 async def test_restoring_a_moved_managed_candidate_keeps_the_other_notes_metadata(client, tmp_path):
     from server.wiki.curation import WikiCuration
 

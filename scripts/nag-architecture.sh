@@ -9,7 +9,7 @@
 # not affect architecture, and a false gate teaches people to bypass hooks.
 
 set -uo pipefail
-cd "$(dirname "$0")/.."
+CDPATH="" cd -- "$(dirname "$0")/.."
 
 staged="$(git diff --cached --name-only)"
 echo "$staged" | grep -q '^server/' || exit 0

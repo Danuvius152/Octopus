@@ -1,8 +1,10 @@
 """The standalone evaluator measures a fresh index and releases private state."""
 
+import ast
 import importlib.util
 import json
 import stat
+import subprocess
 import sys
 import uuid
 from pathlib import Path
@@ -187,3 +189,47 @@ def test_private_evaluation_imports_metadata_before_indexing_and_counts_all_evid
         assert query["chapter_file_reads"] == query["samples"][-1]["chapter_file_reads"]
     assert {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
     assert (state / "index.sqlite3").read_bytes() == source_bytes
+
+
+def test_evaluation_script_has_no_test_or_pytest_imports():
+    tree = ast.parse(SCRIPT.read_text(), filename=str(SCRIPT))
+    forbidden: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root_pkg = alias.name.split(".")[0]
+                if root_pkg in {"tests", "pytest"}:
+                    forbidden.append(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            root_pkg = node.module.split(".")[0]
+            if root_pkg in {"tests", "pytest"}:
+                forbidden.append(node.module)
+    assert forbidden == []
+
+
+def test_evaluation_supports_explicit_corpus_root_independently(tmp_path):
+    corpus = tmp_path / "corpus"
+    (corpus / "Library").mkdir(parents=True)
+    note = corpus / "Library/sample.md"
+    note.write_text("# Sample\n\nQuantum needle evidence for standalone eval.\n")
+    cases = tmp_path / "cases.json"
+    cases.write_text(json.dumps([["Quantum needle", "Library/sample.md"]]))
+    before = {path.relative_to(corpus): path.read_bytes() for path in corpus.rglob("*") if path.is_file()}
+
+    run = subprocess.run(
+        [sys.executable, str(SCRIPT), "--corpus-root", str(corpus), "--cases", str(cases)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert run.returncode == 0, run.stderr
+    report = json.loads(run.stdout)
+    assert list(report["corpus_revisions"]) == ["Library/sample.md"]
+    assert len(report["queries"]) == 1
+    assert report["queries"][0]["chapter_top3"] == ["Library/sample.md"]
+    assert report["personal_directory"] == []
+    assert {path.relative_to(corpus): path.read_bytes() for path in corpus.rglob("*") if path.is_file()} == before
+
+    conflict = subprocess.run(
+        [sys.executable, str(SCRIPT), "--corpus-root", str(corpus), "--vault", str(corpus)],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert conflict.returncode == 2

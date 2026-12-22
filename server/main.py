@@ -709,7 +709,7 @@ async def quiesce_installation(request: Request, user: deps.CurrentUser):
 
 
 @app.get("/api/backends", response_model=backends.BackendCatalog)
-async def list_backends(_: str = Depends(verify_token)):
+async def list_backends(_account: deps.CurrentUser, _: str = Depends(verify_token)):
     """List registered engines, local CLI discovery and the deployment preference."""
     from .harness import all_backends, available_backends, get_harness
 

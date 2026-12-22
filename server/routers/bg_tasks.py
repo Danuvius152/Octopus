@@ -16,11 +16,11 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict
 
-from ..auth import verify_token
+from ..auth import session_tool, verify_token
 from ..bg_tasks import BgTaskError, BgTaskLimits, BgTaskRecord, bg_task_manager
-from ..deps import ScopeUser, SessionMgr
+from ..deps import AccountId, ScopeUser, SessionMgr
 from ..knowledge import capture, derive
-from ..mcp_identity import verify
+from ..mcp_identity import permits_session_tool, verify
 from ..sessions import SessionManager
 from ..sessions.configuration import SessionConfigurationError
 
@@ -73,7 +73,7 @@ async def start_bg_task(
     session_id: str,
     req: StartBgTaskRequest,
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(session_tool("bg", "run")),
 ) -> BgTaskRecord:
     """Start a new background task. Called by the bg MCP server.
 
@@ -115,7 +115,7 @@ async def start_bg_task(
 async def list_bg_tasks(
     session_manager: SessionMgr,
     session_id: str,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ) -> list[BgTaskRecord]:
     """All bg tasks for a session, most-recent first. Used by the
@@ -134,7 +134,7 @@ async def get_bg_task(
     session_manager: SessionMgr,
     session_id: str,
     task_id: str,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ) -> BgTaskRecord:
     rec = await bg_task_manager.get_task(task_id)
@@ -152,7 +152,7 @@ async def list_bg_task_summaries(
     session_manager: SessionMgr,
     session_id: str,
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(session_tool("bg", "list")),
 ) -> list[dict[str, Any]]:
     if not await session_manager.session_belongs_to(session_id, user_id):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Session not found")
@@ -164,7 +164,7 @@ async def get_bg_task_summary(
     session_manager: SessionMgr,
     session_id: str,
     task_id: str,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ) -> dict[str, Any]:
     return await _require_task_summary(session_manager, session_id, task_id, user_id)
@@ -186,11 +186,14 @@ async def cancel_bg_task(
     session_id: str,
     task_id: str,
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(session_tool("bg", "cancel")),
 ) -> dict[str, Any]:
     """Best-effort cancel. Returns {cancelled: bool}; cancelled=False
     means the task wasn't currently running (already finished, or
     server restarted and lost the in-memory handle)."""
     await _require_task_summary(session_manager, session_id, task_id, user_id)
+    scope = verify(_)
+    if scope is not None and not await permits_session_tool(scope, "bg", "cancel"):
+        raise HTTPException(401, "Invalid token")
     cancelled = await bg_task_manager.cancel_task(task_id)
     return {"cancelled": cancelled, "task_id": task_id}

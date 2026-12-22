@@ -247,3 +247,52 @@ def test_candidate_alias_is_temporary_and_existing_broken_link_does_not_block_ed
     with store.connect() as db:
         row = db.execute("SELECT metadata FROM documents WHERE path='note.md'").fetchone()
         assert "Temporary name" not in json.loads(row[0]).get("aliases", [])
+
+
+def test_publish_uppercase_uid_self_link_resolves_to_the_committed_document(store):
+    uid = "URN:UUID:7C1FD8F1-6FF3-4C28-99BB-A0D14567663F"
+    path = "Library/candidate.md"
+    content = f"---\nuid: {uid}\n---\n# Candidate\n\nSee [[{uid}]].\n"
+
+    WikiCuration(store).publish(path, content, "concept", None, None, "human", "publish")
+
+    document = store.read(path)
+    assert store.read(uid.lower())["id"] == document["id"]
+    edge, = store.graph(path)["edges"]
+    assert (edge["from"], edge["to"], edge["status"]) == (document["id"], document["id"], "resolved")
+
+
+@pytest.mark.parametrize("registered_owner", [True, False])
+def test_publish_candidate_self_link_cannot_override_a_uid_conflict(store, registered_owner):
+    uid = "urn:uuid:7c1fd8f1-6ff3-4c28-99bb-a0d14567663f"
+    existing = f"---\nuid: {uid}\n---\n# Existing\n"
+    (store.root / "one.md").write_text(existing)
+    if not registered_owner:
+        (store.root / "two.md").write_text(existing)
+    store.refresh()
+    path = "Library/candidate.md"
+    content = f"---\nuid: {uid.upper()}\n---\n# Candidate\n\nSee [[{uid}]].\n"
+
+    if registered_owner:
+        WikiCuration(store).publish(path, content, "concept", None, None, "human", "publish")
+        owner = store.read("one.md")["id"]
+        assert store.read(uid)["id"] == owner
+        assert store.read(path)["metadata"]["uid_conflict"]["existing_doc"] == owner
+        edge, = store.graph(path)["edges"]
+        assert (edge["to"], edge["status"]) == (owner, "resolved")
+    else:
+        with pytest.raises(WikiError, match="New local link does not resolve unambiguously"):
+            WikiCuration(store).publish(path, content, "concept", None, None, "human", "publish")
+        assert not store.path(path).exists()
+
+
+def test_publish_candidate_rejects_ambiguous_name_even_with_a_valid_uid_self_link(store):
+    uid = "URN:UUID:7C1FD8F1-6FF3-4C28-99BB-A0D14567663F"
+    WikiHistory(store).write("existing.md", b"# Shared Title\nOriginal.\n", None, "human", "create")
+    candidate = f"---\nuid: {uid}\n---\n# Shared Title\n\nSee [[{uid}]] and [[Shared Title]].\n"
+    path = "Library/candidate.md"
+
+    with pytest.raises(WikiError, match=r"ambiguous\): Shared Title"):
+        WikiCuration(store).publish(path, candidate, "concept", None, None, "human", "publish")
+
+    assert not store.path(path).exists()

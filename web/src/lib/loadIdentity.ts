@@ -1,5 +1,5 @@
 import { accountFetch as fetch } from "./accountFetch";
-import { useSessionStore, type Identity } from "../stores/sessionStore";
+import { commitBrowserLogin, useSessionStore, type Identity } from "../stores/sessionStore";
 
 /** Ask who this browser is signed in as, and act on what the server says.
  *
@@ -43,7 +43,7 @@ function canCommit(read: IdentityRead): boolean {
 }
 
 export async function loadIdentity(): Promise<void> {
-  const { accountGeneration, token, dispatchGeneration, setIdentity, setToken } = useSessionStore.getState();
+  const { accountGeneration, token, dispatchGeneration, setIdentity } = useSessionStore.getState();
   if (!token) return;
   if (
     inFlight &&
@@ -66,7 +66,7 @@ export async function loadIdentity(): Promise<void> {
       });
       if (!canCommit(read)) return;
       if (res.status === 401) {
-        setToken("");
+        await commitBrowserLogin("", () => canCommit(read));
         return;
       }
       if (res.ok) {

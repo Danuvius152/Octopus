@@ -1,5 +1,6 @@
 """Verification evidence must describe the execution that actually happened."""
 
+import errno
 import fcntl
 import json
 import os
@@ -116,6 +117,55 @@ def test_staged_temp_cleanup_requires_removing_registered_worktree_first(tmp_pat
     subprocess.run(["git", "worktree", "remove", str(checkout)], cwd=repo, check=True)
     assert clean(registered).returncode == 0
     assert not registered.exists()
+
+
+def test_check_temp_reports_busy_lock_and_cleans_up_failed_init(tmp_path, monkeypatch):
+    base = tmp_path / "cache/octopus-tests/check-tmp"
+    base.mkdir(mode=0o700, parents=True)
+    sibling = base / ("run-" + "1" * 32)
+    sibling.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setattr(check_temp, "filesystem_type", lambda _: "ext4")
+
+    lease_fd = os.open(base / ".lease", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lease_fd, fcntl.LOCK_EX)
+        with pytest.raises(OSError, match="Temporary storage is in use"):
+            check_temp.CheckTemp()
+        assert list(base.glob("run-*")) == [sibling]
+    finally:
+        os.close(lease_fd)
+
+    row: dict = {}
+    output = tmp_path / "evidence"
+    output.mkdir()
+    lease_fd = os.open(base / ".lease", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lease_fd, fcntl.LOCK_EX)
+        runner.run_gate(
+            runner.Gate("busy", "busy", (sys.executable, "-c", "pass"), tmp_path, "test"),
+            output, row,
+        )
+    finally:
+        os.close(lease_fd)
+    assert row["status"] == "failed" and "Temporary storage is in use" in (row["execution_error"] or "")
+    assert list(base.glob("run-*")) == [sibling]
+
+    real_lock = check_temp.private_lock
+    calls = 0
+
+    def fail_second_lock(path, operation, *, create=True):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise BlockingIOError(errno.EAGAIN, "busy")
+        return real_lock(path, operation, create=create)
+
+    monkeypatch.setattr(check_temp, "private_lock", fail_second_lock)
+    with pytest.raises(OSError, match="Temporary storage is in use"):
+        check_temp.CheckTemp()
+    assert list(base.glob("run-*")) == [sibling]
+
 
 
 TMPFS_CASES = "tests/_fixtures/tmpfs_cases.py"
@@ -447,7 +497,8 @@ def test_focused_inputs_visible_before_dispatch(tmp_path, monkeypatch):
         _, focused = report["gates"]
         assert focused["status"] == "not-run" and "argv" not in focused
         assert target in focused["scope"] and extra in focused["source_files"]
-        assert focused["selection_environment"]["PYTEST_ADDOPTS"] == "-k selected"
+        assert focused["selection_environment"]["PYTEST_ADDOPTS"] == runner.summarize_env_value("-k selected")
+        assert "-k selected" not in json.dumps(report)
 
 
 def test_failure_is_preserved_and_later_gate_runs_with_its_own_cwd(tmp_path, fixed_inputs):
@@ -835,8 +886,7 @@ def test_combined_release_detects_drift_in_explicit_excluded_gate_source_files(
     def fake_native(gate, output, row, snapshot, save, targets, *_):
         row.update(status="passed", returncode=0, counts={"total": 1, "passed": 1, "failed": 0, "errors": 0, "skipped": 0})
         name = "tests/test_ok.py"
-        selection = {name: runner.FileSelection(snapshot.files[name], [name + "::test_ok"])}
-        return runner.NativeBackendResult(selection, {}, can_reuse_files=True, streams_complete=True)
+        return runner.NativeBackendResult(frozenset({name}), 1, {}, streams_complete=True)
 
     monkeypatch.setattr(runner, "run_native_backend", fake_native)
     program = controlled_live_command(tmp_path, "tests/test_ok.py", monkeypatch, _hermetic_execution_boundary) + f'''
@@ -1159,6 +1209,151 @@ def pytest_collection_modifyitems(config, items):
     assert crash["worker"] == "gw0" and crash["error"]
 
 
+def test_native_backend_rejects_collection_worker_loss_even_on_exit_zero(tmp_path, monkeypatch):
+    from tests.check_fixtures import make_backend_gate
+
+    root = tmp_path / "checkout"
+    root.mkdir()
+    src_root = Path(__file__).resolve().parents[1]
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("LEFTHOOK", "GIT_", "PYTEST_"))}
+    subprocess.run(["git", "init", "-q"], cwd=root, env=env, check=True)
+    from tests.check_fixtures import PYTEST_CHECKOUT_FILES, commit_fixture, git
+
+    for rel in PYTEST_CHECKOUT_FILES:
+        dst = root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_root / rel, dst)
+    (root / ".venv").symlink_to(sys.prefix, target_is_directory=True)
+    (root / "web").mkdir()
+    (root / "web/package.json").write_text('{"name":"f","private":true}\n')
+    (root / "tests").mkdir()
+    (root / "tests/test_gate.py").write_text("def test_ok(): pass\n")
+    (root / "tests/test_peer.py").write_text("def test_peer(): pass\n")
+    collected = tmp_path / "collected"
+    conftest = root / "tests/conftest.py"
+    conftest.write_text(f"""
+import os, time
+from pathlib import Path
+def pytest_xdist_node_collection_finished(node, ids):
+    if node.gateway.id == "gw1" and ids:
+        Path({str(collected)!r}).touch()
+def pytest_collection_modifyitems(config, items):
+    if getattr(config, "workerinput", {{}}).get("workerid") == "gw0":
+        deadline = time.monotonic() + 10
+        while not Path({str(collected)!r}).exists():
+            if time.monotonic() >= deadline:
+                raise RuntimeError("gw1 did not collect")
+            time.sleep(0.01)
+        os._exit(17)
+""")
+    git(root, env, "add", "--", ".gitignore", "lefthook.yml", "pyproject.toml", "scripts", "web/package.json", "tests")
+    commit_fixture(root, env)
+    monkeypatch.setattr(runner, "__file__", str(root / "scripts/check_runner.py"))
+    monkeypatch.setattr(runner, "formal_inputs", lambda *_: "fixed-env")
+    monkeypatch.setenv("PYTEST_XDIST_AUTO_NUM_WORKERS", "2")
+
+    out_lost = tmp_path / "lost"
+    assert runner.run_checks(root, [make_backend_gate(root)], out_lost) == 1
+    [row] = json.loads((out_lost / "results.json").read_text())["gates"]
+    assert row["returncode"] == 0 and row["status"] == "failed"
+    assert row["worker_crash"]["kind"] == "collection_worker_lost"
+    assert "gw0" in row["worker_crash"]["workers"]
+    assert row["worker_crash"]["nodes"] == []
+    assert "incomplete collection" in (row["evidence_error"] or "")
+    assert not (root / ".git/octopus-check/backend.json").exists()
+
+    conftest.unlink()
+    out_ok = tmp_path / "ok"
+    assert runner.run_checks(root, [make_backend_gate(root)], out_ok) == 0
+    [ok_row] = json.loads((out_ok / "results.json").read_text())["gates"]
+    assert ok_row["status"] == "passed" and "worker_crash" not in ok_row
+
+
+@pytest.mark.parametrize("crash_phase", ["setup", "call", "teardown", "fail-then-teardown"])
+def test_native_backend_preserves_named_case_crash_node_and_phase(tmp_path, monkeypatch, crash_phase):
+    from tests.check_fixtures import (
+        PYTEST_CHECKOUT_FILES,
+        commit_fixture,
+        git,
+        make_backend_gate,
+    )
+
+    root = tmp_path / "checkout"
+    root.mkdir()
+    src_root = Path(__file__).resolve().parents[1]
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("LEFTHOOK", "GIT_", "PYTEST_"))}
+    subprocess.run(["git", "init", "-q"], cwd=root, env=env, check=True)
+    for rel in PYTEST_CHECKOUT_FILES:
+        dst = root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_root / rel, dst)
+    (root / ".venv").symlink_to(sys.prefix, target_is_directory=True)
+    (root / "web").mkdir()
+    (root / "web/package.json").write_text('{"name":"f","private":true}\n')
+    if crash_phase == "setup":
+        body = "import os, pytest\n@pytest.fixture\ndef boom(): os._exit(17)\ndef test_crash(boom): pass\n"
+        expected_phase = "setup"
+    elif crash_phase == "call":
+        body = "import os\ndef test_crash(): os._exit(17)\n"
+        expected_phase = "call"
+    elif crash_phase == "teardown":
+        body = "import os, pytest\n@pytest.fixture\ndef boom():\n    yield\n    os._exit(17)\ndef test_crash(boom): pass\n"
+        expected_phase = "teardown"
+    else:
+        body = "import os, pytest\n@pytest.fixture\ndef boom():\n    yield\n    os._exit(17)\ndef test_crash(boom): assert False\n"
+        expected_phase = "teardown"
+    (root / "tests").mkdir()
+    (root / "tests/test_crash.py").write_text(body)
+    (root / "tests/test_peer.py").write_text("def test_peer(): pass\n")
+    git(root, env, "add", "--", ".gitignore", "lefthook.yml", "pyproject.toml", "scripts", "web/package.json", "tests")
+    commit_fixture(root, env)
+    monkeypatch.setattr(runner, "__file__", str(root / "scripts/check_runner.py"))
+    monkeypatch.setattr(runner, "formal_inputs", lambda *_: "fixed-env")
+    monkeypatch.setenv("PYTEST_XDIST_AUTO_NUM_WORKERS", "2")
+
+    out = tmp_path / "crash"
+    assert runner.run_checks(root, [make_backend_gate(root)], out) == 1
+    [row] = json.loads((out / "results.json").read_text())["gates"]
+    assert row["status"] == "failed"
+    crash = row["worker_crash"]
+    assert crash["kind"] == "named_case_crash"
+    [node] = crash["nodes"]
+    assert node["nodeid"] == "tests/test_crash.py::test_crash"
+    assert node["report_phase"] == "???"
+    assert node["phase"] == expected_phase
+    assert node["worker"] in crash["workers"]
+    assert "tests/test_crash.py::test_crash" in row["failed_nodes"]
+    assert "tests/test_crash.py" in row["failed_files"]
+    assert Path(row["execution_context"]).is_file()
+    assert not (root / ".git/octopus-check/backend.json").exists()
+
+
+def test_classify_worker_crash_covers_collection_loss_edge_cases():
+    from scripts.backend_pytest import classify_worker_crash
+
+    # Missing collection worker even after another worker emitted phases.
+    assert classify_worker_crash({
+        "workers": {"gw0": {}, "gw1": {}},
+        "workers_started": 2,
+        "collection_workers": ["gw1"],
+        "collections": {"gw1": ["tests/a.py::test_a"]},
+        "phases": {"tests/a.py::test_a": [{"phase": "setup", "outcome": "passed"}]},
+        "worker_crashes": [{"worker": "gw0", "error": "boom"}],
+        "failures": [],
+    }) == {"kind": "collection_worker_lost", "workers": ["gw0"], "nodes": []}
+
+    # Worker started count with empty workers/collections/phases.
+    assert classify_worker_crash({
+        "workers": {},
+        "workers_started": 1,
+        "collection_workers": [],
+        "collections": {},
+        "phases": {},
+        "worker_crashes": [],
+        "failures": [],
+    }) == {"kind": "collection_worker_lost", "workers": [], "nodes": []}
+
+
 def test_pytest_evidence_attributes_collection_errors_to_the_reporting_worker(tmp_path, fixed_inputs):
     root = Path(runner.__file__).resolve().parents[1]
     source = tmp_path / "test_collection_error.py"
@@ -1371,7 +1566,82 @@ def test_selection_environment_changes_verification_identity(tmp_path, monkeypat
     monkeypatch.setenv("PYTEST_ADDOPTS", "-k selected")
     after = runner.environment_identity(tmp_path)
     assert before != after
-    assert after["variables"]["PYTEST_ADDOPTS"] == "-k selected"
+    assert after["variables"]["PYTEST_ADDOPTS"] == runner.summarize_env_value("-k selected")
+    assert "-k selected" not in json.dumps(after)
+
+
+def test_selection_environment_redacts_sensitive_values_while_retaining_summaries(tmp_path, fixed_inputs, monkeypatch):
+    pytest_secret = "SYNTHETIC_PYTEST_SECRET_999"
+    node_secret = "SYNTHETIC_NODE_SECRET_888"
+    pytest_value = f"-k selected --token={pytest_secret}"
+    node_value = f"--title={node_secret}"
+    monkeypatch.setenv("PYTEST_ADDOPTS", pytest_value)
+    monkeypatch.setenv("NODE_OPTIONS", node_value)
+    monkeypatch.delenv("PYTEST_PLUGINS", raising=False)
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "")
+    source = tmp_path / "test_scope.py"
+    source.write_text("def test_selected(): pass\n")
+    output = tmp_path / "evidence"
+    selection = runner.Gate(
+        "secret-probe", "pytest", (sys.executable, "-m", "pytest", str(source), "-q"),
+        tmp_path, "test scope", "pytest", pytest_selection="focused",
+    )
+    assert runner.run_checks(tmp_path, [selection], output) == 1
+    raw_report = (output / "results.json").read_text()
+    assert pytest_secret not in raw_report
+    assert node_secret not in raw_report
+    report = json.loads(raw_report)
+    row = report["gates"][0]
+    assert row["selection_environment"]["PYTEST_ADDOPTS"] == runner.summarize_env_value(pytest_value)
+    assert row["selection_environment"]["PYTEST_ADDOPTS"].startswith("sha256:")
+    assert row["selection_environment"]["NODE_OPTIONS"] == runner.summarize_env_value(node_value)
+    assert row["selection_environment"]["NODE_OPTIONS"].startswith("sha256:")
+    assert row["selection_environment"]["PYTEST_PLUGINS"] is None
+    assert row["selection_environment"]["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] == ""
+    assert f"inherited PYTEST_ADDOPTS={runner.summarize_env_value(pytest_value)}" in row["scope"]
+
+
+def test_environment_identity_distinguishes_same_version_forwarded_targets(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "inspect_environment", lambda python: {"packages": {}})
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    link = tmp_path / "active-bun"
+    wrapper = shim / "bun"
+    wrapper.write_text(f'#!/bin/sh\nexec "{link}" "$@"\n')
+    wrapper.chmod(0o755)
+    t1 = tmp_path / "bun-one"
+    t2 = tmp_path / "bun-two"
+    for target in (t1, t2):
+        target.write_text("#!/bin/sh\necho 1.2.3\n")
+        target.chmod(0o755)
+    link.symlink_to(t1)
+    monkeypatch.setenv("PATH", os.pathsep.join((str(shim), *os.get_exec_path())))
+    first = runner.environment_identity(tmp_path)
+    link.unlink()
+    link.symlink_to(t2)
+    second = runner.environment_identity(tmp_path)
+    assert first["tools"]["bun"]["version"] == second["tools"]["bun"]["version"] == "1.2.3"
+    assert first != second
+
+
+def test_environment_identity_isolates_verified_per_tool_and_fails_closed(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "inspect_environment", lambda python: {"packages": {}})
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    bun = shim / "bun"
+    bun.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then echo 1.0.0; exit 0; fi\nexec "$DYNAMIC_BUN" "$@"\n')
+    bun.chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join((str(shim), *os.get_exec_path())))
+    obs = runner.environment_identity(tmp_path)
+    assert obs["tools"]["bun"]["verified"] is False
+    assert obs["tools"]["node"]["verified"] is True
+    assert obs["python"]["verified"] is True
+
+    report = {"inputs_changed": None, "evidence_errors": [], "blockers": {}}
+    verification = runner.InputVerification(report, {None})
+    assert verification.check_environment(obs, obs) is False
+    assert report["inputs_changed"] is True
+    assert "unverified executable target" in report["evidence_errors"][0]
 
 
 def test_environment_filtered_focused_pytest_retains_the_actual_execution(tmp_path, fixed_inputs, monkeypatch):
@@ -1387,7 +1657,8 @@ def test_environment_filtered_focused_pytest_retains_the_actual_execution(tmp_pa
     report = json.loads((output / "results.json").read_text())
     row = report["gates"][0]
     assert row["returncode"] == 0 and row["counts"]["total"] == 1
-    assert row["selection_environment"]["PYTEST_ADDOPTS"] == "-k selected"
+    assert row["selection_environment"]["PYTEST_ADDOPTS"] == runner.summarize_env_value("-k selected")
+    assert "-k selected" not in json.dumps(report)
     assert row["evidence_error"] and not report["success"]
 
 

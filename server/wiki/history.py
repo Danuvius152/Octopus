@@ -2,8 +2,10 @@
 
 import base64
 import contextlib
+import errno
 import fcntl
 import json
+import logging
 import os
 import tempfile
 import threading
@@ -11,14 +13,17 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import app_trash, job_items, origins, protocols, source_bindings
+from ..fs_sync import sync_directory
+from . import app_trash, history_restore, job_items, origins, protocols, source_bindings
 from .storage import file_effect
 from .store import (
     DocumentTooLarge,
     WikiError,
     file_revision,
     is_maintainable_text,
+    observation_stamp,
     read_document_bytes,
+    read_regular_document,
     require_document_bytes,
     revision,
     vault_path,
@@ -26,43 +31,104 @@ from .store import (
 
 _owners = threading.local()
 _UNCHANGED = object()
+logger = logging.getLogger(__name__)
+
+
+class TargetDrift(Exception):
+    def __init__(self, live):
+        self.live = live
+
+
+def file_stamp(stat: os.stat_result | None) -> tuple[int, int, int, int, int] | None:
+    if stat is not None:
+        return observation_stamp(stat)
+    return None
 
 
 def history_text(path: str) -> bool:
     return is_maintainable_text(path)
 
 
-def atomic(path: Path, raw: bytes, *, before_replace=None) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def target_binding(db, relative):
+    return db.execute("SELECT id,file_key FROM document_identities WHERE path=?", (relative,)).fetchone()
+
+
+def atomic(path: Path, raw: bytes, *, before_replace=None, on_replace=None, parent_fd=None) -> os.stat_result | None:
+    destination = path
+    if parent_fd is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        path = history_restore.pinned_path(parent_fd, path.name)
     temporary = None
+    replace_started = False
+    restore_rejected = False
+    installed = None
     try:
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False,
+                                         prefix=".octopus-restore-" if on_replace is not None else None) as handle:
             temporary = Path(handle.name)
             handle.write(raw)
             handle.flush()
+            with history_restore.observe_target() if on_replace is not None else contextlib.nullcontext():
+                previous = path.stat() if path.exists() else None
+            if previous is not None:
+                mode = previous.st_mode & 0o777
+                if on_replace is not None and previous.st_uid != os.fstat(handle.fileno()).st_uid:
+                    # The restore reader may have used group access. The new
+                    # owner needs that read access for indexing and recovery.
+                    mode |= 0o400
+                os.fchmod(handle.fileno(), mode)
             os.fsync(handle.fileno())
-        if path.exists():
-            os.chmod(temporary, path.stat().st_mode & 0o777)
-        if before_replace is not None:
-            before_replace()
-        os.replace(temporary, path)
+            if before_replace is not None:
+                before_replace()
+            replace_started = True
+            if on_replace is None:
+                os.replace(temporary, path)
+                installed = os.fstat(handle.fileno())
+            else:
+                # The original handle proves the staged inode independent of
+                # the restored mode or any late error from the filesystem.
+                try:
+                    os.replace(temporary, path)
+                finally:
+                    staged_stat = os.fstat(handle.fileno())
+                    observed: os.stat_result | None
+                    try:
+                        observed = path.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        observed = None
+                    if observed is not None and os.path.samestat(observed, staged_stat):
+                        # A concurrent editor can change the same inode as
+                        # soon as it becomes visible. Verify the held output.
+                        handle.seek(0)
+                        if (handle.read(len(raw) + 1) == raw
+                                and file_stamp(staged_stat) == file_stamp(os.fstat(handle.fileno()))
+                                == file_stamp(observed)):
+                            on_replace(file_stamp(observed))
+                    else:
+                        try:
+                            still_staged = os.path.samestat(temporary.stat(follow_symlinks=False), staged_stat)
+                        except FileNotFoundError:
+                            still_staged = False
+                        if still_staged:
+                            on_replace(rejected=True)
         temporary = None
-        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        if parent_fd is not None:
+            return installed  # The restore writer syncs its pinned directory chain.
+        sync_directory(path.parent)
+        return installed
+    except WikiError:
+        restore_rejected = on_replace is not None and not replace_started
+        raise
     finally:
         if temporary is not None:
-            temporary.unlink(missing_ok=True)
-
-
-def sync_directory(path: Path) -> None:
-    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError as error:
+                if not restore_rejected or not history_restore.target_unavailable(error):
+                    raise
+                logger.warning("Could not remove restore staging file %s for %s: %s",
+                               temporary.name, destination, error.strerror)
 
 
 def decode_external(raw, state, root, vault_id):
@@ -140,10 +206,11 @@ def decode_external(raw, state, root, vault_id):
 
 
 class WikiHistory:
-    def __init__(self, store):
+    def __init__(self, store, *, require_write=None):
         self.store = store
         self.state = store.state
         self.blobs = self.state / "blobs"
+        self.require_write = require_write
 
     @contextlib.contextmanager
     def under_existing_lock(self, handle, lease=None):
@@ -293,7 +360,7 @@ class WikiHistory:
                 if identity is None and history_text(path):
                     db.execute(
                         "INSERT INTO document_identities VALUES(?,?,?)",
-                        (document_id, path, ""),
+                        (document_id, None, ""),
                     )
             previous = db.execute(
                 "SELECT * FROM managed_notes WHERE path=?", (path,)
@@ -365,6 +432,8 @@ class WikiHistory:
                 from .readback import transition
 
                 operation_details = dict(operation_details or {})
+                if operation == "restore" or "creation_effect" in operation_details or "ordinary_save" in operation_details:
+                    protocols.advance_registration(db, protocols.HISTORY_FILE_EFFECTS)
                 if publication and after is not None:
                     trace = getattr(origin_builder, 'trace', None)
                     operation_details['readback_transition'] = transition(
@@ -383,18 +452,23 @@ class WikiHistory:
                 )
         return row
 
-    def status(self, change_id, value):
-        with self.store.connect() as db:
+    def status(self, change_id, value, *, transaction=None):
+        with self._connection(transaction) as db:
             db.execute("UPDATE changes SET status=? WHERE id=?", (value, change_id))
             if value == "applied":
                 change = db.execute(
-                    "SELECT path,after_hash FROM changes WHERE id=?", (change_id,)
+                    """SELECT c.path,c.after_hash,t.document_id
+                    FROM changes c JOIN change_retention t ON t.change_id=c.id WHERE c.id=?""", (change_id,)
                 ).fetchone()
                 origins.apply(db, change_id)
                 source_bindings.apply(db, change_id)
-                if change and change["after_hash"] is None and not self.store.path(change["path"]).is_file():
-                    self.store.detach_path(db, change["path"])
-                    return
+                if change and change["after_hash"] is None:
+                    binding = target_binding(db, change["path"])
+                    if binding is None or binding["id"] != change["document_id"]:
+                        return
+                    if (path := self.store.observed_path(change["path"])) is not None and not path.is_file():
+                        self.store.detach_path(db, change["path"])
+                        return
                 entry = db.execute(
                     "SELECT after_state FROM change_management WHERE change_id=?",
                     (change_id,),
@@ -412,6 +486,169 @@ class WikiHistory:
                             "DELETE FROM managed_notes WHERE path=(SELECT path FROM changes WHERE id=?)",
                             (change_id,),
                         )
+
+    def restore_effect(self, change_id, stamp=None, *, parent=None, rejected=False):
+        with self.store.connect() as db:
+            if rejected:
+                db.execute("UPDATE changes SET status='rejected' WHERE id=? AND status='prepared'", (change_id,))
+            else:
+                db.execute("""UPDATE operation_receipts SET details=json_set(details,'$.history_restore.effect',json(?),
+                    '$.history_restore.parent', json(?)) WHERE change_id=? AND operation='restore'""",
+                    (json.dumps(stamp), json.dumps(parent), change_id))
+
+    def sync_parent_directories(self, path):
+        for directory in path.parents:
+            sync_directory(directory)
+            if directory == self.store.root:
+                break
+
+    def restore_parent_matches(self, relative, path, parent, *, directory=None):
+        try:
+            if self.store.observed_path(relative) != path:
+                return False
+            observed = (directory or path.parent).stat(follow_symlinks=False)
+        except OSError as error:
+            if not history_restore.target_unavailable(error):
+                raise
+            return False
+        return tuple(parent) == history_restore.directory_key(observed)
+
+    def sync_restore_directories(self, relative, path, parent):
+        with contextlib.ExitStack() as stack:
+            try:
+                if not self.restore_parent_matches(relative, path, parent):
+                    return False
+                directories = stack.enter_context(history_restore.open_directories(self.store.root, path))
+                if history_restore.directory_key(os.fstat(directories[-1])) != tuple(parent):
+                    return False
+            except OSError as error:
+                if not history_restore.target_unavailable(error):
+                    raise
+                return False
+            with file_effect(self.store.health):
+                for descriptor in reversed(directories):
+                    os.fsync(descriptor)
+            return self.restore_parent_matches(relative, path, parent)
+
+    def settle_restore(self, row, *, sync):
+        try:
+            path = self.store.observed_path(row["path"])
+        except OSError as error:
+            if not history_restore.target_unavailable(error):
+                raise
+            return False
+        if path is None:
+            return False
+        with self.store.connect() as db:
+            receipt = db.execute(history_restore.RECEIPTS + " AND c.id=?", (row["id"],)).fetchone()
+            if receipt is None:
+                raise protocols.unavailable()
+            intent = history_restore.decode(db, receipt)
+            if "effect" not in intent:
+                return False
+
+            def check_effect():
+                try:
+                    observed = path.stat(follow_symlinks=False)
+                    if intent["effect"] is None:
+                        # The live writer already confirmed directory sync.
+                        # Recovery after interruption checks that the preimage
+                        # did not survive a lost namespace write.
+                        present_before = history_restore.directory_key(observed) == tuple(intent["before"][:2])
+                        return not sync or not present_before, None
+                    stamp = file_stamp(observed)
+                    if intent["effect"] != list(stamp):
+                        return False, None
+                    if sync:
+                        raw, opened = read_regular_document(path, label=row["path"])
+                        if stamp != file_stamp(opened) or revision(raw) != row["after_hash"]:
+                            return False, None
+                    return stamp == file_stamp(path.stat(follow_symlinks=False)), observed
+                except FileNotFoundError:
+                    return intent["effect"] is None and row["after_hash"] is None, None
+                except (OSError, WikiError):
+                    return False, None
+
+            if sync:
+                if not check_effect()[0]:
+                    return False
+                if not self.sync_restore_directories(row["path"], path, intent.get("parent")):
+                    return False
+            db.execute("BEGIN IMMEDIATE")
+            binding = db.execute("SELECT id FROM document_identities WHERE path=?", (row["path"],)).fetchone()
+            if not self.restore_parent_matches(row["path"], path, intent.get("parent")):
+                return False
+            confirmed, stat = check_effect()
+            if not confirmed:
+                return False
+            if row["before_hash"] is None and stat is not None:
+                if binding is not None:
+                    return False
+                key = self.store.file_key(stat)
+                if intent["reattach"]:
+                    if not db.execute("UPDATE document_identities SET path=?,file_key=? WHERE id=? AND path IS NULL",
+                                      (row["path"], key, receipt["doc_id"])).rowcount:
+                        return False
+                else:
+                    db.execute("INSERT INTO document_identities VALUES(?,?,?)", (receipt["doc_id"], row["path"], key))
+            elif row["after_hash"] is not None and (binding is None or binding["id"] != receipt["doc_id"]):
+                return False
+            self.status(row["id"], "applied", transaction=db)
+            if row["after_hash"] is None and binding is not None and binding["id"] == receipt["doc_id"]:
+                self.store.detach_path(db, row["path"])
+            self._resolve_proposals(db, [intent["change_id"]])
+            return True
+
+    def recover_restores(self) -> tuple[set[str], bool]:
+        with self.store.connect() as db:
+            # The file event may have been consumed while the effect was
+            # pending. Find a committed binding still missing its first index
+            # even after restarting between settlement and projection.
+            entries = db.execute("""SELECT c.*,
+                json_type(CASE WHEN json_valid(r.details) THEN r.details END,'$.history_restore.effect') IS NOT NULL AS has_effect
+                FROM operation_receipts r JOIN changes c ON c.id=r.change_id
+                WHERE r.operation='restore' AND (c.status='prepared' OR (
+                    c.status='applied' AND c.before_hash IS NULL AND c.after_hash IS NOT NULL
+                    AND EXISTS(SELECT 1 FROM document_identities i WHERE i.id=r.doc_id AND i.path=r.path)
+                    AND NOT EXISTS(SELECT 1 FROM documents d WHERE d.id=r.doc_id AND d.path=r.path)))""").fetchall()
+        recovered = set()
+        deferred = False
+        for row in entries:
+            if row["status"] == "applied" or self.settle_restore(row, sync=True):
+                recovered.add(row["path"])
+            elif row["has_effect"]:
+                deferred = True
+        return recovered, deferred
+
+    def retire_legacy_placeholders(self, db):
+        """A receipt alone cannot distinguish an old creation from a later reservation."""
+        rows = db.execute("""SELECT i.path FROM document_identities i
+            WHERE i.path IS NOT NULL AND i.file_key=''
+            AND NOT EXISTS(SELECT 1 FROM documents d WHERE d.id=i.id AND d.path=i.path)""").fetchall()
+        for row in rows:
+            # Keep the ID and all history as a tombstone.
+            self.store.detach_path(db, row["path"])
+
+    def retain_legacy_restore(self, row):
+        """An older prepare could grant an absent path before any file effect."""
+        restore = history_restore.legacy_selection(row["reason"])
+        if row["operation"] != "save" or not restore:
+            return False
+        original, side = restore.groups()
+        with self.store.connect() as db:
+            previous = db.execute("""SELECT c.*,t.document_id FROM changes c JOIN change_retention t ON t.change_id=c.id
+                WHERE c.id=?""", (original,)).fetchone()
+            if (previous is None or previous[f"{side}_hash"] != row["after_hash"]
+                    or (previous["path"] != row["path"] and previous["document_id"] != row["receipt_doc"])):
+                return False
+            db.execute("UPDATE document_identities SET path=NULL WHERE id=? AND path=? AND file_key=''",
+                       (row["receipt_doc"], row["path"]))
+            protocols.advance_registration(db, protocols.HISTORY_FILE_EFFECTS)
+            db.execute("""UPDATE operation_receipts SET operation='restore',
+                details=json_set(details,'$.history_restore',json(?)) WHERE id=?""",
+                (json.dumps({"change_id": original, "side": side, "source_doc": previous["document_id"],
+                             "reattach": False, "legacy": True}), row["receipt_id"]))
+            return True
 
     def recover(self):
         if str(self.state.resolve()) not in getattr(_owners, "held", set()):
@@ -438,6 +675,7 @@ class WikiHistory:
         # withdrawal. Never lower its admission requirement before this point.
         with self.store.connect() as db:
             protocols.set_withdrawal(db, False)
+            self.retire_legacy_placeholders(db)
         if external.exists() or external.is_symlink():
             entry = self.read_external()
             if entry.get("phase") in ("prepared", "rejected"):
@@ -448,14 +686,37 @@ class WikiHistory:
                 self.store.refresh()
         with self.store.connect() as db:
             pending = db.execute(
-                "SELECT * FROM changes WHERE status='prepared'"
+                f"""SELECT c.*,r.operation,r.doc_id AS receipt_doc,r.id AS receipt_id,
+                {history_restore.CREATION_FIELD} AS current_creation,
+                {history_restore.ORDINARY_SAVE_FIELD} AS ordinary_save
+                FROM changes c LEFT JOIN operation_receipts r ON r.change_id=c.id
+                WHERE c.status='prepared'"""
             ).fetchall()
         for row in pending:
+            if row["operation"] == "restore":
+                self.settle_restore(row, sync=True)
+                continue
+            if row["current_creation"]:
+                self.status(row["id"], "applied" if self.creation_effect_matches(row) else "interrupted")
+                continue
+            if row["ordinary_save"]:
+                with self.store.connect() as db:
+                    receipt = db.execute(history_restore.ORDINARY_SAVES + " AND c.id=?", (row["id"],)).fetchone()
+                    if receipt is None:
+                        raise protocols.unavailable()
+                    history_restore.require_ordinary_save(receipt)
+            elif self.retain_legacy_restore(row):
+                continue
+            if row["before_hash"] is None and row["after_hash"] is not None and history_text(row["path"]):
+                self.status(row["id"], "interrupted")
+                continue
             path = self.store.path(row["path"])
             current = file_revision(path) if path.is_file() else None
             self.status(
                 row["id"],
-                "applied"
+                "interrupted"
+                if row["before_hash"] == row["after_hash"]
+                else "applied"
                 if current == row["after_hash"]
                 else "interrupted"
                 if current == row["before_hash"]
@@ -486,7 +747,7 @@ class WikiHistory:
 
     def write_locked(
         self, relative, raw, expected_revision, actor, reason, management=_UNCHANGED,
-        publication=None, restore_document_id=None, target_document_id=None,
+        publication=None,
         operation="save",
         operation_details=None,
         origin_state=origins.UNCHANGED,
@@ -498,18 +759,17 @@ class WikiHistory:
         # Consume earlier notifications before attaching/restoring a binding.
         # In particular, a journalled delete must not later retire its successor.
         self.store.synchronize(dirty=False)
-        if target_document_id is not None:
-            target = self.store.resolve_identity(target_document_id)
-            if target is None or target["id"] != target_document_id or target["path"] is None:
-                raise WikiError("The selected candidate document is unavailable; evidence retained for manual review", 409)
-            relative = target["path"]
-            if isinstance(management, dict):
-                management = {**management, "path": relative}
         path = self.store.path(relative)
         if path.exists() and not path.is_file():
             raise WikiError("The target is not a regular file", 409)
         before = read_document_bytes(path, label=relative) if path.is_file() else None
-        identity = path.stat() if before is not None else None
+        identity = path.stat(follow_symlinks=False) if before is not None else None
+        binding = None
+        if identity is not None:
+            with self.store.connect() as db:
+                binding = target_binding(db, relative)
+                if binding is None or not binding["file_key"]:
+                    history_restore.require_unreserved_file(db, relative, identity)
         current = revision(before) if before is not None else None
         if current != expected_revision:
             row = self.record(relative, before, raw, actor, reason, "conflict", proposal={
@@ -521,28 +781,21 @@ class WikiHistory:
             )
         if before is None and raw is not None:
             with self.store.connect() as db:
-                restored = db.execute(
-                    "SELECT path FROM document_identities WHERE id=?", (restore_document_id,)
-                ).fetchone() if restore_document_id else None
                 self.store.detach_path(db, relative)
-                if restored is not None and restored["path"] in {None, relative}:
-                    db.execute(
-                        "UPDATE document_identities SET path=?,file_key='' WHERE id=?",
-                        (relative, restore_document_id),
-                    )
         if raw is None and management is _UNCHANGED:
             management = None
-        if operation not in {"save", "organize"} and before is not None and before == raw:
-            from .operations import record
-
-            document = self.store.read(relative, length=1, expected_revision=current)
-            self.blob(before)
-            with self.store.connect() as db:
-                receipt = record(db, doc_id=document["id"], path=relative, before=current, after=current, operation=operation, reason=reason, publication=publication, details=operation_details, store=self.store)
-            from .readback import response
-
-            return response(self.store, {"path": relative, "revision": current, "change_id": None, "receipt_id": receipt, "changed": False, **self.store.index_state()})
-        row = self.record(relative, before, raw, actor, reason, "prepared", management, publication=publication, operation=operation, operation_details=operation_details, origin_state=origin_state, origin_builder=origin_builder, source_plan=source_plan)
+        creates_document = before is None and raw is not None and history_text(relative)
+        if creates_document:
+            operation_details = {**(operation_details or {}), "creation_effect": None}
+        elif operation == "save" and history_restore.legacy_selection(reason) is not None:
+            # Current ordinary saves never leave their type to the legacy
+            # restore convention for human-visible reasons.
+            operation_details = {**(operation_details or {}), "ordinary_save": True}
+        def prepare(transaction=None):
+            return self.record(relative, before, raw, actor, reason, "prepared", management,
+                               publication=publication, operation=operation, operation_details=operation_details,
+                               origin_state=origin_state, origin_builder=origin_builder, source_plan=source_plan,
+                               transaction=transaction)
         # flock coordinates Octopus writers, not an external editor. Preparing
         # the durable journal can take time: validate both identity and bytes
         # again before changing the live file. This is not a filesystem CAS;
@@ -551,53 +804,144 @@ class WikiHistory:
         # publication before replacement. Recovery cannot infer this from bytes.
         refused = "rejected" if publication and not publication.get("reservation_id") else "conflict"
 
-        def check_target():
-            if publication:
-                from . import grants
-
-                try:
-                    with self.store.connect() as db:
-                        grants.check_write(db, self.store, publication, relative, change_id=row["id"])
-                except grants.NavigationDrift:
-                    # The navigation proof includes the live target and all
-                    # link inputs. A revoked writer must leave preparation intact.
-                    self.status(row["id"], refused)
-                    raise
+        def verify_target():
             live = None
             try:
                 target = self.store.path(relative)
                 live = read_document_bytes(target, label=relative) if target.is_file() else None
-                stat = target.stat() if target.exists() else None
-                def fingerprint(value):
-                    return (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns) if value else None
-                unchanged = target == path and live == before and fingerprint(stat) == fingerprint(identity)
+                stat = target.stat(follow_symlinks=False) if target.exists() else None
+                unchanged = target == path and live == before and file_stamp(stat) == file_stamp(identity)
             except DocumentTooLarge:
-                self.status(row["id"], refused)
                 raise
             except (OSError, WikiError):
                 unchanged = False
+            return unchanged, live
+
+        def authorize(db, change_id):
+            if publication:
+                from . import grants
+
+                grants.check_write(db, self.store, publication, relative, change_id=change_id)
+
+        def retain_conflict(live):
+            return self.record(relative, live, raw, actor, reason + "; target changed during journal preparation", "conflict", proposal={
+                "job_id": publication["job_id"], "source_doc": publication["source_doc"], "source_path": publication["source_path"],
+                "expected_revision": expected_revision,
+            } if publication else None)
+
+        def check_target():
+            from . import grants
+
+            try:
+                with self.store.connect() as db:
+                    authorize(db, row["id"])
+                unchanged, live = verify_target()
+            except (grants.NavigationDrift, DocumentTooLarge):
+                self.status(row["id"], refused)
+                raise
             if not unchanged:
                 self.status(row["id"], refused)
                 # Keep the original preimage and proposal, and separately
                 # retain the observed human bytes. Recovery never applies a
                 # conflict, including one whose bytes equal our proposed bytes.
-                self.record(relative, live, raw, actor, reason + "; target changed during journal preparation", "conflict", proposal={
-                    "job_id": publication["job_id"], "source_doc": publication["source_doc"], "source_path": publication["source_path"],
-                    "expected_revision": expected_revision,
-                } if publication else None)
+                retain_conflict(live)
                 raise WikiError(f"Target changed during journal preparation; proposal retained as change {row['id']}", 409)
-        check_target()
-        with file_effect(self.store.health):
-            if raw is None:
-                path.unlink(missing_ok=True)
-            else:
-                atomic(path, raw, before_replace=check_target)
-            # A new nested path also publishes its ancestor directory entries.
-            for directory in path.parents:
-                sync_directory(directory)
-                if directory == self.store.root:
-                    break
-        self.status(row["id"], "applied")
+
+        if before is not None and before == raw:
+            receipt_only = operation not in {"save", "organize", "normalize"}
+            if receipt_only:
+                from .operations import record
+
+                document = self.store.read(relative, length=1, expected_revision=current)
+                self.blob(before)
+            try:
+                with self.store.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if receipt_only:
+                        receipt = record(db, doc_id=document["id"], path=relative, before=current, after=current,
+                                         operation=operation, reason=reason, publication=publication,
+                                         details=operation_details, store=self.store)
+                    else:
+                        row = prepare(db)
+                    if self.require_write is not None:
+                        self.require_write()
+                    authorize(db, None if receipt_only else row["id"])
+                    current_binding = target_binding(db, relative)
+                    unchanged, live = verify_target()
+                    if (not unchanged or binding is None or binding != current_binding
+                            or binding["file_key"] != self.store.file_key(identity)):
+                        raise TargetDrift(live)
+                    if not receipt_only:
+                        self.status(row["id"], "applied", transaction=db)
+                        db.execute("UPDATE documents SET signature='' WHERE path=?", (relative,))
+            except TargetDrift as error:
+                conflict = retain_conflict(error.live)
+                raise WikiError(f"Target changed during journal preparation; proposal retained as change {conflict['id']}", 409) from None
+            if receipt_only:
+                from .readback import response
+
+                return response(self.store, {"path": relative, "revision": current, "change_id": None, "receipt_id": receipt,
+                                             "changed": False, **self.store.index_state()})
+        else:
+            row = prepare()
+            check_target()
+            installed = None
+            with file_effect(self.store.health):
+                if raw is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    installed = atomic(path, raw, before_replace=check_target)
+                self.sync_parent_directories(path)
+            if creates_document:
+                self.confirm_creation(row, path, installed)
+            self.status(row["id"], "applied")
+        return self.index_applied(row, relative, raw, publication)
+
+    def observe_creation(self, row, path, stamp):
+        """Read the writer's output without allowing a path lookup to supply evidence."""
+        try:
+            if path is None or self.store.observed_path(row["path"]) != path:
+                return None
+            raw, observed = read_regular_document(path, label=row["path"])
+            if (stamp == file_stamp(observed) == file_stamp(path.stat(follow_symlinks=False))
+                    and revision(raw) == row["after_hash"]):
+                return observed
+        except (OSError, WikiError):
+            return None
+        return None
+
+    def creation_effect_matches(self, row):
+        with self.store.connect() as db:
+            receipt = db.execute(history_restore.CREATION_RECEIPTS + " AND c.id=?", (row["id"],)).fetchone()
+            if receipt is None or (stamp := history_restore.decode_creation(receipt)) is None:
+                return False
+            binding = target_binding(db, row["path"])
+            if binding is None or binding["id"] != receipt["doc_id"]:
+                return False
+            observed = self.observe_creation(row, self.store.root / row["path"], tuple(stamp))
+            return observed is not None and binding["file_key"] == self.store.file_key(observed)
+
+    def confirm_creation(self, row, path, installed):
+        """Record the original creation effect and binding in the same transaction."""
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            receipt = db.execute(history_restore.CREATION_RECEIPTS + " AND c.id=?", (row["id"],)).fetchone()
+            if (receipt is None or receipt["status"] != "prepared"
+                    or history_restore.decode_creation(receipt) is not None):
+                raise protocols.unavailable()
+            pending = WikiError("The created file changed before publication; original receipt retained", 409,
+                                response={"change_id": row["id"], "receipt_id": receipt["receipt_id"]})
+            stamp = file_stamp(installed)
+            observed = self.observe_creation(row, path, stamp) if stamp is not None else None
+            if observed is None or target_binding(db, row["path"]) is not None:
+                raise pending
+            if not db.execute("""UPDATE document_identities SET path=?,file_key=? WHERE id=? AND path IS NULL""",
+                              (row["path"], self.store.file_key(observed), receipt["doc_id"])).rowcount:
+                raise pending
+            db.execute("""UPDATE operation_receipts SET details=json_set(details,'$.creation_effect',json(?))
+                WHERE id=?""", (json.dumps(stamp), receipt["receipt_id"]))
+
+    def index_applied(self, row, relative, raw, publication=None):
         if raw is not None and history_text(relative):
             try:
                 with self.store.connect() as db:
@@ -624,6 +968,183 @@ class WikiHistory:
 
                 catalog.finish(db)
         return self.applied_result(row, relative, raw)
+
+    def write_restore_locked(self, original, side, raw, expected_revision, actor, management, origin_builder, source_plan,
+                             *, follow_identity):
+        relative = original["path"]
+        original_id, source_doc = original["id"], original["document_id"]
+        reason = history_restore.selection_reason(original_id, side)
+        if raw is not None:
+            require_document_bytes(raw, relative)
+        self.store.synchronize(dirty=False)
+        if follow_identity:
+            target = self.store.resolve_identity(source_doc)
+            if target is None or target["id"] != source_doc or target["path"] is None:
+                raise WikiError("The selected candidate document is unavailable; evidence retained for manual review", 409)
+            relative = target["path"]
+            if isinstance(management, dict):
+                management = {**management, "path": relative}
+
+        with self.store.connect() as db:
+            pending = db.execute("""SELECT r.id AS receipt_id,c.id AS change_id FROM changes c
+                JOIN operation_receipts r ON r.change_id=c.id AND r.operation='restore'
+                WHERE c.status='prepared' AND (c.path=? OR
+                    (json_extract(r.details,'$.history_restore.change_id')=? AND
+                     json_extract(r.details,'$.history_restore.side')=?)) LIMIT 1""", (relative, original_id, side)).fetchone()
+        if pending:
+            raise WikiError("The original history restore awaits verification", 409, response=dict(pending))
+        path = self.store.path(relative)
+        with contextlib.ExitStack() as stack:
+            with history_restore.observe_target():
+                directories = stack.enter_context(history_restore.open_directories(self.store.root, path, allow_missing=True))
+                complete_parent = len(directories) == len(path.parent.relative_to(self.store.root).parts) + 1
+                if complete_parent:
+                    parent = history_restore.directory_key(os.fstat(directories[-1]))
+                    before, identity = history_restore.read_preimage(directories[-1], path.name, relative)
+                else:
+                    parent, before, identity = None, None, None
+            current = revision(before) if before is not None else None
+            stamp = file_stamp(identity)
+            with self.store.connect() as db:
+                selected = target_binding(db, relative)
+            if follow_identity and (identity is None or selected is None or selected["id"] != source_doc):
+                raise WikiError("The selected candidate document changed; evidence retained for manual review", 409)
+            if identity is not None and (selected is None or selected["file_key"] != self.store.file_key(identity)):
+                raise WikiError("The history restore target changed; reconcile its identity first", 409)
+            if current != expected_revision:
+                row = self.record(relative, before, raw, actor, reason, "conflict",
+                                  document_id=uuid.uuid4().hex if before is None else None)
+                raise WikiError(f"Revision conflict; proposal retained as change {row['id']}", 409)
+            if before is None and raw is None:
+                return {"path": relative, "revision": None, "change_id": None, "receipt_id": None,
+                        "changed": False, **self.store.index_state()}
+            if before == raw:
+                try:
+                    with self.store.connect() as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        row = self.record(relative, before, raw, actor, reason, "prepared", management,
+                                          origin_builder=origin_builder, source_plan=source_plan, transaction=db)
+                        if self.require_write is not None:
+                            self.require_write()
+                        live = self._restore_target_drift(relative, path, directories[-1], parent, before, stamp)
+                        if selected != target_binding(db, relative) or live is not _UNCHANGED:
+                            raise TargetDrift(before if live is _UNCHANGED else live)
+                        self.status(row["id"], "applied", transaction=db)
+                        db.execute("UPDATE documents SET signature='' WHERE path=?", (relative,))
+                except TargetDrift as error:
+                    conflict = self.record(
+                        relative, error.live, raw, actor,
+                        reason + "; target changed during journal preparation", "conflict",
+                        document_id=uuid.uuid4().hex if error.live is None else None,
+                    )
+                    raise WikiError(
+                        f"Target changed during journal preparation; proposal retained as change {conflict['id']}", 409,
+                    ) from None
+            else:
+                restored_id, reattach = None, False
+                if before is None:
+                    with self.store.connect() as db:
+                        restored = db.execute("SELECT path FROM document_identities WHERE id=?", (source_doc,)).fetchone()
+                        # Only lifecycle observation may retire a binding.
+                        # A missing name could be a move still in the inbox.
+                        if selected is not None:
+                            raise WikiError("The history restore target changed; reconcile its identity first", 409)
+                        reattach = restored is not None and restored["path"] is None
+                        restored_id = source_doc if reattach else uuid.uuid4().hex
+                intent = {"reattach": reattach, "source_doc": source_doc, "change_id": original_id, "side": side}
+                if parent is not None:
+                    intent["parent"] = parent
+                if raw is None:
+                    intent["before"] = stamp
+                    if management is _UNCHANGED:
+                        management = None
+                row = self.record(relative, before, raw, actor, reason, "prepared", management, document_id=restored_id,
+                                  operation="restore", operation_details={"history_restore": intent},
+                                  origin_builder=origin_builder, source_plan=source_plan)
+                self.apply_restore_file(row, path, raw, before, stamp, directories, stack)
+        return self.index_applied(row, relative, raw)
+
+    def _restore_target_drift(self, relative, path, descriptor, parent, before, stamp):
+        with history_restore.observe_target():
+            live, observed = history_restore.read_preimage(descriptor, path.name, relative)
+            if (not self.restore_parent_matches(relative, path, parent)
+                    or live != before or file_stamp(observed) != stamp
+                    or self.named_stamp(descriptor, path) != stamp):
+                return live
+        return _UNCHANGED
+
+    def verify_restore_target(self, relative, path, descriptor, parent, before, stamp):
+        if self._restore_target_drift(relative, path, descriptor, parent, before, stamp) is not _UNCHANGED:
+            raise WikiError("The history restore target or parent directory changed", 409)
+
+    @staticmethod
+    def named_stamp(descriptor, path):
+        try:
+            return file_stamp(os.stat(path.name, dir_fd=descriptor, follow_symlinks=False))
+        except FileNotFoundError:
+            return None
+
+    def apply_restore_file(self, row, path, raw, before, before_stamp, directories, stack):
+        ready = False
+        pinned_parent = None
+
+        def before_replace():
+            nonlocal ready
+            if self.require_write is not None:
+                self.require_write()
+            self.verify_restore_target(row["path"], path, descriptor, pinned_parent, before, before_stamp)
+            ready = True
+
+        def on_replace(stamp=None, *, rejected=False):
+            self.restore_effect(row["id"], stamp, parent=pinned_parent, rejected=rejected)
+
+        try:
+            with file_effect(self.store.health):
+                try:
+                    parts = path.parent.relative_to(self.store.root).parts
+                    if len(directories) <= len(parts):
+                        captured = self.store.root.joinpath(*parts[:len(directories) - 1])
+                        key = history_restore.directory_key(os.fstat(directories[-1]))
+                        if not self.restore_parent_matches(row["path"], path, key, directory=captured):
+                            raise WikiError("The history restore parent directory changed", 409)
+                        try:
+                            history_restore.create_missing_directories(self.store.root, path, directories, stack)
+                        except (FileExistsError, FileNotFoundError, NotADirectoryError) as error:
+                            raise WikiError("The history restore parent directory changed", 409) from error
+                    descriptor = directories[-1]
+                    pinned_parent = history_restore.directory_key(os.fstat(descriptor))
+                    if raw is None:
+                        before_replace()
+                        try:
+                            os.unlink(path.name, dir_fd=descriptor)
+                        except Exception:
+                            if self.named_stamp(descriptor, path) == before_stamp:
+                                on_replace(rejected=True)
+                            raise
+                        on_replace()
+                    else:
+                        atomic(path, raw, before_replace=before_replace, on_replace=on_replace, parent_fd=descriptor)
+                except Exception as error:
+                    if not ready:
+                        on_replace(rejected=True)
+                    if (isinstance(error, OSError) and error.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}
+                            and pinned_parent is not None
+                            and not self.restore_parent_matches(row["path"], path, pinned_parent)):
+                        raise WikiError("The history restore parent directory changed", 409) from error
+                    raise
+                for descriptor in reversed(directories):
+                    os.fsync(descriptor)
+        except OSError:
+            # A storage error takes this service out of write admission. The
+            # next Store verifies the original receipt before indexing.
+            raise
+        except Exception:
+            if ready and self.settle_restore(row, sync=True):
+                return
+            raise
+        if not self.settle_restore(row, sync=False):
+            raise WikiError("History restore effect awaits verification; original receipt retained", 409,
+                            response={"change_id": row["id"]})
 
     def applied_result(self, row, relative, raw):
         with self.store.connect() as db:
@@ -779,29 +1300,24 @@ class WikiHistory:
                 return origins.UNCHANGED, origins.preimage(origin_state, document_id, digest)
 
             management = json.loads(entry[0]) if entry else _UNCHANGED
-            result = self.write_locked(
-                row["path"],
-                raw,
-                expected_revision,
-                actor,
-                f"Restore {change_id} {side} as a new revision",
-                management,
-                restore_document_id=row["document_id"],
-                target_document_id=row["document_id"] if proposal and proposal.get("operation") == "reread-and-organize" else None,
-                origin_builder=restored_origin,
-                source_plan={"plan": selected_sources},
-            )
+            result = self.write_restore_locked(row, side, raw, expected_revision, actor, management, restored_origin,
+                                               {"plan": selected_sources},
+                                               follow_identity=bool(proposal and proposal.get("operation") == "reread-and-organize"))
             self.resolve_proposals([change_id])
             return result
 
     def resolve_proposals(self, change_ids):
         with self.locked():
             with self.store.connect() as db:
-                for change_id in change_ids:
-                    db.execute(
-                        "UPDATE change_retention SET resolved_at=? WHERE change_id=? AND EXISTS(SELECT 1 FROM changes WHERE id=? AND status IN ('conflict','rejected'))",
-                        (datetime.now(UTC).isoformat(), change_id, change_id),
-                    )
+                self._resolve_proposals(db, change_ids)
+
+    @staticmethod
+    def _resolve_proposals(db, change_ids):
+        for change_id in change_ids:
+            db.execute(
+                "UPDATE change_retention SET resolved_at=? WHERE change_id=? AND resolved_at IS NULL AND EXISTS(SELECT 1 FROM changes WHERE id=? AND status IN ('conflict','rejected'))",
+                (datetime.now(UTC).isoformat(), change_id, change_id),
+            )
 
     def text_paths(self):
         result = []
@@ -1081,11 +1597,22 @@ class WikiHistory:
                 if transfer:
                     app_trash.verify_destination(self.store, entry)
                     key = entry["restore_input"]["file_key"]
-                    app_trash.verify_restore_binding(db, entry, True)
+                    if app_trash.verify_restore_binding(db, entry, True):
+                        self.read_external(expected=entry)
+                        return
                 else:
                     key = self.store.file_key(self.store.path(target_path).stat())
                 if restored and restored.get("document_id"):
                     self._attach_restored(db, restored, key)
+                elif transfer:
+                    # The verified archive has no retained document ID.
+                    # Bind it before history and indexing consume the path.
+                    binding = target_binding(db, target_path)
+                    if binding is None:
+                        db.execute("INSERT INTO document_identities VALUES(?,?,?)",
+                                   (uuid.uuid4().hex, target_path, key))
+                    elif binding["file_key"] != key:
+                        raise app_trash.conflict("destination has a different document binding")
                 # Restoration has a single commit point for identity, history,
                 # ownership, final indexing and consumption of the trash row.
                 self._record_external_changes(entry, before, after, moves, restored, policies, transaction=db)
@@ -1147,6 +1674,13 @@ class WikiHistory:
                     json.loads(encoded_origin) if encoded_origin is not None else None,
                     doc_id, revision(raw),
                 )
+            verifies_destination = raw is not None and entry["version"] == 3 and entry["reason"] == "restore"
+            if verifies_destination and doc_id is None:
+                with self._connection(transaction) as db:
+                    binding = target_binding(db, relative)
+                    if binding is None:
+                        raise app_trash.conflict("verified destination lacks a document binding")
+                    doc_id = binding["id"]
             self.record(
                 relative,
                 base64.b64decode(previous["content"]) if previous else None,
@@ -1176,7 +1710,7 @@ class WikiHistory:
             elif raw is not None:
                 with self._connection(transaction) as db:
                     self.store._index(db, relative, raw=raw)
-                    if entry["version"] == 3 and entry["reason"] == "restore":
+                    if verifies_destination:
                         app_trash.verify_destination(self.store, entry)
                         key = entry["restore_input"]["file_key"]
                         row = db.execute("SELECT id,file_key FROM document_identities WHERE path=?", (relative,)).fetchone()

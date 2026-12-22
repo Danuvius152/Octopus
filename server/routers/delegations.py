@@ -18,7 +18,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel
 
-from ..auth import verify_token
+from ..auth import session_tool, verify_token
 from ..delegations import (
     DELEGATION_ADMISSION_HEADER,
     DELEGATION_CALL_ID_HEADER,
@@ -29,8 +29,8 @@ from ..delegations import (
     DelegationRunState,
     delegation_manager,
 )
-from ..deps import ScopeUser, SessionMgr, resolve_principal
-from ..mcp_identity import verify
+from ..deps import AccountId, ScopeUser, SessionMgr, resolve_principal
+from ..mcp_identity import permits_session_tool, verify
 
 router = APIRouter(prefix="/api/sessions", tags=["delegations"])
 
@@ -100,7 +100,7 @@ async def start_delegation(
     request: Request,
     response: Response,
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(session_tool("ask_agent", "ask")),
 ) -> dict[str, Any]:
     """Spawn a child session under the named agent and start its first
     turn. Returns immediately — the reply arrives later as a turn
@@ -134,7 +134,7 @@ async def list_delegations(
     session_manager: SessionMgr,
     session_id: str,
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(session_tool("ask_agent", "list")),
 ) -> list[dict[str, Any]]:
     """All running rounds and the most recent 25 terminal rounds, newest first."""
     # Not `_require_session`: a parent session may have been archived while a
@@ -143,7 +143,10 @@ async def list_delegations(
     # `session_belongs_to` answers for the archived case too.
     if not await session_manager.session_belongs_to(session_id, user_id):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Session not found")
-    rows = delegation_manager.list_delegations(session_id)
+    scope = verify(_)
+    if scope is not None and not await permits_session_tool(scope, "ask_agent", "list"):
+        raise HTTPException(401, "Invalid token")
+    rows = delegation_manager.list_delegations(session_id, scope=scope)
     return [delegation_manager.public_round(r) for r in rows]
 
 
@@ -161,7 +164,7 @@ async def _owned_round(
 @router.get("/{session_id}/delegations/{delegation_id}/rounds/{work_id}", response_model=DelegationResponse)
 async def get_delegation_round(
     session_manager: SessionMgr, session_id: str, delegation_id: str, work_id: str,
-    user_id: ScopeUser = None, _: str = Depends(verify_token),
+    user_id: AccountId = None, _: str = Depends(verify_token),
 ) -> dict[str, Any]:
     rec = await _owned_round(session_manager, session_id, user_id, delegation_id, work_id)
     return delegation_manager.public_round(rec)
@@ -174,7 +177,7 @@ async def cancel_delegation(
     delegation_id: str,
     req: CancelDelegationRequest | None = None,
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(session_tool("ask_agent", "cancel")),
 ) -> dict[str, Any]:
     """Best-effort cancel. Idempotent — cancelling a finished
     delegation preserves its terminal record and parent reply while cleaning
@@ -184,10 +187,13 @@ async def cancel_delegation(
     if req and "work_id" in req.model_fields_set and req.work_id is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Delegation not found")
     rec = await _owned_round(session_manager, session_id, user_id, delegation_id, req.work_id if req else None)
+    scope = verify(_)
+    if scope is not None and not await permits_session_tool(scope, "ask_agent", "cancel"):
+        raise HTTPException(401, "Invalid token")
     try:
         updated = await delegation_manager.cancel_delegation(
             delegation_id, reason=(req.reason if req else None),
-            work_id=rec.work_id, scope=verify(_),
+            work_id=rec.work_id, scope=scope,
         )
     except DelegationError as e:
         raise HTTPException(e.status_code, str(e))
@@ -202,7 +208,7 @@ async def follow_up_delegation(
     request: Request,
     response: Response,
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(session_tool("ask_agent", "ask")),
 ) -> dict[str, Any]:
     """Continue a prior delegation with a new request in the SAME
     child session. The target agent keeps her in-session transcript,
@@ -242,7 +248,7 @@ async def answer_delegation_question(
     delegation_id: str,
     req: AnswerDelegationQuestionRequest,
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(session_tool("ask_agent", "answer")),
 ) -> dict[str, Any]:
     """Parent-side answer to a question the child agent raised via
     its own `ask` MCP tool. The child's pending question is drained

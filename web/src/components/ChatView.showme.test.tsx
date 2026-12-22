@@ -55,11 +55,16 @@ async function command(text: string, buttonName = "Open viewer") {
 }
 
 it("closing a file with Escape returns focus without interrupting a running chat", async () => {
+  const dispatch = { generation: "view-service", revision: 1, paused: false, items: [],
+    active_request_id: "r-view", active_operation: "message" as const,
+    stop_target: { kind: "request" as const, revision: 1, request_id: "r-view", attempt_id: "a-view" } };
   useSessionStore.setState({
     sessions: [{ ...a, status: "running" }, b],
+    dispatchStates: { [a.id]: dispatch },
   });
   const interrupt = vi.fn();
   await mount(false, interrupt);
+  expect(screen.getByRole("button", { name: "Stop" })).toBeVisible();
   const input = screen.getByRole("textbox");
   input.focus();
   fireEvent.change(input, { target: { value: "/showme report.md" } });
@@ -67,11 +72,18 @@ it("closing a file with Escape returns focus without interrupting a running chat
   await act(async () => reads[0].resolve(Response.json(confirmedFile("report.md"))));
   const close = await screen.findByRole("button", { name: "Close" });
   await screen.findByRole("heading", { name: "Opened document" });
+  // IME Escape inside the preview must not close the viewer or stop the turn.
+  fireEvent(close, new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true, isComposing: true }));
+  expect(screen.getByRole("dialog")).toBeVisible();
+  expect(interrupt).not.toHaveBeenCalled();
   fireEvent.keyDown(close, { key: "Escape" });
   await act(async () => {});
   expect(screen.queryByRole("dialog")).toBeNull();
   await vi.waitFor(() => expect(input).toHaveFocus());
   expect(interrupt).not.toHaveBeenCalled();
+  // Normal chat Escape still stops the active turn.
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(interrupt).toHaveBeenCalledExactlyOnceWith(a.id, dispatch, expect.any(Number));
 });
 
 it("searches an ambiguous filename only on request and lets the user clarify once per intent", async () => {

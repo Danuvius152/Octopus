@@ -7,6 +7,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
+from ..fs_sync import sync_directory
 from ..workspace import paths_for
 from .registry import registry
 from .store import WikiError
@@ -37,11 +38,7 @@ def capture_jobs(scope, result: dict) -> dict:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
-        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+        sync_directory(directory)
     finally:
         if temporary is not None:
             Path(temporary).unlink(missing_ok=True)

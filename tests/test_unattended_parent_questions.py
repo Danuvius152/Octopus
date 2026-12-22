@@ -190,6 +190,10 @@ async def test_unattended_parent_resolves_from_existing_facts_or_releases_origin
     async with asyncio.timeout(3):
         while pending.parent_receipt is None:
             await asyncio.sleep(.01)
+    original = mint(parent.id, user_id=parent.user_id, run_lease_id=caller.run_lease_id, work_id=caller.work_id)
+    denied = await client.post(f"/api/sessions/{parent.id}/delegations/{child.id}/answer",
+        headers={"Authorization": f"Bearer {original}"}, json={"question_id": qid, "answers": [{"text": "Unrelated request"}]})
+    assert denied.status_code == 409 and manager.has_pending_question(child.id, qid)
     release_parent.touch()
     solver_context = await asyncio.wait_for(starts.get(), 3)
     solver_scope = await wait_live_scope(solver_context)

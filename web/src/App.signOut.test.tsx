@@ -37,6 +37,57 @@ async function beginSignOut() {
   fireEvent.click(signOut);
 }
 
+it("keeps the shared login when its storage event arrives after the old sign out", async () => {
+  const logout = deferred<Response>();
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const { pathname } = new URL(String(input), window.location.origin);
+    if (pathname === "/api/auth/logout") return logout.promise;
+    if (pathname === "/api/auth/identity") {
+      const isNew = new Headers(init?.headers).get("Authorization") === "Bearer new-token";
+      return Response.json({ user_id: isNew ? "new" : "old", label: isNew ? "New account" : "Original account" });
+    }
+    return Response.json([]);
+  }));
+  render(<App />);
+  await screen.findByText("Original account");
+  await beginSignOut();
+
+  // The other tab commits before this document processes its storage event.
+  localStorage.setItem("octopus_token", "new-token");
+  document.cookie = "octopus_app_token=new-token; Path=/apps";
+  await completeLogout(logout, "success");
+
+  expect(localStorage.getItem("octopus_token")).toBe("new-token");
+  expect(jsdom.cookieJar.getCookieStringSync(`${window.location.origin}/apps/example/`)).toBe("octopus_app_token=new-token");
+  expect(navigate).not.toHaveBeenCalled();
+  expect(screen.getByText("New account")).toBeVisible();
+});
+
+it("keeps the shared login when its storage event arrives after a previous sign-in response", async () => {
+  useSessionStore.getState().setToken("");
+  const signIn = deferred<Response>();
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const { pathname } = new URL(String(input), window.location.origin);
+    if (pathname === "/api/auth/state") return Response.json({ accounts_exist: true });
+    if (pathname === "/api/auth/login") return signIn.promise;
+    if (pathname === "/api/auth/identity") return Response.json({ user_id: "new", label: "New account" });
+    return Response.json([]);
+  }));
+  render(<App />);
+  fireEvent.change(await screen.findByLabelText("Username"), { target: { value: "reader" } });
+  fireEvent.change(screen.getByLabelText("Password"), { target: { value: "secret" } });
+  fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+  expect(screen.getByRole("button", { name: "Sign in" })).toBeDisabled();
+
+  localStorage.setItem("octopus_token", "new-token");
+  document.cookie = "octopus_app_token=new-token; Path=/apps";
+  await act(async () => signIn.resolve(Response.json({ token: "late-token" })));
+
+  expect(localStorage.getItem("octopus_token")).toBe("new-token");
+  expect(jsdom.cookieJar.getCookieStringSync(`${window.location.origin}/apps/example/`)).toBe("octopus_app_token=new-token");
+  expect(screen.getByText("New account")).toBeVisible();
+});
+
 type LogoutResult = "success" | "network error" | "server error";
 async function completeLogout(logout: ReturnType<typeof deferred<Response>>, result: LogoutResult) {
   await act(async () => {
@@ -84,6 +135,7 @@ it.each([
   await beginSignOut();
 
   await act(async () => { fireEvent.focus(window); });
+  expect(jsdom.cookieJar.getCookieStringSync(`${window.location.origin}/apps/example/`)).toBe("");
   fireEvent.change(screen.getByLabelText("Username"), { target: { value: "reader" } });
   fireEvent.change(screen.getByLabelText("Password"), { target: { value: "secret" } });
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Sign in" })); });
@@ -136,6 +188,7 @@ it.each(["success", "network error", "server error", "timeout"] as const)("signs
 
   expect(screen.getByLabelText("Username")).toBeVisible();
   expect(localStorage.getItem("octopus_token")).toBe("");
+  expect(jsdom.cookieJar.getCookieStringSync(`${window.location.origin}/apps/example/`)).toBe("");
   if (result === "timeout") await completeLogout(logout, "success");
   expect(navigate).toHaveBeenCalledTimes(1);
   expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith("/api/auth/logout"))).toEqual([[

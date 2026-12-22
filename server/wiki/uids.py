@@ -3,6 +3,8 @@
 import json
 import uuid
 
+from .references import uid_key
+
 
 def initialize(db):
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -22,12 +24,9 @@ def observe(db, doc_id, metadata):
     claims = [(doc_id, "default", "urn:uuid:" + str(uuid.UUID(doc_id)), claimed)]
     if claimed:
         metadata["portable_uid"] = claimed
-        try:
-            if not claimed.casefold().startswith("urn:uuid:"):
-                raise ValueError("UID must be a UUID URN")
-            canonical = "urn:uuid:" + str(uuid.UUID(claimed[9:]))
+        if (canonical := uid_key(claimed)) is not None:
             claims.append((doc_id, "portable", canonical, claimed))
-        except (ValueError, AttributeError):
+        else:
             metadata["uid_error"] = "Invalid UUID URN; original field retained"
     db.execute("DELETE FROM wiki_uid_claims WHERE doc_id=?", (doc_id,))
     db.executemany("INSERT INTO wiki_uid_claims VALUES(?,?,?,?)", claims)

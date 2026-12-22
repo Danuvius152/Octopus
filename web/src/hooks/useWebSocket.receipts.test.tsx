@@ -346,3 +346,64 @@ it("keeps recovery provenance on a new identity and on lost-ACK confirmation", a
       delivery_state: "none", state_version: 1, execution_owner_request_id: "durable-new-request" } }) }));
   expect(await confirmation).toMatchObject({ accepted: true, execution: { state: "withdrawn" } });
 });
+
+it("retires pending commands and ignores late events for a deleted session while keeping other sessions live", async () => {
+  const fetcher = vi.fn(async () => Response.json([]));
+  vi.stubGlobal("fetch", fetcher);
+  const dispatchB = { generation: "g", revision: 1, paused: false, items: [],
+    active_request_id: "r-b", active_operation: "message" as const,
+    stop_target: { kind: "request" as const, request_id: "r-b", attempt_id: "a-b", revision: 1 } };
+  useSessionStore.setState({
+    sessions: [
+      { id: "s", agent_id: "ag", name: "Deleted", status: "running", backend: "codex", working_dir: "/tmp", created_at: "now", message_count: 0, transcript_integrity: "ok", configuration_version: 0, archived: false, origin: "user", can_steer: false, can_fork: false, fork_is_full_copy: false, can_observe_context: false, can_compact: false },
+      { id: "b", agent_id: "ag", name: "Live", status: "running", backend: "codex", working_dir: "/tmp", created_at: "now", message_count: 0, transcript_integrity: "ok", configuration_version: 0, archived: false, origin: "user", can_steer: false, can_fork: false, fork_is_full_copy: false, can_observe_context: false, can_compact: false },
+    ],
+    dispatchStates: { s: useSessionStore.getState().dispatchStates.s, b: dispatchB },
+    activeAttempts: { s: { request_id: "r", attempt_id: "a" }, b: { request_id: "r-b", attempt_id: "a-b" } },
+  });
+  const { result } = renderHook(useWebSocket);
+  const socket = Socket.instances[0];
+  act(() => { socket.readyState = 1; socket.onopen?.(); });
+  const pendingS = result.current.interrupt("s", useSessionStore.getState().dispatchStates.s, useSessionStore.getState().accountGeneration);
+  const cmdS = JSON.parse(socket.send.mock.calls[0][0]);
+  const pendingB = result.current.interrupt("b", useSessionStore.getState().dispatchStates.b, useSessionStore.getState().accountGeneration);
+  const cmdB = JSON.parse(socket.send.mock.calls[1][0]);
+
+  act(() => {
+    socket.onmessage?.({ data: JSON.stringify({ type: "session_deleted", session_id: "s" }) });
+  });
+  expect(await pendingS).toMatchObject({ accepted: false, code: "session_deleted" });
+  expect(useSessionStore.getState().controlCommands[cmdS.client_command_id]).toBeUndefined();
+  expect(useSessionStore.getState().controlCommands[cmdB.client_command_id]?.state).toBe("pending");
+
+  const fetchCallsBefore = fetcher.mock.calls.length;
+  act(() => {
+    // Late receipt (including stale_command) and late WS frames for deleted session s
+    socket.onmessage?.({ data: JSON.stringify({ type: "command_receipt", session_id: "s", operation: "interrupt",
+      client_command_id: cmdS.client_command_id, accepted: false, code: "stale_command" }) });
+    socket.onmessage?.({ data: JSON.stringify({ type: "attempt_started", session_id: "s", request_id: "late", attempt_id: "late-att" }) });
+    socket.onmessage?.({ data: JSON.stringify({ type: "dispatch_state", session_id: "s", dispatch_state: { generation: "g", revision: 9, paused: false, items: [], active_request_id: "late", active_operation: "message" } }) });
+    socket.onmessage?.({ data: JSON.stringify({ type: "context_state", session_id: "s", generation: "g", context_state: null }) });
+    socket.onmessage?.({ data: JSON.stringify({ type: "assistant_delta", session_id: "s", content: "ghost" }) });
+    socket.onmessage?.({ data: JSON.stringify({ type: "wiki_job_changed", session_id: "s", vault_id: "vault-1", job_id: "job-1", state_version: 9 }) });
+    socket.onmessage?.({ data: JSON.stringify({ type: "session_archived", old_session_id: "s", new_session_id: null,
+      dispatch_state: { generation: "g", revision: 10, paused: false, items: [], active_request_id: null, active_operation: null } }) });
+    socket.onmessage?.({ data: JSON.stringify({ type: "command_receipt", session_id: "b", operation: "interrupt",
+      client_command_id: cmdB.client_command_id, accepted: true }) });
+    vi.advanceTimersByTime(20_000);
+  });
+  expect(fetcher.mock.calls.length).toBe(fetchCallsBefore);
+  const state = useSessionStore.getState();
+  expect(state.controlCommands[cmdS.client_command_id]).toBeUndefined();
+  expect(state.activeAttempts.s).toBeUndefined();
+  expect(state.executionObservations.s).toBeUndefined();
+  expect(state.dispatchStates.s).toBeUndefined();
+  expect(state.contextStates.s).toBeUndefined();
+  expect(state.sessionMembership.s).toBeUndefined();
+  expect(state.streamingText.s).toBeUndefined();
+  expect(state.wikiJobDirty.s).toBeUndefined();
+
+  // Session B remains unaffected and settles normally.
+  expect((await pendingB).accepted).toBe(true);
+  expect(useSessionStore.getState().activeAttempts.b).toEqual({ request_id: "r-b", attempt_id: "a-b" });
+});

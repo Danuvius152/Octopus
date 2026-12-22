@@ -55,8 +55,8 @@ from ..acp_form import (
     AcpFormDismiss,
     validate_form_answer_numbers,
 )
-from ..auth import verify_token
-from ..deps import ScopeUser, SessionMgr, resolve_principal
+from ..auth import session_tool, verify_token
+from ..deps import AccountId, ScopeUser, SessionMgr, resolve_principal
 from ..mcp_identity import verify
 from ..question_resolution import AccountQuestionDeleteReason, QuestionAnswerInvalid
 from ..sessions.questions import QuestionClosedError
@@ -93,7 +93,7 @@ async def create_question(
     session_id: str,
     req: CreateQuestionRequest,
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(session_tool("ask", "user")),
 ) -> dict[str, Any]:
     """Called by the MCP server. Creates a pending question, broadcasts
     the WS event so the frontend renders the form, returns the
@@ -128,7 +128,7 @@ async def wait_for_answer(
     timeout: float = 60.0,
     structured: bool = False,
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    _: str = Depends(session_tool("ask", "user")),
 ) -> dict[str, Any]:
     """MCP-server-facing long-poll. Returns when the user (or the
     session-level auto-answer timeout) submits. 408 on per-call
@@ -136,6 +136,13 @@ async def wait_for_answer(
     # Tells the request monitor this call's duration is the user's think
     # time and its 408 is "no answer yet", not a slow or failing request.
     request.state.long_poll = True
+    scope = verify(_)
+    if scope is not None:
+        session = session_manager.get_session(session_id, user_id)
+        pending = session._questions.get(question_id) if session is not None else None
+        if (pending is None or pending.native_ref is not None or pending.work_id != scope.work_id
+                or pending.backend is None or pending.backend.run_lease_id != scope.run_lease_id):
+            raise HTTPException(404, "Question not found")
     if not await session_manager.session_belongs_to(session_id, user_id):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Session not found")
     # Cap timeout so a misbehaving MCP server can't park a connection
@@ -164,7 +171,7 @@ async def submit_answer(
     session_id: str,
     question_id: str,
     req: SubmitAnswerRequest,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ) -> dict[str, Any]:
     """Frontend-facing. The user pressed submit; route into the
@@ -201,7 +208,7 @@ router.add_api_route("/{session_id}/questions/{question_id}/answer", submit_answ
 @router.get("/{session_id}/questions/{question_id}/result")
 async def question_result(
     session_manager: SessionMgr, session_id: str, question_id: str,
-    user_id: ScopeUser = None, _: str = Depends(verify_token),
+    user_id: AccountId = None, _: str = Depends(verify_token),
 ) -> dict[str, Any]:
     """Observe the original committed resolution without polling or resubmitting."""
     if not await session_manager.session_belongs_to(session_id, user_id):
@@ -226,7 +233,7 @@ async def close_question(
     session_id: str,
     question_id: str,
     reason: AccountQuestionDeleteReason = Query("cancelled"),
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ) -> dict[str, bool]:
     if session_manager.get_session(session_id, user_id) is None:

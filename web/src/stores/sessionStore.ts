@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { withBrowserLoginWrite } from "../lib/browserLoginWrite";
 import { mergeCardSnapshot } from "../lib/cardSnapshots";
 import { roundKey } from "../lib/delegationState";
 import { agentOrderIsProtected, agentReadStatusIsCurrent, agentRequestIsCurrent, agentSnapshotCovers, beginAgentRequest, canApplyAgent, canApplyAgentObservation, endAgentRequest, finishAgentOrder, recordAgentChanges, recordAgentObservation, recordAgentOrder, recordAgentOrderReceipt, recordAgentSnapshot, type AgentRequest } from "../lib/agentUpdates";
@@ -71,6 +72,12 @@ export function isCurrentFileViewer(viewer: FileViewerIntent): boolean {
 function viewerForForeground(state: SessionStore, view: MainView, sessionId = state.activeSessionId) {
   const { viewer } = state;
   return viewer?.foregroundView === view && viewer.foregroundSessionId === sessionId ? viewer : null;
+}
+
+const sessionForgottenListeners = new Set<(id: string) => void>();
+export function onSessionForgotten(listener: (id: string) => void): () => void {
+  sessionForgottenListeners.add(listener);
+  return () => { sessionForgottenListeners.delete(listener); };
 }
 
 interface AcceptedTextConsumer { sessionId: string; account: number; notify: () => void }
@@ -384,7 +391,7 @@ interface SessionStore {
   // Live execution observations, including absent -> present -> absent.
   // HTTP snapshots use this baseline without claiming a new live observation.
   executionObservations: Record<string, number>;
-  applyExecutionSnapshot: (sessionId: string, detail: Record<string, unknown>, start: DispatchReadStart) => boolean;
+  applyExecutionSnapshot: (sessionId: string, detail: Record<string, unknown>, start: DispatchReadStart, predecodedSnapshot?: DispatchState | null) => boolean;
   controlCommands: Record<string, ControlCommandStatus>;
   setControlCommand: (command: ControlCommandStatus) => void;
   dismissControlCommand: (id: string) => void;
@@ -1002,6 +1009,18 @@ function insertMessage<T extends MessageInput>(rows: T[], message: T): void {
   rows.splice(before < 0 ? rows.length : before, 0, message);
 }
 
+const BROWSER_TOKEN_KEY = "octopus_token";
+
+export function readBrowserToken(): string {
+  return localStorage.getItem(BROWSER_TOKEN_KEY) ?? "";
+}
+
+function writeApplicationCookie(token: string): void {
+  const secure = window.location.protocol === "https:" ? "; Secure" : "";
+  const expiry = token ? "" : "; Max-Age=0";
+  document.cookie = `octopus_app_token=${encodeURIComponent(token)}; Path=/apps; SameSite=Lax${secure}${expiry}`;
+}
+
 export const useSessionStore = create<SessionStore>((set, get) => ({
   contextStates: {},
   applyContextState: (sessionId, generation, value, start, pending = false) => {
@@ -1035,8 +1054,8 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     } : dropKey(s.activeAttempts, sessionId),
     executionObservations: { ...s.executionObservations, [sessionId]: (s.executionObservations[sessionId] ?? 0) + 1 },
   })),
-  applyExecutionSnapshot: (sessionId, detail, start) => {
-    const snapshot = readDispatchState(detail.dispatch_state);
+  applyExecutionSnapshot: (sessionId, detail, start, predecodedSnapshot) => {
+    const snapshot = predecodedSnapshot !== undefined ? predecodedSnapshot : readDispatchState(detail.dispatch_state);
     const active = snapshot ? readActiveAttempt(detail.active_attempt, snapshot) : undefined;
     if (!snapshot || active === undefined) {
       const generation = detail.dispatch_state && typeof detail.dispatch_state === "object" && "generation" in detail.dispatch_state
@@ -1084,16 +1103,10 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     } else set({ identity });
   },
 
-  token: localStorage.getItem("octopus_token") || "",
+  token: readBrowserToken(),
   accountGeneration: 0,
-  setToken: (t) => {
-    localStorage.setItem("octopus_token", t);
-    const current = get();
-    if (t === current.token) return;
-    set({ ...useSessionStore.getInitialState(), token: t,
-      accountGeneration: current.accountGeneration + 1,
-      showDelegations: current.showDelegations, sidebarCollapsed: current.sidebarCollapsed,
-    });
+  setToken: (token) => {
+    void commitBrowserLogin(token).catch(() => console.error("Could not update browser login storage"));
   },
 
   agents: [],
@@ -1278,28 +1291,50 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       activeApplicationId: null,
       sidebarOpen: false,
     })),
-  forgetSession: (id) => set((s) => ({
-    activeSessionId: s.activeSessionId === id ? null : s.activeSessionId,
-    viewer: s.viewer?.sessionId === id || s.viewer?.foregroundSessionId === id ? null : s.viewer,
-    messages: dropKey(s.messages, id), pendingQuestions: dropKey(s.pendingQuestions, id), questionSnoozes: dropKey(s.questionSnoozes, id),
-    closedQuestionIds: dropKey(s.closedQuestionIds, id), pendingForks: dropKey(s.pendingForks, id),
-    questionDrafts: Object.fromEntries(Object.entries(s.questionDrafts).filter(([, draft]) => draft.sessionId !== id)),
-    streamingText: dropKey(s.streamingText, id),
-    displacedRoot: dropKey(s.displacedRoot, id),
-    rootTextPending: dropKey(s.rootTextPending, id),
-    streamingItems: dropKey(s.streamingItems, id),
-    subagents: dropKey(s.subagents, id), dispatchStates: dropKey(s.dispatchStates, id),
-    contextStates: dropKey(s.contextStates, id),
-    dispatchUnavailable: dropKey(s.dispatchUnavailable, id), sessionMembership: dropKey(s.sessionMembership, id),
-    oldestSeq: dropKey(s.oldestSeq, id), hasMoreMessages: dropKey(s.hasMoreMessages, id),
-    messageWindows: dropKey(s.messageWindows, id), lastAppliedSeq: dropKey(s.lastAppliedSeq, id),
-    transcriptReadErrors: dropKey(s.transcriptReadErrors, id),
-    bgTasks: dropKey(s.bgTasks, id), bgTaskReadFailures: dropKey(s.bgTaskReadFailures, id),
-    delegations: dropKey(s.delegations, id),
-    delegationWindow: dropKey(s.delegationWindow, id),
-    wikiJobs: dropKey(s.wikiJobs, id), wikiJobDirty: dropKey(s.wikiJobDirty, id),
-    wikiJobReadErrors: dropKey(s.wikiJobReadErrors, id), sessionAuxiliaryErrors: dropKey(s.sessionAuxiliaryErrors, id),
-  })),
+  forgetSession: (id) => {
+    set((s) => {
+      const commandEntries = Object.entries(s.controlCommands);
+      const keptCommands = commandEntries.filter(([, command]) => command.sessionId !== id);
+      const controlCommands = keptCommands.length === commandEntries.length
+        ? s.controlCommands
+        : Object.fromEntries(keptCommands);
+      let wikiJobConfirmations = s.wikiJobConfirmations;
+      for (const [key, entry] of Object.entries(s.wikiJobConfirmations)) {
+        if (!entry.confirmedBy.has(id)) continue;
+        if (wikiJobConfirmations === s.wikiJobConfirmations) wikiJobConfirmations = { ...s.wikiJobConfirmations };
+        const confirmedBy = new Set(entry.confirmedBy);
+        confirmedBy.delete(id);
+        wikiJobConfirmations[key] = { accepted: entry.accepted, confirmedBy };
+      }
+      return {
+        activeSessionId: s.activeSessionId === id ? null : s.activeSessionId,
+        viewer: s.viewer?.sessionId === id || s.viewer?.foregroundSessionId === id ? null : s.viewer,
+        activeAttempts: dropKey(s.activeAttempts, id),
+        executionObservations: dropKey(s.executionObservations, id),
+        controlCommands,
+        wikiJobConfirmations,
+        messages: dropKey(s.messages, id), pendingQuestions: dropKey(s.pendingQuestions, id), questionSnoozes: dropKey(s.questionSnoozes, id),
+        closedQuestionIds: dropKey(s.closedQuestionIds, id), pendingForks: dropKey(s.pendingForks, id),
+        questionDrafts: Object.fromEntries(Object.entries(s.questionDrafts).filter(([, draft]) => draft.sessionId !== id)),
+        streamingText: dropKey(s.streamingText, id),
+        displacedRoot: dropKey(s.displacedRoot, id),
+        rootTextPending: dropKey(s.rootTextPending, id),
+        streamingItems: dropKey(s.streamingItems, id),
+        subagents: dropKey(s.subagents, id), dispatchStates: dropKey(s.dispatchStates, id),
+        contextStates: dropKey(s.contextStates, id),
+        dispatchUnavailable: dropKey(s.dispatchUnavailable, id), sessionMembership: dropKey(s.sessionMembership, id),
+        oldestSeq: dropKey(s.oldestSeq, id), hasMoreMessages: dropKey(s.hasMoreMessages, id),
+        messageWindows: dropKey(s.messageWindows, id), lastAppliedSeq: dropKey(s.lastAppliedSeq, id),
+        transcriptReadErrors: dropKey(s.transcriptReadErrors, id),
+        bgTasks: dropKey(s.bgTasks, id), bgTaskReadFailures: dropKey(s.bgTaskReadFailures, id),
+        delegations: dropKey(s.delegations, id),
+        delegationWindow: dropKey(s.delegationWindow, id),
+        wikiJobs: dropKey(s.wikiJobs, id), wikiJobDirty: dropKey(s.wikiJobDirty, id),
+        wikiJobReadErrors: dropKey(s.wikiJobReadErrors, id), sessionAuxiliaryErrors: dropKey(s.sessionAuxiliaryErrors, id),
+      };
+    });
+    for (const listener of [...sessionForgottenListeners]) listener(id);
+  },
 
   lastAppliedSeq: {},
 
@@ -1981,3 +2016,53 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   sidebarOpen: false,
   setSidebarOpen: (v) => set({ sidebarOpen: v }),
 }));
+
+function applyBrowserToken(token: string): void {
+  const current = useSessionStore.getState();
+  if (token === current.token) return;
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token,
+    accountGeneration: current.accountGeneration + 1,
+    showDelegations: current.showDelegations, sidebarCollapsed: current.sidebarCollapsed,
+  });
+}
+
+export async function commitBrowserLogin(token: string, canCommit?: () => boolean, sharedAtSubmission?: string): Promise<boolean> {
+  const expected = useSessionStore.getState();
+  const expectedShared = sharedAtSubmission ?? (token ? readBrowserToken() : expected.token);
+  return withBrowserLoginWrite(() => {
+    const current = useSessionStore.getState();
+    if (current.accountGeneration !== expected.accountGeneration || current.token !== expected.token
+        || canCommit?.() === false) return false;
+    const shared = readBrowserToken();
+    if (shared !== expectedShared) {
+      // A new login may have committed while its storage event is still pending.
+      applyBrowserToken(shared);
+      return false;
+    }
+    // Write the cookie before notifying other tabs through storage.
+    writeApplicationCookie(token);
+    try {
+      localStorage.setItem(BROWSER_TOKEN_KEY, token);
+    } catch (error) {
+      writeApplicationCookie(shared);
+      throw error;
+    }
+    applyBrowserToken(token);
+    return true;
+  });
+}
+
+export function initializeBrowserLogin(): Promise<void> {
+  return withBrowserLoginWrite(() => {
+    const token = readBrowserToken();
+    writeApplicationCookie(token);
+    applyBrowserToken(token);
+  });
+}
+
+window.addEventListener("storage", (event) => {
+  if (event.storageArea === localStorage && (event.key === BROWSER_TOKEN_KEY || event.key === null)) {
+    // The event can describe an earlier login. Project the shared value now.
+    applyBrowserToken(readBrowserToken());
+  }
+});

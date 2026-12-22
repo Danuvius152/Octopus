@@ -294,12 +294,15 @@ async def test_navigation_deduplicates_resolved_identity_and_never_accepts_an_in
         assert (root / index).read_bytes() == before
 
 
-@pytest.mark.parametrize("phase", ["prepare", "repeat", "replace"])
-@pytest.mark.parametrize("revocation", ["run", "work"])
+@pytest.mark.parametrize("phase,revocation", [
+    (phase, revocation) for phase in ("prepare", "repeat", "replace") for revocation in ("run", "work")
+] + [("repeat", "account")])
 async def test_navigation_checks_the_original_scope_at_each_write_boundary(client, tmp_path, monkeypatch, phase, revocation):
+    import asyncio
     from uuid import uuid4
 
     from server import mcp_identity
+    from server.deps import get_user_manager
     from server.wiki import history, operations
     from server.wiki.tasks import tasks
 
@@ -309,7 +312,7 @@ async def test_navigation_checks_the_original_scope_at_each_write_boundary(clien
     async with assigned(job, config, client=client) as (diagnostic, task):
         token = mcp_identity.verify(diagnostic["Authorization"].removeprefix("Bearer ")).wiki_task_id
         lease, work = uuid4().hex, uuid4().hex
-        mcp_identity.register_run(lease, task.session_id, task.user_id, work)
+        mcp_identity.register_run(lease, task.session_id, task.user_id, work, input_routes=frozenset({("/mcp/wiki/mcp", None)}))
         bearer = mcp_identity.mint(task.session_id, user_id=task.user_id, wiki_task_id=token, run_lease_id=lease, work_id=work)
         headers = {"Authorization": "Bearer " + bearer}
         source, navigation = await read_pair(client, headers, "Library/index.md")
@@ -320,13 +323,17 @@ async def test_navigation_checks_the_original_scope_at_each_write_boundary(clien
         with jobs.store.connect() as db:
             before = db.execute("SELECT count(*) FROM operation_receipts WHERE job_id=?", (job["id"],)).fetchone()[0]
         injected = []
+        loop = asyncio.get_running_loop()
+        users = get_user_manager()
 
         def revoke():
             if revocation == "run":
                 mcp_identity.revoke_run(lease)
                 mcp_identity.register_run(uuid4().hex, task.session_id, task.user_id, work)
-            else:
+            elif revocation == "work":
                 mcp_identity.close_work(work)
+            else:
+                asyncio.run_coroutine_threadsafe(users.set_disabled(task.user_id, True), loop).result(timeout=5)
             assert tasks.active[token] is task
             injected.append(True)
 
@@ -354,6 +361,8 @@ async def test_navigation_checks_the_original_scope_at_each_write_boundary(clien
                 return atomic(path, raw, **kwargs)
             monkeypatch.setattr(history, "atomic", before_replace)
         result = await client.post("/api/wiki/organize", headers=headers, json=addition(source, navigation))
+        if revocation == "account":
+            await users.set_disabled(task.user_id, False)
         assert result.status_code == 403 and injected == [True], result.text
         assert (root / navigation["path"]).read_bytes() == original
         with jobs.store.connect() as db:

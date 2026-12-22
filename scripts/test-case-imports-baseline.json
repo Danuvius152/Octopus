@@ -1,6 +1,4 @@
 [
-  "scripts/evaluate-wiki-search.py:tests.test_wiki_search:CASES",
-  "scripts/evaluate-wiki-search.py:tests.test_wiki_search:populate",
   "tests/test_account_baseline.py:tests.test_database_format:refuse_start",
   "tests/test_account_baseline.py:tests.test_service_runtime:installation_settings",
   "tests/test_account_file_ancestry.py:tests.test_account_file_layout:managed_files",

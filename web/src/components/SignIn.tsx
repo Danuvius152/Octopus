@@ -1,7 +1,7 @@
 import { accountFetch as fetch } from "../lib/accountFetch";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { LoginResponse } from "../api";
-import { useSessionStore } from "../stores/sessionStore";
+import { readBrowserToken, useSessionStore } from "../stores/sessionStore";
 import { isImeComposing } from "../lib/composerKeys";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -16,7 +16,7 @@ export function SignIn({
   /** Called with the bearer to store once the server has issued one. */
   onSignedIn,
 }: {
-  onSignedIn: (token: string) => void;
+  onSignedIn: (token: string, canCommit: () => boolean, sharedAtSubmission: string) => void | Promise<boolean>;
 }) {
   const [mode, setMode] = useState<Mode>("loading");
   const [setupProof, setSetupProof] = useState("");
@@ -73,6 +73,13 @@ export function SignIn({
 
   const post = async (kind: "login" | "setup" | "register", body: object, proof?: string) => {
     if (!mounted.current || active.current || modeRef.current !== kind) return;
+    let sharedAtSubmission: string;
+    try {
+      sharedAtSubmission = readBrowserToken();
+    } catch {
+      setError("Could not read the sign-in in this browser. Enable site storage and try again.");
+      return;
+    }
     const operation = { generation: useSessionStore.getState().accountGeneration };
     active.current = operation;
     const current = () => mounted.current && active.current === operation &&
@@ -99,12 +106,25 @@ export function SignIn({
         );
         return;
       }
+      setSetupProof("");
       if (typeof data?.token !== "string" || !data.token.trim()) {
+        if (kind === "setup") changeMode("login");
         setError("Could not confirm sign-in.");
         return;
       }
-      setSetupProof("");
-      onSignedIn(data.token);
+      try {
+        const committed = await onSignedIn(data.token, current, sharedAtSubmission);
+        if (committed === false && kind === "setup" && current()) changeMode("login");
+      } catch {
+        if (current()) {
+          if (kind === "setup") {
+            changeMode("login");
+            setError("The account was created. Enable site storage and sign in.");
+          } else {
+            setError("Could not save the sign-in in this browser.");
+          }
+        }
+      }
     } catch {
       if (current()) setError("Could not reach Octopus.");
     } finally {
@@ -263,7 +283,7 @@ export function SignIn({
         )}
 
         {error && (
-          <p className="signin-error mt-4 text-xs text-destructive">{error}</p>
+          <p role="alert" className="signin-error mt-4 text-xs text-destructive">{error}</p>
         )}
       </div>
     </div>

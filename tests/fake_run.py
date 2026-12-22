@@ -47,6 +47,7 @@ class FakeRunBase(HarnessRun):
         self._config.session_id = session.id
         self._config.user_id = session.user_id
         self._config.work_id = self.work_id = session._run.work_id
+        self._config.wiki_task_id = session._run.wiki_task_id
         return self
 
     async def start(self, prompt, working_dir, resume_id=None, credential=None, *, operation="message") -> None:
@@ -55,7 +56,9 @@ class FakeRunBase(HarnessRun):
         await self._prepare_scripted_input(prompt, resume_id)
         self._connection = HostConnection(self.run_lease_id)
         if self._config.session_id is not None:
-            register_run(self.run_lease_id, self._config.session_id, self._config.user_id, self.work_id)
+            routes = frozenset({("/mcp/wiki/mcp", None)}) if self._config.wiki_task_id else frozenset()
+            register_run(self.run_lease_id, self._config.session_id, self._config.user_id, self.work_id,
+                         input_routes=routes)
         await self._begin_scripted_input()
         await self._start(prompt, working_dir, resume_id, credential=credential)
 

@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
@@ -32,6 +33,7 @@ from .registry import registry
 from .store import WikiError, asset_reason
 
 logger = logging.getLogger(__name__)
+DUPLICATE_ITEM_CONFLICT = "Duplicate maintenance items disagree on their observation or retained evidence"
 
 
 async def _io(function, *args, **kwargs):
@@ -56,6 +58,17 @@ class WikiJobs:
         self.registration = registration
         with self.store.connect():
             pass  # Check the captured Store's connection guard even with a supplied registration.
+
+    @contextmanager
+    def admission_write(self):
+        """Keep the request's tool permission through the job admission commit."""
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if self.caller is not None:
+                self.caller.require_tool()
+            yield db
+            if self.caller is not None:
+                self.caller.require_tool()
 
     @staticmethod
     def encode_payload(db, payload, task):
@@ -111,8 +124,7 @@ class WikiJobs:
 
     def replay(self, key, request, *, task=None, mcp_scope=None, requester=None, alias_job=None, alias_sources=None):
         """Even an idempotent return admits its subscriber in the final writer TX."""
-        with registry.registered(self.user_id, self.store, self.registration, caller=self.caller), self.store.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with registry.registered(self.user_id, self.store, self.registration, caller=self.caller), self.admission_write() as db:
             from .tasks import tasks
 
             tasks.require_submission(task, request, self.store, db, mcp_scope, self.registration)
@@ -227,7 +239,32 @@ class WikiJobs:
             return page(result["items"], result, offset, offset + len(rows), lambda following: None)
         return result
 
-    def enqueue(self, key, payload, items, *, task=None, mcp_scope=None, requester=None):
+    def require_current_selection(self, db, item, selector=None):
+        current = db.execute("SELECT path,revision FROM documents WHERE id=?", (item["doc"],)).fetchone()
+        identity = self.store.resolve_identity(selector, db=db) if selector is not None else None
+        if (current is None or (current["path"], current["revision"]) != (item["path"], item["revision"])
+                or selector is not None and (identity is None or (identity["id"], identity["path"]) != (item["doc"], item["path"]))):
+            raise WikiError("Selected document identity or revision changed before admission", 409)
+
+    @staticmethod
+    def inspect_item_matches(items):
+        unique = {}
+        conflicts = set()
+        for item in items:
+            key = job_execution.item_key(item)
+            existing = unique.setdefault(key, item)
+            if existing is not item and json.dumps(existing, sort_keys=True) != json.dumps(item, sort_keys=True):
+                conflicts.add(key)
+        return list(unique.values()), conflicts
+
+    @classmethod
+    def merge_matching_items(cls, items):
+        unique, conflicts = cls.inspect_item_matches(items)
+        if conflicts:
+            raise WikiError(DUPLICATE_ITEM_CONFLICT, 409)
+        return unique
+
+    def enqueue(self, key, payload, items, *, task=None, mcp_scope=None, requester=None, selectors=None):
         creation = payload.get("creation")
         grants.creation_policy(task, creation)
         replayed = self.replay(key, payload.get("request", payload), task=task, mcp_scope=mcp_scope, requester=requester)
@@ -237,8 +274,7 @@ class WikiJobs:
         outputs = grants.targets(self.store, creation.get("paths") or [f"Library/Inbox/{job_id}-knowledge.md"]) if creation else []
         material = (grants.targets(self.store, [payload.get("target") or f"Library/Inbox/{job_id}.md"])[0]
                     if payload.get("material") and not items else None)
-        with WikiHistory(self.store).locked(), registry.registered(self.user_id, self.store, self.registration, caller=self.caller), self.store.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with WikiHistory(self.store).locked(), registry.registered(self.user_id, self.store, self.registration, caller=self.caller), self.admission_write() as db:
             from .tasks import tasks
 
             effects = [item["path"] for item in items if item.get("path")]
@@ -247,11 +283,14 @@ class WikiJobs:
                 effects.append(material["path"])
             policy = tasks.require_submission(task, payload, self.store, db, mcp_scope, self.registration,
                                               actual_paths=effects)
-            for item in items:
-                if item.get("doc") and item.get("revision") and item.get("status") != "done":
-                    current = db.execute("SELECT path,revision FROM documents WHERE id=?", (item["doc"],)).fetchone()
-                    if not current or current["path"] != item["path"] or current["revision"] != item["revision"]:
-                        raise WikiError("Selected document identity or revision changed before admission", 409)
+            if selectors is not None:
+                for selector, item in zip(selectors, items, strict=True):
+                    self.require_current_selection(db, item, selector)
+                items = self.merge_matching_items(items)
+            else:
+                for item in items:
+                    if item.get("doc") and item.get("revision") and item.get("status") != "done":
+                        self.require_current_selection(db, item)
             alias = db.execute("SELECT * FROM job_requests WHERE request_key=?", (key,)).fetchone()
             if alias:
                 if alias["request_hash"] != self.request_hash(payload.get("request", payload)):
@@ -393,7 +432,7 @@ class WikiJobs:
         selected = []
         if created_changes and (material or set(created_changes) != set(paths)):
             raise WikiError("The new-file manifest must match the selected files", 422)
-        for path in dict.fromkeys(paths):
+        for path in paths:
             self.store.path(path)
             document = self.store.read(path, length=1)
             require_markdown_maintenance(document["path"])
@@ -462,7 +501,7 @@ class WikiJobs:
                 return self.update(result["id"], status="completed")
             if target and self.store.path(target).exists():
                 raise WikiError("New-note target already exists with different material", 409)
-        return self.enqueue(key, payload, selected, task=task, mcp_scope=mcp_scope, requester=requester)
+        return self.enqueue(key, payload, selected, task=task, mcp_scope=mcp_scope, requester=requester, selectors=paths)
 
     def curate(self, key, scope, *, requester=None, task=None, mcp_scope=None):
         from .maintenance_contract import actor_for
@@ -531,18 +570,20 @@ class WikiJobs:
         control = job_controls.identity(operation_id, "cancel", {
             "expected_attempt": expected_attempt, "expected_vault_id": expected_vault_id,
         })
-        with registry.registered(self.user_id, self.store, self.registration, caller=self.caller), self.store.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            self.require_job_caller(job_id, task, mcp_scope, db=db)
-            if job_controls.replay(db, job_id, control):
-                return self.get(job_id, db=db)
-            self.require_control(self.get(job_id, db=db), expected_attempt, expected_vault_id)
-            db.execute(
-                "UPDATE jobs SET status='cancelled',updated_at=? WHERE id=? AND status NOT IN ('completed','completed_with_attention','cancelled')",
-                (datetime.now(UTC).isoformat(), job_id),
-            )
-            job = self.get(job_id, db=db)
-            job_controls.record(db, job_id, control)
+        with registry.registered(self.user_id, self.store, self.registration, caller=self.caller):
+            with self.admission_write() as db:
+                self.require_job_caller(job_id, task, mcp_scope, db=db)
+                if job_controls.replay(db, job_id, control):
+                    return self.get(job_id, db=db)
+                self.require_control(self.get(job_id, db=db), expected_attempt, expected_vault_id)
+                db.execute(
+                    "UPDATE jobs SET status='cancelled',updated_at=? WHERE id=? AND status NOT IN ('completed','completed_with_attention','cancelled')",
+                    (datetime.now(UTC).isoformat(), job_id),
+                )
+                job = self.get(job_id, db=db)
+                job_controls.record(db, job_id, control)
+            # Close the captured Work only after cancellation commits, including
+            # when the authorized caller is the same worker being cancelled.
             if job["status"] == "cancelled":
                 for item in job["items"]:
                     if work_id := item.get("worker_request", {}).get("work_id"):
@@ -715,6 +756,21 @@ class WikiJobs:
             ).fetchone()
         return row[0] if row else None
 
+    def prepare_claimed_items(self, job):
+        """Coalesce identical entries, or identify the keys too ambiguous to recover."""
+        items, conflicts = self.inspect_item_matches(job["items"])
+        if conflicts or len(items) == len(job["items"]):
+            return job, conflicts
+        with registry.registered(self.user_id, self.store, self.registration), self.admission_write() as db:
+            current = self.get(job["id"], db=db)
+            if current["status"] == "cancelled":
+                return current, conflicts
+            if current["status"] != "running" or current["state_version"] != job["state_version"]:
+                raise WikiError("The claimed maintenance job changed before its duplicate items could be merged", 409)
+            db.execute("UPDATE jobs SET items=?,updated_at=? WHERE id=?",
+                       (job_items.encode(items), datetime.now(UTC).isoformat(), job["id"]))
+            return self.get(job["id"], db=db), conflicts
+
     def ingest(self, job_id):
         history = WikiHistory(self.store)
         with history.locked(), registry._account_lock(self.user_id), registry.registration_lock(self.user_id):
@@ -779,7 +835,7 @@ class WikiJobs:
 
         intent = GrantReadmissionRequest(paths=paths, creation=creation).model_dump()
         intent = {key: intent[key] for key in ("paths", "creation")}
-        paths = list(dict.fromkeys(intent["paths"]))
+        paths = intent["paths"]
         creation = intent["creation"]
         encoded = json.dumps(intent, ensure_ascii=False, sort_keys=True)
         request_hash = hashlib.sha256(encoded.encode()).hexdigest()
@@ -860,11 +916,21 @@ class WikiJobs:
                         or current["session_id"] != job["session_id"] or job_items.decode(current["items"]) != job["items"]):
                     raise WikiError("The retained job changed before scope re-admission", 409)
                 self.require_retired(job)
-                for item in selected:
-                    observed = db.execute("SELECT path,revision FROM documents WHERE id=?", (item["doc"],)).fetchone()
-                    if not observed or (observed["path"], observed["revision"]) != (item["path"], item["revision"]):
-                        raise WikiError("A selected identity changed before scope re-admission", 409)
+                if material:
+                    for item in selected:
+                        self.require_current_selection(db, item)
+                else:
+                    for selector, item in zip(paths, selected, strict=True):
+                        self.require_current_selection(db, item, selector)
                 header = db.execute("SELECT * FROM wiki_job_grants WHERE job_id=?", (job_id,)).fetchone()
+                if header is not None:
+                    if header["vault_id"] != self.registration["vault_id"]:
+                        raise WikiError("Re-admission cannot transfer work to another vault", 409)
+                    allowed = {row[0] for row in db.execute("SELECT doc_id FROM wiki_grant_documents WHERE job_id=?", (job_id,))}
+                    if any(item["doc"] not in allowed for item in selected):
+                        raise WikiError("The retained grant does not name these identities; submit a new explicit task", 409)
+                selected = self.merge_matching_items(selected)
+                retained_items = self.merge_matching_items(job["items"])
                 if header is None:
                     created = grants.issue(db, self.registration, job_id, [] if material else selected, policy="owner-readmission",
                                            creation=creation, outputs=outputs, material=material_target)
@@ -872,8 +938,6 @@ class WikiJobs:
                         for item in selected:
                             grants.bind_document(db, job_id, item["doc"], item["path"], item["revision"], "material")
                 else:
-                    if header["vault_id"] != self.registration["vault_id"]:
-                        raise WikiError("Re-admission cannot transfer work to another vault", 409)
                     if material_target:
                         reserved = db.execute("SELECT * FROM wiki_path_reservations WHERE job_id=? AND purpose='framework_material' AND path=? AND state IN ('reserved','released')",
                                               (job_id, material_target["path"])).fetchone()
@@ -883,21 +947,18 @@ class WikiJobs:
                             raise WikiError("The original material target changed before re-admission", 409)
                         if reserved["state"] == "released":
                             reacquire.append(dict(reserved))
-                    allowed = {row[0] for row in db.execute("SELECT doc_id FROM wiki_grant_documents WHERE job_id=?", (job_id,))}
-                    if {item["doc"] for item in selected} - allowed:
-                        raise WikiError("The retained grant does not name these identities; submit a new explicit task", 409)
                     created = existing_creations
                 grants.reacquire(db, reacquire)
                 db.execute("INSERT INTO wiki_grant_readmissions VALUES(?,?,?,?,?,?)", (
                     job_id, self.registration["registration_generation"], request_hash, encoded, job["error"], datetime.now(UTC).isoformat()))
                 WikiHistory(self.store).preserve_candidate_owners(db, job)
-                for item in job["items"]:
+                for item in retained_items:
                     self.retain_item_result(item)
-                completed = [item for item in job["items"] if item.get("status") == "done"]
+                completed = [item for item in retained_items if item.get("status") == "done"]
                 done_ids = {item.get("doc") for item in completed}
                 selected = [item for item in selected if item["doc"] not in done_ids]
                 # Keep original execution evidence attached to the same identity.
-                retained = {item["doc"]: item for item in job["items"] if item.get("doc")}
+                retained = {item["doc"]: item for item in retained_items if item.get("doc")}
                 for item in selected:
                     prior = retained.get(item["doc"], {})
                     if prior and job_execution.item_key(prior) not in eligible:
@@ -909,7 +970,7 @@ class WikiJobs:
                         prior.setdefault("previous_revisions", []).append(prior["revision"])
                     item.update(prior | item)
                 included = {job_execution.item_key(item) for item in [*completed, *selected, *created]}
-                excluded = [item for item in job["items"] if job_execution.item_key(item) not in included]
+                excluded = [item for item in retained_items if job_execution.item_key(item) not in included]
                 for item in excluded:
                     # Finite re-admission removes this item from dispatch, while
                     # its original request and result remain inspectable.
@@ -1036,6 +1097,8 @@ class WikiJobs:
             blocked = "Inspect the original unknown execution; a new explicit task is required for new work"
         elif active or job["status"] == "completed":
             blocked = "Only cancelled, failed, interrupted or attention jobs can be retried"
+        if not blocked and self.inspect_item_matches(job["items"])[1]:
+            blocked = DUPLICATE_ITEM_CONFLICT
         retry = readmit = blocked
         if not blocked:
             if job["grant"] is None or grants.scope_blocked(job.get("error")):
@@ -1055,14 +1118,14 @@ class WikiJobs:
     def _retry(self, job_id, control=None, *, requester=None, task=None, mcp_scope=None):
         job = self.get(job_id)
         if job["status"] == "completed" and not self.unconfirmed(job):
-            with self.store.connect() as db:
-                db.execute("BEGIN IMMEDIATE")
+            with self.admission_write() as db:
                 self.require_dispatch_caller(task, mcp_scope)
                 self.subscribe(db, job_id, requester)
                 job_controls.record(db, job_id, control)
                 return self.get(job_id, db=db)
         if reason := self.control_blockers(job)["retry"]:
             raise WikiError(reason, 409)
+        items = copy.deepcopy(self.merge_matching_items(job["items"]))
         with self.store.connect() as db:
             released = [dict(row) for row in db.execute("SELECT * FROM wiki_path_reservations WHERE job_id=? AND state='released'", (job_id,))]
         targets = self.retry_targets(job)
@@ -1073,7 +1136,7 @@ class WikiJobs:
             target = grants.targets(self.store, [row["path"]])[0]
             if target["path_key"] != row["path_key"]:
                 raise WikiError("The original physical creation target changed before retry", 409)
-        for item in job["items"]:
+        for item in items:
             if job_execution.item_key(item) not in targets:
                 if item["status"] == "pending":
                     item.update(status="attention", error="Verify the retained effect or exhausted reread budget")
@@ -1092,10 +1155,10 @@ class WikiJobs:
                 item["quality"] = current["quality"]
             item.pop("error", None)
             item["status"] = "pending"
-        with self.store.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.admission_write() as db:
             current = db.execute("SELECT status,error,session_id,updated_at FROM jobs WHERE id=?", (job_id,)).fetchone()
-            if tuple(current) != (job["status"], job["error"], job["session_id"], job["updated_at"]):
+            if (tuple(current) != (job["status"], job["error"], job["session_id"], job["updated_at"])
+                    or job_events.metadata(db, job_id)["state_version"] != job["state_version"]):
                 raise WikiError("The retained maintenance job changed before retry", 409)
             self.require_retired(job)
             header = db.execute("SELECT * FROM wiki_job_grants WHERE job_id=?", (job_id,)).fetchone()
@@ -1105,7 +1168,7 @@ class WikiJobs:
             grants.reacquire(db, reacquire)
             job_events.next_dispatch(db, job_id)
             db.execute("UPDATE jobs SET status=?,items=?,error=NULL,session_id=?,attempt_errors=?,updated_at=? WHERE id=?",
-                       ("queued", job_items.encode(job["items"]),
+                       ("queued", job_items.encode(items),
                         None, self.retain_error(job), datetime.now(UTC).isoformat(), job_id))
             self.subscribe(db, job_id, requester)
             job_controls.record(db, job_id, control)
@@ -1717,7 +1780,6 @@ class WikiWorker:
         if agent is None:
             raise WikiError("Configured curator is no longer available", 409)
         job = await _io(jobs.get, job_id)
-        payload = job["payload"]
         if job["status"] == "cancelled":
             return
         if (job["grant"] is None or job["grant"]["registration_generation"] != config["registration_generation"]
@@ -1725,7 +1787,11 @@ class WikiWorker:
             await _io(jobs.update, job_id, status="failed", session_id=None,
                       error=json.dumps({"code": "scope_review_required", "reason": "A current trusted V2 grant is required"}))
             return
-        if payload["kind"] == "submission" and payload["material"] and not jobs.unconfirmed(job):
+        job, conflicts = await _io(jobs.prepare_claimed_items, job)
+        if job["status"] == "cancelled":
+            return
+        payload = job["payload"]
+        if not conflicts and payload["kind"] == "submission" and payload["material"] and not jobs.unconfirmed(job):
             if not any(item.get("kind") != "creation" for item in job["items"]):
                 doc = await _io(jobs.ingest, job_id)
                 if (
@@ -1752,7 +1818,11 @@ class WikiWorker:
                 return
             # Recovery can inspect original work while admission is blocked.
             # Never mix that pass with a fresh request for other items.
-            batch = [i for i in job["items"] if i["status"] == "verifying"][:3]
+            verifying = {job_execution.item_key(item): item for item in job["items"]
+                         if item["status"] == "verifying" and job_execution.item_key(item) not in conflicts}
+            batch = list(verifying.values())[:3]
+            if not batch and conflicts:
+                raise WikiError(DUPLICATE_ITEM_CONFLICT, 409)
             if not batch and not jobs.unconfirmed(job):
                 batch = [i for i in job["items"] if i["status"] == "pending"][:3]
             if not batch:

@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import sys
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -229,8 +228,6 @@ async def start_callback_api(
         else:  # pragma: no cover - a stuck uvicorn is a real failure, not a skip
             raise RuntimeError("callback API server never started")
         port = server.servers[0].sockets[0].getsockname()[1]
-        if private_callbacks:
-            sys.audit("octopus.test_callback", server.servers[0])
         if mcp:
             await _await_namespaces(port, servers, readiness_token)
         return CallbackApi(

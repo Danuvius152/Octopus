@@ -41,6 +41,16 @@ async function openAccountPage(page: Page) {
 }
 
 test.describe("Accounts", () => {
+  test("explains how to recover when the browser denies access to site storage", async ({ page }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(window, "localStorage", {
+        get: () => { throw new DOMException("Site storage denied", "SecurityError"); },
+      });
+    });
+    await page.goto("/");
+    await expect(page.getByRole("alert")).toContainText("Enable site storage and reload.");
+  });
+
   test("a fresh install requires setup before business is available", async ({ page, request }) => {
     await page.goto("/");
     await expect(page.locator("#setup-proof")).toBeVisible();
@@ -52,10 +62,28 @@ test.describe("Accounts", () => {
 
   test("setup creates the first owner before its first conversation", async ({ page }) => {
     await page.goto("/");
+    await expect(page.locator("#setup-proof")).toBeVisible();
+    await page.evaluate(() => {
+      const open = indexedDB.open;
+      indexedDB.open = function () {
+        // Fail the first write after bootstrap and restore the browser API
+        // for the owner's subsequent ordinary login.
+        indexedDB.open = open;
+        throw new DOMException("Fixture browser storage unavailable", "UnknownError");
+      };
+    });
     await page.locator("#setup-proof").fill(INSTALL_TOKEN);
     await page.locator("#username").fill(OWNER.username);
     await page.locator("#password").fill(OWNER.password);
+    const setup = page.waitForResponse("**/api/auth/setup");
     await page.locator("button.btn-setup").click();
+    expect((await setup).ok()).toBeTruthy();
+    await expect(page.getByRole("alert")).toContainText("The account was created");
+    await expect(page.locator("#setup-proof")).toHaveCount(0);
+    expect(await page.evaluate(() => localStorage.getItem("octopus_token"))).toBeFalsy();
+    await page.locator("#username").fill(OWNER.username);
+    await page.locator("#password").fill(OWNER.password);
+    await page.locator("button.btn-login").click();
     await expect(page.locator(".account-handle")).toHaveText(OWNER.username);
     expect(await page.evaluate(() => localStorage.getItem("octopus_token"))).not.toBe(INSTALL_TOKEN);
 

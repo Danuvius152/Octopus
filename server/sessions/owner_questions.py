@@ -14,7 +14,7 @@ from ..acp_form import AcpFormAccept, AcpFormAnswer, AcpFormInfo, validate_form_
 from ..config import settings
 from ..harness import HarnessRun
 from ..harness.events import AcpFormQuestionRef, HarnessEvent, NativeQuestionRef
-from ..mcp_identity import McpScope, require_live_scope
+from ..mcp_identity import McpScope, require_live_scope, session_tool_is_current
 from ..models import MessageContent, MessageRole
 from ..question_resolution import (
     SYSTEM_SOURCE,
@@ -193,11 +193,7 @@ class OwnerQuestions:
                 return False
             if pending.form is not None and not self._account_owns_form(command.source):
                 return False
-            if pending.answer_target != "human" and (
-                pending.answer_target != "parent" or command.source.kind != "agent"
-                or command.source.delegation_id != self.owner.session.id
-                or command.source.parent_session_id != self.owner.session.parent_session_id
-            ):
+            if not self._may_answer(pending, command.source):
                 return False
             form_answer = validate_form_answer(pending.form, command.answers) if pending.form is not None else None
             answers = validate_answers(pending.questions, command.answers) if form_answer is None else None
@@ -549,6 +545,28 @@ class OwnerQuestions:
         pending.resolution = message.tool_input["question_resolution"] if message.tool_input else None
         pending.ready.set()
         return True
+
+    def _may_answer(self, pending: PendingQuestion, source: AnswerSource) -> bool:
+        child = self.owner.session
+        if source.delegation_id is not None and (
+            source.delegation_id != child.id or source.delegation_work_id != pending.work_id
+            or source.parent_session_id != child.parent_session_id
+        ):
+            return False
+        if source.kind == "agent" and source.delegation_id is not None:
+            parent = self.owner.manager.get_session(source.session_id, source.user_id) if source.session_id else None
+            if parent is None or parent.id != child.parent_session_id:
+                return False
+            scope = McpScope(parent.id, user_id=source.user_id, run_lease_id=source.run_lease_id, work_id=source.work_id)
+            if not session_tool_is_current(scope, "ask_agent", "answer"):
+                return False
+            if pending.answer_target == "parent":
+                request = parent._run.request
+                return (request is not None and request.operation == "message"
+                        and request.work_id == source.work_id
+                        and request.question_session_id == child.id and request.question_id == pending.question_id
+                        and (pending.parent_receipt is None or pending.parent_receipt.request_id == request.request_id))
+        return pending.answer_target == "human"
 
     async def _close(self, pending: PendingQuestion, reason: str, *, source: AnswerSource = SYSTEM_SOURCE,
                      form_answer: AcpFormAnswer | None = None, client_command_id: str | None = None) -> bool:

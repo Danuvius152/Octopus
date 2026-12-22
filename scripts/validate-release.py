@@ -3,13 +3,15 @@
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import subprocess
 import sys
+from http.client import HTTPResponse
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import quote, unquote, urljoin
-from urllib.request import urlopen
+from urllib.parse import quote, unquote, urljoin, urlparse
+from urllib.request import ProxyHandler, build_opener, urlopen
 
 
 def local_entry_assets(entry_content: bytes) -> list:
@@ -72,13 +74,35 @@ def validate_dist(root: Path) -> dict:
     return {"root": str(root), "assets": assets}
 
 
+def _is_loopback_url(url: str) -> bool:
+    host = urlparse(url).hostname
+    if not host:
+        return False
+    normalized = host.rstrip(".").lower()
+    if normalized == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(normalized)
+    except ValueError:
+        return False
+    if address.is_loopback:
+        return True
+    return isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None and address.ipv4_mapped.is_loopback
+
+
+def _open_url(url: str, *, timeout: float = 5) -> HTTPResponse:
+    if _is_loopback_url(url):
+        return build_opener(ProxyHandler({})).open(url, timeout=timeout)
+    return urlopen(url, timeout=timeout)
+
+
 def validate_served(manifest: dict, base_url: str) -> None:
-    with urlopen(urljoin(base_url, "/health"), timeout=5) as response:
+    with _open_url(urljoin(base_url, "/health"), timeout=5) as response:
         if response.status != 200:
             raise ValueError("Candidate health check failed")
     for path, expected in manifest["assets"].items():
         try:
-            with urlopen(urljoin(base_url, quote(path)), timeout=5) as response:
+            with _open_url(urljoin(base_url, quote(path)), timeout=5) as response:
                 actual = hashlib.file_digest(response, "sha256").hexdigest()
         except HTTPError as error:
             error.close()

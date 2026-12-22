@@ -276,7 +276,7 @@ async def discover_models(
     _apply_home_dir(env, credential)
     try:
         entries = await probe([ordinary_binary(), "app-server"], {"env": env}, _native_catalog,
-                              interactive=True, stream_limit=FRAME_LIMIT_BYTES)
+                              interactive=True, stream_limit=FRAME_LIMIT_BYTES, discard_stderr=True)
     except (OSError, ValueError, NativeProtocolError):
         # Keep the controls usable without exposing CLI diagnostics to the browser.
         return result

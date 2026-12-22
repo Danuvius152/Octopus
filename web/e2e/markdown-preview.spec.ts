@@ -1,10 +1,11 @@
 import { mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { createServer, request as forwardRequest } from "node:http";
+import { mergeTests } from "@playwright/test";
 import os from "node:os";
 import path from "node:path";
 
 import { accountToken, enterAccountCredentials, openAsCurrentAccount, type TestAccount } from "./current-account";
 import { cleanupAccount, createTestAccount, editExtraRoots } from "./account-resources";
+import { httpCacheTest, type BrowserHttpCache } from "./browser-http-cache";
 import { expect, test, type APIRequestContext, type Page } from "./test";
 
 const API = "http://localhost:8765/api";
@@ -2197,72 +2198,7 @@ previewTest("a footnote backreference reveals its citation inside a wide table",
   await expect(tableReference).toBeInViewport({ ratio: 0.95 });
 });
 
-interface ViewerHttpCache {
-  origin: URL;
-  cacheResponse: (url: URL) => void;
-  networkReads: (url: URL) => number;
-}
-
-// An intercepting browser route disables HTTP caching. Use the offline proxy
-// guard and forward the relevant file responses through a real loopback server.
-const cacheTest = previewTest.extend<{ viewerCache: ViewerHttpCache }>({
-  proxy: { server: "http://127.0.0.1:1", bypass: "localhost,127.0.0.1,[::1]" },
-  _offlineNetwork: async ({ proxy }, runTest) => {
-    if (!proxy) throw new Error("Cache stories require a loopback-only proxy");
-    await runTest();
-  },
-  viewerCache: async ({ page, baseURL }, provideCache) => {
-    if (!baseURL) throw new Error("Cache stories require the offline runner");
-    const upstream = new URL(baseURL);
-    const networkReads = new Map<string, number>();
-    let cacheablePath: string | undefined;
-    const proxy = createServer((incoming, outgoing) => {
-      const requested = incoming.url;
-      if (incoming.method === "GET" && requested) {
-        networkReads.set(requested, (networkReads.get(requested) ?? 0) + 1);
-      }
-      const forwarded = forwardRequest(upstream, {
-        path: requested, method: incoming.method, headers: { ...incoming.headers, host: upstream.host },
-      }, (response) => {
-        const headers = { ...response.headers };
-        if (requested === cacheablePath && response.statusCode === 200) {
-          headers["cache-control"] = "private, max-age=600";
-        }
-        outgoing.writeHead(response.statusCode ?? 502, headers);
-        response.pipe(outgoing);
-      });
-      forwarded.on("error", (error) => outgoing.destroy(error));
-      incoming.pipe(forwarded);
-    });
-    try {
-      await new Promise<void>((resolve, reject) => {
-        proxy.once("error", reject);
-        proxy.listen(0, "127.0.0.1", resolve);
-      });
-      const address = proxy.address();
-      if (!address || typeof address === "string") throw new Error("Cache proxy has no loopback port");
-      const origin = new URL(`http://127.0.0.1:${address.port}`);
-      // Only HTTP needs the proxy. Keep the app's sockets on the runner.
-      await page.addInitScript((host) => {
-        window.WebSocket = class extends WebSocket {
-          constructor(input: string | URL, protocols?: string | string[]) {
-            const url = new URL(input);
-            if (url.host === location.host) url.host = host;
-            super(url, protocols);
-          }
-        };
-      }, upstream.host);
-      await provideCache({
-        origin,
-        cacheResponse: (url) => { cacheablePath = url.pathname + url.search; },
-        networkReads: (url) => networkReads.get(url.pathname + url.search) ?? 0,
-      });
-    } finally {
-      proxy.closeAllConnections();
-      await new Promise<void>((resolve) => proxy.close(() => resolve()));
-    }
-  },
-});
+const cacheTest = mergeTests(previewTest, httpCacheTest);
 
 async function browserFile(page: Page, url: URL, cache: RequestCache, bearer?: string) {
   return page.evaluate(async ({ href, cache, bearer }) => {
@@ -2273,7 +2209,7 @@ async function browserFile(page: Page, url: URL, cache: RequestCache, bearer?: s
   }, { href: url.href, cache, bearer });
 }
 
-async function primeViewerCache(page: Page, cache: ViewerHttpCache, url: URL, bytes: Buffer, bearer?: string) {
+async function primeViewerCache(page: Page, cache: BrowserHttpCache, url: URL, bytes: Buffer, bearer?: string) {
   cache.cacheResponse(url);
   const before = cache.networkReads(url);
   const original = { status: 200, bytes: [...bytes] };
@@ -2283,7 +2219,7 @@ async function primeViewerCache(page: Page, cache: ViewerHttpCache, url: URL, by
   expect(cache.networkReads(url)).toBe(before + 1);
 }
 
-cacheTest("a legacy cached image cannot satisfy a new viewer read after revocation", async ({ page, request, account, viewerCache }) => {
+cacheTest("a legacy cached image cannot satisfy a new viewer read after revocation", async ({ page, request, account, httpCache: viewerCache }) => {
   if (!account) throw new Error("The cache story requires the offline account");
   const setExtraRoots = await editExtraRoots(request, account.user_id);
   const directory = mkdtempSync(path.join(os.tmpdir(), "viewer-legacy-cache-"));
@@ -2342,7 +2278,7 @@ cacheTest("a legacy cached image cannot satisfy a new viewer read after revocati
 });
 
 cacheTest("reopening a Markdown preview rechecks the canonical path with an HTTP cache present", async ({
-  page, request, viewerCache, previewDirectory: directory,
+  page, request, httpCache: viewerCache, previewDirectory: directory,
 }) => {
   const document = path.join(directory, "readme.md");
   const originalBytes = Buffer.from("# Original Markdown");
@@ -2398,7 +2334,7 @@ cacheTest("reopening a Markdown preview rechecks the canonical path with an HTTP
 });
 
 cacheTest("an open Markdown preview keeps relative resources tied to its document directory", async ({
-  page, request, viewerCache, previewDirectory: directory,
+  page, request, httpCache: viewerCache, previewDirectory: directory,
 }) => {
   const original = path.join(directory, "original");
   const replacement = path.join(directory, "replacement");

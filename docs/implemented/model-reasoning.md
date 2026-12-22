@@ -192,12 +192,29 @@ exit blocks success, CLI fallback and a replacement probe until retirement.
 
 The probe validates the active selection directly and switches models at
 most once. Explicit selection and the effective host default can share proof
-for the same model. Each observation expires on its original clock. An
-unrecognized update prevents adding incidental proof. Explicit withdrawal
-invalidates a pending save. The effective PATH and launch identity participate
-in the check. Only `OCTOPUS_AUDIT_NOOP` is excluded from the environment
-comparison. After retirement, recheck authority and the executable path.
-An unresolved final catalog or failed close cannot establish a positive result.
+for the same model. Each verified observation carries a 60-second deadline
+from its own probe launch. Preview and the final save check that deadline,
+including when a newer observation with identical controls reached the cache
+first. An unresolved final catalog or failed close cannot establish a positive
+result.
+
+The startup snapshot supplies the native default used to resolve execution.
+A refusal, a withdrawal or an observed change to startup controls can
+invalidate older selection evidence. Restoring startup controls leaves
+observations that predate a conflicting launch invalid. A probe must end with
+the model selected and its controls verified to grant selection eligibility.
+Switching to another model keeps the startup default available for execution
+and may leave its name visible. Editing previews and saves that validate
+controls probe that default separately when the cache lacks a valid
+confirmation, including after eviction. The `saved` preview used by the
+conversation title and conflict check reads the saved settings and available
+cached information only. A later confirmation permits a new save while pending
+saves retain their original evidence. Selector updates and cache expiry
+preserve existing execution bindings.
+
+The effective PATH and launch identity participate in the check. Only
+`OCTOPUS_AUDIT_NOOP` is excluded from the environment comparison. After
+retirement, recheck authority and the executable path.
 
 The managed ACP catalog probe has eight seconds including close and counts
 the entire response stream through close. Each frame, including its line
@@ -221,7 +238,9 @@ If it is missing or damaged, the editor requests the catalog through a managed
 App Server. Explicit sign-ins always use this path because an earlier process
 can still update the cache after reauthorization. Codex checks cache ownership.
 The probe calls `model/list` across all pages, including hidden models, without
-starting a thread or sending a prompt. When the configuration omits the model,
+starting a thread or sending a prompt. The process discards stderr from launch
+and retires under the managed probe deadline before returning a successful list.
+When the configuration omits the model,
 the probe uses the default marked in the native catalog. Explicit homes exclude
 ambient provider tokens and API keys. Responses omit paths, tokens and arbitrary
 config values.

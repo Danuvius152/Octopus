@@ -1,7 +1,7 @@
 /**
  * Renderer tests for the application main pane (applications.md §7): the
  * ready / building / failed branches, the change-request composer, reload,
- * and the auth cookie the iframe depends on.
+ * and frame mounting.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -120,13 +120,9 @@ describe("ApplicationView", () => {
     expect(sandbox).not.toContain("allow-top-navigation");
   });
 
-  it("publishes the app cookie so the frame authenticates", () => {
+  it("mounts the frame without writing a login cookie", () => {
     mount(application());
-    const written = cookieWrites.find((c) => c.startsWith("octopus_app_token="));
-    expect(written).toBeTruthy();
-    expect(written).toContain("octopus_app_token=tok");
-    // Scoped to /apps so it never rides along with API or SPA requests.
-    expect(written).toContain("path=/apps");
+    expect(cookieWrites).toEqual([]);
   });
 
   it("shows the builder while building, not a frame", () => {
@@ -153,6 +149,19 @@ describe("ApplicationView", () => {
       .querySelector("iframe.application-frame")!
       .getAttribute("src");
     expect(after).not.toEqual(before);
+  });
+
+  it("reports an unavailable new entrypoint while preserving the open frame until reload", () => {
+    const { container } = mount(application());
+    const frame = container.querySelector("iframe.application-frame");
+    act(() => useSessionStore.setState({
+      applications: [application({ status: "failed", entrypoint: "unavailable.html", error: "unavailable.html is missing." })],
+    }));
+    expect(container.querySelector("iframe.application-frame")).toBe(frame);
+    expect(screen.getByRole("alert")).toHaveTextContent("unavailable.html is missing.");
+    fireEvent.click(screen.getByLabelText("Reload the app"));
+    expect(container.querySelector("iframe.application-frame")).toBeNull();
+    expect(screen.getByText("unavailable.html is missing.")).toBeVisible();
   });
 
   it("a finished rebuild swaps the frame without a manual reload", () => {

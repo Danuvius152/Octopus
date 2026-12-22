@@ -26,6 +26,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from .fs_sync import sync_directory
 from .workspace import paths_for
 
 MAX_FILE_BYTES = 25 * 1024 * 1024  # 25 MB / file
@@ -274,8 +275,4 @@ def blit_attachment(dest_session_id: str, src_path: Path, *, user_id: str) -> No
     # A successful return authorizes parent removal, including after a crash.
     # Persist the new file name and its session directory before that removal.
     for directory in (dest.parent, dest.parent.parent):
-        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+        sync_directory(directory)

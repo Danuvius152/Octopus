@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from ..auth import verify_token
-from ..deps import ScopeUser
+from ..deps import AccountId
 from ..models import (
     CreateNotifierRequest,
     NotifierInfo,
@@ -45,7 +45,7 @@ def _row_to_info(row: dict) -> NotifierInfo:
 
 
 @router.get("", response_model=list[NotifierInfo])
-async def list_notifiers(user_id: ScopeUser = None, _: str = Depends(verify_token)):
+async def list_notifiers(user_id: AccountId = None, _: str = Depends(verify_token)):
     rows = await _require_db().load_notifiers(user_id)
     return [_row_to_info(r) for r in rows]
 
@@ -55,7 +55,7 @@ async def list_notifiers(user_id: ScopeUser = None, _: str = Depends(verify_toke
 )
 async def create_notifier(
     req: CreateNotifierRequest,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ):
     db = _require_db()
@@ -83,7 +83,7 @@ async def create_notifier(
 async def update_notifier(
     notifier_id: str,
     req: UpdateNotifierRequest,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ):
     db = _require_db()
@@ -102,7 +102,7 @@ async def update_notifier(
 
 @router.delete("/{notifier_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_notifier(
-    notifier_id: str, user_id: ScopeUser = None, _: str = Depends(verify_token)
+    notifier_id: str, user_id: AccountId = None, _: str = Depends(verify_token)
 ):
     db = _require_db()
     deleted = await db.delete_notifier(notifier_id, user_id=user_id)

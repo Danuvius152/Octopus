@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from hashlib import sha256
@@ -20,6 +21,7 @@ from typing import TYPE_CHECKING, BinaryIO, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .account_baseline import persistent_database_file
+from .fs_sync import sync_directory as _sync_directory
 from .service_health import ServiceHealth, file_effect
 from .service_scope import GitWriterScope, ScopeError, check_prestart, current_scope
 
@@ -151,8 +153,8 @@ def environment_path(config: Settings) -> Path:
     return db.with_name(db.name + ".service.env")
 
 
-def _service_environment(config: Settings) -> str:
-    values = config.model_dump(mode="json")
+def _service_environment(config: Settings, *, include: set[str] | None = None) -> str:
+    values = config.model_dump(mode="json", include=include)
     values.update({name: value for name, value in _paths(config).items() if name in values})
     lines = []
     for name, value in values.items():
@@ -286,11 +288,7 @@ def prune_legacy_shells(config: Settings) -> list[Path]:
                 if root.is_dir() and not root.is_symlink():
                     _claim(root / ".octopus-installation", target)
                 raise
-            descriptor = os.open(root.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
+            _sync_directory(root.parent)
             removed.append(root)
     return removed
 
@@ -446,15 +444,18 @@ def _claim_vault(config: Settings, root: Path, state: Path, target: Path | None,
 
 
 
+def _wiki_registration_candidates(config: Settings) -> Iterator[Path]:
+    yield Path(config.wiki_dir).expanduser()
+    users = Path(config.users_root).expanduser()
+    if users.is_dir():
+        yield from (path / "wiki" for path in users.iterdir() if path.is_dir())
+
+
 def _registered_vaults(config: Settings):
     from .wiki.protocols import read_registration
     from .wiki.store import WikiError
 
-    states = [Path(config.wiki_dir).expanduser()]
-    users = Path(config.users_root).expanduser()
-    if users.is_dir():
-        states.extend(path / "wiki" for path in users.iterdir() if path.is_dir())
-    for state in states:
+    for state in _wiki_registration_candidates(config):
         file = state / "config.json"
         if not file.is_file():
             continue
@@ -548,14 +549,6 @@ def _verify_service(profile: ServiceProfile) -> GitWriterScope | None:
     return GitWriterScope(sha256(installation.encode()).hexdigest(), invocation)
 
 
-def _sync_directory(path: Path) -> None:
-    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
-
-
 def _publish(path: Path, text: str, *, health: ServiceHealth | None = None) -> None:
     with file_effect(health) if health is not None else nullcontext():
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -590,11 +583,7 @@ def _claim(marker: Path, target: Path, *, health: ServiceHealth | None = None) -
             except FileExistsError:
                 if not marker.is_file() or marker.read_text().strip() != str(target):
                     raise InstallationError("Resource is already bound to another managed installation") from None
-            directory = os.open(marker.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            _sync_directory(marker.parent)
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)

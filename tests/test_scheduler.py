@@ -411,7 +411,7 @@ async def test_account_cancels_only_the_queued_fire_over_http(setup, monkeypatch
                        work_id=original.work_id)
             mcp_headers = {"Authorization": f"Bearer {mcp}"}
             read = await client.get("/api/schedules", headers=mcp_headers)
-            assert read.status_code == 200 and read.json()[0]["active_fire_id"] == active["active_fire_id"]
+            assert read.status_code == 401
             with monkeypatch.context() as auth:
                 async def unexpected_cancel(*args, **kwargs):
                     pytest.fail("Unauthorised cancellation reached the session Owner")

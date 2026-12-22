@@ -320,9 +320,6 @@ def _bash_write_targets(command: str) -> list[str]:
     return seen
 
 
-_BG_TASK_ID_RE = re.compile(r"bg task[ `]+([0-9a-fA-F]{6,})")
-
-
 def _absolute_file_effect_path(path: Any) -> str | None:
     """Accept one saved path meaning without reconstructing its old filesystem.
 
@@ -333,16 +330,6 @@ def _absolute_file_effect_path(path: Any) -> str | None:
             or ".." in path.split(os.sep)):
         return None
     return os.path.normpath(path)
-
-
-def _parse_bg_task_id(content: Any) -> str | None:
-    """Pull the `task_id` the `mcp__bg__run` tool returns out of a tool_result
-    row's content (it's surfaced as plain text: ``Started bg task `<id>` …``)."""
-    if content is None:
-        return None
-    text = content if isinstance(content, str) else json.dumps(content)
-    m = _BG_TASK_ID_RE.search(text)
-    return m.group(1) if m else None
 
 
 async def classify_side_effects(db, parent_id: str, from_seq: int, *, backend: str | None = None) -> dict[str, Any]:

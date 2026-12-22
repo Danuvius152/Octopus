@@ -4,6 +4,8 @@ import hashlib
 import json
 import shutil
 import sqlite3
+import subprocess
+import sys
 import zipfile
 from contextlib import closing
 from pathlib import Path
@@ -96,6 +98,167 @@ async def test_current_github_account_archive_preserves_installation_grant_and_a
     with pytest.raises(RuntimeError, match="current storage format"):
         import_account(old_archive, home=target)
     assert not target.exists()
+
+
+@pytest.mark.parametrize("connected", [False, True])
+async def test_account_archive_carries_only_portable_configuration(tmp_path, monkeypatch, connected):
+    from dotenv import dotenv_values
+
+    from server.config import Settings
+    from server.connector_manager import ConnectorManager
+    from server.crypto import encrypt
+    from server.users import UserManager
+
+    home = tmp_path / "source"
+    config, _ = installation_settings(home)
+    host_settings = {
+        "auth_token": "source-setup-token", "master_key": "source-wrapping-key", "debug": True,
+        "host": "192.0.2.10", "port": 19991, "cors_origins": ["https://source.example"],
+        "enable_tunnel": True, "public_base_url": "https://source.example",
+        "gmail_oauth_client_id": "source-gmail-id", "gmail_oauth_client_secret": "source-gmail-secret",
+        "github_oauth_client_id": "source-github-id", "github_oauth_client_secret": "source-github-secret",
+        "codex_app_server_binary": "/source/codex", "antigravity_cli_binary": "/source/agy",
+        "antigravity_mcp_bwrap_binary": "/source/bwrap", "metrics_retention_days": 80,
+    }
+    config = config.model_copy(update=host_settings | {"default_backend": "codex", "turn_idle_timeout_seconds": 123})
+    for name, value in config.model_dump().items():
+        monkeypatch.setattr(settings, name, value)
+    database = Database(config.db_path)
+    await database.initialize()
+    try:
+        owner, _ = await create_account(database)
+        definition = await database.create_custom_connector(
+            kind="tracker", display_name="Tracker", authorize_url="https://tracker.example/authorize",
+            token_url="https://tracker.example/token", scopes=["read"], pkce=True,
+            api_base="https://tracker.example", client_id="tracker-client",
+            client_secret_encrypted=encrypt("tracker-secret", config.master_key), now="time",
+        )
+        if connected:
+            key = await UserManager(database).data_key_for(owner["id"])
+            for kind in ("github", "tracker"):
+                await database.save_connector_installation(
+                    installation_id=f"retained-{kind}", kind=kind, label="Octopus", auth_type="oauth",
+                    external_account_id="91", scopes=["read"], enable_by_default=False,
+                    secret_encrypted=encrypt('{"access_token":"account-grant"}', key),
+                    created_at="time", user_id=owner["id"],
+                )
+    finally:
+        await database.close()
+
+    archive = tmp_path / "account.zip"
+    export_account(config, owner["id"], archive, home=home)
+    with zipfile.ZipFile(archive) as package:
+        manifest = json.loads(package.read("manifest.json"))
+    assert manifest["config"].keys().isdisjoint(host_settings)
+    assert manifest["config"]["default_backend"] == "codex"
+    assert manifest["config"]["turn_idle_timeout_seconds"] == 123
+
+    monkeypatch.setenv("OCTOPUS_GITHUB_OAUTH_CLIENT_ID", "target-github-id")
+    monkeypatch.setenv("OCTOPUS_GITHUB_OAUTH_CLIENT_SECRET", "target-github-secret")
+    monkeypatch.setenv("OCTOPUS_HOST", "192.0.2.20")
+    restored = import_account(archive, home=tmp_path / "target")
+    assert restored.github_oauth_client_id is None and restored.github_oauth_client_secret is None
+    assert not restored.master_key
+    environment = restored.db_path + ".import.env"
+    generated = dotenv_values(environment)
+    assert generated.keys().isdisjoint("OCTOPUS_" + name.upper() for name in host_settings)
+    for name in generated:
+        monkeypatch.delenv(name, raising=False)
+    effective = Settings(_env_file=environment)
+    assert effective.github_oauth_client_id == "target-github-id"
+    assert effective.github_oauth_client_secret == "target-github-secret"
+    assert effective.gmail_oauth_client_id is None and effective.gmail_oauth_client_secret is None
+    assert effective.host == "192.0.2.20"
+    assert effective.db_path == restored.db_path
+    assert effective.default_backend == "codex" and effective.turn_idle_timeout_seconds == 123
+    assert not effective.master_key
+    assert Path(effective.master_key_file).read_text().strip() == "source-wrapping-key"
+
+    for name, value in effective.model_dump().items():
+        monkeypatch.setattr(settings, name, value)
+    copied = Database(effective.db_path)
+    await copied.initialize()
+    try:
+        installations = await copied.load_connector_installations(user_id=owner["id"])
+        manager = ConnectorManager(copied)
+        assert await manager.resolve_client_creds("github") == ("target-github-id", "target-github-secret")
+        if connected:
+            assert {row["id"] for row in installations} == {"retained-github", "retained-tracker"}
+            assert await copied.get_custom_connector("tracker") == definition
+            assert await manager.resolve_client_creds("tracker") == ("tracker-client", "tracker-secret")
+        else:
+            assert installations == []
+            assert await copied.get_custom_connector("tracker") is None
+            assert await copied.get_connector_oauth_client("tracker") is None
+    finally:
+        await copied.close()
+
+
+@pytest.mark.parametrize("rotation", ["unchanged", "replaced-linked", "replaced-unlinked"])
+async def test_account_archive_excludes_the_installation_environment_and_its_aliases(
+    tmp_path, monkeypatch, rotation,
+):
+    import os
+
+    from server.config import Settings
+    from server.service_installation import environment_path
+
+    home = tmp_path / "source"
+    config, _ = installation_settings(home)
+    for name, value in config.model_dump().items():
+        monkeypatch.setattr(settings, name, value)
+    database = Database(config.db_path)
+    await database.initialize()
+    try:
+        owner, _ = await create_account(database)
+    finally:
+        await database.close()
+
+    workspace = Path(config.users_root) / owner["id"] / "workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    actual = workspace / "installation.env"
+    actual.write_text("OCTOPUS_GITHUB_OAUTH_CLIENT_SECRET=synthetic-source-client-secret\n")
+    configured = workspace / "installed.env"
+    configured.symlink_to(actual.name)
+    historical_alias = workspace / "same-inode.env"
+    if rotation != "replaced-unlinked":
+        os.link(actual, historical_alias)
+    managed = environment_path(config)
+    managed.write_text("OCTOPUS_GMAIL_OAUTH_CLIENT_SECRET=synthetic-source-client-secret\n")
+    os.link(managed, workspace / "managed-settings.env")
+    ordinary_dotenv = workspace / ".env"
+    ordinary_dotenv.write_text("ACCOUNT_OPTION=retained\n")
+    monkeypatch.setenv("OCTOPUS_ENV_FILE", str(ordinary_dotenv))
+    monkeypatch.delenv("OCTOPUS_GITHUB_OAUTH_CLIENT_SECRET", raising=False)
+    source = Settings(_env_file=configured, **config.model_dump(exclude={"github_oauth_client_secret"})).model_copy(deep=True)
+    assert source.github_oauth_client_secret == "synthetic-source-client-secret"
+    if rotation != "unchanged":
+        replacement = workspace / "rotated.env"
+        replacement.write_text("OCTOPUS_GITHUB_OAUTH_CLIENT_SECRET=synthetic-replacement-secret\n")
+        replacement.replace(actual)
+    (workspace / "ordinary.md").write_text("ordinary account note\n")
+    os.link(actual, workspace / "current-inode.env")
+
+    archive = tmp_path / "account.zip"
+    relative = workspace.relative_to(home)
+    export_account(source, owner["id"], archive, home=home)
+    target = tmp_path / "restored"
+    import_account(archive, home=target)
+    with zipfile.ZipFile(archive) as package:
+        manifest = json.loads(package.read("manifest.json"))
+        assert (relative / "ordinary.md").as_posix() in manifest["entries"]
+        for member in package.namelist():
+            content = package.read(member)
+            assert b"synthetic-source-client-secret" not in content
+            assert b"synthetic-replacement-secret" not in content
+        for name in ("installation.env", "installed.env", "same-inode.env", "current-inode.env", "managed-settings.env"):
+            assert (relative / name).as_posix() not in manifest["entries"]
+            assert not (target / relative / name).exists()
+    assert (target / relative / ".env").read_text() == "ACCOUNT_OPTION=retained\n"
+    assert (target / relative / "ordinary.md").read_text() == "ordinary account note\n"
+    assert configured.read_text() == actual.read_text()
+    if rotation != "replaced-unlinked":
+        assert "synthetic-source-client-secret" in historical_alias.read_text()
 
 
 @pytest.mark.parametrize(("phase", "identity_path"), [
@@ -432,6 +595,21 @@ def _write_modified_archive(archive, manifest, members):
             package.writestr(name, content)
 
 
+@pytest.mark.parametrize("field", ["github_oauth_client_secret", "future_installation_setting"])
+def test_account_import_rejects_configuration_outside_the_allowlist(account_package, tmp_path, field):
+    archive, _, _, _ = account_package
+    with zipfile.ZipFile(archive) as package:
+        members = {name: package.read(name) for name in package.namelist()}
+    manifest = json.loads(members["manifest.json"])
+    manifest["config"][field] = "must-not-be-imported"
+    modified = tmp_path / "with-host-config.zip"
+    _write_modified_archive(modified, manifest, members)
+    target = tmp_path / "refused"
+    with pytest.raises(ValueError, match="outside the account migration allowlist"):
+        import_account(modified, home=target)
+    assert not target.exists()
+
+
 @pytest.fixture
 async def account_package(tmp_path, monkeypatch):
     home = tmp_path / "source"
@@ -484,6 +662,101 @@ def test_account_import_publishes_new_context_and_reconnect_state(tmp_path, acco
             FROM backend_credentials WHERE id='source-oauth'""").fetchall() == [("needs_reconnect", 1, None, None)]
         assert database.execute("SELECT 1 FROM message_runtime_relations LIMIT 1").fetchone() is None
         assert database.execute("SELECT 1 FROM message_relation_command_events LIMIT 1").fetchone() is None
+
+
+async def test_process_interruption_after_first_import_root_fences_startup_until_inventory_cleanup(
+    tmp_path, monkeypatch, account_package,
+):
+    from server import main
+    from server.service_installation import InstallationError
+
+    archive, db_relative, _, _ = account_package
+    target = tmp_path / "interrupted"
+    target.mkdir()
+    unrelated = target / "keep.txt"
+    unrelated.write_text("target-owned")
+    db_path = target / db_relative
+    marker = db_path.with_suffix(".db.importing")
+    program = """
+import os
+import sys
+from pathlib import Path
+from server.portability import import_account
+
+archive, target, first_root = map(Path, sys.argv[1:])
+link = os.link
+
+def crash_after_link(source, destination, **kwargs):
+    link(source, destination, **kwargs)
+    if destination == first_root:
+        os._exit(73)
+
+os.link = crash_after_link
+import_account(archive, home=target)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", program, archive, target, db_path], capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == 73, result.stderr
+    assert db_path.is_file()
+    assert not (target / "master.key").exists()
+    inventory = marker.read_bytes()
+    cleanup = json.loads(inventory)
+    with zipfile.ZipFile(archive) as package:
+        manifest = json.loads(package.read("manifest.json"))
+    assert cleanup["archive"] == str(archive)
+    assert cleanup["roots"] == manifest["roots"]
+    assert cleanup["environment"] == str(db_relative) + ".import.env"
+    monkeypatch.setattr(settings, "db_path", str(db_path))
+    monkeypatch.setattr(settings, "master_key_file", str(target / "master.key"))
+
+    def fail_on_initialization(*args, **kwargs):
+        pytest.fail("Startup initialized storage before rejecting the incomplete import")
+
+    monkeypatch.setattr(main, "Database", fail_on_initialization)
+    monkeypatch.setattr(main, "master_key", fail_on_initialization)
+    with pytest.raises(InstallationError, match="Incomplete account import"):
+        async with main.lifespan(main.app):
+            pytest.fail("Startup admitted an incomplete import")
+    assert marker.read_bytes() == inventory
+    assert not (target / "master.key").exists()
+    db_path.unlink()
+    staged, = target.glob(".octopus-import-*")
+    shutil.rmtree(staged)
+    marker.unlink()
+    restored = import_account(archive, home=target)
+    assert Path(restored.db_path).is_file() and Path(restored.master_key_file).is_file()
+    assert unrelated.read_text() == "target-owned"
+
+
+def test_failed_guard_removal_retains_complete_account_import(tmp_path, monkeypatch, account_package):
+    from server.config import Settings
+    from server.storage_verification import verify_storage
+
+    archive, db_relative, _, _ = account_package
+    target = tmp_path / "complete"
+    marker = target / (str(db_relative) + ".importing")
+    unlink = Path.unlink
+
+    def refuse_guard_removal(path, *args, **kwargs):
+        if path == marker:
+            raise OSError("guard removal interrupted")
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", refuse_guard_removal)
+        with pytest.raises(OSError, match="guard removal interrupted"):
+            import_account(archive, home=target)
+
+    complete = json.loads(marker.read_text())
+    assert all((target / name).exists() for name in complete["roots"])
+    assert (target / "master.key").is_file()
+    environment = target / complete["environment"]
+    assert environment.is_file()
+    monkeypatch.delenv("OCTOPUS_DB_PATH", raising=False)
+    effective = Settings(_env_file=environment)
+    assert effective.db_path == str(target / db_relative)
+    assert verify_storage(effective)["passed"]
 
 
 @pytest.mark.parametrize(("damage", "diagnostic"), [

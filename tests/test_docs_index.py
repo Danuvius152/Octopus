@@ -60,3 +60,19 @@ def test_both_disjoint_indexes_regenerate_and_check_without_losing_prose(index_r
     assert _run(index_repo, "--check").returncode == 0
     assert catalog.read_text() == rendered
     assert (index_repo / "docs/README.md").read_text() == "Task navigation stays authored.\n"
+
+
+def test_help_and_unknown_arguments_do_not_write_catalog(index_repo):
+    catalog = index_repo / "docs/catalog.md"
+    stale = "\n".join((_marker("implemented"), _marker("implemented", True),
+                       _marker("plans"), _marker("plans", True)))
+    catalog.write_text(stale)
+
+    help_result = _run(index_repo, "--help")
+    assert help_result.returncode == 0
+    assert "--check" in help_result.stdout
+    assert catalog.read_text() == stale
+
+    bad_result = _run(index_repo, "--chekc")
+    assert bad_result.returncode == 2
+    assert catalog.read_text() == stale

@@ -85,7 +85,7 @@ async def live_caller(manager, parent, starts, *, work_id=None, prompt="/wiki co
 
     receipt = await manager.start_message(parent.id, prompt, work_id=work_id, wiki_mode=mode)
     context = await asyncio.wait_for(starts.get(), 5)
-    bearer = next(entry.credential for entry in context.mcp_servers if entry.key == "bg")
+    bearer = next(entry.credential for entry in context.mcp_servers if entry.key == "schedule")
     scope = verify(bearer)
     async with asyncio.timeout(5):
         while not scope_is_live(scope):
@@ -113,14 +113,13 @@ async def test_mcp_creation_inherits_read_even_when_the_scheduled_body_requests_
     assert knowledge["sources"] == ["wiki", "web"]
 
 
-@pytest.mark.parametrize("scoped", [False, True])
-async def test_mcp_edit_intersects_saved_and_callers_limits_in_both_patch_adapters(plan_runtime, scoped):
+async def test_mcp_edit_intersects_saved_and_callers_limits(plan_runtime):
     manager, _runner, parent, starts, api = plan_runtime
     created = await api.post(f"/api/sessions/{parent.id}/schedules", headers=api.headers,
                              json={"prompt": "Human task", "interval_seconds": 3600})
     schedule_id = created.json()["id"]
     _, headers = await live_caller(manager, parent, starts, mode="read")
-    url = f"/api/sessions/{parent.id}/schedules/{schedule_id}" if scoped else f"/api/schedules/{schedule_id}"
+    url = f"/api/sessions/{parent.id}/schedules/{schedule_id}"
     edited = await api.patch(url, headers=headers, json={"prompt": "/wiki maintain Library/Y.md", "wiki_mode": "auto"})
     assert edited.status_code == 200, edited.text
     saved = decode_context((await manager.db.load_schedules())[0]["knowledge_context"])
@@ -215,14 +214,13 @@ async def test_concurrent_name_edit_cannot_restore_the_previous_maintenance_cont
         assert limit.required_selections == ("/wiki maintain Library/X.md",)
 
 
-@pytest.mark.parametrize("scoped", [False, True])
-async def test_mcp_target_refinement_survives_definition_and_fire(plan_runtime, tmp_path, scoped):
+async def test_mcp_target_refinement_survives_definition_and_fire(plan_runtime, tmp_path):
     manager, runner, parent, starts, api = plan_runtime
     created = await api.post(f"/api/sessions/{parent.id}/schedules", headers=api.headers,
                              json={"prompt": "Human task", "interval_seconds": 3600, "in_session": False})
     schedule_id = created.json()["id"]
     receipt, headers = await live_caller(manager, parent, starts, prompt="controlled ordinary task")
-    url = f"/api/sessions/{parent.id}/schedules/{schedule_id}" if scoped else f"/api/schedules/{schedule_id}"
+    url = f"/api/sessions/{parent.id}/schedules/{schedule_id}"
     edited = await api.patch(url, headers=headers, json={"prompt": "/wiki maintain Library/X.md", "wiki_mode": "maintain"})
     assert edited.status_code == 200, edited.text
     (tmp_path / "release").touch()
@@ -234,16 +232,15 @@ async def test_mcp_target_refinement_survives_definition_and_fire(plan_runtime, 
     assert context["maintenance"]["required_selections"] == ["/wiki maintain Library/X.md"]
 
 
-@pytest.mark.parametrize("scoped", [False, True])
 @pytest.mark.parametrize("changes", [{"wiki_mode": "read"}, {"name": "Further restricted plan"}])
-async def test_mcp_edit_without_body_keeps_new_source_limits_in_the_actual_fire(plan_runtime, tmp_path, scoped, changes):
+async def test_mcp_edit_without_body_keeps_new_source_limits_in_the_actual_fire(plan_runtime, tmp_path, changes):
     manager, runner, parent, starts, api = plan_runtime
     created = await api.post(f"/api/sessions/{parent.id}/schedules", headers=api.headers,
                              json={"prompt": "/wiki Compare X", "interval_seconds": 3600, "in_session": False})
     schedule_id = created.json()["id"]
     request = "controlled: this plan must use local notes only; do not make new web requests."
     receipt, headers = await live_caller(manager, parent, starts, prompt=request)
-    url = f"/api/sessions/{parent.id}/schedules/{schedule_id}" if scoped else f"/api/schedules/{schedule_id}"
+    url = f"/api/sessions/{parent.id}/schedules/{schedule_id}"
     changed = await api.patch(url, headers=headers, json=changes)
     assert changed.status_code == 200, changed.text
     (tmp_path / "release").touch()
@@ -267,7 +264,7 @@ async def test_only_definition_changes_conflict_with_an_inflight_edit(plan_runti
     created = await api.post(base, json={"prompt": "Original task", "interval_seconds": 3600})
     schedule_id = created.json()["id"]
     url = f"{base}/{schedule_id}" if scoped else f"/api/schedules/{schedule_id}"
-    _, headers = await live_caller(manager, parent, starts, work_id=uuid.uuid4().hex)
+    headers = (await live_caller(manager, parent, starts, work_id=uuid.uuid4().hex))[1] if scoped else api.headers
     changes = observe_schedule_changes(manager)
     fire = ScheduleFire.periodic(schedule_id, "2026-01-01T00:00:00+00:00")
     if change.startswith("complete_fire"):
@@ -324,9 +321,8 @@ def observe_schedule_changes(manager):
     return changes
 
 
-@pytest.mark.parametrize("scoped", [False, True])
 @pytest.mark.parametrize("event", ["close", "disconnect", "hidden_at_shutdown"])
-async def test_runner_owns_scoped_deletion_from_first_read(plan_runtime, monkeypatch, scoped, event):
+async def test_runner_owns_scoped_deletion_from_first_read(plan_runtime, monkeypatch, event):
     from server.mcp_identity import close_work
 
     manager, runner, parent, starts, api = plan_runtime
@@ -341,7 +337,7 @@ async def test_runner_owns_scoped_deletion_from_first_read(plan_runtime, monkeyp
     else:
         created = await api.post(base, json={"prompt": "Original task", "interval_seconds": 3600})
     identifier = created.json()["id"]
-    url = f"{base}/{identifier}" if scoped else f"/api/schedules/{identifier}"
+    url = f"{base}/{identifier}"
     work_id = uuid.uuid4().hex
     _, headers = await live_caller(manager, parent, starts, work_id=work_id)
     changes = observe_schedule_changes(manager)
@@ -391,7 +387,7 @@ async def test_runner_owns_scoped_deletion_from_first_read(plan_runtime, monkeyp
             await runner.shutdown()
 
 
-@pytest.mark.parametrize("operation", ["delete", "session-delete", "rename", "pause", "create"])
+@pytest.mark.parametrize("operation", ["delete", "rename", "pause", "create"])
 @pytest.mark.parametrize("phase", ["cleanup", "before_enqueue", "revoke_before_enqueue", "committing"])
 async def test_original_work_controls_schedule_until_commit_is_queued(plan_runtime, monkeypatch, operation, phase):
     from server.db.transaction import Transaction
@@ -450,7 +446,7 @@ async def test_original_work_controls_schedule_until_commit_is_queued(plan_runti
     monkeypatch.setattr(conn, "execute", observe_write)
     monkeypatch.setattr(Transaction, "commit", committing)
     await conn.set_trace_callback(trace)
-    url = f"/api/schedules/{schedule_id}"
+    url = f"/api/sessions/{parent.id}/schedules/{schedule_id}"
     try:
         if operation == "create":
             response = await api.post(base, headers=headers, json={"prompt": "New task", "interval_seconds": 3600})
@@ -458,7 +454,7 @@ async def test_original_work_controls_schedule_until_commit_is_queued(plan_runti
             fields = {"name": "Modified"} if operation == "rename" else {"enabled": False}
             response = await api.patch(url, headers=headers, json=fields)
         else:
-            response = await api.delete(url if operation == "delete" else f"{base}/{schedule_id}", headers=headers)
+            response = await api.delete(url, headers=headers)
     finally:
         await conn.set_trace_callback(None)
     assert closed.is_set()
@@ -486,7 +482,7 @@ async def test_original_work_controls_schedule_until_commit_is_queued(plan_runti
         assert current is None and runner.next_run_at(schedule_id) is None
 
 
-async def test_runtime_can_create_and_delete_its_own_plans_through_compatible_routes(plan_runtime):
+async def test_runtime_must_use_session_routes_for_its_own_plans(plan_runtime):
     manager, _, parent, starts, api = plan_runtime
     _, headers = await live_caller(manager, parent, starts, mode="read")
     url = f"/api/agents/{parent.agent_id}/schedules"
@@ -494,10 +490,14 @@ async def test_runtime_can_create_and_delete_its_own_plans_through_compatible_ro
     for path, payload in (("/api/schedules", {**body, "agent_id": parent.agent_id}),
                           (url, body), (f"{url}/from_text", {"text": "10m check"})):
         response = await api.post(path, json=payload, headers=headers)
-        assert response.status_code == 201, response.text
-        row = response.json()
-        assert row["agent_id"] == parent.agent_id and row["wiki_mode"] == "read"
-        assert (await api.delete(f"/api/schedules/{row['id']}", headers=headers)).status_code == 204
+        assert response.status_code == 401, response.text
+    assert not await manager.db.load_schedules()
+    base = f"/api/sessions/{parent.id}/schedules"
+    row = (await api.post(base, headers=headers, json=body)).json()
+    assert row["agent_id"] == parent.agent_id and row["wiki_mode"] == "read"
+    url = "/api/schedules/" + row["id"]
+    assert (await api.delete(url, headers=headers)).status_code == 401
+    assert (await api.delete(base + "/" + row["id"], headers=headers)).status_code == 204
 
 
 async def test_runtime_lists_only_its_agent_while_account_manages_both(plan_runtime):
@@ -509,10 +509,10 @@ async def test_runtime_lists_only_its_agent_while_account_manages_both(plan_runt
     own = (await api.post(own_url, json=body)).json()["id"]
     sibling = (await api.post(other_url, json=body)).json()["id"]
     _, headers = await live_caller(manager, parent, starts)
-    for url in ("/api/schedules", own_url, f"/api/sessions/{parent.id}/schedules"):
-        rows = await api.get(url, headers=headers)
-        assert [row["id"] for row in rows.json()] == [own]
-    assert (await api.get(other_url, headers=headers)).status_code == 404
+    for url in ("/api/schedules", own_url, other_url):
+        assert (await api.get(url, headers=headers)).status_code == 401
+    rows = await api.get(f"/api/sessions/{parent.id}/schedules", headers=headers)
+    assert [row["id"] for row in rows.json()] == [own]
     assert {row["id"] for row in (await api.get("/api/schedules")).json()} == {own, sibling}
     assert (await api.patch(f"/api/schedules/{sibling}", json={"enabled": False})).status_code == 200
     assert (await api.delete(f"/api/schedules/{sibling}")).status_code == 204
@@ -545,27 +545,23 @@ async def test_runtime_cannot_parse_or_change_another_agents_plans(plan_runtime,
     monkeypatch.setattr(runner, "_register", register)
     for text in ("10m check", "check every ten minutes"):
         response = await api.post(f"{base}/from_text", headers=headers, json={"text": text})
-        assert response.status_code == 404, response.text
-    assert (await api.get("/api/schedules", headers=headers)).json() == []
-    assert (await api.get(base, headers=headers)).status_code == 404
-    assert (await api.post(base, headers=headers, json=body)).status_code == 404
-    assert (await api.post("/api/schedules", headers=headers, json={**body, "agent_id": other["id"]})).status_code == 404
-    assert (await api.patch(url, headers=headers, json={"enabled": False})).status_code == 404
-    assert (await api.delete(url, headers=headers)).status_code == 404
+        assert response.status_code == 401, response.text
+    assert (await api.get("/api/schedules", headers=headers)).status_code == 401
+    assert (await api.get(base, headers=headers)).status_code == 401
+    assert (await api.post(base, headers=headers, json=body)).status_code == 401
+    assert (await api.post("/api/schedules", headers=headers, json={**body, "agent_id": other["id"]})).status_code == 401
+    assert (await api.patch(url, headers=headers, json={"enabled": False})).status_code == 401
+    assert (await api.delete(url, headers=headers)).status_code == 401
     for effect in (parse, credential, model, save, register):
         effect.assert_not_called()
     assert await manager.db.load_schedules() == before
 
 
-@pytest.mark.parametrize("boundary", ["configuration", "credential", "spawn", "model", "closed", "allowed"])
-async def test_runtime_parser_obeys_original_lease(plan_runtime, monkeypatch, boundary):
-    from server.mcp_identity import close_work, revoke_run, verify, work_is_open
-
-    manager, runner, parent, starts, api = plan_runtime
+@pytest.mark.parametrize("boundary", ["credential", "model", "allowed"])
+async def test_account_parser_rechecks_bearer_before_spawn_and_save(plan_runtime, monkeypatch, boundary):
+    manager, runner, parent, _, api = plan_runtime
     await runner.initialize(paused=True)
-    work_id = uuid.uuid4().hex
-    _, headers = await live_caller(manager, parent, starts, work_id=work_id)
-    scope = verify(headers["Authorization"].removeprefix("Bearer "))
+    headers = api.headers
     reached, release = asyncio.Event(), asyncio.Event()
     calls = []
 
@@ -584,7 +580,7 @@ async def test_runtime_parser_obeys_original_lease(plan_runtime, monkeypatch, bo
 
     pause_after(manager.db, "get_live_agent_configuration", "configuration")
     pause_after(manager, "resolve_credential_by_id", "credential")
-    pause_after(manager.db, "get_viewer_run_user", "spawn")
+    pause_after(manager.db, "get_viewer_run_user", "authorization")
     # Keep the real launch authorization and exception translation. Only
     # the provider command is replaced with a local, deterministic peer.
     harness = get_harness("codex")
@@ -600,23 +596,20 @@ async def test_runtime_parser_obeys_original_lease(plan_runtime, monkeypatch, bo
     pending = asyncio.create_task(api.post(f"{url}/from_text", headers=headers, json={"text": "check every ten minutes"}))
     try:
         await asyncio.wait_for(reached.wait(), 5)
-        if boundary == "closed":
-            close_work(work_id)
-        elif boundary != "allowed":
-            revoke_run(scope.run_lease_id)
-            assert work_is_open(work_id)
+        if boundary != "allowed":
+            await UserManager(manager.db).revoke_token(headers["Authorization"].removeprefix("Bearer "))
     finally:
         release.set()
     result = await pending
-    expected = ["configuration", "credential", "spawn", "model"]
-    count = {"configuration": 1, "credential": 2, "spawn": 3}.get(boundary, 4)
+    expected = ["configuration", "credential", "authorization", "model"]
+    count = 3 if boundary == "credential" else 4
     assert calls == expected[:count]
     if boundary == "allowed":
         assert result.status_code == 201, result.text
         assert runner.next_run_at(result.json()["id"]) is not None
         register.assert_awaited_once()
     else:
-        if boundary == "spawn":
+        if boundary == "credential":
             save.assert_not_called()
         assert result.status_code == 409, result.text
         assert await manager.db.load_schedules() == []
@@ -707,7 +700,7 @@ async def test_work_closed_during_schedule_preparation_cannot_publish_a_definiti
         call = api.post(f"/api/sessions/{parent.id}/schedules", headers=headers,
                         json={"prompt": "New task", "interval_seconds": 3600, "in_session": False})
     else:
-        call = api.patch(f"/api/schedules/{schedule_id}", headers=headers, json={"prompt": "Changed task", "enabled": True})
+        call = api.patch(f"/api/sessions/{parent.id}/schedules/{schedule_id}", headers=headers, json={"prompt": "Changed task", "enabled": True})
     pending = asyncio.create_task(call)
     try:
         await asyncio.wait_for(prepared.wait(), 5)
@@ -717,6 +710,35 @@ async def test_work_closed_during_schedule_preparation_cannot_publish_a_definiti
     rejected = await pending
     assert rejected.status_code == 409, rejected.text
     assert await manager.db.load_schedules() == [before]
+    assert runner.next_run_at(schedule_id) == created.json()["next_run_at"]
+
+
+async def test_schedule_update_checks_tool_grant_at_commit(plan_runtime, monkeypatch):
+    manager, runner, parent, starts, api = plan_runtime
+    base = f"/api/sessions/{parent.id}/schedules"
+    created = await api.post(base, json={"prompt": "Original task", "interval_seconds": 3600})
+    schedule_id = created.json()["id"]
+    _, headers = await live_caller(manager, parent, starts)
+    prepared, release = asyncio.Event(), asyncio.Event()
+    validate = schedules.validate_schedule_target
+
+    async def pause_target(*args, **kwargs):
+        agent = await validate(*args, **kwargs)
+        prepared.set()
+        await release.wait()
+        return agent
+
+    monkeypatch.setattr(schedules, "validate_schedule_target", pause_target)
+    pending = asyncio.create_task(api.patch(f"{base}/{schedule_id}", headers=headers,
+                                           json={"prompt": "Updated task", "enabled": True}))
+    try:
+        await asyncio.wait_for(prepared.wait(), 5)
+        await manager.db.update_agent(parent.agent_id, tool_deny="mcp__schedule__update")
+    finally:
+        release.set()
+    assert (await pending).status_code == 409
+    rows = (await api.get(base)).json()
+    assert rows[0]["prompt"] == "Original task"
     assert runner.next_run_at(schedule_id) == created.json()["next_run_at"]
 
 
@@ -860,7 +882,7 @@ async def test_fire_reads_the_confirmed_definition_after_update_interruption(pla
 
     monkeypatch.setattr(manager.db.conn, "_execute", pause_after_sql)
     monkeypatch.setattr(runner, "_capture_fire", observe_snapshot)
-    patch = asyncio.create_task(api.patch(f"/api/schedules/{schedule_id}", headers=headers,
+    patch = asyncio.create_task(api.patch(f"/api/sessions/{parent.id}/schedules/{schedule_id}", headers=headers,
                                           json={"prompt": "Updated definition"}))
     fire = None
     try:
@@ -976,8 +998,7 @@ async def test_literal_path_lookup_allows_other_session_stop(plan_runtime, tmp_p
     assert starts.empty()
 
 
-@pytest.mark.parametrize("scoped", [False, True])
-async def test_model_cannot_select_literal_path_from_reauthorized_plan(plan_runtime, tmp_path, scoped):
+async def test_model_cannot_select_literal_path_from_reauthorized_plan(plan_runtime, tmp_path):
     from server.wiki.registry import registry
 
     manager, _, parent, starts, api = plan_runtime
@@ -991,7 +1012,7 @@ async def test_model_cannot_select_literal_path_from_reauthorized_plan(plan_runt
     (vault / 'A "B.md').write_text("# Only in the replacement\n")
     registry.configure(parent.user_id, vault, parent.agent_id + "-replacement")
     registry.store(parent.user_id).refresh()
-    url = (f"/api/sessions/{parent.id}/schedules" if scoped else "/api/schedules") + "/" + created.json()["id"]
+    url = f"/api/sessions/{parent.id}/schedules/" + created.json()["id"]
     assert (await api.patch(url, json={"wiki_mode": "maintain"})).status_code == 200
     before = await manager.db.load_schedules()
     refused = await api.patch(url, headers=headers, json={"prompt": '/wiki maintain A "B.md\nCheck title'})
@@ -1009,25 +1030,6 @@ async def test_model_cannot_select_literal_path_from_reauthorized_plan(plan_runt
         context = decode_context(saved["knowledge_context"])
         assert context.registration == original.registration
         assert context.maintenance == original.maintenance
-
-
-@pytest.mark.parametrize("parent_mode,selected", [("maintain", "auto"), ("read", "maintain"), ("maintain", "read")])
-async def test_scoped_split_schedule_command_respects_read_before_parsing(plan_runtime, monkeypatch, parent_mode, selected):
-    manager, _, parent, starts, api = plan_runtime
-    _, headers = await live_caller(manager, parent, starts, mode=parent_mode)
-    model = AsyncMock(return_value='{"name":"check","prompt":"check","recurrence":{"kind":"interval","interval_seconds":600}}')
-    monkeypatch.setattr(get_harness("codex"), "run_oneshot", model)
-    result = await api.post(f"/api/agents/{parent.agent_id}/schedules/from_text", headers=headers,
-                            json={"text": "/wiki\nmaintain Library/A.md every Monday", "wiki_mode": selected})
-    if "read" in (parent_mode, selected):
-        assert result.status_code == 201, result.text
-        model.assert_awaited_once()
-        saved, = await manager.db.load_schedules()
-        assert not decode_context(saved["knowledge_context"]).maintenance.may_submit
-        return
-    assert result.status_code == 422 and "first line" in result.text
-    model.assert_not_called()
-    assert not await manager.db.load_schedules()
 
 
 async def test_split_schedule_command_from_text_is_rejected_without_model_or_save(plan_runtime, monkeypatch):

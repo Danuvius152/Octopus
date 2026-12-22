@@ -362,13 +362,13 @@ def test_v12_retention_requires_an_intact_rename_destination(history, v12_header
 def test_v12_retention_cannot_cross_a_real_deletion(history, v12_header):
     path = "consumer.md"
     history.write("a.md", b"# Evidence", None, "human", "Target")
-    first = history.write(path, source(), None, "human", "Declare source")
+    seed = history.write(path, RETAINED_PROSE, None, "human", "Original prose")
+    first = history.write(path, source(), seed["revision"], "human", "Declare source")
     doc = history.store.read(path)["id"]
     prior = head(history.store, doc)
     history.write(path, None, first["revision"], "human", "Delete")
     assert head(history.store, doc)["revision"] is None
-    with history.locked():
-        created = history.write_locked(path, RETAINED_PROSE, None, "human", "Recreate", restore_document_id=doc)
+    created = history.restore(seed["change_id"], None, "after", "human")
     assert history.store.read(path)["id"] == doc
     assert head(history.store, doc)["entries"] == []
     # A valid binding from the same identity predates the deletion. It

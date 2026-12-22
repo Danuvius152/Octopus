@@ -186,6 +186,61 @@ def test_served_verifier_matches_escaped_asset_paths_and_rejects_changes(tmp_pat
             thread.join()
 
 
+def test_served_verifier_bypasses_proxy_for_loopback_and_keeps_non_local_proxy(tmp_path, monkeypatch):
+    dist = tmp_path / "web/dist"
+    dist.mkdir(parents=True)
+    (dist / "index.html").write_text('<script type="module" src="/main.js"></script>')
+    (dist / "main.js").write_text("window.candidate = true;")
+    manifest = release.validate_dist(tmp_path)
+
+    served = tmp_path / "served"
+    shutil.copytree(dist, served)
+    (served / "health").write_text('{"status":"ok"}')
+
+    seen_proxy_requests: list[str] = []
+
+    class SpyProxyHandler(SimpleHTTPRequestHandler):
+        def do_GET(self):
+            seen_proxy_requests.append(self.path)
+            body = b"proxied"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    app_handler = partial(SimpleHTTPRequestHandler, directory=served)
+    with HTTPServer(("127.0.0.1", 0), app_handler) as app_server, HTTPServer(("127.0.0.1", 0), SpyProxyHandler) as proxy_server:
+        app_thread = Thread(target=app_server.serve_forever, kwargs={"poll_interval": 0.01})
+        proxy_thread = Thread(target=proxy_server.serve_forever, kwargs={"poll_interval": 0.01})
+        app_thread.start()
+        proxy_thread.start()
+        try:
+            proxy_url = f"http://127.0.0.1:{proxy_server.server_port}"
+            monkeypatch.setenv("HTTP_PROXY", proxy_url)
+            monkeypatch.setenv("http_proxy", proxy_url)
+            monkeypatch.delenv("NO_PROXY", raising=False)
+            monkeypatch.delenv("no_proxy", raising=False)
+
+            release.validate_served(manifest, f"http://127.0.0.1:{app_server.server_port}")
+            assert seen_proxy_requests == []
+            assert release._is_loopback_url("http://localhost./health") is True
+            assert release._is_loopback_url("http://[::1]:8000/health") is True
+            assert release._is_loopback_url("http://[::ffff:127.0.0.1]:8000/health") is True
+            assert release._is_loopback_url("http://example.invalid/health") is False
+
+            with release._open_url("http://example.invalid/check", timeout=5) as response:
+                assert response.read() == b"proxied"
+            assert seen_proxy_requests == ["http://example.invalid/check"]
+        finally:
+            app_server.shutdown()
+            proxy_server.shutdown()
+            app_thread.join()
+            proxy_thread.join()
+
+
 def test_candidate_preparation_rejects_the_actual_interpreters_dependency_drift(tmp_path):
     dist = tmp_path / "web/dist"
     dist.mkdir(parents=True)

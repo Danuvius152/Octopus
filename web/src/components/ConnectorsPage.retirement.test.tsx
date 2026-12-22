@@ -10,7 +10,7 @@ const startReply = (id = "original-login") => Response.json({
 });
 function background(path: string) {
   return Response.json(path === "/api/connectors/catalog"
-    ? [{ kind: "fake", display_name: "Fake", available: true }] : []);
+    ? [{ kind: "fake", display_name: "Fake", available: true, authorize_url: "https://fake.test/auth" }] : []);
 }
 async function begin() {
   fireEvent.click(screen.getByRole("button", { name: "+ New Connector" }));
@@ -324,5 +324,57 @@ it("the polling deadline consumes an authoritative cancellation and retains the 
   await act(async () => start.resolve(startReply()));
   await act(async () => { await vi.advanceTimersByTimeAsync(5 * 60_000); });
   expect(screen.getByRole("dialog")).toHaveTextContent("Timed out waiting for sign-in. Local connection cancelled");
+  expect(cancels).toBe(1);
+});
+
+it.each([
+  "javascript:alert(1)",
+  "data:text/html,<script>alert(1)</script>",
+  "file:///etc/passwd",
+  "https://attacker.test/auth",
+])("refuses invalid authorize URL %s without opening a tab and cancels the original login", async (badUrl) => {
+  let cancels = 0;
+  vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+    const path = new URL(url).pathname;
+    if (path.endsWith("/oauth/start")) return Promise.resolve(Response.json({ login_id: "bad-url-login", authorize_url: badUrl }));
+    if (path.endsWith("/oauth/cancel")) {
+      cancels++;
+      expect(JSON.parse(init!.body as string)).toEqual({ login_id: "bad-url-login" });
+      return Promise.resolve(Response.json({ status: "cancelled" }));
+    }
+    return Promise.resolve(background(path));
+  }));
+  render(<ConnectorsPage onToggleSidebar={() => {}} />);
+  fireEvent.click(screen.getByRole("button", { name: "+ New Connector" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Connect" }));
+  expect(await screen.findByText(/Invalid sign-in URL returned by server/)).toBeVisible();
+  expect(window.open).not.toHaveBeenCalled();
+  expect(cancels).toBe(1);
+  fireEvent.click(screen.getByRole("button", { name: "Close" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+});
+
+it("reports a catalog verification error when custom authorize URL lookup fails", async () => {
+  let cancels = 0;
+  let catalogReads = 0;
+  vi.stubGlobal("fetch", vi.fn((url: string) => {
+    const path = new URL(url).pathname;
+    if (path === "/api/connectors/catalog") {
+      catalogReads++;
+      if (catalogReads === 1) return Promise.resolve(Response.json([{ kind: "fake", display_name: "Fake", available: true }]));
+      return Promise.resolve(Response.json({ detail: "Unavailable" }, { status: 503 }));
+    }
+    if (path.endsWith("/oauth/start")) return Promise.resolve(Response.json({ login_id: "lookup-fail", authorize_url: "https://fake.test/auth" }));
+    if (path.endsWith("/oauth/cancel")) {
+      cancels++;
+      return Promise.resolve(Response.json({ status: "cancelled" }));
+    }
+    return Promise.resolve(background(path));
+  }));
+  render(<ConnectorsPage onToggleSidebar={() => {}} />);
+  fireEvent.click(screen.getByRole("button", { name: "+ New Connector" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Connect" }));
+  expect(await screen.findByText(/Could not verify sign-in URL against connector catalog/)).toBeVisible();
+  expect(window.open).not.toHaveBeenCalled();
   expect(cancels).toBe(1);
 });

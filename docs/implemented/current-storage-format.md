@@ -968,8 +968,55 @@ The first managed source ownership record raises `registration_config` to 4
 in the same transaction. Preserve the requirement for retained history,
 recovery inputs, trash and account moves. Later writes cannot lower it.
 
-Application changes use `external-change.json` v3. During withdrawal of a
-verified unchanged intent, `external-withdrawal.json` is a second hard link
+A historical restore with a file effect raises `registration_config` to 5
+with its prepared operation receipt. Recovery of an ambiguous legacy restore
+also raises the requirement when converting the original receipt. The reader
+requires and validates the original change, document identity and selected side
+before consuming its retained effect. The change and receipt both retain the
+canonical reason `Restore <change_id> <side> as a new revision`. It must agree
+with the structured selection even when separate proposals have identical
+content. A restore with an observed file effect
+retains the original parent directory identity for namespace sync during
+recovery. Identified legacy restores retain their original selection as pending
+when the ledger lacks an effect record.
+Keep this reader requirement and the original receipt through recovery and
+ledger transfer. An unresolved prepared restore remains a pending write for
+account export.
+
+While creation of a previously absent file awaits settlement, the recorded
+file stamp reserves its first binding for that restore transaction. Ordinary
+indexing and reads defer publication of that file. Independent files at the
+path can still be indexed. An applied receipt and its bound ID allow indexing
+to finish after the file event has been consumed or after a restart. At
+startup, retire empty-key placeholders without a published projection.
+An older creation receipt can survive a deleted binding, even when the file
+was never indexed. Keep the history and original ID as a tombstone. For a
+current ordinary creation, preparation raises `registration_config` to 5
+and retains an unbound document ID. The `creation_effect` field starts as
+null. After directory sync, the writer verifies the installed file against
+its staging handle and records the file stamp together with the first path
+binding in one transaction. Indexing cannot establish or update that receipt
+evidence. Recovery requires the original receipt, binding, stamp and revision
+to agree before applying the creation. A preparation with missing or unproven
+effect remains interrupted during recovery. Account transfer retains the
+settled receipt and its original observation.
+
+Recovery classifies current receipts by their structured operation and
+effect fields, including a creation effect whose value is still null.
+When a current save uses a reason formatted like an old restore selection,
+the writer records `ordinary_save` and raises the reader requirement to 5
+with the receipt. Interpret the reason as a restore selection only for
+eligible legacy records without a current operation discriminator.
+
+Application changes use `external-change.json` v3. When a verified trash
+restore has no retained document ID, assign one to the confirmed file in the
+transaction that writes the history, indexes the file and consumes the trash
+record. On replay, the original committed history determines the document ID,
+including when the archive started without a binding row. Recheck that
+binding after applying filesystem observations and retain the journal if the
+binding has ended or changed.
+
+During withdrawal of a verified unchanged intent, `external-withdrawal.json` is a second hard link
 to that journal. Before unlinking the primary name, commit `registration=2`
 with `external_withdrawal=1` to exclude older readers. Recheck the filesystem
 and restore the primary link on disagreement. After a crash, recover the

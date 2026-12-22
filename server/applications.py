@@ -1089,13 +1089,13 @@ class ApplicationManager:
         app_id = row["id"]
         from .app_backends import backend_supervisor
 
-        target = None if backend_retired else backend_supervisor.capture_rebuild(app_id)
+        publish_rebuild = completion is not None and not backend_retired
+        target = backend_supervisor.capture_rebuild(app_id) if publish_rebuild else None
         built = self.is_built(row)
         if built:
             fields = {
                 "status": STATUS_READY,
                 "error": None,
-                "last_built_at": _now(),
             }
         else:
             fields = {
@@ -1117,10 +1117,15 @@ class ApplicationManager:
             logger.exception("icon discovery failed for application %s", app_id)
 
         fields["updated_at"] = _now()
+        if completion is not None:
+            # The browser can miss the building notification and read only
+            # this projection. A confirmed result versions it even when
+            # no entrypoint can be served.
+            fields["last_built_at"] = fields["updated_at"]
         updated = await db.project_application_terminal(
             row, fields, completion=completion, lock_admission=lock_admission,
         )
-        if updated is None or backend_retired:
+        if updated is None or not publish_rebuild:
             return updated
 
         # A build turn rewrote the code, so a backend still running is running

@@ -134,7 +134,7 @@ async def test_info_mcp_schema_and_real_calls_default_to_compact_with_full_opt_i
 
 @pytest.mark.parametrize("recreated", [False, True])
 async def test_restore_deletion_invalidates_the_next_error_page(diagnostic_client, monkeypatch, recreated):
-    from server.wiki import history
+    import os
 
     client, store, _ = diagnostic_client
     created = await client.put("/api/wiki/document", json={
@@ -146,14 +146,15 @@ async def test_restore_deletion_invalidates_the_next_error_page(diagnostic_clien
     first = (await client.get(url, params={"limit": 1})).json()
     assert first["items"][0]["path"] == "a.md"
     if recreated:
-        sync_directory = history.sync_directory
+        fsync = os.fsync
 
-        def external_save(directory):
-            sync_directory(directory)
-            if directory == store.root and not (directory / "a.md").exists():
-                (directory / "a.md").write_text("# External replacement\n")
+        def external_save(descriptor):
+            fsync(descriptor)
+            path = store.root / "a.md"
+            if os.path.samestat(os.fstat(descriptor), store.root.stat()) and not path.exists():
+                path.write_text("# External replacement\n")
 
-        monkeypatch.setattr(history, "sync_directory", external_save)
+        monkeypatch.setattr(os, "fsync", external_save)
     restored = await client.post("/api/wiki/restore", json={
         "change_id": created.json()["change_id"], "expected_revision": created.json()["revision"],
         "side": "before",
@@ -325,7 +326,7 @@ async def test_index_errors_recheck_during_delivery(diagnostic_client, monkeypat
     if revoke == "logout":
         headers = client.headers
     elif revoke == "lease":
-        register_run(lease, scope.session_id, scope.user_id, None)
+        register_run(lease, scope.session_id, scope.user_id, None, input_routes=frozenset({("/mcp/wiki/mcp", None)}))
         headers = {"Authorization": "Bearer " + mint(scope.session_id, user_id=scope.user_id,
                                                      wiki_task_id=scope.wiki_task_id, run_lease_id=lease)}
     ready, release = threading.Event(), threading.Event()

@@ -124,17 +124,33 @@ class CheckTemp:
     def __init__(self, tmpfs: Path | None = None):
         self.path: Path
         self.locks = ExitStack()
+        created: Path | None = None
         base = temp_base(tmpfs)
         base.mkdir(mode=0o700, parents=True, exist_ok=True)
+        def acquire(path: Path, operation: int) -> None:
+            try:
+                self.locks.enter_context(private_lock(path, operation))
+            except BlockingIOError as error:
+                raise OSError(f"Temporary storage is in use: {path}") from error
+
         try:
-            self.locks.enter_context(private_lock(base, fcntl.LOCK_SH))
+            acquire(base, fcntl.LOCK_SH)
             if tmpfs is not None:
                 require_tmpfs_capacity(base)
-            self.path = base / f"run-{uuid4().hex}"
-            self.path.mkdir(mode=0o700)
-            self.locks.enter_context(private_lock(self.path, fcntl.LOCK_EX))
-        except BaseException:
-            self.locks.close()
+            candidate = base / f"run-{uuid4().hex}"
+            candidate.mkdir(mode=0o700)
+            created = candidate
+            self.path = candidate
+            acquire(self.path, fcntl.LOCK_EX)
+        except BaseException as exc:
+            try:
+                if created is not None:
+                    try:
+                        shutil.rmtree(created)
+                    except OSError as cleanup_error:
+                        exc.add_note(f"Could not remove {created}: {cleanup_error}")
+            finally:
+                self.locks.close()
             raise
 
     def close(self, *, retired: bool) -> None:

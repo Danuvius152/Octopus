@@ -15,8 +15,8 @@ from server.agent_manager import AgentManager
 from server.database import Database
 from server.harness import RunConfig, get_harness
 from server.harness.codex import read_model_settings
-from server.harness.events import HarnessCredential
-from server.harness.model_settings import ModelSettings
+from server.harness.events import HarnessCredential, HarnessOneshotError
+from server.harness.model_settings import ModelSettings, model_settings_for
 from server.harness.profile import OneShotContext
 from server.main import app
 from server.routers import agents
@@ -286,6 +286,43 @@ async def test_claude_static_catalog_needs_no_probe(client, monkeypatch):
     monkeypatch.setattr(asyncio, "create_subprocess_exec", unexpected)
     response = await client.get("/api/backends/claude-code/models?refresh=true")
     assert response.status_code == 200 and response.json()["models"]
+
+
+@pytest.mark.parametrize("outcome", ["success", "timeout", "cancel"])
+async def test_codex_noisy_catalog_preserves_completion_and_retirement(
+    selected_codex_home, catalog_owners, outcome,
+):
+    from server.process_groups import group_exists
+
+    home = selected_codex_home
+    harness, _ = catalog_owners
+    (home / "noisy-catalog").touch()
+    if outcome != "success":
+        (home / "hold").touch()
+    db = session_manager.db
+    owner = await db.get_user_by_username("models-owner")
+    read = model_settings_for(db, "codex", "other", owner["id"], timeout=2)
+    if outcome == "success":
+        catalog = await read
+        assert [item.id for item in catalog.models] == ["selected"]
+    elif outcome == "timeout":
+        with pytest.raises(HarnessOneshotError) as timeout:
+            await read
+        assert timeout.value.code == "timeout"
+    else:
+        task = asyncio.create_task(read)
+        try:
+            async with asyncio.timeout(1.5):
+                while not (home / "diagnostics-finished").exists():
+                    await asyncio.sleep(.01)
+            assert group_exists(int((home / "pid").read_text()))
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    assert (home / "diagnostics-finished").exists()
+    assert not group_exists(int((home / "pid").read_text()))
+    assert not harness.drain_blockers()
 
 
 async def test_live_catalog_readers_keep_independent_proofs(client, selected_codex_home, catalog_owners, monkeypatch):

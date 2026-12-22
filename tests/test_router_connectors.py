@@ -25,6 +25,7 @@ from server.routers import agents as agents_mod
 from server.routers import connectors as connectors_mod
 from server.session_manager import session_manager
 from tests.accounts import create_account
+from tests.connector_runtime import connector_entry, connector_run
 
 
 class FakeProvider:
@@ -103,6 +104,7 @@ async def _start(client, kind="fakekind", **body):
 async def test_github_rename_keeps_original_installation_and_agent_authorization(client, monkeypatch, reconnect):
     import httpx
 
+    from server.config import settings
     from server.connectors.github import GitHubConnector
 
     register(GitHubConnector())
@@ -146,6 +148,15 @@ async def test_github_rename_keeps_original_installation_and_agent_authorization
     await manager.set_agent_connector(agent["id"], selected, True, owner)
     assert (await client.patch(f"/api/connectors/{selected}", json={"enable_by_default": True})).status_code == 200
 
+    if reconnect:
+        monkeypatch.setattr(settings, "github_oauth_client_id", None)
+        monkeypatch.setattr(settings, "github_oauth_client_secret", None)
+        assert (await client.delete("/api/connectors/github/oauth-client")).status_code == 204
+        missing = await _start(client, "github", installation_id=selected)
+        assert missing.status_code == 400
+        assert "add its OAuth client id and secret" in missing.json()["detail"]
+        await _configure(client, "github")
+
     page, renamed = await authorize("renamed", selected if reconnect else None)
     assert "Connected" in page.text and renamed["status"] == "success"
     assert renamed["installation_id"] == selected
@@ -155,12 +166,12 @@ async def test_github_rename_keeps_original_installation_and_agent_authorization
     assert rows[0]["external_account_id"] == "91001"
     enabled = await manager.enabled_installations_for_agent(agent["id"])
     assert [row.id for row in enabled] == [selected]
-    assert (await client.get(f"/api/connectors/{enabled[0].id}/token")).json()["access_token"] == "access-renamed"
+    assert (await manager.get_access_token(enabled[0].id, owner))["access_token"] == "access-renamed"
 
     page, refused = await authorize("other", selected)
     assert "Connection failed" in page.text and refused["status"] == "error"
     assert refused["installation_id"] is None
-    assert (await client.get(f"/api/connectors/{selected}/token")).json()["access_token"] == "access-renamed"
+    assert (await manager.get_access_token(selected, owner))["access_token"] == "access-renamed"
     page, other = await authorize("other")
     assert "Connected" in page.text and other["status"] == "success"
     assert other["installation_id"] != selected
@@ -243,8 +254,9 @@ async def test_public_origin_is_fixed_through_setup_authorize_and_exchange(
     assert receipt["status"] == "success"
     installations = (await client.get("/api/connectors")).json()
     assert [row["id"] for row in installations] == [receipt["installation_id"]]
-    token = await client.get(f"/api/connectors/{receipt['installation_id']}/token")
-    assert token.status_code == 200 and token.json()["access_token"] == "origin-access"
+    owner = (await client.get("/api/auth/identity")).json()["user_id"]
+    token = await connectors_mod._require_manager().get_access_token(receipt["installation_id"], owner)
+    assert token["access_token"] == "origin-access"
 
 
 @pytest.mark.parametrize("stage", ["exchange", "identity"])
@@ -467,7 +479,7 @@ async def test_custom_http_mcp_uses_each_owned_installations_definition_concurre
     manager = connectors_mod._require_manager()
     owner = (await manager.db.get_system_agent())["user_id"]
     other, _ = await create_account(manager.db, username="other-connector-owner")
-    entries = []
+    agent = await manager.db.get_system_agent(owner)
     expected = []
     installations = []
     for kind, host in [("custom-a", "a"), ("custom-b", "b")]:
@@ -480,11 +492,7 @@ async def test_custom_http_mcp_uses_each_owned_installations_definition_concurre
         installation = await manager.complete_install(
             kind=kind, token_set=OAuthTokenSet(f"token-{host}", None, 0), user_id=owner,
         )
-        connector = await manager.get(kind)
-        entry = _http_entries([], [(connector, ConnectorInstallation(
-            id=installation["id"], kind=kind, label=kind,
-        ))], "mcp-session", owner)[0]
-        entries.append(entry)
+        await manager.set_agent_connector(agent["id"], installation["id"], True, owner)
         installations.append(installation)
         expected.append((f"{base}/items", f"Bearer token-{host}"))
 
@@ -519,21 +527,40 @@ async def test_custom_http_mcp_uses_each_owned_installations_definition_concurre
                 return result.content[0].text
 
     try:
-        outputs = await asyncio.gather(*(call(entry) for entry in entries))
+        async with connector_run(manager.db, agent) as entries:
+            outputs = await asyncio.gather(*(call(entry) for entry in entries))
         assert all('"ok": true' in output for output in outputs)
         assert sorted(destinations) == sorted(expected)
-        # A valid different-account scope cannot read token or destination even
-        # when it names the victim installation.
+        # Standalone diagnostics cannot read a token or contact its provider
+        # even with an owned account and an installation claim.
         stolen = _http_entries([], [(await manager.get(installations[0]["kind"]), ConnectorInstallation(
             id=installations[0]["id"], kind=installations[0]["kind"], label="other",
         ))], "other-session", other["id"])[0]
-        assert "unavailable" in await call(stolen)
+        assert "requires an active Run" in await call(stolen)
         assert len(destinations) == 2
     finally:
         await api.stop()
 
 
 # --- auth + catalog --------------------------------------------------------
+
+
+async def test_runtime_bearer_cannot_manage_its_own_account(client):
+    from server.mcp_identity import mint
+
+    agent = (await client.get("/api/agents")).json()[0]
+    owner = (await client.get("/api/auth/identity")).json()["user_id"]
+    headers = {"Authorization": f"Bearer {mint('session', user_id=owner)}"}
+    for path in (
+        "agents", "credentials", "notifiers", "applications", "backends", "auth/identity",
+        "connectors", "connectors/catalog", "connectors/fakekind/oauth-client",
+        f"agents/{agent['id']}/connectors", "sessions", "schedules", f"agents/{agent['id']}/schedules",
+        "sessions/session/files/meta?path=a", "sessions/session/attachments/a",
+    ):
+        response = await client.get(f"/api/{path}", headers=headers)
+        assert response.status_code == 401, (path, response.status_code)
+    denied = await client.post("/api/connectors/oauth/start", json={"kind": "fakekind"}, headers=headers)
+    assert denied.status_code == 401
 
 
 @pytest.mark.asyncio
@@ -676,8 +703,10 @@ async def test_reconnect_cannot_replace_selected_external_account_with_another(c
     status = (await client.get(f"/api/connectors/oauth/status/{login_id}")).json()
     assert status["status"] == "error" and status["installation_id"] is None
     assert (await client.get("/api/connectors")).json() == before
-    assert (await client.get(f"/api/connectors/{first['id']}/token")).json()["access_token"] == "at-first"
-    assert (await client.get(f"/api/connectors/{second['id']}/token")).json()["access_token"] == "at-second"
+    manager = connectors_mod._require_manager()
+    owner = (await client.get("/api/auth/identity")).json()["user_id"]
+    assert (await manager.get_access_token(first["id"], owner))["access_token"] == "at-first"
+    assert (await manager.get_access_token(second["id"], owner))["access_token"] == "at-second"
 
 
 @pytest.mark.parametrize("prior", ["cancelled", "expired", "consumed"])
@@ -955,25 +984,53 @@ async def test_patch_and_delete_installation(client):
 
 
 @pytest.mark.asyncio
-async def test_token_route(client):
+async def test_internal_callbacks_refuse_account_and_unrelated_runtime_bearers(client):
+    from server.deps import get_user_manager
+    from server.mcp_identity import mint
+
     inst, _ = await _install(client, code="xyz")
-    r = await client.get(f"/api/connectors/{inst['id']}/token", headers=client.headers)
-    assert r.status_code == 200
-    assert r.json()["access_token"] == "at-xyz"
-    assert (
-        await client.get("/api/connectors/ghost/token", headers=client.headers)
-    ).status_code == 404
+    owner = (await client.get("/api/auth/identity")).json()["user_id"]
+    iid = inst["id"]
+    token = await connectors_mod._require_manager().get_access_token(iid, owner)
+    pat = await get_user_manager().issue_token(owner, kind="pat")
+    before = (await client.get("/api/connectors")).json()
+    for headers in (
+        client.headers,
+        {"Authorization": f"Bearer {pat}"},
+        {"Authorization": "Bearer " + mint("session", user_id=owner)},
+        {"Authorization": "Bearer " + mint("diagnostic", iid, owner)},
+    ):
+        response = await client.get(f"/api/connectors/{iid}/token", headers=headers)
+        assert response.status_code == 401 and "at-xyz" not in response.text
+        rejected = await client.post(f"/api/connectors/{iid}/mark-needs-reconnect", headers=headers,
+                                     json={"grant_stamp": token["grant_stamp"]})
+        assert rejected.status_code == 401
+    assert (await client.get("/api/connectors")).json() == before
 
 
 @pytest.mark.asyncio
 async def test_mark_needs_reconnect_route(client):
     inst, _ = await _install(client)
-    token = (await client.get(f"/api/connectors/{inst['id']}/token")).json()
-    r = await client.post(
-        f"/api/connectors/{inst['id']}/mark-needs-reconnect",
-        json={"grant_stamp": token["grant_stamp"]},
-        headers=client.headers,
-    )
+    from server.mcp_identity import connector_bearer
+
+    manager = connectors_mod._require_manager()
+    agent = await manager.db.get_system_agent()
+    iid = inst["id"]
+    await manager.set_agent_connector(agent["id"], iid, True, agent["user_id"])
+    async with connector_run(manager.db, agent) as entries:
+        with connector_entry(entries[0], "search"):
+            read = {"Authorization": f"Bearer {connector_bearer('GET')}"}
+            reject = {"Authorization": f"Bearer {connector_bearer('POST')}"}
+        url = f"/api/connectors/{iid}"
+        assert (await client.get(url + "/token", headers=reject)).status_code == 401
+        assert (await client.get(url + "/token", headers={
+            "Authorization": f"Bearer {entries[0].credential}",
+        })).status_code == 401
+        token = (await client.get(url + "/token", headers=read)).json()
+        assert token["access_token"] == "at-abc"
+        body = {"grant_stamp": token["grant_stamp"]}
+        assert (await client.post(url + "/mark-needs-reconnect", json=body, headers=read)).status_code == 401
+        r = await client.post(url + "/mark-needs-reconnect", json=body, headers=reject)
     assert r.status_code == 200 and r.json() == {"disposition": "applied"}
     rows = (await client.get("/api/connectors", headers=client.headers)).json()
     assert rows[0]["needs_reconnect"] is True

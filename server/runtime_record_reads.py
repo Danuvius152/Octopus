@@ -54,6 +54,7 @@ from .models import (
     VersionedTurnOutcome,
 )
 from .runtime_records import (
+    REQUIRED_VERSIONED_MESSAGE_TYPES,
     AcpAnswerGroup,
     AcpAnswerSource,
     AcpGroupOpening,
@@ -996,28 +997,70 @@ def _terminal_json(raw: str | bytes | None, *, versioned: bool) -> tuple[bool, d
     return versioned, fields
 
 
+_UNSET = object()
+
+
+def _parse_json_tree(raw: str | bytes | None) -> Any:
+    return json.loads(raw, object_pairs_hook=_JsonObject) if raw is not None else None
+
+
+def _plain_json_value(value: Any) -> Any:
+    """Convert a parsed _JsonObject/list tree to plain dicts/lists iteratively (last key wins)."""
+    if not isinstance(value, (_JsonObject, list)):
+        return value
+    root: Any = {} if isinstance(value, _JsonObject) else []
+    stack: list[tuple[Any, Any]] = [(value, root)]
+
+    def convert(child: Any) -> Any:
+        if isinstance(child, _JsonObject):
+            converted: Any = {}
+            stack.append((child, converted))
+            return converted
+        if isinstance(child, list):
+            converted = []
+            stack.append((child, converted))
+            return converted
+        return child
+
+    while stack:
+        src, dst = stack.pop()
+        if isinstance(src, _JsonObject):
+            for key, child in src.pairs:
+                dst[key] = convert(child)
+        else:
+            dst.extend(convert(child) for child in src)
+    return root
+
+
+def _strict_json_value(value: Any) -> Any:
+    try:
+        return _validate_json_value(value)
+    except RecursionError:
+        raise RuntimeRecordError() from None
+
+
+def _strict_parsed_json(raw: str | bytes | None, parsed: Any) -> Any:
+    return _runtime_json(raw) if parsed is _UNSET else _strict_json_value(parsed)
+
+
 def _runtime_marker(
     kind: str, content: str | bytes | None, metadata: str | bytes | None,
 ) -> tuple[bool, Any, Any]:
     if kind == "tool_patch":
-        return True, None, None
-    source = json.loads(metadata) if metadata else None
-    if has_versioned_record(kind, None, source):
-        return True, None, source
+        return True, _UNSET, _UNSET
+    raw_source = _parse_json_tree(metadata) if metadata else _UNSET
+    if kind in REQUIRED_VERSIONED_MESSAGE_TYPES or (
+        isinstance(raw_source, _JsonObject) and any(key == "record" for key, _ in raw_source.pairs)
+    ):
+        return True, _UNSET, raw_source
     if kind == "result" and content is not None:
-        versioned = False
-
-        def result_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-            nonlocal versioned
-            # Objects are delivered inside-out. For an object result the last
-            # call sees its top-level keys, even if one is repeated.
-            versioned = any(key == "final_answer" and isinstance(value, dict) and "version" in value
-                            for key, value in pairs)
-            return dict(pairs)
-
-        body = json.loads(content, object_pairs_hook=result_fields)
-        return isinstance(body, dict) and versioned, body, source
-    return False, None, source
+        raw_body = _parse_json_tree(content)
+        versioned = isinstance(raw_body, _JsonObject) and any(
+            key == "final_answer" and isinstance(child, _JsonObject) and any(name == "version" for name, _ in child.pairs)
+            for key, child in raw_body.pairs
+        )
+        return versioned, raw_body, raw_source
+    return False, _UNSET, raw_source
 
 
 def bound_activity_content(kind: str, content: Any, inputs: Any, terminal_request_id: str | None, source: Any) -> Any:
@@ -1045,12 +1088,17 @@ def decode_message_runtime_fields(
     *, terminal_request_id: str | None = None, role: str | None = None,
 ) -> tuple[Any, Any, Any]:
     """Keep legacy JSON decoding and require unambiguous JSON for new records."""
-    versioned, body, source = _runtime_marker(kind, content, metadata)
+    versioned, raw_body, raw_source = _runtime_marker(kind, content, metadata)
     if versioned:
-        body, source, fields = _runtime_json(content), _runtime_json(metadata), _runtime_json(inputs)
+        body = _strict_parsed_json(content, raw_body)
+        source = _strict_parsed_json(metadata, raw_source)
+        fields = _runtime_json(inputs)
     else:
         if kind != "result" and content is not None:
             body = json.loads(content)
+        else:
+            body = None if raw_body is _UNSET else _plain_json_value(raw_body)
+        source = None if raw_source is _UNSET else _plain_json_value(raw_source)
         if kind == "result":
             fields = decode_terminal_input(inputs, terminal_request_id=terminal_request_id)
         elif role == "user" and kind == "text" and inputs is not None:
@@ -1061,7 +1109,8 @@ def decode_message_runtime_fields(
             raise RuntimeRecordError()
         if kind == "result" and (has_native_response_evidence(fields) or claims_acp_resume_exit(kind, terminal_request_id, fields)
                                  or claims_acp_input_group(kind, terminal_request_id, fields)):
-            body, source = _runtime_json(content), _runtime_json(metadata)
+            body = _strict_parsed_json(content, raw_body)
+            source = _strict_parsed_json(metadata, raw_source)
     return bound_activity_content(kind, body, fields, terminal_request_id, source), source, fields
 
 
@@ -1070,7 +1119,7 @@ def decode_terminal_input(raw: str | bytes | None, *, terminal_request_id: str |
         return None
     fields = json.loads(raw, object_pairs_hook=_JsonObject)
     if not isinstance(fields, _JsonObject):
-        return json.loads(raw) if isinstance(fields, list) else fields
+        return _plain_json_value(fields) if isinstance(fields, list) else fields
     marked = any(
         key == "native_response_evidence" and isinstance(value, _JsonObject)
         and any(name == "version" for name, _ in value.pairs)
@@ -1093,7 +1142,7 @@ def decode_terminal_input(raw: str | bytes | None, *, terminal_request_id: str |
                 for key, value in fields.pairs
             )
     # Keep the legacy JSON reader's behavior for ordinary extensions.
-    return _validate_json_value(fields) if marked else json.loads(raw)
+    return _validate_json_value(fields) if marked else _plain_json_value(fields)
 
 
 def _contains_acp_exit_claim(value: object, keys: tuple[str, ...], *, versioned: bool = False) -> bool:
@@ -1139,13 +1188,14 @@ def is_versioned_runtime_fields(
         raise RuntimeRecordError() from None
 
 
-def _fact_with_content(row: Any, content: Any) -> dict[str, Any]:
-    inputs = _runtime_json(row[5])
-    source = _runtime_json(row[4])
+def _fact_with_content(row: Any, content: Any, *, source: Any = _UNSET, inputs: Any = _UNSET) -> dict[str, Any]:
+    decoded_inputs = _runtime_json(row[5]) if inputs is _UNSET else inputs
+    decoded_source = _runtime_json(row[4]) if source is _UNSET else source
     return {
-        "seq": row[0], "role": row[1], "type": row[2], "content": bound_activity_content(row[2], content, inputs, row[6], source),
-        "runtime_metadata": source,
-        "tool_input": inputs, "terminal_request_id": row[6],
+        "seq": row[0], "role": row[1], "type": row[2],
+        "content": bound_activity_content(row[2], content, decoded_inputs, row[6], decoded_source),
+        "runtime_metadata": decoded_source,
+        "tool_input": decoded_inputs, "terminal_request_id": row[6],
     }
 
 
@@ -1153,9 +1203,12 @@ def runtime_fact_row(row: Any, *, separate_answer: bool = False) -> dict[str, An
     try:
         # A handoff can report a proven outcome without a readable answer.
         # Full history and verification still require the complete raw row.
-        if separate_answer and row[2] == "result" and has_versioned_record(row[2], None, _runtime_json(row[4])):
-            _, content = _terminal_json(row[3], versioned=True)
-            return _fact_with_content(row, content)
+        if separate_answer and row[2] == "result":
+            source = _runtime_json(row[4])
+            if has_versioned_record(row[2], None, source):
+                _, content = _terminal_json(row[3], versioned=True)
+                return _fact_with_content(row, content, source=source)
+            return _fact_with_content(row, _runtime_json(row[3]), source=source)
         return _fact_with_content(row, _runtime_json(row[3]))
     except (ValueError, TypeError, RecursionError):
         raise RuntimeRecordError() from None
@@ -1164,19 +1217,26 @@ def runtime_fact_row(row: Any, *, separate_answer: bool = False) -> dict[str, An
 def read_saved_terminal(row: Any, backend: str) -> VersionedTerminal | dict[str, Any]:
     """Decode a saved outcome outside the database transaction."""
     seq, role, kind, raw, metadata, inputs, terminal, cost = row
-    source = json.loads(metadata) if metadata else None
-    versioned, content = _terminal_json(raw, versioned=has_versioned_record(kind, None, source))
+    raw_source = _parse_json_tree(metadata) if metadata else _UNSET
+    source_versioned = kind in REQUIRED_VERSIONED_MESSAGE_TYPES or (
+        isinstance(raw_source, _JsonObject) and any(key == "record" for key, _ in raw_source.pairs)
+    )
+    versioned, content = _terminal_json(raw, versioned=source_versioned)
     if versioned:
-        return inspect_runtime_terminal(_fact_with_content(row, content), backend)
+        strict_source = _strict_parsed_json(metadata, raw_source)
+        return inspect_runtime_terminal(_fact_with_content(row, content, source=strict_source), backend)
     fields = decode_terminal_input(inputs, terminal_request_id=terminal)
     if claims_acp_group_record(kind, terminal, fields):
-        return inspect_runtime_terminal(_fact_with_content(row, _runtime_json(raw)), backend)
+        strict_source = _strict_parsed_json(metadata, raw_source)
+        return inspect_runtime_terminal(_fact_with_content(row, _runtime_json(raw), source=strict_source, inputs=fields), backend)
     if claims_acp_resume_exit(kind, terminal, fields):
         content = _runtime_json(raw)
     if has_native_response_evidence(fields):
-        record = {**_fact_with_content(row, _runtime_json(raw)), "cost": cost}
+        strict_source = _strict_parsed_json(metadata, raw_source)
+        record = {**_fact_with_content(row, _runtime_json(raw), source=strict_source, inputs=fields), "cost": cost}
         validate_native_response_terminal(record, backend)
         return record
+    source = None if raw_source is _UNSET else _plain_json_value(raw_source)
     return {"seq": seq, "role": role, "type": kind, "content": bound_activity_content(kind, content, fields, terminal, source),
             "runtime_metadata": source,
             "tool_input": fields, "terminal_request_id": terminal, "cost": cost}

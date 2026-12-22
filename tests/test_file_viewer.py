@@ -330,11 +330,9 @@ async def test_only_account_bearer_adds_registered_application_data_to_viewer_so
     register_run(lease, sid, user_id, None)
     try:
         listed = await client.get(f"{api}/sources", headers=headers)
-        assert listed.status_code == 200
-        assert str(cwd) in listed.json()["roots"] and str(data) not in listed.json()["roots"]
-        body = await client.get(api, params={"path": "plan.md"}, headers=headers)
-        assert body.status_code == 200 and body.text == "# plan\nstep one"
-        assert (await client.get(api, params={"path": str(report)}, headers=headers)).status_code == 403
+        assert listed.status_code == 401
+        for path in ("plan.md", str(report)):
+            assert (await client.get(api, params={"path": path}, headers=headers)).status_code == 401
     finally:
         revoke_run(lease)
 
@@ -1550,35 +1548,6 @@ async def test_viewer_does_not_combine_a_revoked_bearer_with_a_new_grant(client,
     new_token = await users.issue_token(user_id)
     reopened = await client.get(url, params=params, headers={"Authorization": f"Bearer {new_token}"})
     assert reopened.status_code == 200 and reopened.text == "newly granted content"
-
-
-async def test_viewer_checks_mcp_lease_after_reading_the_current_owner_grants(client, session_with_files, monkeypatch):
-    sid, _ = session_with_files
-    user_id = session_manager.get_session(sid).user_id
-    lease = f"viewer-{sid}"
-    token = mint(sid, user_id=user_id, run_lease_id=lease)
-    headers = {"Authorization": f"Bearer {token}"}
-    url = f"/api/sessions/{sid}/files"
-    register_run(lease, sid, user_id, None)
-    try:
-        allowed = await client.get(url, params={"path": "plan.md"}, headers=headers)
-        assert allowed.status_code == 200 and allowed.text == "# plan\nstep one"
-
-        database = session_manager.db
-        get_user = database.get_user
-
-        async def read_then_retire(owner):
-            user = await get_user(owner)
-            revoke_run(lease)
-            return user
-
-        monkeypatch.setattr(database, "get_user", read_then_retire)
-        denied = await client.get(url, params={"path": "plan.md"}, headers=headers)
-        assert denied.status_code == 401
-        assert denied.headers["cache-control"] == "no-store"
-        assert denied.json() == {"detail": "Invalid token"}
-    finally:
-        revoke_run(lease)
 
 
 @pytest.mark.parametrize("archived", [False, True])

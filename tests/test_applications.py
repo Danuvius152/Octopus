@@ -953,6 +953,7 @@ async def test_result_without_entrypoint_flips_to_failed(models, am, db, mgr, se
     await models.emit(mgr, {"type": "result", "session_id": row["session_id"]})
     updated = await db.get_application(row["id"])
     assert updated["status"] == "failed"
+    assert updated["last_built_at"]
     assert "index.html" in updated["error"]
 
 
@@ -3670,6 +3671,90 @@ def _script(app_dir: str, name: str, body: str, executable: bool = True) -> None
     path.write_text(body)
     if executable:
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+
+async def test_static_entrypoint_patch_keeps_backend_request_and_installation(client, models, monkeypatch):
+    row = await _api_create(client, name="Entrypoint with a running backend")
+    directory = Path(row["app_dir"])
+    api_url = f"/api/applications/{row['id']}"
+    app_url = f"/apps/{row['id']}"
+    data = directory.with_name(directory.name + ".data")
+    (directory / "index.html").write_text("Original entrypoint")
+    (directory / "other.html").write_text('<link rel="icon" href="new.svg">New entrypoint')
+    (directory / "new.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
+    _script(row["app_dir"], "install.sh", '#!/bin/sh\necho installed >> "$APP_DATA_DIR/installs"\n')
+    backend = """
+import http.server, os, time
+from pathlib import Path
+class Handler(http.server.BaseHTTPRequestHandler):
+ def do_GET(self):
+  if self.path == '/api/held':
+   Path('request-entered').touch()
+   while not Path('release-request').exists():
+    time.sleep(0.01)
+  self.send_response(200)
+  self.end_headers()
+  self.wfile.write(b'original backend')
+ def log_message(self, *args): pass
+http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler).serve_forever()
+"""
+    write_backend(directory, backend)
+    await models.emit(session_manager, {"type": "result", "session_id": row["session_id"]})
+    original = (await client.get(api_url)).json()
+
+    held = asyncio.create_task(client.get(f"{app_url}/api/held"))
+    try:
+        async with asyncio.timeout(8):
+            while not (directory / "request-entered").exists():
+                await asyncio.sleep(0.01)
+        patched = await client.patch(api_url, json={"entrypoint": "other.html"})
+        assert patched.status_code == 200, patched.text
+        assert patched.json()["status"] == "ready"
+        assert patched.json()["icon_src"] == "new.svg"
+        assert "New entrypoint" in (await client.get(f"{app_url}/")).text
+        assert not held.done()
+        (directory / "release-request").touch()
+        response = await asyncio.wait_for(asyncio.shield(held), 5)
+        assert (response.status_code, response.text) == (200, "original backend")
+        assert (await client.get(f"{app_url}/api/current")).text == "original backend"
+        assert (data / "installs").read_text().splitlines() == ["installed"]
+
+        build = await client.post(f"{api_url}/build", json={"prompt": "Update the backend"})
+        assert build.json()["status"] == "building"
+        write_backend(directory, backend.replace("original backend", "rebuilt backend"))
+        projection_entered, project = asyncio.Event(), asyncio.Event()
+        original_projection = singleton_application_manager._project_completion
+
+        async def wait_to_project(app_id, session_id, completion, *args, **kwargs):
+            assert completion.recording_state == "committed"
+            projection_entered.set()
+            await project.wait()
+            return await original_projection(app_id, session_id, completion, *args, **kwargs)
+
+        monkeypatch.setattr(singleton_application_manager, "_project_completion", wait_to_project)
+        finishing = asyncio.create_task(models.emit(session_manager, {"type": "result", "session_id": row["session_id"]}))
+        try:
+            await asyncio.wait_for(projection_entered.wait(), 5)
+            during_projection = await client.patch(api_url, json={"entrypoint": "index.html"})
+            assert during_projection.json()["status"] == "building"
+        finally:
+            project.set()
+            await asyncio.wait_for(finishing, 5)
+        async with asyncio.timeout(8):
+            while (await client.get(api_url)).json()["backend"]["state"] != "stopped":
+                await asyncio.sleep(0.01)
+        assert (await client.get(f"{app_url}/api/current")).text == "rebuilt backend"
+        assert (data / "installs").read_text().splitlines() == ["installed", "installed"]
+        assert patched.json()["last_built_at"] == original["last_built_at"]
+        final = (await client.get(api_url)).json()
+        assert final["status"] == "ready" and final["entrypoint"] == "index.html"
+        assert final["last_built_at"] != original["last_built_at"]
+    finally:
+        (directory / "release-request").touch()
+        if not held.done():
+            held.cancel()
+        await asyncio.gather(held, return_exceptions=True)
+        await client.delete(api_url)
 
 
 def test_a_backend_is_declared_by_an_executable_start_script(tmp_path):

@@ -4,6 +4,7 @@ import { useSessionStore, type SessionInfo } from "../stores/sessionStore";
 import { accountFetch } from "./accountFetch";
 import type { SessionList } from "./sessionList";
 import { newSubmissionId } from "./submission";
+import { errorMessage } from "./utils";
 
 type Identity = components["schemas"]["SessionRestoreRequest"];
 type Status = components["schemas"]["SessionRestoreStatus"];
@@ -228,7 +229,7 @@ export class SessionRestorations {
     } catch (error) {
       if (!this.current(record, observer)) return { session: null };
       this.phase(id, record.identity ? "unknown" : "failed"); record.active = null;
-      return { session: null, message: error instanceof Error ? error.message : uncertain };
+      return { session: null, message: errorMessage(error, uncertain) };
     }
   }
 }

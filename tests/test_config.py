@@ -1,4 +1,6 @@
+import gc
 import os
+import warnings
 
 import pytest
 
@@ -83,6 +85,43 @@ def test_settings_from_env(monkeypatch):
     assert s.port == 9000
     assert s.default_backend == "codex"
     assert s.turn_idle_max_retries == 0
+
+
+def test_settings_releases_shared_dotenv_reference_without_warning(tmp_path):
+    from server.config import Settings
+
+    dotenv = tmp_path / "installation.env"
+    dotenv.write_text("OCTOPUS_PORT=9001\n")
+    gc.collect()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        configuration = Settings(_env_file=dotenv)
+        copied = configuration.model_copy(deep=True)
+        del configuration
+        assert copied.dotenv_sources[0].identity is not None
+        del copied
+        gc.collect()
+    assert [str(warning.message) for warning in caught if warning.category is ResourceWarning] == []
+
+
+def test_settings_rejects_dotenv_replacement_during_load(tmp_path):
+    from pydantic import model_validator
+
+    from server.config import Settings
+
+    dotenv = tmp_path / "installation.env"
+    dotenv.write_text("OCTOPUS_PORT=9001\n")
+    replacement = tmp_path / "replacement.env"
+    replacement.write_text("OCTOPUS_PORT=9002\n")
+
+    class SettingsDuringReplacement(Settings):
+        @model_validator(mode="after")
+        def replace_loaded_file(self):
+            replacement.replace(dotenv)
+            return self
+
+    with pytest.raises(ValueError, match="Installation dotenv changed while loading settings"):
+        SettingsDuringReplacement(_env_file=dotenv)
 
 
 @pytest.mark.parametrize("configured", [None, "~/local tools/bwrap"], ids=["unconfigured", "explicit-path"])

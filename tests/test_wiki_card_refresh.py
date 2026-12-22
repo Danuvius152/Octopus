@@ -128,8 +128,9 @@ async def test_old_chat_reads_current_attempt_after_human_retry_and_all_notifica
 
 
 @pytest.mark.parametrize("unavailable", ["job", "vault", "access"])
-async def test_unreadable_current_job_keeps_only_its_original_summary(jobs, client, tmp_path, unavailable):
+async def test_unreadable_current_job_keeps_only_its_original_summary(jobs, client, tmp_path, monkeypatch, unavailable):
     from server.mcp_identity import mint
+    from server.wiki.store import WikiError
     from server.wiki.tasks import tasks
 
     manager = api.session_manager
@@ -148,8 +149,15 @@ async def test_unreadable_current_job_keeps_only_its_original_summary(jobs, clie
     headers = client.headers
     if unavailable == "access":
         token = tasks.open(entry, "read", request_id="original-read")
-        headers = {"Authorization": "Bearer " + mint(entry.id, user_id=entry.user_id, wiki_task_id=token)}
+        closed_headers = {"Authorization": "Bearer " + mint(entry.id, user_id=entry.user_id, wiki_task_id=token)}
         tasks.close(token)
+        denied = await client.get(f"/api/sessions/{entry.id}/wiki-jobs", headers=closed_headers)
+        assert denied.status_code == 401, denied.text
+
+        def deny_caller(*_args, **_kwargs):
+            raise WikiError("Wiki access unavailable", 403)
+
+        monkeypatch.setattr(tasks, "caller", deny_caller)
     response = await client.get(f"/api/sessions/{entry.id}/wiki-jobs", headers=headers)
     assert response.status_code == 200, response.text
     card = response.json()[0]

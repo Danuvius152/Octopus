@@ -1,12 +1,14 @@
 """ACP model discovery, conversation configuration and cold defaults."""
 
 import asyncio
+import gc
 import json
 import os
 import subprocess
 from dataclasses import replace
 from importlib.metadata import version
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from websockets.asyncio.client import connect
@@ -21,6 +23,7 @@ from server.harness import (
     Harness,
     HarnessOneshotError,
     OneShotContext,
+    antigravity,
     antigravity_acp,
     antigravity_models,
     get_harness,
@@ -292,7 +295,7 @@ async def test_antigravity_hot_target_and_newer_names_have_independent_observati
 
 
 @pytest.mark.parametrize("large", [False, True])
-@pytest.mark.parametrize(("order", "opens"), [("BABA", [1, 1, 1, 1]), ("AABAB", [1, 1, 2, 2, 2])])
+@pytest.mark.parametrize(("order", "opens"), [("BABA", [1, 2, 2, 2]), ("AABAB", [1, 1, 2, 2, 2])])
 async def test_antigravity_reuses_only_confirmed_model_controls(acp_installation, large, order, opens):
     boot, _, work, agent_id = acp_installation
     if large:
@@ -321,7 +324,7 @@ async def test_antigravity_reuses_only_confirmed_model_controls(acp_installation
             assert methods.count("session/new") == methods.count("session/close") == count
             assert methods.count("session/set_config_option") == int("B" in observed)
         if order.startswith("B"):
-            assert observed["A"] == observed["B"]
+            assert float(observed["A"]) > float(observed["B"])
         saved = await client.patch(f"/api/sessions/{sid}", json=draft)
         assert saved.status_code == 200 and saved.json()["model"] == target
         assert sum(frame.get("method") == "session/new" for frame in _wire(work)) == opens[-1]
@@ -333,8 +336,8 @@ async def test_antigravity_clearing_override_reuses_current_default_and_explicit
         sid = await _conversation(client, work, agent_id)
         endpoint = f"/api/backends/{BACKEND}/models"
         command = {"expected_backend": BACKEND, "expected_configuration_version": 0}
-        for target, refresh, count in (("fixture-alt", False, 1), (None, False, 1), ("fixture-alt", False, 1),
-                                       (None, False, 1), ("fixture", True, 2), (None, False, 2)):
+        for target, refresh, count in (("fixture-alt", False, 1), (None, False, 2), ("fixture-alt", False, 2),
+                                       (None, False, 2), ("fixture", True, 3), (None, False, 3)):
             draft = {**command, "model": target, "reasoning_effort": None}
             result = await client.get(endpoint, params={
                 "session_id": sid, "preview": json.dumps({"mode": "update", "settings": draft}), "refresh": refresh,
@@ -351,7 +354,7 @@ async def test_antigravity_clearing_override_reuses_current_default_and_explicit
         assert saved.status_code == 200, saved.text
         cleared = await client.patch(path, json={**draft, "expected_configuration_version": 1, "reasoning_effort": "high"})
         assert cleared.status_code == 200 and cleared.json()["model"] is None
-        assert sum(frame.get("method") == "session/new" for frame in _wire(work)) == 2
+        assert sum(frame.get("method") == "session/new" for frame in _wire(work)) == 3
 
 
 @pytest.mark.parametrize("refresh", ["host", "explicit", "failed"])
@@ -390,7 +393,7 @@ async def test_antigravity_late_switch_cannot_restore_withdrawn_effort(acp_insta
         assert sum(frame.get("method") == "session/new" for frame in _wire(work)) == expected
 
 
-@pytest.mark.parametrize("change", ["low-only", "malformed", "withdraw-then-malformed"])
+@pytest.mark.parametrize("change", ["low-only", "low-then-restored", "malformed", "withdraw-then-malformed"])
 async def test_antigravity_pending_save_requires_evidence_to_invalidate_controls(acp_installation, monkeypatch, change):
     boot, db, work, agent_id = acp_installation
     at_commit, release = asyncio.Event(), asyncio.Event()
@@ -416,7 +419,7 @@ async def test_antigravity_pending_save_requires_evidence_to_invalidate_controls
         }))
         try:
             await asyncio.wait_for(at_commit.wait(), 3)
-            if change == "low-only":
+            if change in {"low-only", "low-then-restored"}:
                 (work / "low-only").touch()
             else:
                 (work / "malformed-switch-update").touch()
@@ -424,6 +427,10 @@ async def test_antigravity_pending_save_requires_evidence_to_invalidate_controls
                     (work / "withdraw-initial-model").touch()
             response = await client.get(endpoint, params={**query, "model": "fixture-alt"})
             assert response.json()["selected_model_verified"]
+            if change == "low-then-restored":
+                (work / "low-only").unlink()
+                restored = await client.get(endpoint, params={**query, "model": "fixture-next"})
+                assert restored.status_code == 200 and restored.json()["selected_model_verified"], restored.text
         finally:
             release.set()
             result = await save
@@ -438,7 +445,7 @@ async def test_antigravity_pending_save_requires_evidence_to_invalidate_controls
         else:
             assert result.status_code == 409
             assert saved["configuration_version"] == 0
-        assert sum(row.get("method") == "session/new" for row in _wire(work)) == 2
+        assert sum(row.get("method") == "session/new" for row in _wire(work)) == 2 + (change == "low-then-restored")
 
 
 async def test_antigravity_incomplete_refresh_preserves_previous_verification(acp_installation):
@@ -455,6 +462,79 @@ async def test_antigravity_incomplete_refresh_preserves_previous_verification(ac
         warm = await client.get(endpoint, params=query)
         assert warm.headers["X-Model-Observed"] == first.headers["X-Model-Observed"]
         assert warm.json() == first.json()
+
+
+@pytest.mark.parametrize("scenario", ["same-preview", "changed-preview", "changed-before-expiry", "same-save"])
+async def test_antigravity_late_observation_keeps_its_own_deadline(acp_installation, monkeypatch, scenario):
+    boot, db, work, agent_id = acp_installation
+    now = 100.0
+    monkeypatch.setattr(harness_module, "time", SimpleNamespace(monotonic=lambda: now))
+    at_commit, release_commit = asyncio.Event(), asyncio.Event()
+    commit = db.update_session_field
+    observations = []
+    discover = get_harness(BACKEND).discover_model_settings
+
+    async def observe(*args, **kwargs):
+        catalog = await discover(*args, **kwargs)
+        if catalog.models_verified:
+            observations.append((catalog.observed_at, catalog.remaining_ms() if catalog.remaining_ms else None))
+        return catalog
+
+    async def hold_commit(*args, **kwargs):
+        if kwargs.get("verify_configuration") is not None:
+            at_commit.set()
+            await release_commit.wait()
+        return await commit(*args, **kwargs)
+
+    async with boot(mcp=False) as (client, _):
+        sid = await _conversation(client, work, agent_id)
+        monkeypatch.setattr(get_harness(BACKEND), "discover_model_settings", observe)
+        monkeypatch.setattr(db, "update_session_field", hold_commit)
+        endpoint = f"/api/backends/{BACKEND}/models"
+        path = f"/api/sessions/{sid}"
+        draft = {"expected_backend": BACKEND, "expected_configuration_version": 0,
+                 "model": "fixture", "reasoning_effort": "low"}
+        query = {"session_id": sid, "preview": json.dumps({"mode": "update", "settings": draft})}
+        block = work / "block-discovery"
+        block.touch()
+        saving = scenario == "same-save"
+        before_expiry = scenario == "changed-before-expiry"
+        old = asyncio.create_task(client.patch(path, json=draft) if saving else client.get(endpoint, params=query))
+        try:
+            async with asyncio.timeout(3):
+                while not any(frame.get("waiting_for_discovery") for frame in _wire(work)):
+                    await asyncio.sleep(.01)
+            block.unlink()
+            now = 110
+            if scenario.startswith("changed"):
+                (work / "low-only").touch()
+            fresh = await client.get(endpoint, params={**query, "refresh": "true"})
+            assert fresh.status_code == 200, fresh.text
+            assert float(fresh.headers["X-Model-Observed"]) == 110
+            assert fresh.headers["X-Model-Valid-Ms"] == "60000"
+            now = 159 if saving or before_expiry else 161
+            (work / "release-discovery").touch()
+            if saving:
+                await asyncio.wait_for(at_commit.wait(), 3)
+                now = 161
+        finally:
+            (work / "release-discovery").touch(exist_ok=True)
+            release_commit.set()
+            expired = await old
+        if saving:
+            assert expired.status_code == 409, expired.text
+            assert (await client.get(path)).json()["configuration_version"] == 0
+        elif before_expiry:
+            assert expired.status_code == 503 and "directory changed" in expired.text, expired.text
+            now = 161
+        else:
+            assert expired.status_code == 503 and "expired" in expired.text, expired.text
+        assert observations == [(110, 60_000), (100, 1_000 if saving or before_expiry else 0)]
+        still_valid = await client.get(endpoint, params=query)
+        assert still_valid.status_code == 200 and still_valid.json() == fresh.json(), still_valid.text
+        assert float(still_valid.headers["X-Model-Observed"]) == 110
+        assert still_valid.headers["X-Model-Valid-Ms"] == "9000"
+        assert sum(frame.get("method") == "session/new" for frame in _wire(work)) == 2
 
 
 async def test_antigravity_warm_discovery_is_bound_to_runtime_inputs(acp_peer, monkeypatch, tmp_path):
@@ -594,6 +674,367 @@ async def test_antigravity_close_withdrawal_preserves_only_current_target(acp_in
         flag.unlink()
         assert (await client.get(path, params=query)).json()["selected_model_verified"]
         assert sum(row.get("method") == "session/new" for row in _wire(work)) == 2 + int(warm)
+
+
+@pytest.mark.parametrize("scenario", ["reconfirmed", "refused", "withdrawal-last"])
+async def test_antigravity_withdrawn_startup_default_requires_fresh_confirmation(
+    acp_installation, monkeypatch, scenario,
+):
+    boot, db, work, agent_id = acp_installation
+    entered, release = asyncio.Event(), asyncio.Event()
+    commit = db.update_session_field
+
+    async with boot(mcp=False) as (client, address):
+        bound = await _conversation(client, work, agent_id)
+        assert (await _turn(address, bound, "first", "Use the host default"))[-1]["content"]["status"] == "success"
+        sid = await _conversation(client, work, agent_id)
+        other = await _conversation(client, work, agent_id)
+        endpoint = f"/api/backends/{BACKEND}/models"
+        path = f"/api/sessions/{sid}"
+        basis = {"expected_backend": BACKEND, "expected_configuration_version": 0}
+        draft = {**basis, "model": "fixture", "reasoning_effort": "low"}
+        query = {"session_id": sid, "model": "fixture"}
+        withdraw = work / "discovery-close-withdraw"
+
+        async def hold_save(session_id, **kwargs):
+            if session_id == sid and kwargs.get("verify_configuration") is not None:
+                entered.set()
+                await release.wait()
+            return await commit(session_id, **kwargs)
+
+        async def confirm_default():
+            withdraw.unlink()
+            confirmed = await client.get(endpoint, params={**query, "refresh": "true"})
+            assert confirmed.status_code == 200 and confirmed.json()["selected_model_verified"], confirmed.text
+
+        monkeypatch.setattr(db, "update_session_field", hold_save)
+        old_save = asyncio.create_task(client.patch(path, json=draft))
+        late_default = None
+        switch = None
+        pause_switch = work / "pause-model-switch"
+        target_query = {"session_id": other, "model": "fixture-next", "refresh": "true"}
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            if scenario == "refused":
+                host = work / "fixture-host-model"
+                host.write_text("different-model")
+                refusal = work / "refuse-model-change"
+                refusal.write_text("rpc")
+                refused = await client.get(endpoint, params={**query, "refresh": "true"})
+                assert refused.status_code == 200 and refused.json()["selected_model_verified"] is False
+                host.unlink()
+                refusal.unlink()
+            elif scenario == "reconfirmed":
+                block = work / "block-discovery"
+                block.touch()
+                late_default = asyncio.create_task(client.get(endpoint, params={**query, "model": "", "refresh": "true"}))
+                async with asyncio.timeout(3):
+                    while not any(row.get("waiting_for_discovery") for row in _wire(work)):
+                        await asyncio.sleep(.01)
+                block.unlink()
+            else:
+                pause_switch.touch()
+                switch = asyncio.create_task(client.get(endpoint, params=target_query))
+                async with asyncio.timeout(3):
+                    while not any(row.get("waiting_for_switch") for row in _wire(work)):
+                        await asyncio.sleep(.01)
+                confirmed_before_withdrawal = await client.get(endpoint, params={**query, "refresh": "true"})
+                assert confirmed_before_withdrawal.status_code == 200
+                assert confirmed_before_withdrawal.json()["selected_model_verified"]
+            withdraw.touch()
+            pause_switch.unlink(missing_ok=True)
+            switched = await switch if switch is not None else await client.get(endpoint, params=target_query)
+            assert switched.status_code == 200, switched.text
+            assert switched.json()["default_model"] == "fixture"
+            assert "fixture" not in {option["id"] for option in switched.json()["models"]}
+            if scenario == "reconfirmed":
+                await confirm_default()
+        finally:
+            pause_switch.unlink(missing_ok=True)
+            if late_default is not None:
+                (work / "release-discovery").touch()
+            release.set()
+            stale = await old_save
+            late = await late_default if late_default is not None else None
+            if switch is not None:
+                await switch
+        if late is not None:
+            assert late.status_code == 503 and "directory changed" in late.text, late.text
+        assert stale.status_code == 409, stale.text
+        assert (await client.get(path)).json()["configuration_version"] == 0
+        saved = await client.patch(f"/api/sessions/{other}", json={**draft, "model": "fixture-next"})
+        assert saved.status_code == 200 and saved.json()["model"] == "fixture-next", saved.text
+        (work / "resume-overrides").touch()
+        launches = sum(row.get("method") == "session/new" for row in _wire(work))
+        assert (await _turn(address, bound, "again", "Keep the existing binding"))[-1]["content"]["status"] == "success"
+        assert [row["model"] for row in _wire(work) if "prompt" in row] == ["fixture", "fixture"]
+        if scenario == "refused":
+            retained = await client.get(endpoint, params=query)
+            assert retained.status_code == 200, retained.text
+            assert retained.json()["default_model"] == "fixture"
+            assert retained.json()["selected_model_verified"] is False, retained.text
+            assert sum(row.get("method") == "session/new" for row in _wire(work)) == launches
+            withdraw.unlink()
+            block = work / "block-discovery"
+            block.touch()
+            obsolete = asyncio.create_task(client.get(endpoint, params={**query, "refresh": "true"}))
+            host = work / "fixture-host-model"
+            try:
+                async with asyncio.timeout(3):
+                    while not any(row.get("waiting_for_discovery") for row in _wire(work)):
+                        await asyncio.sleep(.01)
+                block.unlink()
+                host.write_text("different-model")
+                new_default = await client.get(endpoint, params={**query, "model": "", "refresh": "true"})
+                assert new_default.status_code == 200 and new_default.json()["default_model"] == "different-model"
+            finally:
+                (work / "release-discovery").touch()
+                lost = await obsolete
+            assert lost.status_code == 503, lost.text
+            retained = await client.get(endpoint, params=query)
+            assert retained.status_code == 200 and retained.json()["selected_model_verified"] is False, retained.text
+            host.unlink()
+            confirmed = await client.get(endpoint, params={**query, "refresh": "true"})
+            assert confirmed.status_code == 200 and confirmed.json()["selected_model_verified"], confirmed.text
+        retry = await client.patch(path, json=draft)
+        assert retry.status_code == 200 and retry.json()["model"] == "fixture", retry.text
+
+
+@pytest.mark.parametrize("decision", ["refusal", "withdrawal"])
+async def test_antigravity_incidental_default_cannot_replace_a_target_decision(acp_installation, decision):
+    boot, _, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id, model="fixture", reasoning_effort="low")
+        bound = await _conversation(client, work, agent_id)
+        endpoint = f"/api/backends/{BACKEND}/models"
+        query = {"session_id": sid}
+        target = {**query, "model": "fixture", "refresh": "true"}
+        another = {**query, "model": "fixture-next", "refresh": "true"}
+        if decision == "refusal":
+            host = work / "fixture-host-model"
+            host.write_text("different-model")
+            refusal = work / "refuse-model-change"
+            refusal.write_text("rpc")
+            denied = await client.get(endpoint, params=target)
+            assert denied.status_code == 200 and denied.json()["selected_model_verified"] is False, denied.text
+            refusal.unlink()
+            host.unlink()
+        else:
+            withdraw = work / "discovery-close-withdraw"
+            withdraw.touch()
+            switched = await client.get(endpoint, params=another)
+            assert switched.status_code == 200 and switched.json()["selected_model_verified"], switched.text
+            assert "fixture" not in {item["id"] for item in switched.json()["models"]}
+            withdraw.unlink()
+
+        candidate = await client.get(endpoint, params=another)
+        assert candidate.status_code == 200 and candidate.json()["selected_model_verified"], candidate.text
+        assert "fixture" in {item["id"] for item in candidate.json()["models"]}
+        terminal = (await _turn(address, bound, "use-native-default", "Use the startup default"))[-1]["content"]
+        assert terminal["status"] == "success", terminal
+        prompt, = [row for row in _wire(work) if "prompt" in row]
+        assert prompt["model"] == "fixture"
+
+        saved = await client.get(endpoint, params={**query, "preview": json.dumps({
+            "mode": "saved", "settings": {"expected_backend": BACKEND, "expected_configuration_version": 0},
+        })})
+        assert saved.status_code == 200 and saved.json()["selected_model_verified"] is not True, saved.text
+        if decision == "refusal":
+            assert saved.json()["selected_model_verified"] is False
+            assert saved.headers["X-Model-Observed"] == denied.headers["X-Model-Observed"]
+        confirmed = await client.get(endpoint, params={**target, "model": ""})
+        assert confirmed.status_code == 200 and confirmed.json()["selected_model_verified"], confirmed.text
+        explicit = await client.get(endpoint, params={**query, "model": "fixture"})
+        assert explicit.status_code == 200 and explicit.json()["selected_model_verified"], explicit.text
+        assert explicit.headers["X-Model-Observed"] == confirmed.headers["X-Model-Observed"]
+
+
+@pytest.mark.parametrize("decision", ["withdrawal", "refusal"])
+async def test_antigravity_late_target_decision_survives_a_newer_switch(acp_installation, monkeypatch, decision):
+    boot, _, work, agent_id = acp_installation
+    collected, release = asyncio.Event(), asyncio.Event()
+    discover = antigravity.discover
+    old_target = "fixture-next" if decision == "withdrawal" else "fixture"
+
+    async def hold(binary, model, *args, **kwargs):
+        catalog = await discover(binary, model, *args, **kwargs)
+        if model == old_target and not collected.is_set():
+            assert catalog.withdrawn_default if decision == "withdrawal" else catalog.selected_model_verified is False
+            collected.set()
+            await release.wait()
+        return catalog
+
+    monkeypatch.setattr(antigravity, "discover", hold)
+    async with boot(mcp=False) as (client, _):
+        sid = await _conversation(client, work, agent_id)
+        other = await _conversation(client, work, agent_id)
+        endpoint = f"/api/backends/{BACKEND}/models"
+        query = {"session_id": sid, "refresh": "true"}
+        basis = {"expected_backend": BACKEND, "expected_configuration_version": 0}
+        draft = {**basis, "model": "fixture", "reasoning_effort": "low"}
+        path = f"/api/sessions/{sid}"
+        if decision == "withdrawal":
+            flags = [work / "discovery-close-withdraw"]
+            flags[0].touch()
+        else:
+            flags = [work / "fixture-host-model", work / "refuse-model-change"]
+            flags[0].write_text("different-model")
+            flags[1].write_text("rpc")
+
+        old = asyncio.create_task(client.get(endpoint, params={**query, "model": old_target}))
+        try:
+            await asyncio.wait_for(collected.wait(), 3)
+            for flag in flags:
+                flag.unlink()
+            switched = await client.get(endpoint, params={**query, "model": "fixture-alt"})
+            assert switched.status_code == 200 and switched.json()["selected_model_verified"], switched.text
+            assert "fixture" in {option["id"] for option in switched.json()["models"]}
+        finally:
+            release.set()
+            decided = await old
+
+        saved_other = await client.patch(f"/api/sessions/{other}", json={**basis, "model": "fixture-alt"})
+        assert saved_other.status_code == 200 and saved_other.json()["model"] == "fixture-alt", saved_other.text
+        assert sum(row.get("method") == "session/new" for row in _wire(work)) == 2
+
+        saved = await client.patch(path, json=draft)
+        if decision == "refusal":
+            assert saved.status_code == 400, saved.text
+            assert decided.status_code == 200 and decided.json()["selected_model_verified"] is False, decided.text
+            assert (await client.get(path)).json()["configuration_version"] == 0
+            assert sum(row.get("method") == "session/new" for row in _wire(work)) == 2
+            approved = await client.get(endpoint, params={**query, "model": ""})
+            assert approved.status_code == 200 and approved.json()["selected_model_verified"], approved.text
+            saved = await client.patch(path, json=draft)
+        assert saved.status_code == 200 and saved.json()["model"] == "fixture", saved.text
+        assert saved.json()["configuration_version"] == 1
+        assert sum(row.get("method") == "session/new" for row in _wire(work)) == 3
+
+
+async def test_antigravity_evicted_withdrawal_still_requires_a_final_selection(acp_installation, monkeypatch):
+    boot, _, work, agent_id = acp_installation
+    monkeypatch.setattr(harness_module, "_MODEL_CACHE_SIZE", 2)
+    async with boot(mcp=False) as (client, _):
+        sid = await _conversation(client, work, agent_id)
+        endpoint = f"/api/backends/{BACKEND}/models"
+        query = {"session_id": sid, "model": "fixture-next", "refresh": "true"}
+        withdraw = work / "discovery-close-withdraw"
+        withdraw.touch()
+        switched = await client.get(endpoint, params=query)
+        assert switched.status_code == 200 and switched.json()["selected_model_verified"], switched.text
+        assert "fixture" not in {option["id"] for option in switched.json()["models"]}
+        withdraw.unlink()
+        for name in ("first", "second"):
+            other = work / name
+            other.mkdir()
+            verified = await client.get(endpoint, params={"cwd": str(other), "model": ""})
+            assert verified.status_code == 200 and verified.json()["selected_model_verified"], verified.text
+        gc.collect()
+
+        returned = await client.get(endpoint, params=query)
+        assert returned.status_code == 200 and returned.json()["selected_model_verified"], returned.text
+        assert "fixture" in {option["id"] for option in returned.json()["models"]}
+        frames_before = sum(row.get("method") == "session/new" for row in _wire(work))
+        saved = await client.patch(f"/api/sessions/{sid}", json={
+            "expected_backend": BACKEND, "expected_configuration_version": 0,
+            "model": "fixture", "reasoning_effort": "low",
+        })
+        assert saved.status_code == 200 and saved.json()["model"] == "fixture", saved.text
+        assert saved.json()["configuration_version"] == 1
+        assert sum(row.get("method") == "session/new" for row in _wire(work)) == frames_before + 1
+
+
+@pytest.mark.parametrize(("requested", "restore"), [("fixture", False), ("", True), ("fixture", True)])
+async def test_antigravity_new_startup_controls_disqualify_conflicting_inflight_controls(
+    acp_installation, requested, restore,
+):
+    boot, _, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, _):
+        sid = await _conversation(client, work, agent_id)
+        endpoint = f"/api/backends/{BACKEND}/models"
+        query = {"session_id": sid, "model": requested}
+        block = work / "block-discovery"
+        block.touch()
+        reduced = work / "low-only"
+        old = asyncio.create_task(client.get(endpoint, params=query))
+        try:
+            async with asyncio.timeout(3):
+                while not any(row.get("waiting_for_discovery") for row in _wire(work)):
+                    await asyncio.sleep(.01)
+            block.unlink()
+            reduced.touch()
+            switched = await client.get(endpoint, params={**query, "model": "fixture-alt"})
+            assert switched.status_code == 200 and switched.json()["selected_model_verified"], switched.text
+            if restore:
+                reduced.unlink()
+                switched_again = await client.get(endpoint, params={**query, "model": "fixture-next"})
+                assert switched_again.status_code == 200 and switched_again.json()["selected_model_verified"], switched_again.text
+        finally:
+            (work / "release-discovery").touch()
+            delayed = await old
+        before = sum(row.get("method") == "session/new" for row in _wire(work))
+        effort = "high" if restore else "low"
+        saved = await client.patch(f"/api/sessions/{sid}", json={
+            "expected_backend": BACKEND, "expected_configuration_version": 0,
+            "model": "fixture", "reasoning_effort": effort,
+        })
+        after = sum(row.get("method") == "session/new" for row in _wire(work))
+        assert delayed.status_code == 503 and "directory changed" in delayed.text, (delayed.text, before, after)
+        assert saved.status_code == 200 and saved.json()["configuration_version"] == 1, saved.text
+        assert saved.json()["model"] == "fixture" and saved.json()["reasoning_effort"] == effort
+        assert after == before + 1
+
+
+async def test_antigravity_late_startup_controls_invalidate_only_conflicting_older_evidence(acp_installation, monkeypatch):
+    boot, _, work, agent_id = acp_installation
+    collected, release = asyncio.Event(), asyncio.Event()
+    discover = antigravity.discover
+
+    async def hold_reduction(binary, model, *args, **kwargs):
+        catalog = await discover(binary, model, *args, **kwargs)
+        if model == "fixture-alt":
+            collected.set()
+            await release.wait()
+        return catalog
+
+    monkeypatch.setattr(antigravity, "discover", hold_reduction)
+    async with boot(mcp=False) as (client, _):
+        sid = await _conversation(client, work, agent_id)
+        endpoint = f"/api/backends/{BACKEND}/models"
+        query = {"session_id": sid}
+        blocked = work / "block-discovery"
+        reduced = work / "low-only"
+        blocked.touch()
+        old = asyncio.create_task(client.get(endpoint, params={**query, "model": ""}))
+        switch = None
+        try:
+            async with asyncio.timeout(3):
+                while not any(row.get("waiting_for_discovery") for row in _wire(work)):
+                    await asyncio.sleep(.01)
+            blocked.unlink()
+            reduced.touch()
+            switch = asyncio.create_task(client.get(endpoint, params={**query, "model": "fixture-alt"}))
+            await asyncio.wait_for(collected.wait(), 3)
+            reduced.unlink()
+            confirmed = await client.get(endpoint, params={**query, "model": "fixture", "refresh": "true"})
+            assert confirmed.status_code == 200 and confirmed.json()["selected_model_verified"], confirmed.text
+            restored = await client.get(endpoint, params={**query, "model": "fixture-next", "refresh": "true"})
+            assert restored.status_code == 200 and restored.json()["selected_model_verified"], restored.text
+        finally:
+            release.set()
+            if switch is not None:
+                await switch
+            (work / "release-discovery").touch()
+            delayed = await old
+        assert delayed.status_code == 503 and "directory changed" in delayed.text, delayed.text
+        reused = await client.get(endpoint, params={**query, "model": "fixture"})
+        assert reused.status_code == 200 and reused.headers["X-Model-Observed"] == confirmed.headers["X-Model-Observed"]
+        saved = await client.patch(f"/api/sessions/{sid}", json={
+            "expected_backend": BACKEND, "expected_configuration_version": 0,
+            "model": "fixture", "reasoning_effort": "high",
+        })
+        assert saved.status_code == 200 and saved.json()["configuration_version"] == 1, saved.text
+        assert sum(row.get("method") == "session/new" for row in _wire(work)) == 4
 
 
 @pytest.mark.parametrize("fault", ["stall", "chdir", "conflict", "effort"])
@@ -1318,6 +1759,8 @@ async def test_antigravity_target_refusal_survives_default_change_during_final_a
     resolve = deps.resolve_viewer_run_authority
     entered, release = asyncio.Event(), asyncio.Event()
     held_task = None
+    now = 100.0
+    monkeypatch.setattr(harness_module, "time", SimpleNamespace(monotonic=lambda: now))
 
     async def receive_catalog(*args, **kwargs):
         nonlocal held_task
@@ -1334,6 +1777,7 @@ async def test_antigravity_target_refusal_survives_default_change_during_final_a
 
     async with boot(mcp=False) as (client, _):
         sid = await _conversation(client, work, agent_id, model="fixture-next", reasoning_effort="low")
+        now = 110
         monkeypatch.setattr(harness, "discover_model_settings", receive_catalog)
         monkeypatch.setattr(deps, "resolve_viewer_run_authority", hold_authorization)
         (work / "refuse-model-change").write_text("rpc")
@@ -1343,6 +1787,7 @@ async def test_antigravity_target_refusal_survives_default_change_during_final_a
         }))
         try:
             await asyncio.wait_for(entered.wait(), 3)
+            now = 120
             (work / "fixture-host-effort").write_text("high")
             newer = await client.get(endpoint, params={"session_id": sid, "model": "", "refresh": "true"})
             assert newer.status_code == 200 and newer.json()["default_reasoning_effort"] == "high", newer.text
@@ -1353,6 +1798,8 @@ async def test_antigravity_target_refusal_survives_default_change_during_final_a
         body = denied.json()
         assert body["selected_model_verified"] is False and body["default_reasoning_effort"] == "high"
         assert body["models"] == [] and body["models_verified"] is False
+        assert float(denied.headers["X-Model-Observed"]) == 110
+        assert denied.headers["X-Model-Valid-Ms"] == "50000"
         probes = sum(frame.get("method") == "session/new" for frame in _wire(work))
         saved = await client.get(endpoint, params={
             "session_id": sid, "preview": json.dumps({"mode": "saved", "settings": {
@@ -1810,7 +2257,7 @@ async def test_antigravity_save_does_not_spawn_after_bearer_revocation(acp_insta
         assert not _wire(paths_for(owner).workspace)
 
 
-async def test_antigravity_model_read_accepts_a_live_mcp_scope(acp_installation):
+async def test_antigravity_model_read_rejects_a_live_mcp_scope(acp_installation):
     boot, db, work, agent_id = acp_installation
     owner = (await db.get_agent(agent_id))["user_id"]
     async with boot() as (client, _):
@@ -1823,6 +2270,8 @@ async def test_antigravity_model_read_accepts_a_live_mcp_scope(acp_installation)
         headers = {"Authorization": f"Bearer {scope}"}
         try:
             response = await client.get(endpoint, params=params, headers=headers)
+            assert response.status_code == 401
+            response = await client.get(endpoint, params=params)
             assert response.status_code == 200, response.text
             assert response.json()["models_verified"] is True
         finally:

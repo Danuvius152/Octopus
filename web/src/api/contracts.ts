@@ -5189,6 +5189,8 @@ export interface components {
              * @default false
              */
             custom: boolean;
+            /** Authorize Url */
+            authorize_url?: string | null;
             /** Setup Url */
             setup_url?: string | null;
             /**
@@ -15118,7 +15120,9 @@ export interface operations {
     };
     list_catalog_api_connectors_catalog_get: {
         parameters: {
-            query?: never;
+            query?: {
+                token?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -15134,11 +15138,22 @@ export interface operations {
                     "application/json": components["schemas"]["ConnectorCatalogEntry"][];
                 };
             };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
         };
     };
     get_oauth_client_api_connectors__kind__oauth_client_get: {
         parameters: {
-            query?: never;
+            query?: {
+                token?: string | null;
+            };
             header?: never;
             path: {
                 kind: string;
@@ -15538,9 +15553,7 @@ export interface operations {
     };
     get_token_api_connectors__installation_id__token_get: {
         parameters: {
-            query?: {
-                token?: string | null;
-            };
+            query?: never;
             header?: never;
             path: {
                 installation_id: string;
@@ -15571,9 +15584,7 @@ export interface operations {
     };
     mark_needs_reconnect_api_connectors__installation_id__mark_needs_reconnect_post: {
         parameters: {
-            query?: {
-                token?: string | null;
-            };
+            query?: never;
             header?: never;
             path: {
                 installation_id: string;
@@ -16002,7 +16013,9 @@ export interface operations {
     };
     list_backends_api_backends_get: {
         parameters: {
-            query?: never;
+            query?: {
+                token?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -16016,6 +16029,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BackendCatalog"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

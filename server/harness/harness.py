@@ -64,13 +64,6 @@ type _ModelKey = tuple[Hashable, str | None, Hashable, str | None]
 type _NativeModelScope = tuple[Hashable, Hashable]
 
 
-def _remember[K, V](cache: dict[K, tuple[float, V]], key: K, value: V, *, observed_at: float) -> None:
-    cache.pop(key, None)
-    if len(cache) >= _MODEL_CACHE_SIZE:
-        del cache[next(iter(cache))]
-    cache[key] = observed_at + _MODEL_CACHE_TTL, value
-
-
 @dataclass
 class _ModelDiscoveryFlight:
     task: asyncio.Task[ModelSettings]
@@ -84,21 +77,60 @@ class _ModelDiscoveryState:
     # order, in contrast, belongs to the shared native target.
     generations: dict[Hashable, object] = field(default_factory=dict)
     published_at: float = float("-inf")
+    # A host lookup may only learn which target it observed at completion.
+    observed_targets: dict[str, _ModelTargetState] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class _ModelObservation:
     catalog: ModelSettings
     launched_at: float
+    expires_at: float
+    model: str | None
+    target: _ModelTargetState | None
+    # Keep startup control changes available to overlapping observations.
+    startup_target: _ModelTargetState | None
 
     @property
     def refused(self) -> bool:
         return self.catalog.models_verified is True and self.catalog.selected_model_verified is False
 
+    @property
+    def superseded(self) -> bool:
+        if self.target is None:
+            return False
+        if self.refused:
+            return self.target.confirmed_at > self.launched_at
+        if self.catalog.selected_model_verified is not True:
+            return False
+        return self.target.unavailable_at > self.launched_at or (
+            self.target.startup_conflict_at(tuple(self.catalog.efforts_for(self.model))) > self.launched_at
+        )
+
 
 @dataclass
-class _ModelConfirmation:
-    launched_at: float = float("-inf")
+class _ModelTargetState:
+    confirmed_at: float = float("-inf")
+    unavailable_at: float = float("-inf")
+    latest_startup: tuple[float, tuple[str, ...]] | None = None
+    other_startup_at: float = float("-inf")
+
+    def observe_startup(self, launched_at: float, efforts: tuple[str, ...]) -> None:
+        latest = self.latest_startup
+        if latest is None:
+            self.latest_startup = (launched_at, efforts)
+        elif launched_at >= latest[0]:
+            # Retain the most recent launch with efforts different from the
+            # latest list, so restored values cannot revive an older proof.
+            if efforts != latest[1]:
+                self.other_startup_at = latest[0]
+            self.latest_startup = (launched_at, efforts)
+        elif efforts != latest[1]:
+            self.other_startup_at = max(self.other_startup_at, launched_at)
+
+    def startup_conflict_at(self, efforts: tuple[str, ...]) -> float:
+        latest = self.latest_startup
+        return latest[0] if latest is not None and efforts != latest[1] else self.other_startup_at
 
 
 @dataclass
@@ -115,13 +147,17 @@ class _ExecutionModelState:
 class _NativeModelState:
     scope: _NativeModelScope
     directory_revision: str
-    # A switch learns the default model only after launch. A refresh in
-    # this context fences its incidental result even if the refresh fails.
-    refresh_generation: object = field(default_factory=object)
     current: tuple[float, NativeModelDefaults] | None = None
     execution: _ExecutionModelState | None = None
-    # Only cached and in-flight target observations keep confirmations alive.
-    confirmations: WeakValueDictionary[str, _ModelConfirmation] = field(default_factory=WeakValueDictionary)
+    # Retain selection history while an observation or producer can still use it.
+    targets: WeakValueDictionary[str, _ModelTargetState] = field(default_factory=WeakValueDictionary)
+
+    def target(self, model: str) -> _ModelTargetState:
+        state = self.targets.get(model)
+        if state is None:
+            state = _ModelTargetState()
+            self.targets[model] = state
+        return state
 
 
 class Harness:
@@ -130,7 +166,7 @@ class Harness:
     def __init__(self, profile: RuntimeProfile) -> None:
         self.profile = profile
         self._processes = ManagedProcesses(profile.backend)
-        self._model_settings_cache: dict[_ModelKey, tuple[float, _ModelObservation]] = {}
+        self._model_settings_cache: dict[_ModelKey, _ModelObservation] = {}
         self._native_model_defaults: dict[_NativeModelScope, _NativeModelState] = {}
         self._revision_key = secrets.token_bytes(32)
         # The cache and outstanding producers/evidence own these states. A
@@ -226,10 +262,7 @@ class Harness:
         revision = identity(working_dir)
         context = (scope, working_dir, revision)
         native = self._native_model_state((scope, revision))
-        confirmation = native.confirmations.get(model) if model else None
-        if model and confirmation is None:
-            confirmation = _ModelConfirmation()
-            native.confirmations[model] = confirmation
+        requested_target = native.target(model) if model else None
         expected = os.fstat(directory_fd) if directory_fd is not None else None
 
         def verify_revision(executable: str | None = None) -> None:
@@ -261,26 +294,22 @@ class Harness:
                 # Read the latest authoritative directory at publication.
                 # Neither target controls nor a fresh lifetime travel with it.
                 latest = max((
-                    (expires, item) for cached_key, (expires, item) in self._model_settings_cache.items()
-                    if cached_key[:3] == context and expires > now and item.catalog.models_verified is True
+                    item for cached_key, item in self._model_settings_cache.items()
+                    if cached_key[:3] == context and item.expires_at > now and item.catalog.models_verified is True
                     and host_pair_matches(item.catalog)
-                ), key=lambda entry: entry[1].launched_at, default=None)
+                ), key=lambda item: item.launched_at, default=None)
                 names = ModelSettings()
                 names.directory_revision = native.directory_revision
                 if latest is not None:
-                    expires, item = latest
-                    for model_option in item.catalog.models:
+                    for model_option in latest.catalog.models:
                         names.add_model(ModelOption(model_option.id, model_option.name), visible=True)
-                    names.observed_at = item.launched_at
-                    names.remaining_ms = lambda: remaining_ms(expires)
+                    names.observed_at = latest.launched_at
+                    names.remaining_ms = lambda: remaining_ms(latest.expires_at)
                 return names
 
             projection = ModelSettings()
             projection.current_projection = visible_names
             return projection
-
-        def superseded_refusal(observation: _ModelObservation) -> bool:
-            return observation.refused and confirmation is not None and confirmation.launched_at > observation.launched_at
 
         def with_cached_defaults(result: ModelSettings) -> ModelSettings:
             if cached_defaults is not None:
@@ -302,22 +331,22 @@ class Harness:
         # must see the same controls, including a reduced effort list.
         host_lookup = self.backend == "antigravity-cli" and model == ""
         lookup_key = (*context, native.current[1].model) if host_lookup and native.current else key
-        cached = self._model_settings_cache.get(lookup_key)
-        if not refresh and cached is not None and cached[0] > time.monotonic():
-            observed = cached[1]
+        observed = self._model_settings_cache.get(lookup_key)
+        if not refresh and observed is not None and observed.expires_at > time.monotonic() and not observed.superseded:
             if observed.refused:
-                if not host_lookup and not superseded_refusal(observed):
+                if not host_lookup:
                     return observed.catalog
             elif host_pair_matches(observed.catalog):
                 return observed.catalog
         if cached_only:
             return with_cached_defaults(self.model_settings(credential))
 
+        def retain_for_host(model: str, target: _ModelTargetState) -> None:
+            if host := self._model_discovery_states.get((*context, "")):
+                host.observed_targets[model] = target
+
         async def publish(active: _ModelDiscoveryState) -> ModelSettings:
             launched_at = time.monotonic()
-            if refresh:
-                native.refresh_generation = object()
-            generation = native.refresh_generation
             execution = None
 
             def capture_probe_launch(executable: str) -> None:
@@ -339,86 +368,91 @@ class Harness:
                 defaults = NativeModelDefaults(catalog.default_model, catalog.default_reasoning_effort)
                 self._remember_native_model_defaults(native, launched_at, defaults, execution=execution)
                 catalog.native_evidence = self._native_evidence(execution, launched_at, defaults)
-            initial, catalog.initial_catalog = catalog.initial_catalog, None
-            if (catalog.default_model and generation is native.refresh_generation
-                    and native.current is not None and native.current[0] == launched_at
-                    and launched_at >= active.published_at):
-                initial_key = (*context, catalog.default_model)
-                previous = self._model_settings_cache.get(initial_key)
-                pending = self._model_discovery_states.get(initial_key)
+            if (catalog.default_model and (catalog.withdrawn_default or catalog.startup_efforts is not None)
+                    and time.monotonic() < launched_at + _MODEL_CACHE_TTL):
+                default_target = native.target(catalog.default_model)
+                retain_for_host(catalog.default_model, default_target)
                 if catalog.withdrawn_default:
-                    # An in-progress save rechecks this key before commit.
-                    if previous is not None and previous[1].launched_at <= launched_at:
-                        del self._model_settings_cache[initial_key]
-                    if pending is not None:
-                        pending.published_at = max(pending.published_at, launched_at)
-                    if host := self._model_discovery_states.get((*context, "")):
-                        host.published_at = max(host.published_at, launched_at)
-                # Unchanged controls retain their original lifetime. A new
-                # effort list must also disqualify a pending save of the old one.
-                elif initial is not None and (
-                    previous is None or previous[0] <= launched_at or previous[1].refused
-                    or not host_pair_matches(previous[1].catalog)
-                    or previous[1].catalog.efforts_for(initial.default_model) != initial.efforts_for(initial.default_model)
-                ):
-                    initial.native_evidence = catalog.native_evidence
-                    record(initial_key, initial, launched_at, pending)
+                    default_target.unavailable_at = max(default_target.unavailable_at, launched_at)
+                elif catalog.startup_efforts is not None:
+                    default_target.observe_startup(launched_at, catalog.startup_efforts)
             target_key = (*context, catalog.default_model) if host_lookup and catalog.default_model else key
             record(target_key, catalog, launched_at, active)
             return catalog
 
         def record(target_key: _ModelKey, catalog: ModelSettings, launched_at: float,
-                   active: _ModelDiscoveryState | None = None) -> None:
-            observation = _ModelObservation(catalog, launched_at)
+                   active: _ModelDiscoveryState) -> None:
+            target_model = target_key[3]
+            target = requested_target
+            if target_key != key and target_model:
+                target = native.target(target_model)
+            startup_target = native.target(catalog.default_model) if catalog.default_model else None
+            observation = _ModelObservation(catalog, launched_at, launched_at + _MODEL_CACHE_TTL,
+                                            target_model, target, startup_target)
             catalog.directory_revision = native.directory_revision
             # An incomplete effort can explain a failed preview, but cannot
             # replace good controls. A complete target refusal can.
             authoritative = catalog.unverified_control is None and (
                 catalog.models_verified is True or catalog.catalog_error is None
             )
+            if authoritative:
+                catalog.observed_at = observation.launched_at
+                catalog.remaining_ms = lambda: remaining_ms(observation.expires_at)
 
             def project() -> ModelSettings:
                 verify_revision()
-                if catalog.remaining_ms is not None and not catalog.remaining_ms():
+                if authoritative and time.monotonic() >= observation.expires_at:
                     raise HarnessOneshotError("unavailable", "Model verification expired. Check the current settings again.")
+                refusal_projection = bool(target_key[3]) and observation.refused and not host_pair_matches(catalog)
+                if catalog.native_evidence is not None and not refusal_projection:
+                    self._verify_native_pair(native, launched_at, catalog.native_evidence.defaults)
                 latest = self._model_settings_cache.get(target_key)
                 if (authoritative and catalog.models_verified is True and latest is None
-                        or (latest is not None and latest[1].launched_at > observation.launched_at and latest[1].catalog != catalog)
-                        or superseded_refusal(observation)):
+                        or (latest is not None and latest.launched_at > observation.launched_at and latest.catalog != catalog)
+                        or observation.superseded):
                     raise HarnessOneshotError("unavailable", "The model directory changed during verification. Try again.")
-                if target_key[3] and observation.refused and not host_pair_matches(catalog):
+                if refusal_projection:
                     # The refusal still applies to the explicit target. Its
                     # model list and options belong to a superseded snapshot.
                     assert native.current is not None
                     _, current = native.current
-                    return ModelSettings(
+                    refusal = ModelSettings(
                         default_model=current.model, default_reasoning_effort=current.reasoning_effort,
                         reasoning_effort_support="unknown", models_verified=False,
                         selected_model_verified=False, catalog_error=catalog.catalog_error,
                     )
-                if catalog.native_evidence is not None:
-                    self._verify_native_pair(native, launched_at, catalog.native_evidence.defaults)
+                    refusal.directory_revision = native.directory_revision
+                    refusal.observed_at = catalog.observed_at
+                    refusal.remaining_ms = catalog.remaining_ms
+                    refusal.current_projection = project
+                    return refusal
                 return catalog
 
             catalog.current_projection = project
-            if authoritative and (active is None or observation.launched_at >= active.published_at):
-                # Refresh generations isolate callers. Only a newer
-                # authoritative observation can displace the evidence.
-                if active is not None:
-                    active.published_at = observation.launched_at
-                # The two request forms have separate producers. Preserve
-                # ordering even if this cache entry is evicted before the
-                # other producer finishes.
-                if self.backend == "antigravity-cli" and target_key[3] == catalog.default_model and catalog.default_model:
-                    alias = target_key if host_lookup else (*context, "")
-                    if other := self._model_discovery_states.get(alias):
-                        other.published_at = max(other.published_at, launched_at)
-                previous = self._model_settings_cache.get(target_key)
-                if previous is None or observation.launched_at >= previous[1].launched_at:
-                    _remember(self._model_settings_cache, target_key, observation, observed_at=observation.launched_at)
-                    expires = self._model_settings_cache[target_key][0]
-                    catalog.observed_at = launched_at
-                    catalog.remaining_ms = lambda: remaining_ms(expires)
+            if not authoritative or time.monotonic() >= observation.expires_at:
+                return
+            if observation.refused and target is not None and target_model is not None:
+                target.unavailable_at = max(target.unavailable_at, launched_at)
+                retain_for_host(target_model, target)
+            if (observation.superseded or launched_at < active.published_at
+                    or (catalog.selected_model_verified is True and not host_pair_matches(catalog))):
+                return
+            # The two request forms have separate producers. Preserve
+            # ordering if this cache entry is evicted during another probe.
+            active.published_at = launched_at
+            if self.backend == "antigravity-cli" and target_model == catalog.default_model and catalog.default_model:
+                alias = target_key if host_lookup else (*context, "")
+                if other := self._model_discovery_states.get(alias):
+                    other.published_at = max(other.published_at, launched_at)
+            previous = self._model_settings_cache.get(target_key)
+            if previous is not None and launched_at < previous.launched_at:
+                return
+            if target is not None and catalog.selected_model_verified is True:
+                target.confirmed_at = max(target.confirmed_at, launched_at)
+            self._model_settings_cache.pop(target_key, None)
+            if len(self._model_settings_cache) >= _MODEL_CACHE_SIZE:
+                del self._model_settings_cache[next(iter(self._model_settings_cache))]
+            self._model_settings_cache[target_key] = observation
 
         return await self._model_discovery_flight(
             key, (flight_authority, native_defaults_only), publish, refresh=refresh, directory_fd=directory_fd,
@@ -556,9 +590,6 @@ class Harness:
     ) -> None:
         if execution is not None:
             execution.observe(started, defaults)
-        confirmation = state.confirmations.get(defaults.model)
-        if confirmation is not None:
-            confirmation.launched_at = max(confirmation.launched_at, started)
         previous = state.current
         # A slower target-model probe can complete after a more recent new.
         if previous is not None and started < previous[0]:
@@ -597,14 +628,14 @@ class Harness:
                       before_spawn: Callable[[str], None] | None = None) -> ManagedProbeRunner:
         async def probe[T](
             argv: list[str], options: dict[str, Any], collect: Callable[[asyncio.subprocess.Process], Awaitable[T]],
-            /, *, interactive: bool = False, stream_limit: int = DEFAULT_STREAM_LIMIT,
+            /, *, interactive: bool = False, stream_limit: int = DEFAULT_STREAM_LIMIT, discard_stderr: bool = False,
         ) -> T:
             if authorize is None:
                 raise HarnessOneshotError("unauthorized", "A subprocess probe requires a captured launch authorization")
             return await self._processes.run(operation, argv, self._bind_working_dir(options, working_dir), collect,
                 authorize=authorize, diagnostic_secrets=(settings.auth_token, credential.secret if credential else ""),
                 interactive=interactive, stream_limit=stream_limit, require_cwd_authorization=True,
-                before_spawn=before_spawn if interactive else None)
+                before_spawn=before_spawn if interactive else None, discard_stderr=discard_stderr)
 
         return probe
 

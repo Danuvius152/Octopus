@@ -2,13 +2,54 @@
 
 import asyncio
 import sqlite3
+from contextlib import asynccontextmanager, contextmanager
 from types import SimpleNamespace
+from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
 import httpx._api
 import pytest
 
 from server.mcp_servers.connectors import _shared, github
+
+
+@asynccontextmanager
+async def connector_run(db, agent, *, input_gate=None):
+    """Capture the same Agent selection and HTTP routes as a session Run."""
+    from server.db.tool_grants import ToolGrant
+    from server.harness.assembly import _http_entries
+    from server.mcp_identity import register_run, revoke_run
+
+    sid, lease = uuid4().hex, uuid4().hex
+    owner = agent["user_id"]
+    grant = ToolGrant(db, agent["id"], owner, frozenset(), lambda: None, lambda: True)
+    await db.capture_run_agent(grant)
+    entries = _http_entries([], grant.connectors, sid, owner, run_lease_id=lease, transport_only=input_gate is not None)
+    routes = frozenset((urlsplit(e.url).path, e.installation_id) for e in entries)
+    register_run(lease, sid, owner, None, input_gate=input_gate, tools=grant, input_routes=routes)
+    try:
+        yield entries
+    finally:
+        revoke_run(lease)
+
+
+@contextmanager
+def connector_entry(entry, name="request"):
+    """Enter a selected host tool for tests that control the loopback hop."""
+    from server.mcp_identity import (
+        entered_tool,
+        reset_current_scope,
+        set_current_scope,
+        verify,
+    )
+
+    marker = set_current_scope(verify(entry.credential))
+    try:
+        with entered_tool(urlsplit(entry.url).path.split("/")[-2], name):
+            yield
+    finally:
+        reset_current_scope(marker)
 
 
 def capture_rejected_secret(monkeypatch, connection, installation_id, *secrets):

@@ -2103,3 +2103,32 @@ it("keeps compact's original GET identity without clearing a newly edited versio
   expect(requests.map(request => request.method)).toEqual(["POST", "GET", "GET"]);
   expect(requests[2].url).toBe(requests[1].url);
 });
+
+it("P2-06: never starts an attachment upload before or during discard of damaged draft storage", async () => {
+  const posts: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: unknown, init?: RequestInit) => {
+    const path = String(url);
+    if (init?.method === "POST" && path.endsWith("/attachments")) {
+      posts.push(path);
+      return Response.json({ id: "manual-upload", name: "new.txt" });
+    }
+    return Response.json([]);
+  }));
+  sessionStorage.setItem(snapshotKey, "{");
+  mount();
+  // Pre-identity attachment while damaged constrained key exists.
+  pickFile();
+  expect(posts).toEqual([]);
+  confirmIdentity();
+  expect(screen.getByRole("button", { name: discardDamage })).toBeVisible();
+  // Post-identity attachment while damaged protection is active.
+  expect(posts).toEqual([]);
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: discardDamage })); });
+  // Discard synchronously pauses pending files before restorePending flips false.
+  expect(posts).toEqual([]);
+  const upload = screen.getByRole("button", { name: "Upload new.txt" });
+  expect(upload).toBeEnabled();
+  await act(async () => { fireEvent.click(upload); });
+  expect(posts).toHaveLength(1);
+});

@@ -992,21 +992,21 @@ def verify_storage(config: Settings) -> dict:
 
 def _verify_registered_wikis(config: Settings) -> list[dict]:
     """One complete registration/ledger check across publication phases."""
-    from .service_installation import _registered_vaults
+    from .service_installation import _wiki_registration_candidates
     from .wiki.protocols import read_registration
+    from .wiki.store import WikiError
 
-    registered = list(_registered_vaults(config))
-    states = [Path(config.wiki_dir)]
-    users = Path(config.users_root)
-    if users.is_dir():
-        states.extend(path / "wiki" for path in users.iterdir() if path.is_dir())
-    expected = {state.resolve() for state in states
-                if (state / "config.json").exists() or (state / "config.json").is_symlink()}
-    if expected != {state for _, state in registered}:
-        raise RuntimeError("An existing Wiki registration could not be verified; retain its configuration")
     ledgers = []
-    for _root, state in registered:
-        registration = read_registration(state)
+    for state in _wiki_registration_candidates(config):
+        file = state / "config.json"
+        try:
+            file.lstat()
+        except FileNotFoundError:
+            continue
+        try:
+            registration = read_registration(state)
+        except WikiError as error:
+            raise RuntimeError(f"Wiki registration could not be verified at {file}: {error}") from error
         with _reader(state / "index.sqlite3") as db:
             version = verify_wiki(db, registration)
         ledgers.append({"schema_version": version, "protocols_complete": True})

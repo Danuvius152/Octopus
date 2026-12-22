@@ -4,22 +4,11 @@
  * own UI was fully branded.
  */
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render } from "@testing-library/react";
 
 import { AppIcon } from "./AppIcon";
 import { useSessionStore } from "../stores/sessionStore";
-
-// Records what the component asked to be primed, which is the behaviour under
-// test — see the cookie-path note in the test below.
-const primed: string[] = [];
-vi.mock("../api/applications", () => ({
-  primeAppCookie: (t: string) => primed.push(t),
-}));
-
-beforeEach(() => {
-  primed.length = 0;
-});
 
 afterEach(cleanup);
 
@@ -59,6 +48,16 @@ describe("AppIcon", () => {
     );
   });
 
+  it("encodes app id and each relative icon segment once while preserving directory hierarchy", () => {
+    const { container } = render(
+      <AppIcon app={app({ id: "app/1%20", icon_src: "assets/my icon%20file.svg" })} />
+    );
+    const img = container.querySelector("img");
+    expect(img?.getAttribute("src")).toBe(
+      "/apps/app%2F1%2520/assets/my%20icon%2520file.svg?v=2026-09-15T10%3A00%3A00Z"
+    );
+  });
+
   it("uses an inline data URI verbatim", () => {
     const uri = "data:image/svg+xml,%3Csvg%3E%3C/svg%3E";
     const { container } = render(<AppIcon app={app({ icon_src: uri })} />);
@@ -86,7 +85,7 @@ describe("AppIcon", () => {
   });
 });
 
-describe("AppIcon failure and auth", () => {
+describe("AppIcon file requests", () => {
   it("falls back to the glyph when the image fails to load", () => {
     // A torn-image placeholder in the sidebar is worse than the fallback it
     // replaced — this is what a 401 or a deleted file looks like.
@@ -97,28 +96,30 @@ describe("AppIcon failure and auth", () => {
     expect(container.textContent).toBe("🪟");
   });
 
-  it("primes the app cookie for a file icon, since an <img> can't send a header", () => {
-    // Asserted on the call rather than document.cookie: the cookie is scoped
-    // to `path=/apps`, and jsdom only exposes cookies matching the current
-    // path, so reading it back from "/" would be empty either way.
-    useSessionStore.setState({ token: "tok-123" });
-    render(<AppIcon app={app({ icon_src: "icon.svg" })} />);
-    expect(primed).toEqual(["tok-123"]);
+  it("requests a new icon path or build version after the previous image failed", () => {
+    const { container, rerender } = render(<AppIcon app={app({ icon_src: "gone.svg" })} />);
+    fireEvent.error(container.querySelector("img")!);
+    expect(container.querySelector("img")).toBeNull();
+
+    rerender(<AppIcon app={app({ icon_src: "replacement.svg" })} />);
+    expect(container.querySelector("img")?.getAttribute("src")).toContain("/replacement.svg?");
+    fireEvent.error(container.querySelector("img")!);
+
+    rerender(<AppIcon app={app({ icon_src: "replacement.svg", last_built_at: "new-build" })} />);
+    expect(container.querySelector("img")?.getAttribute("src")).toBe("/apps/a1/replacement.svg?v=new-build");
   });
 
-  it("does not prime anything for an inline icon", () => {
-    // No request is made at all, so there is nothing to authenticate.
-    useSessionStore.setState({ token: "tok-123" });
-    const { container } = render(
-      <AppIcon app={app({ icon_src: "data:image/svg+xml,%3Csvg%3E%3C/svg%3E" })} />
-    );
-    expect(container.querySelector("img")?.getAttribute("src")).toContain("data:");
-    expect(primed).toEqual([]);
-  });
-
-  it("does not prime anything for an emoji", () => {
-    useSessionStore.setState({ token: "tok-123" });
-    render(<AppIcon app={app({ icon: "💠", icon_src: "icon.svg" })} />);
-    expect(primed).toEqual([]);
+  it("mounts and remounts a file icon without writing a login cookie", () => {
+    const current = useSessionStore.getState().token;
+    useSessionStore.setState({ token: "stale-account-token" });
+    const write = vi.spyOn(document, "cookie", "set");
+    try {
+      const { rerender } = render(<AppIcon key="old" app={app({ icon_src: "icon.svg" })} />);
+      rerender(<AppIcon key="new" app={app({ icon_src: "icon.svg" })} />);
+      expect(write).not.toHaveBeenCalled();
+    } finally {
+      write.mockRestore();
+      useSessionStore.setState({ token: current });
+    }
   });
 });

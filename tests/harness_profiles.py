@@ -24,7 +24,7 @@ class JsonlProcessDriver(ClaudeDriver):
 class PrivateModel:
     """A Python peer whose script writes only to the test's private paths."""
 
-    def __init__(self, script: Path, monkeypatch, consumers, *, workspace: Path | None = None):
+    def __init__(self, script: Path, monkeypatch, *, workspace: Path | None = None):
         from server import fork_helpers
         from server.harness import run
 
@@ -32,7 +32,6 @@ class PrivateModel:
         work = self.workspace = (workspace or script.parent).resolve(strict=True)
         self.processes: list[asyncio.subprocess.Process] = []
         self._launches: Counter[tuple[str, ...]] = Counter()
-        self._consumers = consumers
         self._pending: dict[int, tuple[dict[str, str], tuple[str, ...]]] = {}
         prepare = run.prepare_spawn
         spawn = asyncio.create_subprocess_exec
@@ -95,18 +94,12 @@ class PrivateModel:
         return not self._pending and len(self.processes) == self._launches.total()
 
     async def retire(self) -> None:
-        forced = False
         for process in self.processes:
             if process.returncode is None:
-                forced = True
                 process.kill()
             await asyncio.wait_for(process.wait(), 3)
             assert not Path(f"/proc/{process.pid}").exists()
             assert not group_exists(process.pid)
-        # Publish only after every observed process and its group have exited.
-        if not forced and self.confirmed():
-            for command, count in self._launches.items():
-                self._consumers[str(self.workspace), *command] = count
 
 
 def oneshot_with_builder(profile: RuntimeProfile, build: Callable) -> OneshotAdapter:

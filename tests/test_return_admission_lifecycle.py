@@ -60,7 +60,7 @@ async def test_archived_deletion_retries_after_a_postcommit_hook_fails(work_runt
     db = manager.db
     monkeypatch.setattr(db, "_session_delete_hooks", [fail_once, *db._session_delete_hooks])
     assert (await client.delete(path, params=params, headers=foreign)).status_code == 404
-    assert (await client.delete(path, params=params, headers=mcp)).status_code == 403
+    assert (await client.delete(path, params=params, headers=mcp)).status_code == 401
     assert (await client.delete(path)).status_code == 404
     with pytest.raises(OSError, match="deletion hook failed"):
         await client.delete(path, params=params)
@@ -70,7 +70,7 @@ async def test_archived_deletion_retries_after_a_postcommit_hook_fails(work_runt
     assert (await client.get(path + "/presence", headers=foreign)).json() == {"archived": None, "deletion_pending": False}
     assert (await client.get(path + "/presence", headers=mcp)).status_code == 401
     assert (await client.delete(path, params=params, headers=foreign)).status_code == 404
-    assert (await client.delete(path, params=params, headers=mcp)).status_code == 403
+    assert (await client.delete(path, params=params, headers=mcp)).status_code == 401
     assert calls == [parent.id]
     assert owner_events == other_events == []
     assert (await client.delete(path, params=params)).status_code == 204
@@ -103,9 +103,9 @@ async def test_background_restore_subscriber_can_permanently_delete_the_session(
                     path = f"/api/sessions/{parent.id}"
                     assert (await client.delete(path, params={"archived_only": "true"})).status_code == 404
                     assert (await client.get(path + "/presence")).json()["archived"] is False
-                    # Runtime authorization on the original live DELETE remains available.
                     mcp = {"Authorization": f"Bearer {mint(parent.id, user_id=parent.user_id)}"}
-                    response = await client.delete(path, headers=mcp)
+                    assert (await client.delete(path, headers=mcp)).status_code == 401
+                    response = await client.delete(path)
             except (AssertionError, TimeoutError) as error:
                 deleted.set_exception(error)
             else:

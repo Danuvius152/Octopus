@@ -1,4 +1,5 @@
 import { AttemptActivityNote } from "./AttemptActivityNote";
+import { formatBytes } from "../lib/utils";
 import { memo, useMemo, useState, type ReactNode } from "react";
 import {
   IconChevronDown,
@@ -150,12 +151,6 @@ function RecoveryMessage({ message, onStartNewConversation }: Pick<MessageBubble
     <div className="mt-2 whitespace-pre-wrap break-words">{recovery.message}</div>
     <AttemptActivityNote activity={recovery.activity} />
   </details>;
-}
-
-function formatBytes(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function AttachmentList({

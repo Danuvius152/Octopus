@@ -41,6 +41,8 @@ from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
 
+from .fs_sync import sync_directory
+
 logger = logging.getLogger(__name__)
 
 # Static salt — fine here because the input (OCTOPUS_AUTH_TOKEN) already
@@ -137,11 +139,7 @@ def master_key() -> str:
     # Existence after a failed startup is not evidence of directory durability.
     # Every uncached load confirms the whole chain to the filesystem root.
     for directory in path.parents:
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        sync_directory(directory)
     if created:
         logger.info("created a new master key at %s", path)
 

@@ -19,7 +19,7 @@ import { connectorInstallations } from "../lib/connectorInstallations";
 import { applications, type ListEventSource } from "../lib/applicationList";
 import { refreshWikiJobs } from "../lib/wikiJobs";
 import type { WikiMessageMode } from "../lib/wikiComposer";
-import { useSessionStore } from "../stores/sessionStore";
+import { onSessionForgotten, useSessionStore } from "../stores/sessionStore";
 import { readAttemptIdentity, sameAttempt } from "../lib/toolIdentity";
 import type { DispatchState } from "../lib/sessionDispatch";
 
@@ -78,6 +78,10 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
   } = getState();
   const sessionId = data.session_id ?? "";
   const type = data.type;
+  const eventSessionId = type === "session_archived" ? data.old_session_id : sessionId;
+  if (eventSessionId && type !== "session_created" && type !== "session_deleted" && sessionList.isDeletedInConnection(eventSessionId)) {
+    return;
+  }
   const applySocketDispatchState = (id: string, snapshot: DispatchState | undefined) => {
     applyDispatchState(id, snapshot);
     if (source && snapshot) applications.observeSocketGeneration(source, snapshot.generation);
@@ -524,8 +528,29 @@ export function useWebSocket() {
   const submissions = useRef(new Map<string, {
     sessionId: string;
     finish: (reply: SubmissionReply) => void;
+    retire: () => void;
   }>());
-  const controls = useRef(new Map<string, { sessionId: string; operation: string; finish: (reply: SubmissionReply) => void }>());
+  const controls = useRef(new Map<string, {
+    sessionId: string;
+    operation: string;
+    finish: (reply: SubmissionReply) => void;
+    retire: () => void;
+  }>());
+
+  useEffect(() => onSessionForgotten((deletedId) => {
+    for (const [reqId, pending] of [...submissions.current.entries()]) {
+      if (pending.sessionId === deletedId) {
+        submissions.current.delete(reqId);
+        pending.retire();
+      }
+    }
+    for (const [cmdId, pending] of [...controls.current.entries()]) {
+      if (pending.sessionId === deletedId) {
+        controls.current.delete(cmdId);
+        pending.retire();
+      }
+    }
+  }), []);
 
   useEffect(() => {
     if (!token) return;
@@ -677,19 +702,28 @@ export function useWebSocket() {
       if (wsRef.current?.readyState !== WebSocket.OPEN) {
         return Promise.resolve({ accepted: false, code: "not_sent", message: "Disconnected. Your message was not sent." });
       }
-      return new Promise<SubmissionReply>((finish) => {
+      return new Promise<SubmissionReply>((resolve) => {
+        let settled = false;
         const timeout = setTimeout(() => {
           submissions.current.delete(clientRequestId);
           finish({ accepted: false, state: "unknown", clientRequestId, message: "Admission was not confirmed. Retry confirmation with the same submission identity." });
         }, 30_000);
-        submissions.current.set(clientRequestId, { sessionId, finish: (reply) => {
+        const finish = (reply: SubmissionReply) => {
+          if (settled) return;
+          settled = true;
           clearTimeout(timeout);
-          finish({ ...reply, clientRequestId });
-        } });
+          resolve({ ...reply, clientRequestId });
+        };
+        const retire = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeout);
+          resolve({ accepted: false, code: "session_deleted", clientRequestId, message: "The session was deleted." });
+        };
+        submissions.current.set(clientRequestId, { sessionId, finish, retire });
         try {
           if (!send(payload)) throw new Error("Disconnected");
         } catch {
-          clearTimeout(timeout);
           submissions.current.delete(clientRequestId);
           finish({ accepted: false, code: "not_sent", message: "Your message could not be sent." });
         }
@@ -723,11 +757,14 @@ export function useWebSocket() {
     };
     update("pending");
     return new Promise<SubmissionReply>((resolve) => {
+      let settled = false;
       const timeout = setTimeout(() => {
         controls.current.delete(id);
         finish({ accepted: false, state: "unknown", message: "Command confirmation timed out. Refresh before trying again." });
       }, 15_000);
       const finish = (reply: SubmissionReply) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timeout);
         if (operation === "interrupt" && reply.code === "stale_command" && getState().accountGeneration === generation) {
           getState().dismissControlCommand(id);
@@ -738,7 +775,13 @@ export function useWebSocket() {
         update(reply.state === "unknown" ? "unknown" : reply.accepted ? "accepted" : "failed", reply.message);
         resolve(reply);
       };
-      controls.current.set(id, { sessionId, operation, finish });
+      const retire = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        resolve({ accepted: false, code: "session_deleted", message: "The session was deleted." });
+      };
+      controls.current.set(id, { sessionId, operation, finish, retire });
       try {
         if (!send({ ...data, client_command_id: id })) {
           controls.current.delete(id);

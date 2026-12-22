@@ -2,10 +2,11 @@
 
 import asyncio
 import json
+from dataclasses import replace
 
 import pytest
 
-from server.mcp_identity import mint
+from server.mcp_identity import mint, scope_is_live
 from server.wiki import job_events, job_notifications, job_returns
 from server.wiki.tasks import tasks
 from tests.test_wiki_completion_return import complete, finish_original, submitted
@@ -197,13 +198,24 @@ async def test_return_acceptance_and_retry_have_one_admission_order(jobs, return
         await asyncio.gather(reporting, *([retrying] if retrying else []), return_exceptions=True)
 
 
-async def test_caller_ending_while_retry_waits_cannot_transfer_the_dispatch(jobs, returning, client, monkeypatch):
+@pytest.mark.parametrize("withdrawal", ["task", "tool"])
+async def test_caller_ending_while_retry_waits_cannot_transfer_the_dispatch(jobs, returning, client, monkeypatch, withdrawal):
     job = submitted(jobs, returning, "ended-retry")
     jobs.update(job["id"], status="running")
     jobs.update(job["id"], status="completed_with_attention")
     _, scope = await live_task(returning)
+    async with asyncio.timeout(3):
+        while True:
+            backend = returning.original._run.backend
+            if backend is not None:
+                current = replace(scope, run_lease_id=backend.run_lease_id, work_id=backend.work_id)
+                if scope_is_live(current):
+                    scope = current
+                    break
+            await asyncio.sleep(.01)
     token = scope.wiki_task_id
-    bearer = mint(returning.original.id, user_id=jobs.user_id, wiki_task_id=token)
+    bearer = mint(returning.original.id, user_id=jobs.user_id, wiki_task_id=token,
+                  run_lease_id=scope.run_lease_id, work_id=scope.work_id)
     entered = asyncio.Event()
     gate = job_returns.dispatch_gate(returning.manager, jobs.user_id)
     await gate.acquire()
@@ -217,7 +229,11 @@ async def test_caller_ending_while_retry_waits_cannot_transfer_the_dispatch(jobs
     request = asyncio.create_task(client.post(f"/api/wiki/jobs/{job['id']}/retry", json={}, headers={"Authorization": "Bearer " + bearer}))
     try:
         await asyncio.wait_for(entered.wait(), 3)
-        tasks.close(token)
+        if withdrawal == "tool":
+            await returning.manager.db.update_agent(returning.original.agent_id, tool_deny="mcp__wiki__retry_job")
+            assert scope_is_live(scope)
+        else:
+            tasks.close(token)
     finally:
         gate.release()
     assert (await request).status_code == 403

@@ -163,6 +163,53 @@ async def test_committed_original_terminal_and_publication_resume_without_new_re
     assert disk_manager.turns == disk_manager.sessions == 0
 
 
+async def test_startup_recovers_original_batch_before_refusing_conflicting_later_aliases(jobs, disk_manager):
+    from server.wiki.history import WikiHistory
+
+    paths = [f"Library/note-{number}.md" for number in range(5)]
+    for path in paths:
+        WikiHistory(jobs.store).write(path, b"# Note\nOriginal words.\n", None, "human", "create")
+    job = jobs.maintain("mixed-original", "", "Review originals", paths[:4], None, [], "human")
+    duplicate = job["items"][-1] | {"quality": "error"}
+    running = jobs.update(job["id"], status="running", items=[*job["items"], duplicate])
+    original_batch = running["items"][:3]
+    reference = job_execution.prepare(jobs, running, original_batch, "original-worker", "original-request")
+    tasks.assign(reference["session_id"], job["id"], original_batch, registration=jobs.registration,
+                 request_id=reference["request_id"], attempt=reference["attempt"])
+    try:
+        async for _ in Curator(jobs)._events(reference["session_id"], "Publish the first batch", request_id=reference["request_id"]):
+            pass
+    finally:
+        tasks.unassign(reference["session_id"])
+    await record_terminal(disk_manager.db)
+    jobs.recover_jobs(previous_writers_retired=True)
+    recovered = jobs.get(job["id"])
+    assert [item["status"] for item in recovered["items"]] == ["verifying", "verifying", "verifying", "unknown", "unknown"]
+    assert len(recovered["receipts"]) == 3
+    following = jobs.maintain("after-recovery", "", "Review the next note", paths[4:], None, [], "human")
+
+    class ResumingCurator(Curator):
+        async def get_committed_terminal(self, session_id, request_id):
+            if session_id == reference["session_id"]:
+                return await disk_manager.db.get_committed_terminal(session_id, request_id)
+            return await super().get_committed_terminal(session_id, request_id)
+
+    curator = ResumingCurator(jobs)
+    worker = WikiWorker()
+    worker.manager = curator
+    await worker.run(jobs.user_id)
+
+    result = jobs.get(job["id"])
+    assert result["status"] == "failed"
+    assert [item["status"] for item in result["items"][:3]] == ["done"] * 3
+    assert all(item["index_complete"] and item["worker_request"]["phase"] == "settled" for item in result["items"][:3])
+    assert result["items"][3:] == recovered["items"][3:]
+    assert result["receipts"] == recovered["receipts"]
+    assert "Duplicate maintenance items disagree" in result["error"]
+    assert jobs.get(following["id"])["status"] == "completed"
+    assert curator.turns == curator.sessions == 1
+
+
 async def test_mismatched_original_terminal_is_not_proof(jobs, disk_manager):
     job, reference = prepare(jobs, enqueue(jobs))
     await record_terminal(disk_manager.db, content_id="another-request")

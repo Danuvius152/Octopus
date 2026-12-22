@@ -11,16 +11,72 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from statistics import median
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from scripts.wiki_eval_corpus import CASES, populate
 from server.wiki import protocols
-from server.wiki.store import WikiStore
-from tests.test_wiki_search import CASES, populate
-from tests.wiki_cost_probe import capture_limit, observe_file_reads
+from server.wiki.store import WikiError, WikiStore
+
+
+@contextmanager
+def capture_limit(row: dict[str, Any]) -> Iterator[None]:
+    """Keep the rejected sample and continue the evaluation. Other failures propagate."""
+    started = time.monotonic()
+    try:
+        yield
+    except WikiError as error:
+        if error.status not in (413, 422):
+            raise
+        row.update(
+            status="failed",
+            elapsed_seconds=time.monotonic() - started,
+            failure={"status": error.status, "message": str(error), "response": error.response},
+        )
+
+
+@contextmanager
+def observe_file_reads(tracked: Callable[[Path], bool], record: Callable[[Path, int], None]) -> Iterator[None]:
+    """Observe binary read() calls on Path.open handles without pytest."""
+    opened = Path.open
+
+    class ObservedFile:
+        def __init__(self, path: Path, stream: Any) -> None:
+            self.path, self.stream = path, stream
+
+        def __enter__(self) -> Any:
+            self.stream.__enter__()
+            return self
+
+        def __exit__(self, *args: Any) -> Any:
+            return self.stream.__exit__(*args)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.stream, name)
+
+        def __iter__(self) -> Any:
+            return iter(self.stream)
+
+        def read(self, size: int = -1) -> bytes:
+            raw = self.stream.read(size)
+            if tracked(self.path):
+                record(self.path, len(raw))
+            return raw
+
+    def open_file(path: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        stream = opened(path, mode, *args, **kwargs)
+        return ObservedFile(path, stream) if mode == "rb" else stream
+
+    Path.open = open_file
+    try:
+        yield
+    finally:
+        Path.open = opened
 
 
 def baseline(rows, query):
@@ -95,17 +151,22 @@ def read_sample(store, item, start, length):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--vault", type=Path, help="Read a real vault; derived state stays temporary")
+    corpus_group = parser.add_mutually_exclusive_group()
+    corpus_group.add_argument("--vault", type=Path, help="Read a real vault; derived state stays temporary")
+    corpus_group.add_argument("--corpus-root", type=Path, help="Read an explicit evaluation corpus directory; derived state stays temporary")
     parser.add_argument("--private-output", type=Path, help="Save real paths/metrics privately with mode 0600")
     parser.add_argument("--cases", type=Path, help="Private JSON list of [query, expected path or null]; diagnostic expectations stay outside Git")
     parser.add_argument("--metadata-state", type=Path, help="Read-only live state used to copy durable identities and managed aliases into temporary evaluation state")
     options = parser.parse_args()
     if options.vault and not options.private_output:
         parser.error("Real-vault evaluation requires --private-output")
+    if options.corpus_root and not options.corpus_root.is_dir():
+        parser.error(f"--corpus-root is not a directory: {options.corpus_root}")
     with tempfile.TemporaryDirectory(prefix="wiki-search-evaluation-") as temporary, ExitStack() as resources:
         folder = Path(temporary)
-        root = options.vault.resolve() if options.vault else folder / "vault"
-        if not options.vault:
+        external_root = options.vault or options.corpus_root
+        root = external_root.resolve() if external_root else folder / "vault"
+        if not external_root:
             root.mkdir()
             populate(root)
         began = time.perf_counter()
@@ -220,9 +281,16 @@ def main():
                 offset = page["next_offset"]
         with store.connect() as db:
             corpus_revisions = {row["path"]: row["revision"] for row in db.execute("SELECT path,revision FROM documents ORDER BY path")}
+        corpus_label = (
+            "private real vault; temporary derived index"
+            if options.vault
+            else f"explicit corpus root ({root.name}); temporary derived index"
+            if options.corpus_root
+            else "synthetic; 8 documents including assets and a long article"
+        )
         report = json.dumps(
                 {
-                    "corpus": "private real vault; temporary derived index" if options.vault else "synthetic; 8 documents including assets and a long article",
+                    "corpus": corpus_label,
                     "build_ms": round(build_ms, 3),
                     "build_scope": "temporary ledger and observer creation, optional navigation metadata import, and initial indexing; fixture generation excluded",
                     "copied_navigation_metadata": metadata_counts,
@@ -236,10 +304,21 @@ def main():
                 indent=2,
             )
         if options.private_output:
-            with os.fdopen(os.open(options.private_output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as output:
-                os.fchmod(output.fileno(), 0o600)
-                output.write(report + "\n")
-            print(json.dumps({"saved": str(options.private_output), "queries": len(results), "real_model_behavior_verified": False}))
+            target = options.private_output
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fd, temp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+            temp_path = Path(temp_name)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as output:
+                    output.write(report + "\n")
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.replace(temp_path, target)
+            except BaseException:
+                temp_path.unlink(missing_ok=True)
+                raise
+            print(json.dumps({"saved": str(target), "queries": len(results), "real_model_behavior_verified": False}))
         else:
             print(report)
 

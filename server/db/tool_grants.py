@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from threading import Event
 from typing import TYPE_CHECKING, Any
@@ -63,8 +63,12 @@ class ToolGrant:
         self.entry_changed = Event()
 
     def invalidate_pending_entries(self) -> None:
-        """Workers holding a pre-commit decision must ask again after publication."""
+        """Fence worker effects before a changed selection can commit."""
         self.entry_changed.set()
+
+    def finish_publication(self) -> None:
+        # Old workers retain the signalled Event. New checks can observe the
+        # published selection or the restored selection after a rollback.
         self.entry_changed = Event()
 
     @property
@@ -152,16 +156,24 @@ class ToolGrant:
             self.steering_loss = reason
             self.wake()
 
-    def permits(self, namespace: str, installation_id: str | None, tool: str) -> bool:
+    def permits(self, namespace: str, installation_id: str | None, tool: str, *, rejection_receipt: bool = False) -> bool:
         """Only the original route, still authorized at actual tool entry."""
-        return self.writer_current and self._permits(self.current, namespace, installation_id, tool)
+        return self.writer_current and self._permits(
+            self.current, namespace, installation_id, tool, rejection_receipt=rejection_receipt,
+        )
+
+    def permits_published(self, namespace: str, tool: str) -> bool:
+        """An effect outside the account writer requires a settled selection."""
+        change = self.entry_changed
+        return self.permits(namespace, None, tool) and not change.is_set()
 
     def denied_at_capture(self, namespace: str, installation_id: str | None, tool: str) -> bool:
         """Distinguish a standing restriction from losing the original authority."""
         return (self.writer_current and self.original is not None and self.current is not None
                 and not self._permits(self.original, namespace, installation_id, tool))
 
-    def _permits(self, current: ToolSelection | None, namespace: str, installation_id: str | None, tool: str) -> bool:
+    def _permits(self, current: ToolSelection | None, namespace: str, installation_id: str | None, tool: str,
+                 *, rejection_receipt: bool = False) -> bool:
         original = self.original
         if original is None or current is None:
             return False
@@ -172,8 +184,9 @@ class ToolGrant:
             key = namespace
         else:
             installation = original.installations.get(installation_id)
-            if (installation is None or installation.needs_reconnect
-                    or current.installations.get(installation_id) != installation):
+            selected = current.installations.get(installation_id)
+            if (installation is None or selected is None or installation.needs_reconnect
+                    or (replace(selected, needs_reconnect=False) if rejection_receipt else selected) != installation):
                 return False
             key = next(connector.mcp_key(item) for connector, item in self.connectors if item.id == installation_id)
         server = f"mcp__{key}"

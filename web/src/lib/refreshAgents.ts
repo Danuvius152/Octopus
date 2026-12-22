@@ -1,5 +1,7 @@
 import { accountFetch as fetch } from "./accountFetch";
 import { agentReadStatusIsCurrent, agentRequestIsCurrent, beginAgentSnapshot, type AgentRequest } from "./agentUpdates";
+import { RequestDeadline } from "./requestDeadline";
+import { errorMessage } from "./utils";
 import { useSessionStore, type Agent } from "../stores/sessionStore";
 
 export async function withAgentRequest<T>(operation: (request: AgentRequest) => Promise<T>, scope: AgentRequest["scope"] = "live"): Promise<T> {
@@ -17,17 +19,27 @@ export async function refreshAgents(request?: AgentRequest, scope: AgentRequest[
     if (!store.token || !agentRequestIsCurrent(start, store)) return;
     beginAgentSnapshot(start, scope);
     if (scope === "all" && agentReadStatusIsCurrent(start)) useSessionStore.setState({ archivedAgentsRead: { ...store.archivedAgentsRead, loading: true, error: null } });
+    const deadline = new RequestDeadline();
     try {
-      const response = await fetch(`${window.location.origin}/api/agents${scope === "all" ? "?include_archived=true" : ""}`, { headers: { Authorization: `Bearer ${store.token}` } });
-      if (!response.ok) throw new Error(`Could not load agents (HTTP ${response.status}).`);
-      store.applyAgentSnapshot(await response.json() as Agent[], start, scope);
+      const rows = await deadline.wait((async () => {
+        const response = await fetch(`${window.location.origin}/api/agents${scope === "all" ? "?include_archived=true" : ""}`, {
+          headers: { Authorization: `Bearer ${store.token}` },
+          signal: deadline.signal,
+        });
+        if (!response.ok) throw new Error(`Could not load agents (HTTP ${response.status}).`);
+        return await response.json() as Agent[];
+      })());
+      if (rows === null) throw new Error("Loading agents timed out after 30 seconds.");
+      store.applyAgentSnapshot(rows, start, scope);
     } catch (error) {
       const current = useSessionStore.getState();
       if (scope === "all" && agentRequestIsCurrent(start, current) && agentReadStatusIsCurrent(start)) useSessionStore.setState({
         archivedAgentsRead: { ...current.archivedAgentsRead, loading: false, invalidated: true,
-          error: error instanceof Error ? error.message : "Could not load agents." },
+          error: errorMessage(error, "Could not load agents.") },
       });
       throw error;
+    } finally {
+      deadline.finish();
     }
   };
   if (request) await load(request);

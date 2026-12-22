@@ -37,14 +37,51 @@ def peer_binary(suffix, script):
 agy_binary = peer_binary(".agy", f"sys.path.insert(0, {str(fixtures)!r})\nfrom fake_agy import main\nmain(offline_ui=True)")
 codex_binary = peer_binary(".codex", "import os, runpy\nsys.argv[1:] = [os.getcwd(), 'offline_ui']\n"
                            f"runpy.run_path({str(fixtures / 'fake_app_server.py')!r}, run_name='__main__')")
+app_binary = peer_binary(".app", """
+import os
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/api/held":
+            Path("held-request-entered").touch()
+            while not Path("release-held-request").exists():
+                time.sleep(0.01)
+        elif self.path != "/api/ping":
+            self.send_error(404)
+            return
+        body = b"Offline application backend"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), Handler).serve_forever()
+""")
 os.environ["OCTOPUS_ANTIGRAVITY_CLI_BINARY"] = str(agy_binary)
 os.environ["OCTOPUS_CODEX_APP_SERVER_BINARY"] = str(codex_binary)
-record = install(audit_path, agy_binary=agy_binary, codex_binary=codex_binary)
+record = install(audit_path, agy_binary=agy_binary, codex_binary=codex_binary, app_binary=app_binary)
 
 # The guard is active before the app, lifespan or harness registry is imported.
-from server import fork_git, fork_helpers
+from server import app_backends, applications, fork_git, fork_helpers
 from server.harness import OneshotAdapter, all_backends, get_harness
 from server.harness.claude_code import ClaudeDriver
+
+product_backend_script = applications.backend_script
+
+
+def offline_backend_script(app_dir: str, name: str) -> str | None:
+    # A marker provisions the fixed loopback peer. App files are never executed
+    # by this fixture. Any normal executable still faces the subprocess guard.
+    if name == "start.sh" and (Path(app_dir) / ".offline-test-backend").is_file():
+        return str(app_binary)
+    return product_backend_script(app_dir, name)
+
+
+applications.backend_script = offline_backend_script
+app_backends.backend_script = offline_backend_script
 
 
 class OfflineClaudeDriver(ClaudeDriver):

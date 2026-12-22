@@ -125,16 +125,15 @@ export function AgentDelegationEventCard({
   status?: ReactNode;
 }) {
   const [expanded, setExpanded] = useState(event.kind !== "reply");
-  const sessions = useSessionStore((s) => s.sessions);
-  const archivedSessions = useSessionStore((s) => s.archivedSessions);
+  const childSession = useSessionStore((s) =>
+    s.sessions.find((sess) => sess.id === event.delegationId) ??
+    s.archivedSessions.find((sess) => sess.id === event.delegationId)
+  );
   const token = useSessionStore((s) => s.token);
   const accountGeneration = useSessionStore((s) => s.accountGeneration);
   const connected = useSessionStore((s) => s.connected);
   const dispatchGeneration = useSessionStore((s) => s.dispatchGeneration);
   const connectedScope = useRef<{ account: number; child: string } | null>(null);
-  // Retained delegation history can link to a live or archived child.
-  const childSession = sessions.find((sess) => sess.id === event.delegationId) ??
-    archivedSessions.find((sess) => sess.id === event.delegationId);
 
   // The creation event covers live children. A historical child may be
   // absent from the initial live list, so resolve its link by id.

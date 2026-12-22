@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from ..knowledge import require_open
-from ..mcp_identity import McpScope, scope_is_live
+from ..mcp_identity import McpScope, scope_is_live, session_tool_is_current
 from ..models import ScheduleRunOutcome
 from ..schedule_ai import interval_trigger, local_timezone, validate_run_at
 from .agents import require_agent_not_deleting
@@ -154,9 +154,13 @@ class ScheduleCaller:
     agent_id: str | None
     scope: McpScope | None
     token_hash: str | None
+    tool: str | None = None
 
     def check_live(self) -> None:
-        if self.scope is not None and not scope_is_live(self.scope):
+        if self.scope is not None and (
+            not scope_is_live(self.scope)
+            or self.tool is not None and not session_tool_is_current(self.scope, "schedule", self.tool)
+        ):
             raise ScheduleChangedError("The requesting run is no longer active")
 
 

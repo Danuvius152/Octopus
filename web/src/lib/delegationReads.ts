@@ -6,7 +6,7 @@ import { TaskSnapshotReads } from "./snapshotReads";
 import { qualifyPairedSnapshot, type DetailGeneration, type DetailPair } from "./sessionSnapshotFlights";
 import { roundKey } from "./delegationState";
 import { isDelegation } from "./wsEvents";
-import { useSessionStore, type Delegation } from "../stores/sessionStore";
+import { onSessionForgotten, useSessionStore, type Delegation } from "../stores/sessionStore";
 
 type Work = Pick<Delegation, "delegation_id" | "work_id">;
 type Result = { rows: Delegation[]; missing?: TaskHttpError } | { error: unknown };
@@ -65,6 +65,8 @@ class DelegationReads {
   constructor(key: string, sessionId: string) { this.key = key; this.sessionId = sessionId; }
 
   current() { return [...this.demands].some((demand) => sessions.current(demand.lifetime.observation)); }
+
+  ownsSession(id: string) { return this.sessionId === id; }
 
   retire() { for (const demand of [...this.demands]) demand.finish(null); }
 
@@ -180,7 +182,7 @@ class DelegationReads {
       try {
         const detail = demand.pair ? await Promise.race([demand.pair.accepted.catch(() => null), demand.cancelled]) : undefined;
         if (!this.demands.has(demand)) return;
-        const generation = detail ? readDispatchState(detail.dispatch_state)?.generation : undefined;
+        const generation = demand.pair?.generation() ?? (detail?.dispatch_state ? readDispatchState(detail.dispatch_state)?.generation : undefined);
         const qualify = () => qualifyPairedSnapshot(demand.lifetime.observation, flight.lifetime.observation, generation, flight.generation);
         const qualification = qualify();
         if (demand.pair && !detail || qualification === "obsolete") { demand.finish(null); return; }
@@ -309,6 +311,12 @@ class DelegationReads {
 }
 
 const scopeKey = (sessionId: string) => JSON.stringify([sessionId, sessions.capture().scope]);
+
+onSessionForgotten((deletedId) => {
+  for (const reads of [...coordinators.values()]) {
+    if (reads.ownsSession(deletedId)) reads.retire();
+  }
+});
 
 export function delegationControlFinished(sessionId: string, work: Work) {
   coordinators.get(scopeKey(sessionId))?.afterControl(work);

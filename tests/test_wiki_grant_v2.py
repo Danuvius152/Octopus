@@ -124,7 +124,7 @@ async def test_actual_replace_rechecks_original_worker_lease_even_when_task_and_
     async with assigned(job, config, client=client) as (diagnostic, task):
         token = mcp_identity.verify(diagnostic["Authorization"].removeprefix("Bearer ")).wiki_task_id
         lease, work = uuid4().hex, uuid4().hex
-        mcp_identity.register_run(lease, task.session_id, task.user_id, work)
+        mcp_identity.register_run(lease, task.session_id, task.user_id, work, input_routes=frozenset({("/mcp/wiki/mcp", None)}))
         headers = {"Authorization": "Bearer " + mcp_identity.mint(task.session_id, user_id=task.user_id, wiki_task_id=token, run_lease_id=lease, work_id=work)}
         current = (await client.get("/api/wiki/read", headers=headers, params={"doc": path})).json() if before else None
         atomic = history.atomic

@@ -141,9 +141,9 @@ everything to it:
 * `PATCH` / `DELETE` on a schedule belonging to another agent return 404,
   not 403: from inside this session it may as well not exist.
 
-`/api/schedules` (the account management surface used by the UI) resolves
-`ScopeUser` and calls `load_schedules(user_id=...)`: it sees the current
-account's schedules, not every account on the host.
+The UI uses an authenticated account for `/api/schedules` and
+`/api/agents/{agent_id}/schedules`, including natural-language parsing.
+Runtime tools use only the signing session's routes.
 
 **Switching recurrence.** A schedule has exactly one recurrence but three
 columns, so a PATCH that sets one has to clear the other two — otherwise a

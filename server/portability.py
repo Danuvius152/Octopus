@@ -16,18 +16,25 @@ import stat
 import tempfile
 import zipfile
 from collections.abc import Callable
-from contextlib import AbstractContextManager, closing, nullcontext
+from contextlib import AbstractContextManager, ExitStack, closing, nullcontext
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from pydantic_settings import (
+    BaseSettings,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
+
 from .agent_memory import retirement_name, verify_pending_agent_paths
-from .config import Settings
+from .config import Settings, _file_identity, _pin_dotenv
 from .db.portability import (
     read_account,
     rebind_account,
     snapshot_account,
     verify_account_archive_rows,
 )
+from .fs_sync import sync_directory as _sync_directory
 from .service_installation import (
     _DIRECTORIES,
     _FILES,
@@ -36,13 +43,46 @@ from .service_installation import (
     _overlaps,
     _service_environment,
     antigravity_home_paths,
+    environment_path,
 )
 from .storage_verification import _reader, verify_main
 from .workspace import account_fork_root, managed_fork_entries
 
 FORMAT = 1
 PATH_SETTINGS = (*_DIRECTORIES, *_FILES)
+_PORTABLE_SETTINGS = {
+    *PATH_SETTINGS,
+    "default_backend",
+    "max_concurrent_turns_per_user",
+    "turn_idle_timeout_seconds",
+    "turn_idle_timeout_by_backend",
+    "turn_idle_max_retries",
+    "turn_max_seconds",
+    "ask_user_question_timeout_seconds",
+    "wiki_reconcile_seconds",
+    "wiki_selection_page_size",
+    "wiki_selection_max_page_size",
+    "wiki_selection_max_candidates",
+    "wiki_selection_ttl_seconds",
+}
 _SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
+
+
+class _ArchiveSettings(Settings):
+    """Validate archive inputs without inheriting the import process's configuration."""
+
+    model_config = SettingsConfigDict(env_file=None)
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        return (init_settings,)
 
 
 def software_version(*, source: Path | None = None) -> str:
@@ -75,14 +115,6 @@ def _safe_relative(value: str) -> Path:
 def _digest(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def _sync_directory(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def _sync_tree(root: Path) -> None:
@@ -135,16 +167,18 @@ def _minimal_roots(paths: list[Path]) -> list[Path]:
 
 
 def _copy_tree(
-    source: Path, destination: Path, home: Path, include: Callable[[Path], bool],
+    source: Path, destination: Path, home: Path, include: Callable[[Path, os.stat_result], bool],
 ) -> dict[str, str]:
     links: dict[str, str] = {}
 
     def copy(path: Path) -> None:
-        if path.name == ".octopus-installation" or not include(path):
+        if path.name == ".octopus-installation":
+            return
+        metadata = path.lstat()
+        if not include(path, metadata):
             return
         relative = _relative(path, home)
         target = destination / relative
-        metadata = path.lstat()
         if stat.S_ISLNK(metadata.st_mode):
             target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             links[relative] = _relative(path.resolve(strict=True), home)
@@ -277,12 +311,26 @@ def _application_resources(applications: list[dict], home: Path) -> _Application
     )
 
 
-def _copy_source(config: Settings, user_id: str, staging: Path, home: Path) -> dict:
+def _copy_source(config: Settings, user_id: str, staging: Path, home: Path, references: ExitStack) -> dict:
     from .crypto import decrypt
 
     paths = {name: Path(getattr(config, name)).expanduser().resolve() for name in PATH_SETTINGS}
     for path in paths.values():
         _relative(path, home)
+    environment_files = {environment_path(config).resolve()}
+    for dotenv in config.dotenv_sources:
+        environment_files.update((dotenv.path.resolve(), dotenv.resolved_path))
+    environment_identities = {identity for dotenv in config.dotenv_sources if (identity := dotenv.identity) is not None}
+    for path in environment_files:
+        reference, identity = _pin_dotenv(path, references)
+        if reference is not None and identity is not None:
+            environment_identities.add(identity)
+
+    for name in ("db_path", "master_key_file"):
+        path = paths[name]
+        if path in environment_files or _file_identity(path) in environment_identities:
+            raise ValueError(f"Account export requires {name} to be separate from installation configuration")
+
     source_key = config.master_key or paths["master_key_file"].read_text().strip()
     if not source_key:
         raise ValueError("The installation master key is missing or empty")
@@ -312,7 +360,7 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path) -> d
         except NotADirectoryError as error:
             raise ValueError("Unfinished Agent deletion addresses a non-directory") from error
     native_home = antigravity_home_paths(home)
-    excluded = {account / "codex", *(Path(os.environ.get(variable) or Path.home() / default).expanduser().resolve()
+    excluded = {*environment_files, account / "codex", *(Path(os.environ.get(variable) or Path.home() / default).expanduser().resolve()
                  for variable, default in _PROVIDER_HOMES.values()),
                 *(Path(str(paths["db_path"]) + suffix) for suffix in ("", *_SQLITE_SIDECARS)), paths["master_key_file"]}
     for app in applications:
@@ -341,11 +389,14 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path) -> d
         if parent.is_relative_to(fork_root)
     }
 
-    def include(path: Path) -> bool:
-        if path in excluded or native_home.contains(path):
+    def include(path: Path, info: os.stat_result) -> bool:
+        if path in excluded or (info.st_dev, info.st_ino) in environment_identities or native_home.contains(path):
             return False
-        if path.is_symlink() and (native_home.file_conflicts_at(path) or native_home.contains(path.resolve())):
-            return False
+        if stat.S_ISLNK(info.st_mode):
+            destination = path.resolve()
+            if (destination in environment_files or _file_identity(destination) in environment_identities
+                    or native_home.file_conflicts_at(path) or native_home.contains(destination)):
+                return False
         if path == fork_root or not path.is_relative_to(fork_root):
             return True
         if path.relative_to(fork_root).parts[0] not in managed_forks:
@@ -385,9 +436,8 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path) -> d
         if target not in entries:
             raise ValueError(f"Symlink target is outside the selected data: {relative}")
         entries[relative] = {"kind": "symlink", "target": target}
-    values = config.model_dump(mode="json")
+    values = config.model_dump(mode="json", include=_PORTABLE_SETTINGS)
     values.update({name: str(path) for name, path in paths.items()})
-    values.update(master_key="", auth_token="", debug=False)
     resource_roots = [*roots, paths["db_path"], paths["master_key_file"]]
     published_roots = _minimal_roots(resource_roots)
     root_names = [_relative(path, home) for path in published_roots]
@@ -445,12 +495,12 @@ def export_account(config: Settings, user_id: str, archive: Path, *, home: Path 
     archive = archive.parent.resolve() / archive.name
     owner = InstallationOwner(config)
     _preflight_source(owner, user_id, home, archive)
-    with tempfile.TemporaryDirectory(prefix="octopus-export-") as directory:
+    with tempfile.TemporaryDirectory(prefix="octopus-export-") as directory, ExitStack() as references:
         staging = Path(directory)
         with pause if pause is not None else nullcontext():
             owner.acquire_offline()
             try:
-                manifest = _copy_source(config, user_id, staging, home)
+                manifest = _copy_source(config, user_id, staging, home, references)
                 if any(archive.is_relative_to(home / root) for root in manifest["roots"]):
                     raise ValueError("Archive destination cannot be inside an exported resource")
             finally:
@@ -555,6 +605,11 @@ def _read_manifest(package: zipfile.ZipFile) -> dict:
     manifest = json.loads(package.read("manifest.json"))
     if manifest["format"] != FORMAT or manifest["software"] != software_version():
         raise ValueError("Archive requires its matching Octopus version")
+    config = manifest["config"]
+    if not isinstance(config, dict):
+        raise ValueError("Malformed account migration configuration")
+    if config.keys() - _PORTABLE_SETTINGS:
+        raise ValueError("Archive contains configuration outside the account migration allowlist")
     expected = {"manifest.json"}
     roots = [PurePosixPath(str(_safe_relative(root))) for root in manifest["roots"]]
     if any(root.as_posix() not in manifest["entries"] for root in roots):
@@ -620,7 +675,7 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
             if conflicts(path) or conflicts(path.resolve()):
                 raise ValueError("Octopus migration settings overlap the host Antigravity home")
         values = manifest["config"] | mapped_paths
-        config = Settings.model_validate(values)
+        config = _ArchiveSettings.model_validate(values)
         db_relative = _relative(Path(config.db_path), home)
         if any(db_relative + suffix in manifest["entries"] for suffix in _SQLITE_SIDECARS):
             raise ValueError("Account archive contains a SQLite sidecar")
@@ -699,7 +754,7 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
                                               if (data := targets.get("data"))})
             staged_env = staging / env_relative
             staged_env.parent.mkdir(parents=True, exist_ok=True)
-            staged_env.write_text(_service_environment(config))
+            staged_env.write_text(_service_environment(config, include=set(values)))
             staged_env.chmod(0o600)
             _require_no_database_sidecars(staged_database)
             key = (staging / key_relative).read_text().strip()

@@ -1805,7 +1805,7 @@ async def test_served_bg_list_uses_bounded_session_summaries(api_client, monkeyp
     from mcp.types import TextContent
 
     from server.config import settings
-    from server.mcp_identity import mint
+    from server.mcp_identity import mint, register_run, revoke_run
     from server.routers.bg_tasks import router
     from tests.callback_api import start_callback_api
 
@@ -1851,8 +1851,13 @@ async def test_served_bg_list_uses_bounded_session_summaries(api_client, monkeyp
     monkeypatch.setattr(settings, "port", api.port)
     base = f"http://127.0.0.1:{api.port}"
 
+    leases = []
+
     async def list_for(sid: str, user_id: str) -> str:
-        headers = {"Authorization": f"Bearer {mint(sid, user_id=user_id)}"}
+        lease = f"list-{sid}-{user_id}"
+        leases.append(lease)
+        register_run(lease, sid, user_id, None, input_routes=frozenset({("/mcp/bg/mcp", None)}))
+        headers = {"Authorization": f"Bearer {mint(sid, user_id=user_id, run_lease_id=lease)}"}
         async with httpx.AsyncClient(headers=headers, timeout=15) as client, streamable_http_client(
             f"{base}/mcp/bg/mcp", http_client=client,
         ) as (read, write, _), ClientSession(read, write) as mcp:
@@ -1891,6 +1896,12 @@ async def test_served_bg_list_uses_bounded_session_summaries(api_client, monkeyp
 
         detail = f"/api/sessions/{session_id}/bg-tasks/task-00"
         async with httpx.AsyncClient(base_url=base, timeout=10) as client:
+            other_session = mint(empty_session_id, user_id=owner["id"])
+            denied = await client.get(detail, headers={"Authorization": f"Bearer {other_session}"})
+            assert denied.status_code == 401
+            denied = await client.get(f"/api/sessions/{session_id}/bg-task-summaries",
+                                      headers={"Authorization": f"Bearer {other_session}"})
+            assert denied.status_code == 404
             response = await client.get(detail, headers={"Authorization": f"Bearer {owner_bearer}"})
             assert response.status_code == 200
             full = response.json()
@@ -1903,6 +1914,8 @@ async def test_served_bg_list_uses_bounded_session_summaries(api_client, monkeyp
             assert wrong_session.status_code == wrong_owner.status_code == 404
     finally:
         await api.stop()
+        for lease in leases:
+            revoke_run(lease)
 
 
 def _call(name: str, **kwargs):

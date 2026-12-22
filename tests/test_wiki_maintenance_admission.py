@@ -2,6 +2,7 @@
 
 import asyncio
 import sqlite3
+import threading
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -9,7 +10,8 @@ from uuid import uuid4
 
 import pytest
 
-from server import mcp_identity
+from server import deps, mcp_identity
+from server.db.tool_grants import ToolGrant
 from server.wiki import maintenance_admission, maintenance_selections
 from server.wiki.jobs import worker
 from server.wiki.store import WikiError
@@ -100,7 +102,7 @@ async def test_original_mcp_scope_revoked_after_preparation_cannot_accept_or_add
     async with entry(client) as (diagnostic_headers, task):
         diagnostic = mcp_identity.verify(diagnostic_headers["Authorization"].removeprefix("Bearer "))
         lease, work = uuid4().hex, uuid4().hex
-        mcp_identity.register_run(lease, task.session_id, task.user_id, work)
+        mcp_identity.register_run(lease, task.session_id, task.user_id, work, input_routes=frozenset({("/mcp/wiki/mcp", None)}))
         bearer = mcp_identity.mint(task.session_id, user_id=task.user_id,
                                   wiki_task_id=diagnostic.wiki_task_id, run_lease_id=lease, work_id=work)
         scope = mcp_identity.verify(bearer)
@@ -136,6 +138,79 @@ async def test_original_mcp_scope_revoked_after_preparation_cannot_accept_or_add
         rejected = await client.post("/api/wiki/maintain", headers=headers, json=body(second))
         assert injected == [True] and rejected.status_code == 403, rejected.text
         assert ledger_counts(jobs.store) == before and not wakes
+
+
+@pytest.mark.parametrize("batch,hold_publication", [(False, False), (True, False), (False, True)])
+async def test_withdrawn_tool_cannot_admit_or_subscribe_after_preparing(client, tmp_path, monkeypatch, batch, hold_publication):
+    _, config, jobs = await prepare(client, tmp_path, FILES)
+    db = deps.get_user_manager().db
+    agent_id = config["curator_agent_id"]
+    tool = "maintain_batch" if batch else "maintain"
+    entered, release = threading.Event(), threading.Event()
+    committed, publish = asyncio.Event(), asyncio.Event()
+    revoke = None
+    wakes = []
+    original_prepare = maintenance_admission.prepare
+
+    def paused_prepare(*args, **kwargs):
+        original_prepare(*args, **kwargs)
+        entered.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(maintenance_admission, "prepare", paused_prepare)
+    monkeypatch.setattr(worker, "wake", lambda owner: wakes.append(owner))
+    async with entry(client, agent=agent_id) as (diagnostic, task):
+        scope = mcp_identity.verify(diagnostic["Authorization"].removeprefix("Bearer "))
+        grant = ToolGrant(db, agent_id, task.user_id, frozenset({"wiki"}), lambda: None, lambda: True)
+        await db.capture_run_agent(grant)
+        lease = uuid4().hex
+        mcp_identity.register_run(lease, task.session_id, task.user_id, None, tools=grant,
+                                  input_routes=frozenset({("/mcp/wiki/mcp", None)}))
+        token = mcp_identity.mint(task.session_id, user_id=task.user_id, wiki_task_id=scope.wiki_task_id,
+                                  run_lease_id=lease)
+        headers = {"Authorization": f"Bearer {token}"}
+        try:
+            selection = await select(client, headers=headers, limit=1)
+            item, = selection["items"]
+            path = "maintain-batch" if batch else "maintain"
+            payload = {"selection_id": selection["id"], "ordinals": [item["ordinal"]]} if batch else submission(selection, item)
+            request = asyncio.create_task(client.post(f"/api/wiki/{path}", headers=headers, json=payload))
+            try:
+                assert await asyncio.to_thread(entered.wait, 3)
+                if hold_publication:
+                    commit = db.conn.commit
+
+                    async def hold_after_commit():
+                        await commit()
+                        if db._write_owner is revoke:
+                            committed.set()
+                            await publish.wait()
+
+                    monkeypatch.setattr(db.conn, "commit", hold_after_commit)
+                    revoke = asyncio.create_task(db.update_agent(agent_id, tool_deny=f"mcp__wiki__{tool}"))
+                    await asyncio.wait_for(committed.wait(), 3)
+                    assert not revoke.done()
+                else:
+                    await db.update_agent(agent_id, tool_deny=f"mcp__wiki__{tool}")
+                assert mcp_identity.scope_is_live(mcp_identity.verify(token))
+            finally:
+                release.set()
+            try:
+                denied = await asyncio.wait_for(request, 3)
+            finally:
+                publish.set()
+                if revoke is not None:
+                    await revoke
+            assert denied.status_code == 403, denied.text
+            assert ledger_counts(jobs.store) == (0, 0, 0) and not wakes
+            with jobs.store.connect() as conn:
+                assert conn.execute("SELECT 1 FROM wiki_job_subscribers").fetchone() is None
+                assert conn.execute("SELECT 1 FROM wiki_job_state").fetchone() is None
+        finally:
+            publish.set()
+            if revoke is not None and not revoke.done():
+                await revoke
+            mcp_identity.revoke_run(lease)
 
 
 async def test_unavailable_final_read_is_not_reported_as_a_missing_document(client, tmp_path, monkeypatch):

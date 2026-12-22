@@ -3,6 +3,7 @@ import type { WorkspaceEditReceipt, WorkspaceInfo } from "../api";
 import { useSessionStore } from "../stores/sessionStore";
 import { accountFetch } from "./accountFetch";
 import { newSubmissionId } from "./submission";
+import { errorMessage } from "./utils";
 
 type Phase = "loading" | "load-failed" | "ready" | "writing" | "unknown" | "confirming";
 interface Observer { account: number; token: string }
@@ -73,7 +74,7 @@ class WorkspaceEdits {
       this.sequence = Math.max(this.sequence, data.sealed_through);
       this.store.setState({ info: data.workspace, phase: "ready" });
     } catch (error) {
-      if (this.current(observer)) this.store.setState({ phase: "load-failed", error: error instanceof Error ? error.message : "Could not load directory permissions." });
+      if (this.current(observer)) this.store.setState({ phase: "load-failed", error: errorMessage(error, "Could not load directory permissions.") });
     }
   }
   retry(account: number) {
@@ -126,7 +127,7 @@ class WorkspaceEdits {
         this.sequence = Math.max(this.sequence, data.sealed_through);
         this.store.setState({ info: data.workspace, phase: "ready" });
       } catch (error) {
-        if (this.current(observer) && this.pending === sequence) this.store.setState({ phase: "unknown", error: error instanceof Error ? error.message : unknown });
+        if (this.current(observer) && this.pending === sequence) this.store.setState({ phase: "unknown", error: errorMessage(error, unknown) });
       }
     })();
   }

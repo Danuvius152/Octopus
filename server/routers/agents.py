@@ -15,7 +15,7 @@ from ..agent_manager import (
 from ..auth import verify_token
 from ..credential_bindings import CredentialBindingError
 from ..db.schedules import ScheduleChangedError
-from ..deps import ScopeUser, SessionMgr
+from ..deps import AccountId, SessionMgr
 from ..models import (
     AgentCreate,
     AgentRead,
@@ -77,17 +77,17 @@ def _agent_http_error(e: AgentError | CredentialBindingError) -> HTTPException:
 
 @router.get("", response_model=list[AgentRead])
 async def list_agents(
-    include_archived: bool = Query(False), user_id: ScopeUser = None, _: str = Depends(verify_token)
+    include_archived: bool = Query(False), user_id: AccountId = None, _: str = Depends(verify_token)
 ):
     agents = await _get_manager().list_agents(include_archived=include_archived, user_id=user_id)
     return [AgentRead(**a) for a in agents]
 
 
 async def create_agent(
-    session_manager: SessionMgr, req: AgentCreate, user_id: ScopeUser = None, bearer: str = Depends(verify_token)
+    session_manager: SessionMgr, req: AgentCreate, user_id: AccountId = None, bearer: str = Depends(verify_token)
 ):
     try:
-        # The owner, which is the whole point of the `ScopeUser` above: it was
+        # The owner, which is the whole point of the `AccountId` above: it was
         # declared and never passed, so every agent created through this route
         # was unowned — invisible to the account that made it, and a 404 the
         # moment they tried to open a session under it.
@@ -106,7 +106,7 @@ router.add_api_route("", create_agent, methods=["POST"], response_model=AgentRea
 
 @router.put("/pin-order", response_model=list[AgentRead])
 async def reorder_agent_pins(
-    session_manager: SessionMgr, req: PinOrderRequest, user_id: ScopeUser = None, _: str = Depends(verify_token)
+    session_manager: SessionMgr, req: PinOrderRequest, user_id: AccountId = None, _: str = Depends(verify_token)
 ):
     """The sidebar order of the pinned agents (sidebar-pins.md). Returns
     every live agent, so the caller replaces its list in one step."""
@@ -122,7 +122,7 @@ async def reorder_agent_pins(
 
 
 @router.get("/{agent_id}", response_model=AgentRead)
-async def get_agent(agent_id: str, user_id: ScopeUser = None, _: str = Depends(verify_token)):
+async def get_agent(agent_id: str, user_id: AccountId = None, _: str = Depends(verify_token)):
     agent = await _get_manager().get_agent(agent_id, user_id)
     if agent is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Agent not found")
@@ -133,7 +133,7 @@ async def update_agent(
     session_manager: SessionMgr,
     agent_id: str,
     req: AgentUpdate,
-    user_id: ScopeUser = None, bearer: str = Depends(verify_token),
+    user_id: AccountId = None, bearer: str = Depends(verify_token),
 ):
     # exclude_unset so omitting a field leaves it untouched while explicitly
     # passing null clears a nullable field (model/credential_id/avatar).
@@ -154,7 +154,7 @@ router.add_api_route("/{agent_id}", update_agent, methods=["PATCH"], response_mo
 
 
 @router.post("/{agent_id}/archive", response_model=AgentRead)
-async def archive_agent(session_manager: SessionMgr, agent_id: str, user_id: ScopeUser = None, _: str = Depends(verify_token)):
+async def archive_agent(session_manager: SessionMgr, agent_id: str, user_id: AccountId = None, _: str = Depends(verify_token)):
     try:
         archived = await session_manager.archive_agent(
             agent_id, user_id=user_id, notify=partial(_publish, session_manager, "agent_archived"),
@@ -170,7 +170,7 @@ async def archive_agent(session_manager: SessionMgr, agent_id: str, user_id: Sco
 
 @router.post("/{agent_id}/unarchive", response_model=AgentRead)
 async def unarchive_agent(
-    session_manager: SessionMgr, agent_id: str, user_id: ScopeUser = None, _: str = Depends(verify_token)
+    session_manager: SessionMgr, agent_id: str, user_id: AccountId = None, _: str = Depends(verify_token)
 ):
     """Restore an archived agent (the Agents page's Archived section). It
     comes back pinned; its sessions stay archived — those come back from the
@@ -199,7 +199,7 @@ async def _set_pinned(
 
 @router.post("/{agent_id}/pin", response_model=AgentRead)
 async def pin_agent(
-    session_manager: SessionMgr, agent_id: str, user_id: ScopeUser = None, _: str = Depends(verify_token)
+    session_manager: SessionMgr, agent_id: str, user_id: AccountId = None, _: str = Depends(verify_token)
 ):
     """Put the agent in the sidebar, at the bottom of the pinned ones."""
     return await _set_pinned(session_manager, agent_id, True, user_id)
@@ -207,7 +207,7 @@ async def pin_agent(
 
 @router.post("/{agent_id}/unpin", response_model=AgentRead)
 async def unpin_agent(
-    session_manager: SessionMgr, agent_id: str, user_id: ScopeUser = None, _: str = Depends(verify_token)
+    session_manager: SessionMgr, agent_id: str, user_id: AccountId = None, _: str = Depends(verify_token)
 ):
     """Take the agent out of the sidebar. It stays live — listed on the
     Agents page, callable, its schedules running."""
@@ -216,7 +216,7 @@ async def unpin_agent(
 
 @router.delete("/{agent_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_agent(
-    session_manager: SessionMgr, agent_id: str, user_id: ScopeUser = None, _: str = Depends(verify_token)
+    session_manager: SessionMgr, agent_id: str, user_id: AccountId = None, _: str = Depends(verify_token)
 ):
     try:
         await session_manager.delete_agent(
@@ -229,7 +229,7 @@ async def delete_agent(
 
 
 @router.get("/{agent_id}/sessions", response_model=list[SessionInfo])
-async def list_agent_sessions(session_manager: SessionMgr, agent_id: str, user_id: ScopeUser = None, _: str = Depends(verify_token)):
+async def list_agent_sessions(session_manager: SessionMgr, agent_id: str, user_id: AccountId = None, _: str = Depends(verify_token)):
     if await _get_manager().db.get_agent_identity(agent_id, user_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Agent not found")
     return await session_manager.list_live_session_infos(user_id, agent_id=agent_id)
@@ -242,7 +242,7 @@ async def list_agent_sessions(session_manager: SessionMgr, agent_id: str, user_i
 )
 async def create_agent_session(
     session_manager: SessionMgr,
-    agent_id: str, req: CreateAgentSessionRequest, user_id: ScopeUser = None, bearer: str = Depends(verify_token)
+    agent_id: str, req: CreateAgentSessionRequest, user_id: AccountId = None, bearer: str = Depends(verify_token)
 ):
     """Preferred path to start a session — the agent comes from the URL, so
     the body's `agent_id` (if any) is ignored."""

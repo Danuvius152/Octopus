@@ -128,7 +128,7 @@ class OneShotContext:
 class ManagedProbeRunner(Protocol):
     async def __call__[T](
         self, argv: list[str], options: dict[str, Any], collect: Callable[[asyncio.subprocess.Process], Awaitable[T]],
-        /, *, interactive: bool = False, stream_limit: int = ...,
+        /, *, interactive: bool = False, stream_limit: int = ..., discard_stderr: bool = False,
     ) -> T: ...
 
 

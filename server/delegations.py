@@ -1211,6 +1211,8 @@ class DelegationManager:
         if rec is None:
             raise DelegationError(f"No delegation {delegation_id!r}", status_code=404)
         self._require_caller(scope, rec.parent_session_id, scope.work_id if scope else None, allow_closed=True)
+        if scope is not None and scope.work_id != rec.parent_work_id:
+            raise DelegationError("Delegation not found in this work", status_code=404)
         return await self._retire_round(rec, reason=reason)
 
     async def _retire_round(self, rec: DelegationRunState, *, reason: str | None) -> DelegationRunState:
@@ -1584,12 +1586,12 @@ class DelegationManager:
             row["phase"] = "unconfirmed"
         return row
 
-    def list_delegations(self, parent_session_id: str) -> list[DelegationRunState]:
+    def list_delegations(self, parent_session_id: str, *, scope: McpScope | None = None) -> list[DelegationRunState]:
         """All running rounds and the newest 25 terminal rounds, newest first."""
         rows = [
             r
             for r in self._rounds.values()
-            if r.parent_session_id == parent_session_id
+            if r.parent_session_id == parent_session_id and (scope is None or r.parent_work_id == scope.work_id)
         ]
         rows.sort(key=lambda r: r.created_at, reverse=True)
         visible = []
@@ -2417,7 +2419,8 @@ class DelegationManager:
             raise DelegationError(
                 "Child session no longer alive", status_code=404
             )
-        pending_questions = self.session_mgr.get_pending_questions(child.id)
+        pending_questions = [item for item in self.session_mgr.get_pending_questions(child.id)
+                             if item.work_id == rec.work_id]
         if not pending_questions:
             raise DelegationError(
                 "No pending question on the child session",

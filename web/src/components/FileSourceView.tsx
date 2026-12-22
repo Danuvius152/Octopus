@@ -121,6 +121,8 @@ export function FileSourceView({ raw, highlight, language, position, onPosition,
   const source = useRef<HTMLPreElement>(null);
   const target = useRef<HTMLSpanElement>(null);
   const [copyStatus, setCopyStatus] = useState("");
+  const copySeqRef = useRef(0);
+  useEffect(() => () => { copySeqRef.current++; }, []);
 
   useEffect(() => {
     const root = source.current;
@@ -213,12 +215,14 @@ export function FileSourceView({ raw, highlight, language, position, onPosition,
   };
   const copyLocatedLines = async () => {
     if (!located || endLine === undefined) return;
+    const seq = ++copySeqRef.current;
     try {
+      if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
       const text = raw.slice(rawStarts[located.start - 1], rawStarts[endLine] ?? raw.length);
       await navigator.clipboard.writeText(text);
-      setCopyStatus("Highlighted lines copied.");
+      if (copySeqRef.current === seq) setCopyStatus("Highlighted lines copied.");
     } catch {
-      setCopyStatus("Couldn't copy the highlighted lines.");
+      if (copySeqRef.current === seq) setCopyStatus("Couldn't copy the highlighted lines.");
     }
   };
   return (

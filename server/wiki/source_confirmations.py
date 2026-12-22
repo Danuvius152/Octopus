@@ -179,6 +179,15 @@ def read(db, identifiers):
     return result
 
 
+def reviewed_revision(recorded, confirmation):
+    """A legacy receipt without a usable location cannot prove a version."""
+    if not confirmation or "confirmed_revision" not in confirmation:
+        return recorded
+    if not confirmation["confirmed_location"].strip():
+        return None
+    return confirmation["confirmed_revision"] or None
+
+
 def status(policy, recorded, current, confirmation=None, *, path, metadata=None, quality=None):
     """Identity resolution still wins over a recorded or subsequently checked version."""
     from .store import is_maintainable_text
@@ -189,8 +198,8 @@ def status(policy, recorded, current, confirmation=None, *, path, metadata=None,
         return "missing"
     if not path or not is_maintainable_text(path) or quality in {"error", "excluded"}:
         return "version_unknown"
-    checked = confirmation["confirmed_revision"] if confirmation else recorded
-    if not checked or (confirmation and not confirmation["confirmed_location"].strip()):
+    checked = reviewed_revision(recorded, confirmation)
+    if not checked:
         return "version_unknown"
     metadata = metadata or {}
     rule = extraction(path, metadata)

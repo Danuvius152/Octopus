@@ -24,7 +24,7 @@ from tests.harness_profiles import PrivateModel, process_profile
 
 
 @pytest.fixture
-async def held_rewind(tmp_path, monkeypatch, request, octopus_write_consumers):
+async def held_rewind(tmp_path, monkeypatch, request):
     directory = tmp_path / "original"
     directory.mkdir()
     source = directory / "source.txt"
@@ -46,7 +46,7 @@ async def held_rewind(tmp_path, monkeypatch, request, octopus_write_consumers):
         "time.sleep(float(sys.argv[4]))\n"
         "Path(sys.argv[3]).write_text(json.dumps({'eof_at':began,'exited_at':time.monotonic()}))\n"
     )
-    peer = PrivateModel(model, monkeypatch, octopus_write_consumers)
+    peer = PrivateModel(model, monkeypatch)
     harness = get_harness("codex")
     monkeypatch.setattr(harness, "profile", process_profile(
         harness.profile, binary=sys.executable, new_driver=ClaudeDriver, can_steer=True, reusable=True,

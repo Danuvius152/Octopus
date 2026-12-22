@@ -56,12 +56,19 @@ The rows remain the persistent authority; there is no second resource registry.
   uses the application root as its relative base. Within the app, bare `api`
   and `wiki` can still serve static aliases. With a trailing slash they enter
   their dedicated routes. Direct files retain their own handling;
-* `Cache-Control: no-store`, so a rebuild is visible on reload;
+* `Cache-Control: no-store` applies to every static file, including discovered
+  file icons. A fresh read rechecks account access even after the browser has
+  displayed the same URL. Builds keep changing the icon URL through
+  `last_built_at`. Responses cached by an earlier release can still be used
+  until their original cache lifetime expires;
 * auth accepts a bearer header, `?token=`, **or** the `octopus_app_token`
   cookie. The cookie exists because an `<iframe>` cannot send an
   `Authorization` header, and the app's own sub-resource requests
-  (`<script src>`, `<link href>`, `fetch`) have to authenticate too. The SPA
-  sets it (same-origin, `path=/apps`) right before mounting the iframe.
+  (`<script src>`, `<link href>`, `fetch`) have to authenticate too. The
+  [browser login lifecycle](frontend-interaction-state.md#账户注销) maintains
+  the same-origin cookie with `Path=/apps` before the browser loads views or
+  file icons. A background script uses the
+  [credential scoped to its application](app-agent-access.md#two-credentials-because-two-callers).
 
 Static reads return `404` for a path containing a NUL byte, including an
 existing entrypoint with that value. The application metadata remains readable
@@ -72,9 +79,9 @@ allow-popups allow-modals allow-downloads`. `allow-same-origin` is deliberate:
 without it the app gets an opaque origin and `localStorage` throws, which
 breaks the most common kind of small web app there is. What we withhold is
 `allow-top-navigation`, so a buggy app can't navigate the Octopus tab away
-from under the user. The apps are written by the user's own agent, which
-already has shell access to the host — the sandbox is a blast-radius limiter,
-not a trust boundary.
+from under the user. The user's agent already has shell access to the host.
+Application scripts run on the trusted Octopus origin and share its browser
+storage and login. The iframe restrictions limit accidental navigation.
 
 <a id="4-lifecycle"></a>
 ## Lifecycle
@@ -159,6 +166,17 @@ status write or stale-status restore.
 Metadata PATCH uses the App's existing effect owner and rechecks account,
 deletion and builder binding. Changing `entrypoint` while work is admitted may
 save metadata, but cannot project a terminal state or advance `last_built_at`.
+The original build retains projection ownership until it has applied its outcome
+to the saved entrypoint. An eligible metadata change updates static status and
+icon discovery while preserving `last_built_at`. The running backend keeps
+its installation state and serves requests already in flight. An open frame
+keeps running across an entrypoint update. If the new entrypoint is unavailable,
+the view displays the diagnostic while the original document remains open.
+Reload uses the saved entrypoint and shows its failure if it is still unavailable.
+Every confirmed build result advances `last_built_at`, including when the
+entrypoint is missing. After reconnecting, the browser can retire a frame
+from an earlier build using the final row alone. Only a confirmed build
+projection grants the backend rebuild hook.
 The narrow terminal transaction checks the same owner/binding/entrypoint, latest
 independent message and pending/running inputs against their actual committed
 terminal associations. The transaction verifies the committed outcome by
@@ -173,7 +191,6 @@ independent build's committed terminal if the application is still building
 and the root execution has retired. If the root is still retiring, its own
 completion drives the evaluation. Carried steer completions do not evaluate
 again or grant another backend hook.
-Only an eligible artifact evaluation can update build time and grant that hook.
 The timestamp remains a build projection, not backend health or deployment proof.
 
 An unavailable or recording-failed completion with no confirmed outcome saves

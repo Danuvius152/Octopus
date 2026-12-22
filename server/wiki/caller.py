@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from ..mcp_identity import McpScope
+from ..mcp_identity import McpScope, session_tool_is_current
 from .store import WikiError
 
 
@@ -16,6 +16,7 @@ class AppBinding:
 class WikiCaller:
     scope: McpScope | None = None
     app_binding: AppBinding | None = None
+    tool: str | None = None
 
     @property
     def app_id(self) -> str | None:
@@ -31,8 +32,13 @@ class WikiCaller:
 
             raise error("registration_changed", "Wiki registration changed; retry with the current binding", 409)
 
+    def require_tool(self) -> None:
+        if self.tool and self.scope is not None and not session_tool_is_current(self.scope, "wiki", self.tool):
+            raise WikiError("Wiki tool is unavailable to the original Run", 403)
+
     def task(self, user_id, registration, **policy):
         from .tasks import tasks
 
         self.require_binding(registration)
+        self.require_tool()
         return tasks.caller(user_id, self.scope, registration, app_id=self.app_id, **policy)

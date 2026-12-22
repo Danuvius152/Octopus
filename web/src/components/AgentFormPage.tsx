@@ -9,6 +9,7 @@ import { openAgentChat } from "../lib/openAgentChat";
 import { pinnedInOrder } from "../lib/sidebarPins";
 import { knownAgentScope, refreshAgents, withAgentRequest } from "../lib/refreshAgents";
 import { agentReadStatusIsCurrent, agentRequestIsCurrent } from "../lib/agentUpdates";
+import { RequestDeadline } from "../lib/requestDeadline";
 import { backendLabel, hostNativeSignIn, useBackendCatalog, usesHostNativeSignIn } from "../hooks/useBackendCatalog";
 import { codexDefaultReasoningEffort, confirmedControls, effortSupport, modelOption, useModelSettings } from "../hooks/useModelSettings";
 import {
@@ -224,6 +225,13 @@ function AgentFormInstance({
   // the normal case: the CLI's own built-ins are always available.
   const [subagents, setSubagents] = useState(initialDraft.subagents);
   const [busy, setBusy] = useState(false);
+  const [pendingAgentOps, setPendingAgentOps] = useState<ReadonlySet<string>>(() => new Set());
+  const pendingAgentOpsRef = useRef(new Set<string>());
+  const setAgentOpPending = useCallback((id: string, active: boolean) => {
+    if (active) pendingAgentOpsRef.current.add(id);
+    else pendingAgentOpsRef.current.delete(id);
+    setPendingAgentOps(new Set(pendingAgentOpsRef.current));
+  }, []);
   const saving = useRef(false);
   const saveVersion = useRef(0);
   const freezeEdit = (event: SyntheticEvent) => {
@@ -328,23 +336,32 @@ function AgentFormInstance({
       ))
       : { ...fields, mcp_servers: [...BUILTIN_MCP] };
     const request = useSessionStore.getState().beginAgentRequest();
+    const deadline = new RequestDeadline();
     let repairField: string | undefined;
     let unknown = true;
     try {
-      const res = await fetch(editingAgentId ? `${API}/${editingAgentId}` : API, {
-        method: editingAgentId ? "PATCH" : "POST",
-        headers,
-        body: JSON.stringify(body),
-      });
-      if (!res.ok) {
-        unknown = res.status >= 500 || res.status === 408;
-        if (unknown) throw new Error(`HTTP ${res.status}`);
-        const { detail } = await res.json().catch(() => ({}));
-        if (detail?.field === "reasoning_effort") repairField = "agent-reasoning-effort";
-        if (detail?.field === "service_tier") repairField = "agent-service-tier";
-        throw new Error(typeof detail === "string" ? detail : detail?.message ?? `HTTP ${res.status}`);
+      const outcome = await deadline.wait((async () => {
+        const res = await fetch(editingAgentId ? `${API}/${encodeURIComponent(editingAgentId)}` : API, {
+          method: editingAgentId ? "PATCH" : "POST",
+          headers,
+          signal: deadline.signal,
+          body: JSON.stringify(body),
+        });
+        if (!res.ok) {
+          unknown = res.status >= 500 || res.status === 408;
+          if (unknown) throw new Error(`HTTP ${res.status}`);
+          const detailBody = await res.json().catch(() => ({}));
+          const detail = detailBody?.detail;
+          if (detail?.field === "reasoning_effort") repairField = "agent-reasoning-effort";
+          if (detail?.field === "service_tier") repairField = "agent-service-tier";
+          throw new Error(typeof detail === "string" ? detail : detail?.message ?? `HTTP ${res.status}`);
+        }
+        return await readAgentReceipt(res, editingAgentId);
+      })());
+      if (outcome === null) {
+        throw new Error(unknown ? "Saving agent timed out after 30 seconds." : "Failed to save agent");
       }
-      const saved = await readAgentReceipt(res, editingAgentId);
+      const saved = outcome;
       unknown = false;
       if (ownsFeedback()) {
         setUnconfirmed(null);
@@ -380,6 +397,7 @@ function AgentFormInstance({
         });
       }
     } finally {
+      deadline.finish();
       useSessionStore.getState().endAgentRequest(request);
       saving.current = false;
       if (ownsFeedback()) setBusy(false);
@@ -393,29 +411,59 @@ function AgentFormInstance({
       modelDefaults.current.querySelector("summary"))?.focus();
   };
 
-  // Archive from either tab: the form's header button archives the agent
-  // being edited and leaves the page; the All tab's row button archives that
-  // row and stays, so the row visibly moves to the Archived section.
-  const archiveAgent = async (agent: Agent): Promise<boolean> => {
-    if (!isCurrent() || saving.current || agent.is_system) return false;
-    if (!window.confirm(`Archive "${agent.name}"? You can restore it later.`))
-      return false;
+  const runAgentLifecycleAction = async (
+    agent: Agent,
+    action: "archive" | "unarchive",
+    messages: { failed: string; timeout: string },
+  ): Promise<boolean> => {
+    setAgentOpPending(agent.id, true);
     return withAgentRequest(async (request) => {
+      const deadline = new RequestDeadline();
       try {
-        const res = await fetch(`${API}/${agent.id}/archive`, { method: "POST", headers });
-        if (!res.ok) {
-          const detail = await res.json().catch(() => null);
-          throw new Error(detail?.detail || "Failed to archive agent");
+        try {
+          const receipt = await deadline.wait((async () => {
+            const res = await fetch(`${API}/${encodeURIComponent(agent.id)}/${action}`, {
+              method: "POST",
+              headers,
+              signal: deadline.signal,
+            });
+            if (!res.ok) {
+              const detail = await res.json().catch(() => null);
+              throw new Error(detail?.detail || messages.failed);
+            }
+            return await readAgentReceipt(res, agent.id);
+          })());
+          if (receipt === null) throw new Error(messages.timeout);
+          upsertAgent(receipt, request);
+          const current = useSessionStore.getState();
+          return action === "archive"
+            ? agentRequestIsCurrent(request, current) && current.archivedAgents.some((row) => row.id === agent.id)
+            : true;
+        } finally {
+          deadline.finish();
+          setAgentOpPending(agent.id, false);
         }
-        upsertAgent(await readAgentReceipt(res, agent.id), request);
-        const current = useSessionStore.getState();
-        return agentRequestIsCurrent(request, current) && current.archivedAgents.some((row) => row.id === agent.id);
       } catch (e) {
-        if (isCurrent() && agentRequestIsCurrent(request, useSessionStore.getState())) setError(e instanceof Error ? e.message : "Failed to archive agent");
+        if (isCurrent() && agentRequestIsCurrent(request, useSessionStore.getState())) {
+          setError(e instanceof Error ? e.message : messages.failed);
+        }
         await refreshAgents(request, knownAgentScope()).catch(() => {});
         return false;
       }
     }, knownAgentScope());
+  };
+
+  // Archive from either tab: the form's header button archives the agent
+  // being edited and leaves the page; the All tab's row button archives that
+  // row and stays, so the row visibly moves to the Archived section.
+  const archiveAgent = async (agent: Agent): Promise<boolean> => {
+    if (!isCurrent() || saving.current || agent.is_system || pendingAgentOpsRef.current.has(agent.id)) return false;
+    if (!window.confirm(`Archive "${agent.name}"? You can restore it later.`))
+      return false;
+    return runAgentLifecycleAction(agent, "archive", {
+      failed: "Failed to archive agent",
+      timeout: "Archive result unknown (timed out after 30 seconds). Refresh agents to check current status.",
+    });
   };
 
   const archive = async () => {
@@ -425,21 +473,12 @@ function AgentFormInstance({
   // Restoring stays on the All tab: the agent reappears under "In sidebar"
   // (the server pins what it restores), which is the confirmation.
   const restore = async (agent: Agent) => {
-    if (!isCurrent() || saving.current) return;
+    if (!isCurrent() || saving.current || pendingAgentOpsRef.current.has(agent.id)) return;
     setError(null);
-    await withAgentRequest(async (request) => {
-      try {
-        const res = await fetch(`${API}/${agent.id}/unarchive`, { method: "POST", headers });
-        if (!res.ok) {
-          const detail = await res.json().catch(() => null);
-          throw new Error(detail?.detail || "Failed to restore agent");
-        }
-        upsertAgent(await readAgentReceipt(res, agent.id), request);
-      } catch (e) {
-        if (isCurrent() && agentRequestIsCurrent(request, useSessionStore.getState())) setError(e instanceof Error ? e.message : "Failed to restore agent");
-        await refreshAgents(request, knownAgentScope()).catch(() => {});
-      }
-    }, knownAgentScope());
+    await runAgentLifecycleAction(agent, "unarchive", {
+      failed: "Failed to restore agent",
+      timeout: "Restore result unknown (timed out after 30 seconds). Refresh agents to check current status.",
+    });
   };
 
   const togglePin = async (agent: Agent, pinned: boolean) => {
@@ -594,7 +633,7 @@ function AgentFormInstance({
                     type="button"
                     className="btn-agent-archive inline-flex items-center gap-1.5 text-[13.5px] text-gray-800 transition-colors hover:text-warn-foreground"
                     onClick={archive}
-                    disabled={busy}
+                    disabled={busy || pendingAgentOps.has(editing.id)}
                   >
                     <IconArchive size={15} />
                     Archive agent
@@ -668,6 +707,7 @@ function AgentFormInstance({
             </p>}
             <AgentLibrary
               busy={busy}
+              pendingAgentOps={pendingAgentOps}
               live={agents}
               archived={archived}
               sessionCount={(id) =>
@@ -1073,6 +1113,7 @@ function TabSwitch({
 /** The All tab: every agent, as `ItemLibrary` rows. */
 function AgentLibrary({
   busy,
+  pendingAgentOps,
   live,
   archived,
   sessionCount,
@@ -1083,6 +1124,7 @@ function AgentLibrary({
   onRestore,
 }: {
   busy: boolean;
+  pendingAgentOps: ReadonlySet<string>;
   live: Agent[];
   archived: Agent[];
   sessionCount: (id: string) => number;
@@ -1128,7 +1170,7 @@ function AgentLibrary({
               size="sm"
               variant="outline"
               className="btn-restore"
-              disabled={busy}
+              disabled={busy || pendingAgentOps.has(agent.id)}
               onClick={() => onRestore(agent)}
             >
               Restore
@@ -1157,7 +1199,7 @@ function AgentLibrary({
               <button
                 type="button"
                 className="btn-library-archive inline-flex size-8 items-center justify-center rounded-lg text-gray-600 transition-colors hover:bg-warn-bg hover:text-warn-foreground"
-                disabled={busy}
+                disabled={busy || pendingAgentOps.has(agent.id)}
                 onClick={() => onArchive(agent)}
                 title="Archive"
                 aria-label={`Archive ${agent.name}`}

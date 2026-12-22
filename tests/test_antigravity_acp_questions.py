@@ -1111,9 +1111,9 @@ async def test_acp_native_form_validates_and_returns_original_values(acp_install
             assert chat is not None and chat._run.backend is not None
             bearer = mint(sid, user_id=chat.user_id, run_lease_id=chat._run.backend.run_lease_id)
             agent_headers = {"Authorization": f"Bearer {bearer}"}
-            assert (await client.get(f"{url}/result", headers=agent_headers)).status_code == 200
-            assert (await client.post(f"{url}/answer", json={"answers": submitted}, headers=agent_headers)).status_code == 404
-            assert (await client.delete(url, headers=agent_headers)).status_code == 404
+            assert (await client.get(f"{url}/result", headers=agent_headers)).status_code == 401
+            assert (await client.post(f"{url}/answer", json={"answers": submitted}, headers=agent_headers)).status_code == 401
+            assert (await client.delete(url, headers=agent_headers)).status_code == 401
             invalid = {**submitted, "content": {**content, "amount": False, "color": "Amber"}}
             answer = await client.post(f"{url}/answer", json={"answers": invalid})
             assert answer.status_code == 400, answer.text

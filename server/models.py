@@ -1497,6 +1497,7 @@ class ConnectorCatalogEntry(BaseModel):
     available: bool  # OAuth client id + secret configured (in-app or env)
     scopes: list[str] = []  # OAuth scopes requested at sign-in
     custom: bool = False  # user-defined (deletable) vs built-in
+    authorize_url: str | None = None  # configured OAuth authorize endpoint
     setup_url: str | None = None  # provider's app-registration page
     setup_steps: list[str] = []  # in-app "how to register" guidance
 

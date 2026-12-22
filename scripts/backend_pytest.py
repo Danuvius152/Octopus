@@ -43,38 +43,59 @@ def parse_worker_events(data: bytes) -> list[dict[str, Any]]:
     return [json.loads(line) for line in data.splitlines()]
 
 
-def native_failure_nodes(detail: dict[str, Any]) -> set[str]:
-    # xdist reports an in-flight crash as a failed TestReport with phase
-    # "???". A collector error, by contrast, names no executed test.
-    return {failure["nodeid"] for failure in detail["failures"]
-            if failure["nodeid"] and failure["phase"] != "collection"} | {
-        node for node, phases in detail["phases"].items()
-        if any(phase["outcome"] == "failed" or phase.get("teardown_error") for phase in phases)
-    }
+def _infer_crash_phase(prior: list[dict[str, Any]]) -> str:
+    names = [phase["phase"] for phase in prior]
+    if not names:
+        return "setup"
+    if names == ["setup"]:
+        return "call" if prior[0]["outcome"] == "passed" else "teardown"
+    if names == ["setup", "call"]:
+        return "teardown"
+    return "???"
 
 
-def unresolved_failure(execution: Path) -> bool:
-    """A dispatch marker alone cannot settle contradictory observations."""
-    if execution.exists() and native_failure_nodes(json.loads(execution.read_bytes())):
-        return True
-    stream = failure_stream_path(execution)
-    if stream.exists():
-        with stream.open("rb") as events:
-            for line in events:
-                event = json.loads(line)
-                if event["kind"] == "failure" and event["phase"] != "collection" and event["nodeid"]:
-                    return True
-    junit = execution.with_name("pytest.xml")
-    if junit.exists():
-        for case in ET.parse(junit).iter("testcase"):
-            if case.find("failure") is not None or any(
-                error.get("message") != "collection failure" for error in case.findall("error")
-            ):
-                return True
-    return False
+def classify_worker_crash(data: dict[str, Any]) -> dict[str, Any] | None:
+    """Distinguish incomplete collection worker loss from named test case crashes."""
+    worker_crashes = data.get("worker_crashes", [])
+    workers = data.get("workers")
+    workers_started = data.get("workers_started", 0)
+    collection_workers = data.get("collection_workers")
+    collections = data.get("collections")
+    phases = data.get("phases")
+    failures = data.get("failures", [])
+    crash_workers = {item["worker"] for item in worker_crashes if item.get("worker")}
+    named_crashes = [failure for failure in failures if failure.get("phase") == "???" and failure.get("nodeid")]
+    if named_crashes:
+        crash_workers.update(failure["worker"] for failure in named_crashes if failure.get("worker"))
+        nodes = []
+        for failure in named_crashes:
+            prior = (phases or {}).get(failure["nodeid"], [])
+            nodes.append({
+                "nodeid": failure["nodeid"],
+                "worker": failure.get("worker"),
+                "phase": _infer_crash_phase(prior) if phases is not None else "???",
+                "report_phase": failure["phase"],
+                "prior_phases": [phase["phase"] for phase in prior],
+            })
+        return {"kind": "named_case_crash", "workers": sorted(crash_workers), "nodes": nodes}
+    if isinstance(workers, dict) and workers:
+        missing_collectors = set(workers) - set(collection_workers or ())
+        count_mismatch = len(workers) != workers_started
+        incomplete_collection = bool(missing_collectors) or not collections or count_mismatch
+        if worker_crashes or missing_collectors or count_mismatch:
+            if incomplete_collection:
+                return {"kind": "collection_worker_lost", "workers": sorted(crash_workers | missing_collectors), "nodes": []}
+            return {"kind": "worker_crash", "workers": sorted(crash_workers), "nodes": []}
+        return None
+    if workers_started > 0 and not collections and not phases:
+        return {"kind": "collection_worker_lost", "workers": sorted(crash_workers), "nodes": []}
+    if worker_crashes:
+        kind = "collection_worker_lost" if not failures and not phases else "worker_crash"
+        return {"kind": kind, "workers": sorted(crash_workers), "nodes": []}
+    return None
 
 
-def validate_failure_diagnostics(data: dict[str, Any], *, crashed: frozenset[str] = frozenset()) -> set[str]:
+def validate_failure_diagnostics(data: dict[str, Any]) -> set[str]:
     """Match every observed failure, including cleanup failures masked by xfail."""
     expected: Counter = Counter()
     hidden = set()
@@ -89,96 +110,12 @@ def validate_failure_diagnostics(data: dict[str, Any], *, crashed: frozenset[str
                     expected[node, name, phase["worker"]] += 1
             if phase["outcome"] == "failed":
                 expected[node, name, phase["worker"]] += 1
-    # xdist's synthetic crash report has no corresponding phase. Its worker
-    # and exact JUnit message are checked separately during crash recovery.
-    actual = Counter((f["nodeid"], f["phase"], f["worker"]) for f in data["failures"]
-                     if not (f["phase"] == "???" and f["worker"] in crashed))
+    actual = Counter((f["nodeid"], f["phase"], f["worker"]) for f in data["failures"])
     if actual != expected:
         raise ValueError("Pytest failure diagnostics disagree with observed test phases")
     if set(data["raw_teardown_failures"]) != hidden:
         raise ValueError("Native pytest teardown diagnostics disagree with observed phases")
     return hidden
-
-
-def validate_crash_failures(
-    detail: dict[str, Any], returncode: int, junit: bytes, stream: bytes, worker_events: list[dict[str, Any]],
-) -> None:
-    """Reconcile named failures after a worker crash. Never certify passes."""
-    from _pytest.junitxml import bin_xml_escape, mangle_test_address
-
-    from .backend_inputs import json_digest
-
-    crashed = frozenset(item["worker"] for item in detail["worker_crashes"])
-    workers = detail["workers"]
-    failures = detail["failures"]
-    selected_nodes = [case.nodeid for case in native_cases(detail)]
-    nodes = set(selected_nodes)
-    if (not crashed or not returncode or returncode != detail["exit_code"]
-            or not detail["pytest_main_completed"] or not detail["session_finish_completed"]
-            or len(workers) != detail["workers_started"] or not crashed <= workers.keys()
-            or any(type(worker["process_returncode"]) is not int for worker in workers.values())):
-        raise ValueError("Incomplete native pytest crash evidence")
-    native_worker_inputs(detail, worker_events, crashed=crashed)
-    for node, phases in detail["phases"].items():
-        validate_phase_chain(node, phases, workers, selected_nodes, allow_prefix=True)
-    hidden = validate_failure_diagnostics(detail, crashed=crashed)
-    selected = json_digest(sorted(nodes))
-    if any(event["eligible_sha256"] != selected for event in worker_events):
-        raise ValueError("Native pytest worker selection changed during crash recovery")
-    events = [json.loads(line) for line in stream.splitlines()]
-    for event in events:
-        event.pop("observed_at")
-    if (not stream.endswith(b"\n")
-            or [e for e in events if e["kind"] == "failure"] != [dict(kind="failure", **f) for f in failures]
-            or [e for e in events if e["kind"] == "worker_crash"] != [
-                dict(kind="worker_crash", **c) for c in detail["worker_crashes"]
-            ] or len(events) != len(failures) + len(detail["worker_crashes"])):
-        raise ValueError("Conflicting native pytest crash notifications")
-    # Crashes can truncate pass rows. Match every error and failure, including
-    # ordinary failures from other tests, without inferring any passes.
-    expected: Counter = Counter()
-    crash_nodes = {}
-    for failure in failures:
-        node, worker = failure["nodeid"], failure["worker"]
-        if node not in nodes or worker not in workers:
-            raise ValueError("Unknown test or worker in native pytest crash")
-        names = mangle_test_address(node)
-        address = (".".join(names[:-1]), bin_xml_escape(names[-1]))
-        if failure["phase"] == "???":
-            if worker not in crashed or any(p["worker"] != worker for p in detail["phases"].get(node, [])):
-                raise ValueError(f"Unconfirmed worker crash: {node}")
-            message = f"worker {worker!r} crashed while running {node!r}"
-            crash_nodes[address, message] = node
-            expected[address, "error", message] += 1
-        elif failure["phase"] != "teardown" or node not in hidden:
-            expected[address, "failure" if failure["phase"] == "call" else "error", node] += 1
-    suite = native_junit_suite(junit)
-    actual: Counter = Counter()
-    for case in suite.findall("testcase"):
-        address = (case.get("classname", ""), case.get("name", ""))
-        properties = case.findall(f"properties/property[@name='{NODE_ID_PROPERTY}']")
-        crash = None
-        if properties:
-            [raw] = properties
-            identity = json.loads(raw.attrib["value"])
-        else:
-            # Teardown normally attaches the raw ID. A crash can share a
-            # testcase with an earlier setup error or call failure.
-            matches = [(error, crash_nodes[address, error.text]) for error in case.findall("error")
-                       if error.text and (address, error.text) in crash_nodes]
-            if not matches:
-                if case.find("error") is not None or case.find("failure") is not None:
-                    raise ValueError("Unidentified native JUnit failure after worker crash")
-                continue
-            [(crash, identity)] = matches
-        for item in case:
-            if item is crash:
-                actual[address, "error", item.text] += 1
-            elif item.tag in ("error", "failure"):
-                actual[address, item.tag, identity] += 1
-    totals = Counter(label for _, label, _ in expected.elements())
-    if actual != expected or any(suite.get(tag + "s") != str(totals[tag]) for tag in ("failure", "error")):
-        raise ValueError("Conflicting native JUnit failures after worker crash")
 
 
 def complete_timing(summary: Path, stream: Path, data: dict[str, Any], read: Callable[[Path], bytes]) -> bool:
@@ -316,18 +253,17 @@ def validate_junit(
     return {"total": native_total, "passed_calls": passed_calls, **native}
 
 
-def require_complete_phases(nodeid: str, phases: list[dict[str, Any]], *, allow_prefix: bool = False) -> None:
+def require_complete_phases(nodeid: str, phases: list[dict[str, Any]]) -> None:
     names = [phase["phase"] for phase in phases]
     expected = ["setup", "call", "teardown"] if phases and phases[0]["outcome"] == "passed" else ["setup", "teardown"]
-    if not names or names != (expected[:len(names)] if allow_prefix else expected):
+    if not names or names != expected:
         raise ValueError(f"Incomplete pytest phase chain for {nodeid!r}: {names}")
 
 
 def validate_phase_chain(
     nodeid: str, phases: list[dict[str, Any]], workers: dict[str, Any], selected: list[str] | None,
-    *, allow_prefix: bool = False,
 ) -> None:
-    require_complete_phases(nodeid, phases, allow_prefix=allow_prefix)
+    require_complete_phases(nodeid, phases)
     worker, index = phases[0]["worker"], phases[0]["index"]
     if workers:
         if (worker not in workers or selected is None or type(index) is not int
@@ -426,21 +362,6 @@ def validate_execution(
     return counts, native, bool(hidden)
 
 
-def worker_impact(data: dict[str, Any]) -> set[str]:
-    # First report order is execution order within each worker. Collection
-    # indices do not reflect work stealing. A split file needs every node.
-    dirty: set[str | None] = set()
-    affected = set()
-    for node, phases in data["phases"].items():
-        teardown = phases[-1]
-        worker = teardown["worker"]
-        if any(phase["outcome"] == "failed" for phase in phases) and teardown.get("restored") is not True:
-            dirty.add(worker)
-        if worker in dirty:
-            affected.add(node.partition("::")[0])
-    return affected
-
-
 def native_cases(data: dict[str, Any], *, allow_empty: bool = False) -> list[TestCase]:
     collections = data["collections"]
     if any(failure["phase"] == "collection" for failure in data["failures"]):
@@ -459,14 +380,11 @@ def native_cases(data: dict[str, Any], *, allow_empty: bool = False) -> list[Tes
 
 
 def native_worker_inputs(
-    data: dict[str, Any], events: list[dict[str, Any]], *, crashed: frozenset[str] = frozenset(),
+    data: dict[str, Any], events: list[dict[str, Any]],
 ) -> set[str]:
     workers = data["workers"]
     observed = [event["worker"] for event in events]
-    # Only a worker reported lost by xdist may lack its shutdown event.
-    # Check all supplied events, including any from those workers.
-    missing_crashes = crashed.difference(observed)
-    require_same_nodes(set(workers) - missing_crashes, observed, "Native pytest worker shutdown")
+    require_same_nodes(set(workers), observed, "Native pytest worker shutdown")
     plugins = set(data["checkout_plugins"])
     for event in events:
         worker = event["worker"]

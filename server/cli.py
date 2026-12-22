@@ -13,6 +13,8 @@ import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
 
+from .fs_sync import sync_directory
+
 
 def get_project_dir(cwd: str | None = None) -> Path:
     """Return the Claude Code project directory for the given (or current) cwd."""
@@ -267,11 +269,7 @@ def do_pull(args: argparse.Namespace) -> None:
             os.fsync(stream.fileno())
         os.replace(temporary, out_path)
         replaced = True
-        directory = os.open(project_dir, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        sync_directory(project_dir)
     except Exception as error:
         detail = (f"HTTP {error.code} — {error.read().decode('utf-8', errors='replace')}"
                   if isinstance(error, urllib.error.HTTPError) else str(error))

@@ -29,7 +29,7 @@ from ..auth import verify_token
 from ..credential_bindings import CredentialBindingError, require_storable_credential
 from ..crypto import encrypt
 from ..database import Database
-from ..deps import ScopeUser, SessionMgr
+from ..deps import AccountId, SessionMgr
 from ..harness import LoginDriver, LoginMethod, get_harness
 from ..harness.login import OAuthCompletion
 from ..harness.managed_process import ProbeExitError
@@ -90,7 +90,7 @@ def _require_credential_write(backend: str) -> None:
 
 
 @router.get("", response_model=list[CredentialInfo])
-async def list_credentials(user_id: ScopeUser = None, _: str = Depends(verify_token)):
+async def list_credentials(user_id: AccountId = None, _: str = Depends(verify_token)):
     rows = await _require_db().load_credentials(user_id)
     return [_row_to_info(r) for r in rows]
 
@@ -98,7 +98,7 @@ async def list_credentials(user_id: ScopeUser = None, _: str = Depends(verify_to
 @router.post("", response_model=CredentialInfo, status_code=status.HTTP_201_CREATED)
 async def create_credential(
     req: CreateCredentialRequest,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ):
     _require_credential_write(req.backend.value)
@@ -128,7 +128,7 @@ async def create_credential(
 async def update_credential(
     credential_id: str,
     req: UpdateCredentialRequest,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ):
     db = _require_db()
@@ -169,7 +169,7 @@ async def _update_credential(
 async def delete_credential(
     session_manager: SessionMgr,
     credential_id: str,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ):
     from ..codex_login import CodexLoginConflict
@@ -241,7 +241,7 @@ class OAuthCancelRequest(BaseModel):
 )
 async def oauth_start(
     req: OAuthStartRequest,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ):
     # No row is written here — `oauth_complete` is where the credential lands.
@@ -265,7 +265,7 @@ async def oauth_start(
 
 @router.post("/oauth/complete", response_model=CredentialInfo, status_code=status.HTTP_201_CREATED)
 async def oauth_complete(
-    req: OAuthCompleteRequest, user_id: ScopeUser = None, _: str = Depends(verify_token),
+    req: OAuthCompleteRequest, user_id: AccountId = None, _: str = Depends(verify_token),
 ) -> CredentialInfo:
     """Await the original login's complete credential commit."""
     request = OAuthCompletion(user_id=user_id, **req.model_dump())
@@ -281,7 +281,7 @@ async def oauth_complete(
 
 @router.post("/oauth/cancel", response_model=OAuthCancelResponse)
 async def oauth_cancel(
-    req: OAuthCancelRequest, user_id: ScopeUser = None, _: str = Depends(verify_token),
+    req: OAuthCancelRequest, user_id: AccountId = None, _: str = Depends(verify_token),
 ) -> OAuthCancelResponse:
     driver = _login_driver(BackendKind.claude_code.value)
     started = driver.get(req.login_id)
@@ -340,7 +340,7 @@ class CodexLoginCancelRequest(BaseModel):
 )
 async def codex_login_start(
     req: CodexLoginStartRequest,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ):
     from ..codex_login import CodexLoginConflict
@@ -370,7 +370,7 @@ async def codex_login_start(
 
 @router.get("/codex/{login_id}/status", response_model=CodexLoginStatusResponse)
 async def codex_login_status(
-    login_id: str, user_id: ScopeUser = None, _: str = Depends(verify_token)
+    login_id: str, user_id: AccountId = None, _: str = Depends(verify_token)
 ):
     """Observe the historical operation and the credential's current availability."""
     from ..codex_login import CodexLoginState
@@ -397,7 +397,7 @@ async def codex_login_status(
 @router.post("/codex/cancel", status_code=status.HTTP_204_NO_CONTENT)
 async def codex_login_cancel(
     req: CodexLoginCancelRequest,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ):
     driver = _login_driver(BackendKind.codex.value)

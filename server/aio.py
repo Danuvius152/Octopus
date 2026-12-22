@@ -60,31 +60,6 @@ async def drain_cancelled(task: asyncio.Task | None, what: str) -> None:
         logger.debug("%s raised while shutting down", what, exc_info=True)
 
 
-async def stopped_within(
-    coro: object, what: str, *, timeout: float | None = None
-) -> None:
-    """Await a best-effort stop, bounded and never raising.
-
-    The second shape F4 found: `await asyncio.wait_for(x.stop(), timeout=…)`
-    wrapped in `except (TimeoutError, Exception): pass`. A timeout is the point
-    of the bound and needs no comment; anything else is the shutdown itself
-    failing, which is worth a line. `timeout=None` awaits without a bound, for
-    the call sites that had none — the change here is what gets logged, not how
-    long anything waits.
-    """
-    try:
-        if timeout is None:
-            await coro  # type: ignore[misc]
-        else:
-            await asyncio.wait_for(coro, timeout=timeout)  # type: ignore[arg-type]
-    except TimeoutError:
-        logger.debug("%s did not stop within %.1fs", what, timeout)
-    except asyncio.CancelledError:
-        pass
-    except Exception:
-        logger.debug("%s raised while stopping", what, exc_info=True)
-
-
 async def complete_cleanup[T](awaitable: Coroutine[Any, Any, T]) -> T:
     """Finish captured cleanup before propagating its first cancellation."""
     task = asyncio.create_task(awaitable)

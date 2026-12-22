@@ -101,7 +101,7 @@ function issueDetail(sessionId: string, purpose: SessionReadPurpose, start: Snap
         result = sessions.metadata(data as unknown as SessionInfo, observation) ?
           { data, needsExecutionConfirmation: false } : null;
       } else {
-        const applied = applySessionSnapshot(sessionId, data, start, !read!.claim(), streamingBasis);
+        const applied = applySessionSnapshot(sessionId, data, start, !read!.claim(), streamingBasis, dispatch);
         result = applied ? { data, ...applied } : null;
         if (result) {
           sessions.detail(sessionInfoFromDetail(data), observation, dispatch);
@@ -503,7 +503,7 @@ function observeAuxiliarySnapshot(
       // also be confirmed by the detail issued with the physical request.
       const detail = pair && await lease.wait(pair.accepted.catch(() => null));
       if (pair && !detail) return null;
-      const generation = detail ? readDispatchState(detail.dispatch_state)?.generation : undefined;
+      const generation = pair?.generation() ?? (detail?.dispatch_state ? readDispatchState(detail.dispatch_state)?.generation : undefined);
       const qualify = () => qualifyPairedSnapshot(observation, original, generation, snapshot.generation);
       if (lease.active() && current() && qualify() === "new-generation") {
         lease.release();
@@ -534,13 +534,14 @@ export async function loadSessionSnapshots(sessionId: string, options?: { fresh?
 function applyDispatchAndTranscript(
   sessionId: string, detail: Record<string, unknown>, start: SnapshotStart, advanceOnly: boolean,
   streamingBasis?: StreamingReadBasis,
+  predecodedDispatch?: ReturnType<typeof readDispatchState>,
 ): { needsExecutionConfirmation: boolean; transcriptApplied: boolean } | null {
   const store = useSessionStore.getState();
   if (start.accountGeneration !== store.accountGeneration) return null;
   let transcriptApplied: boolean | undefined;
   let needsExecutionConfirmation = false;
   if (detail && detail.dispatch_state) {
-    const snapshot = readDispatchState(detail.dispatch_state);
+    const snapshot = predecodedDispatch !== undefined ? predecodedDispatch : readDispatchState(detail.dispatch_state);
     const raw = detail.dispatch_state as { generation?: unknown };
     if (typeof raw.generation === "string" && store.retiredDispatchGenerations.includes(raw.generation)) return null;
     if (!snapshot) {
@@ -558,7 +559,7 @@ function applyDispatchAndTranscript(
       if (root && active && !sameAttempt(root, active) && snapshot.generation === store.dispatchGeneration) {
         transcriptApplied = applyTranscript(sessionId, detail, streamingBasis);
       }
-      needsExecutionConfirmation = !store.applyExecutionSnapshot(sessionId, detail, start);
+      needsExecutionConfirmation = !store.applyExecutionSnapshot(sessionId, detail, start, snapshot);
     }
   } else {
     if (start.dispatchGeneration !== store.dispatchGeneration) return null;
@@ -575,9 +576,10 @@ function applyDispatchAndTranscript(
 export function applySessionSnapshot(
   sessionId: string, detail: Record<string, unknown>, start = useSessionStore.getState(),
   advanceOnly = false, streamingBasis?: StreamingReadBasis,
+  predecodedDispatch?: ReturnType<typeof readDispatchState>,
 ): { needsExecutionConfirmation: boolean } | null {
   if (typeof detail.id === "string" && detail.id !== sessionId) return null;
-  const applied = applyDispatchAndTranscript(sessionId, detail, start, advanceOnly, streamingBasis);
+  const applied = applyDispatchAndTranscript(sessionId, detail, start, advanceOnly, streamingBasis, predecodedDispatch);
   if (!applied) return null;
   const { needsExecutionConfirmation, transcriptApplied } = applied;
   advanceOnly ||= needsExecutionConfirmation;

@@ -89,3 +89,57 @@ it("consumes the same Escape that closes a form popover", async () => {
   expect(close).toHaveBeenCalledTimes(1);
   expect(interrupt).not.toHaveBeenCalled();
 });
+
+it("dismisses the slash menu from a focused option and returns focus without stopping the turn", async () => {
+  const interrupt = await mount();
+  const input = screen.getByRole("textbox");
+  fireEvent.change(input, { target: { value: "/mo" } });
+  const option = screen.getByRole("option");
+  act(() => option.focus());
+  expect(option).toHaveFocus();
+
+  fireEvent.keyDown(option, { key: "Escape" });
+  expect(screen.queryByRole("listbox")).toBeNull();
+  expect(input).toHaveFocus();
+  expect(interrupt).not.toHaveBeenCalled();
+
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(interrupt).toHaveBeenCalledExactlyOnceWith(a.id, dispatch, expect.any(Number));
+});
+
+it("dismisses the slash menu from the textarea and protects IME Escape", async () => {
+  const interrupt = await mount();
+  const input = screen.getByRole("textbox");
+  act(() => input.focus());
+  fireEvent.change(input, { target: { value: "/mo" } });
+  expect(screen.getByRole("listbox")).toBeVisible();
+
+  for (const ime of [{ isComposing: true, keyCode: 27 }, { isComposing: false, keyCode: 229 }]) {
+    fireEvent(input, new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true, ...ime }));
+    expect(screen.getByRole("listbox")).toBeVisible();
+    expect(interrupt).not.toHaveBeenCalled();
+  }
+
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(screen.queryByRole("listbox")).toBeNull();
+  expect(input).toHaveFocus();
+  expect(interrupt).not.toHaveBeenCalled();
+});
+
+it("does not dismiss the background slash menu when a dialog holds foreground Escape", async () => {
+  const close = vi.fn();
+  const interrupt = await mount(
+    <div role="dialog" aria-label="Foreground modal">
+      <button onClick={close}>Close modal</button>
+    </div>
+  );
+  const input = screen.getByRole("textbox");
+  fireEvent.change(input, { target: { value: "/mo" } });
+  expect(screen.getByRole("listbox")).toBeVisible();
+
+  const event = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+  fireEvent(screen.getByRole("button", { name: "Close modal" }), event);
+  expect(event.defaultPrevented).toBe(false);
+  expect(screen.getByRole("listbox")).toBeVisible();
+  expect(interrupt).not.toHaveBeenCalled();
+});

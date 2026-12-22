@@ -4,6 +4,7 @@ import { observeSession } from "./hydrateSession";
 import { pinnedInOrder } from "./sidebarPins";
 import { ListWriteError, unreadList, type ListReadState, type RefreshResult } from "./listState";
 import { RequestDeadline } from "./requestDeadline";
+import { errorMessage } from "./utils";
 import type { ApplicationEvent } from "./wsEvents";
 
 type View = "live" | "archived";
@@ -303,7 +304,7 @@ export class ApplicationList {
   private fail(read: Read, error: unknown): void {
     if (this.active !== read) return;
     if (!this.current(read.scope)) { this.retire({ state: "obsolete" }); return; }
-    const message = error instanceof Error ? error.message : "Could not load applications";
+    const message = errorMessage(error, "Could not load applications");
     this.retire({ state: "failed", message });
     this.setRead(read.view, { error: message });
     if (read.intent && this.intent === read.intent && !useSessionStore.getState().applicationOrdering) {
@@ -454,7 +455,7 @@ export class ApplicationList {
         useSessionStore.setState({ applicationPinOrder: null });
       }
       if (error instanceof ListWriteError) throw error;
-      throw new ListWriteError(error instanceof Error ? error.message : "Application result is unknown", "unknown");
+      throw new ListWriteError(errorMessage(error, "Application result is unknown"), "unknown");
     } finally {
       if (this.current(scope)) {
         if (intent && intent === this.intent) {

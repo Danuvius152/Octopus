@@ -29,7 +29,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from .application_resources import ApplicationDataRecord
 from .credential_use import CredentialUse
-from .mcp_identity import McpScope, scope_is_authorized, scope_is_live
+from .mcp_identity import McpScope, scope_is_authorized
 from .mcp_identity import verify as verify_mcp_scope
 from .question_resolution import AnswerSource
 from .sessions import SessionManager
@@ -158,6 +158,13 @@ async def current_user(authentication: AuthenticatedAccount) -> dict[str, Any]:
 CurrentUser = Annotated[dict, Depends(current_user)]
 
 
+async def account_id(user: CurrentUser) -> str:
+    return user["id"]
+
+
+AccountId = Annotated[str | None, Depends(account_id)]
+
+
 async def scope_user_id(
     request: Request,
     manager: UserMgr,
@@ -172,7 +179,11 @@ async def scope_user_id(
     # A host tool calls back as its session's owner (§7). Only the callback
     # signature is valid here, even when the transport has the same scope.
     scope = verify_mcp_scope(presented)
-    if scope is not None and scope.user_id is not None and await scope_is_authorized(scope):
+    if (scope is not None and scope.user_id is not None and scope.installation_id is None
+            and await scope_is_authorized(scope)):
+        target = request.path_params.get("session_id")
+        if target is not None and target != scope.session_id:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Session not found")
         return scope.user_id
     raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token")
 
@@ -223,9 +234,9 @@ async def resolve_socket_access(token: str, session_id: str | None) -> tuple[Pri
 
 
 async def scope_user_id_for(token: str) -> tuple[bool, str | None]:
-    """Allowed and scoped together, without double resolution or activity writes."""
-    principal = await resolve_principal(token)
-    return (True, principal.user_id) if principal is not None else (False, None)
+    """Browser viewers may use an account credential, never a tool callback."""
+    user = await _account_for_bearer(token)
+    return (True, user["id"]) if user is not None else (False, None)
 
 
 async def data_key_for(user_id: str | None) -> str:
@@ -261,13 +272,7 @@ async def resolve_viewer_authority(token: str) -> ViewerAuthority | None:
     if account is not None:
         user, applications = account
         return ViewerAuthority(user["id"], decode_extra_roots(user.get("extra_roots")), applications)
-    scope = verify_mcp_scope(token)
-    if scope is None or scope.user_id is None:
-        return None
-    user = await db.get_user(scope.user_id)
-    if user is None or user["disabled_at"] or not scope_is_live(scope):
-        return None
-    return ViewerAuthority(user["id"], decode_extra_roots(user.get("extra_roots")))
+    return None
 
 
 async def resolve_viewer_run_authority(
@@ -277,14 +282,11 @@ async def resolve_viewer_run_authority(
     """Authorize a viewer's model launch against contemporaneous grants and credentials."""
     if not token or _user_manager is None:
         return None
-    scope = verify_mcp_scope(token)
-    if scope is not None and (scope.user_id != user_id or not scope_is_live(scope)):
-        return None
     user = await _user_manager.db.get_viewer_run_user(
-        user_id, credential_id, backend, token_hash=token_digest(token) if scope is None else None,
+        user_id, credential_id, backend, token_hash=token_digest(token),
         credential_use=credential_use,
     )
-    if user is None or (scope is not None and not scope_is_live(scope)):
+    if user is None:
         return None
     return ViewerAuthority(user_id, decode_extra_roots(user.get("extra_roots")))
 

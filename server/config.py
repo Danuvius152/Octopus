@@ -1,14 +1,69 @@
 import logging
 import os
-from typing import Annotated, Literal
+import stat
+from contextlib import ExitStack
+from dataclasses import dataclass, field
+from io import FileIO
+from pathlib import Path
+from typing import Annotated, Any, Literal
+from weakref import finalize
 
-from pydantic import AnyHttpUrl, Field, field_validator, model_validator
+from pydantic import AnyHttpUrl, Field, PrivateAttr, field_validator, model_validator
 from pydantic_settings import BaseSettings
+from pydantic_settings.sources import ENV_FILE_SENTINEL, DotenvType
 
 
 def startup_env_file() -> str:
     """The dotenv source selected when Settings loads in a new process."""
     return os.environ.get("OCTOPUS_ENV_FILE") or ".env"
+
+
+def _file_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def _pin_dotenv(path: Path, references: ExitStack) -> tuple[FileIO | None, tuple[int, int] | None]:
+    try:
+        descriptor = os.open(path, os.O_PATH)
+    except FileNotFoundError:
+        return None, None
+    try:
+        info = os.fstat(descriptor)
+        identity = (info.st_dev, info.st_ino)
+        if not stat.S_ISREG(info.st_mode):
+            return None, identity
+        reference = FileIO(descriptor, "rb")
+        descriptor = -1
+        return references.enter_context(reference), identity
+    finally:
+        if descriptor != -1:
+            os.close(descriptor)
+
+
+@dataclass(frozen=True)
+class DotenvSource:
+    path: Path
+    resolved_path: Path
+    _reference: FileIO | None = field(repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self._reference is not None:
+            finalize(self, self._reference.close)
+
+    @property
+    def identity(self) -> tuple[int, int] | None:
+        if self._reference is None:
+            return None
+        info = os.fstat(self._reference.fileno())
+        return info.st_dev, info.st_ino
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "DotenvSource":
+        # Settings copies keep the same file alive even if its path is replaced.
+        return self
 
 
 RETIRED_ENV_KEYS = frozenset({
@@ -17,6 +72,33 @@ RETIRED_ENV_KEYS = frozenset({
 
 
 class Settings(BaseSettings):
+    _dotenv_sources: tuple[DotenvSource, ...] = PrivateAttr(default=())
+
+    def __init__(self, *, _env_file: DotenvType | None = ENV_FILE_SENTINEL, **values: Any) -> None:
+        selected = self.model_config.get("env_file") if _env_file == ENV_FILE_SENTINEL else _env_file
+        files = (selected,) if isinstance(selected, (str, os.PathLike)) else selected or ()
+        with ExitStack() as references:
+            sources = []
+            observed = []
+            for file in files:
+                path = Path(file).expanduser().absolute()
+                resolved = path.resolve()
+                reference, identity = _pin_dotenv(resolved, references)
+                sources.append(DotenvSource(path, resolved, reference))
+                observed.append((resolved, identity))
+            super().__init__(_env_file=tuple(source.resolved_path for source in sources), **values)
+            for resolved, identity in observed:
+                if _file_identity(resolved) != identity:
+                    raise ValueError(f"Installation dotenv changed while loading settings: {resolved}")
+            self._dotenv_sources = tuple(sources)
+            # The immutable sources now own the open references.
+            references.pop_all()
+
+    @property
+    def dotenv_sources(self) -> tuple[DotenvSource, ...]:
+        """Installation dotenv paths and file identities observed during settings loading."""
+        return self._dotenv_sources
+
     @model_validator(mode="before")
     @classmethod
     def ignore_retired_settings(cls, values):

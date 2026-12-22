@@ -18,6 +18,8 @@ from server.database import Database
 from server.oauth_providers import OAuthTokenSet
 from server.routers import connectors
 from tests.accounts import create_account
+from tests.connector_runtime import connector_entry, connector_run
+from tests.sqlite_support import gate_sql
 from tests.test_router_connectors import _create_custom
 
 
@@ -101,7 +103,8 @@ async def test_custom_creation_response_survives_deletion_after_commit(custom_ru
     assert created.json() == {
         "kind": "linear", "display_name": "Linear", "category": "custom",
         "allows_multiple": True, "available": True, "scopes": ["read"],
-        "custom": True, "setup_url": None, "setup_steps": [],
+        "custom": True, "authorize_url": "https://provider.test/authorize",
+        "setup_url": None, "setup_steps": [],
     }
     assert (await client.get("/api/connectors/linear/oauth-client")).status_code == 404
 
@@ -180,6 +183,7 @@ from server.connector_manager import ConnectorManager
 from server.database import Database
 from server.routers import connectors
 from tests.accounts import create_account
+from tests.connector_runtime import connector_run
 
 async def main():
     database = Database(sys.argv[1])
@@ -239,6 +243,229 @@ asyncio.run(main())
         await db.close()
 
 
+def callback_headers(entry, method):
+    from server.mcp_identity import connector_bearer
+
+    with connector_entry(entry):
+        return {"Authorization": f"Bearer {connector_bearer(method)}"}
+
+
+async def test_connector_callbacks_are_bound_to_enabled_installation_and_live_agent(custom_runtime):
+    client, manager, accounts = custom_runtime
+    await _create_custom(client)
+    _, selected = await install(client)
+    _, other = await install(client)
+    _, foreign = await install(client, headers=accounts[1][1])
+    owner = accounts[0][0]["id"]
+    agent = await manager.db.get_system_agent(owner)
+    await manager.set_agent_connector(agent["id"], selected, True, owner)
+    async with connector_run(manager.db, agent) as entries:
+        entry, = entries
+        read, reject = callback_headers(entry, "GET"), callback_headers(entry, "POST")
+        assert (await client.get(f"/api/connectors/{selected}/token", headers=read)).status_code == 200
+        for iid, account in ((other, owner), (foreign, accounts[1][0]["id"]), (selected, owner)):
+            if iid == selected:
+                await manager.set_agent_connector(agent["id"], selected, False, owner)
+            grant = await manager.get_access_token(iid, account)
+            url = f"/api/connectors/{iid}"
+            assert (await client.get(url + "/token", headers=read)).status_code == 401
+            denied = await client.post(url + "/mark-needs-reconnect", headers=reject,
+                                       json={"grant_stamp": grant["grant_stamp"]})
+            assert denied.status_code == 401
+            assert not (await manager.get_installation(iid, account))["needs_reconnect"]
+
+
+async def test_withdrawn_waiter_cannot_collect_shared_refresh(custom_runtime, monkeypatch):
+    from server.mcp_identity import revoke_run, verify
+
+    client, manager, accounts = custom_runtime
+    await _create_custom(client)
+    owner = accounts[0][0]["id"]
+    agent = await manager.db.get_system_agent(owner)
+    entered, release, joined = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    refreshes = []
+
+    async def refresh(self, **kwargs):
+        refreshes.append(kwargs["refresh_token"])
+        entered.set()
+        await release.wait()
+        return OAuthTokenSet("rotated", "new-refresh", time.time() + 3600)
+
+    installation = await manager.complete_install(kind="linear", user_id=owner,
+        token_set=OAuthTokenSet("expired", "original-refresh", time.time() - 1))
+    iid = installation["id"]
+    await manager.set_agent_connector(agent["id"], iid, True, owner)
+    monkeypatch.setattr(GenericOAuthProvider, "refresh", refresh)
+    async with connector_run(manager.db, agent) as first, connector_run(manager.db, agent) as second:
+        url = f"/api/connectors/{iid}/token"
+        original_wait = connector_manager.await_owned_task
+
+        async def wait(task):
+            if entered.is_set():
+                joined.set()
+            return await original_wait(task)
+
+        monkeypatch.setattr(connector_manager, "await_owned_task", wait)
+        withdrawn = asyncio.create_task(client.get(url, headers=callback_headers(first[0], "GET")))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            allowed = asyncio.create_task(client.get(url, headers=callback_headers(second[0], "GET")))
+            await asyncio.wait_for(joined.wait(), 3)
+            revoke_run(verify(first[0].credential).run_lease_id)
+        finally:
+            release.set()
+        denied, result = await asyncio.gather(withdrawn, allowed)
+        assert denied.status_code == 401 and "rotated" not in denied.text
+        assert result.json()["access_token"] == "rotated"
+        assert refreshes == ["original-refresh"]
+
+
+async def test_refresh_requires_an_authorized_waiter_when_installation_lock_opens(custom_runtime, monkeypatch):
+    from server.mcp_identity import revoke_run, verify
+
+    client, manager, accounts = custom_runtime
+    await _create_custom(client)
+    owner = accounts[0][0]["id"]
+    agent = await manager.db.get_system_agent(owner)
+    installation = await manager.complete_install(kind="linear", user_id=owner,
+        token_set=OAuthTokenSet("expired", "original-refresh", time.time() - 1))
+    iid = installation["id"]
+    await manager.set_agent_connector(agent["id"], iid, True, owner)
+    before = (await client.get("/api/connectors")).json()
+    joined = asyncio.Event()
+    original_wait = connector_manager.await_owned_task
+
+    async def wait(task):
+        joined.set()
+        return await original_wait(task)
+
+    async def refresh(*args, **kwargs):
+        pytest.fail("Refresh started after its only waiter lost authorization")
+
+    monkeypatch.setattr(connector_manager, "await_owned_task", wait)
+    monkeypatch.setattr(GenericOAuthProvider, "refresh", refresh)
+    async with connector_run(manager.db, agent) as entries:
+        entry, = entries
+        async with manager._lock(iid):
+            request = asyncio.create_task(client.get(f"/api/connectors/{iid}/token", headers=callback_headers(entry, "GET")))
+            await asyncio.wait_for(joined.wait(), 3)
+            revoke_run(verify(entry.credential).run_lease_id)
+        assert (await request).status_code == 401
+    assert (await client.get("/api/connectors")).json() == before
+
+
+async def test_closed_input_cannot_start_refresh_while_run_is_still_live(custom_runtime, monkeypatch):
+    import httpx
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    from server.config import settings
+    from server.mcp_identity import (
+        McpInputBinding,
+        McpInputGate,
+        mint,
+        scope_is_live,
+        verify,
+    )
+    from tests.callback_api import start_callback_api
+
+    client, manager, accounts = custom_runtime
+    await _create_custom(client)
+    owner = accounts[0][0]["id"]
+    agent = await manager.db.get_system_agent(owner)
+    installation = await manager.complete_install(kind="linear", user_id=owner,
+        token_set=OAuthTokenSet("expired", "original-refresh", time.time() - 1))
+    iid = installation["id"]
+    await manager.set_agent_connector(agent["id"], iid, True, owner)
+    before = (await client.get("/api/connectors")).json()
+    joined = asyncio.Event()
+    wait_owned = connector_manager.await_owned_task
+
+    async def wait(task):
+        joined.set()
+        return await wait_owned(task)
+
+    async def authorize():
+        pass
+
+    async def refresh(*args, **kwargs):
+        pytest.fail("An input with closed admission started a refresh")
+
+    monkeypatch.delenv("OCTOPUS_CONNECTOR_API_BASE", raising=False)
+    monkeypatch.delenv("OCTOPUS_API_BASE", raising=False)
+    monkeypatch.setattr(connector_manager, "await_owned_task", wait)
+    monkeypatch.setattr(GenericOAuthProvider, "refresh", refresh)
+    api = await start_callback_api(connectors.router, readiness_token=mint("ready", user_id=owner))
+    monkeypatch.setattr(settings, "port", api.port)
+    gate = McpInputGate(McpInputBinding("input_token", "opening-input-proof"), authorize)
+    gate.input_written("request", "attempt", "request")
+    try:
+        async with connector_run(manager.db, agent, input_gate=gate) as entries:
+            entry, = entries
+            headers = {"Authorization": f"Bearer {entry.credential}"}
+            async with httpx.AsyncClient(headers=headers) as transport, streamable_http_client(
+                entry.url, http_client=transport,
+            ) as (read, write, _), ClientSession(read, write) as tools:
+                await tools.initialize()
+                async with manager._lock(iid):
+                    result = asyncio.create_task(tools.call_tool("request", {
+                        "method": "GET", "path": "/items", gate.binding.field: gate.binding.challenge,
+                    }))
+                    await asyncio.wait_for(joined.wait(), 3)
+                    gate.seal()
+                    assert scope_is_live(verify(entry.credential, transport_only=True))
+                refused = await asyncio.wait_for(result, 3)
+                assert "http_401" in refused.content[0].text
+        assert (await client.get("/api/connectors")).json() == before
+    finally:
+        await api.stop()
+
+
+async def test_duplicate_rejection_returns_original_receipt(custom_runtime):
+    client, manager, accounts = custom_runtime
+    await _create_custom(client)
+    _, iid = await install(client)
+    owner = accounts[0][0]["id"]
+    agent = await manager.db.get_system_agent(owner)
+    await manager.set_agent_connector(agent["id"], iid, True, owner)
+    async with connector_run(manager.db, agent) as entries:
+        entry, = entries
+        url = f"/api/connectors/{iid}"
+        grant = (await client.get(url + "/token", headers=callback_headers(entry, "GET"))).json()
+        for _ in range(2):
+            response = await client.post(url + "/mark-needs-reconnect", headers=callback_headers(entry, "POST"),
+                                         json={"grant_stamp": grant["grant_stamp"]})
+            assert response.json() == {"disposition": "applied"}
+        row, = (await client.get("/api/connectors")).json()
+        assert row["needs_reconnect"] and row["last_refresh_error_code"] == "auth_rejected"
+        assert (await client.get(url + "/token", headers=callback_headers(entry, "GET"))).status_code == 401
+
+
+async def test_rejection_losing_its_lease_before_commit_leaves_grant_usable(custom_runtime, monkeypatch):
+    from server.mcp_identity import revoke_run, verify
+
+    client, manager, accounts = custom_runtime
+    await _create_custom(client)
+    _, iid = await install(client)
+    owner = accounts[0][0]["id"]
+    agent = await manager.db.get_system_agent(owner)
+    await manager.set_agent_connector(agent["id"], iid, True, owner)
+    async with connector_run(manager.db, agent) as entries:
+        entry, = entries
+        url = f"/api/connectors/{iid}"
+        grant = (await client.get(url + "/token", headers=callback_headers(entry, "GET"))).json()
+        reached, release = gate_sql(monkeypatch, manager.db, lambda sql: "SET needs_reconnect=1" in sql)
+        rejection = asyncio.create_task(client.post(url + "/mark-needs-reconnect", headers=callback_headers(entry, "POST"),
+                                                    json={"grant_stamp": grant["grant_stamp"]}))
+        try:
+            await asyncio.wait_for(reached.wait(), 3)
+            revoke_run(verify(entry.credential).run_lease_id)
+        finally:
+            release.set()
+        assert (await rejection).status_code == 401
+    assert (await manager.get_access_token(iid, owner))["access_token"] == "access-original"
+
+
 async def test_reconnect_custom_updates_selected_installation_and_enabled_agent(custom_runtime):
     client, manager, accounts = custom_runtime
     await _create_custom(client)
@@ -249,10 +476,8 @@ async def test_reconnect_custom_updates_selected_installation_and_enabled_agent(
     agent = await manager.db.get_system_agent(owner)
     await manager.set_agent_connector(agent["id"], selected, True, owner)
     assert (await client.patch(f"/api/connectors/{selected}", json={"enable_by_default": True})).status_code == 200
-    original_grant = (await client.get(f"/api/connectors/{selected}/token")).json()
-    rejected = await client.post(f"/api/connectors/{selected}/mark-needs-reconnect",
-                                 json={"grant_stamp": original_grant["grant_stamp"]})
-    assert rejected.json()["disposition"] == "applied"
+    original_grant = await manager.get_access_token(selected, owner)
+    assert await manager.mark_needs_reconnect(selected, original_grant["grant_stamp"], user_id=owner) == "applied"
     before = {row["id"]: row for row in (await client.get("/api/connectors")).json()}
 
     login_id, params = await begin(client, installation_id=selected)
@@ -268,9 +493,8 @@ async def test_reconnect_custom_updates_selected_installation_and_enabled_agent(
     assert after[selected]["needs_reconnect"] is False and after[selected]["last_refresh_error_code"] is None
     enabled = await manager.enabled_installations_for_agent(agent["id"])
     assert [installation.id for installation in enabled] == [selected]
-    grant = await client.get(f"/api/connectors/{enabled[0].id}/token")
-    assert grant.status_code == 200 and grant.json()["access_token"] == "access-replacement"
-    assert (await client.get(f"/api/connectors/{other}/token")).json()["access_token"] == "access-original"
+    assert (await manager.get_access_token(enabled[0].id, owner))["access_token"] == "access-replacement"
+    assert (await manager.get_access_token(other, owner))["access_token"] == "access-original"
 
 
 @pytest.mark.parametrize("target", ["other_owner", "other_kind", "missing"])
@@ -360,11 +584,12 @@ async def test_reconnect_secret_failure_rolls_back_metadata_and_keeps_agent_gran
     assert (await client.get("/api/connectors")).json() == before
     assert await manager.db.get_connector_secret(iid) == secret
     assert [item.id for item in await manager.enabled_installations_for_agent(agent["id"])] == [iid]
-    assert (await client.get(f"/api/connectors/{iid}/token")).json()["access_token"] == "access-original"
+    assert (await manager.get_access_token(iid, owner))["access_token"] == "access-original"
 
 
 async def test_cancel_reconnect_during_exchange_keeps_original_installation(custom_runtime, monkeypatch):
-    client, manager, _ = custom_runtime
+    client, manager, accounts = custom_runtime
+    owner = accounts[0][0]["id"]
     await _create_custom(client)
     _, iid = await install(client)
     login_id, params = await begin(client, installation_id=iid)
@@ -387,14 +612,15 @@ async def test_cancel_reconnect_during_exchange_keeps_original_installation(cust
         assert "Connection cancelled" in (await asyncio.wait_for(callback, 3)).text
         assert (await client.get("/api/connectors")).json() == before
         assert await manager.db.get_connector_secret(iid) == secret
-        assert (await client.get(f"/api/connectors/{iid}/token")).json()["access_token"] == "access-original"
+        assert (await manager.get_access_token(iid, owner))["access_token"] == "access-original"
     finally:
         release.set()
         await asyncio.gather(callback, return_exceptions=True)
 
 
 async def test_reconnect_waits_for_original_refresh_and_cancel_observes_committed_target(custom_runtime, monkeypatch):
-    client, manager, _ = custom_runtime
+    client, manager, accounts = custom_runtime
+    owner = accounts[0][0]["id"]
     await _create_custom(client)
 
     async def exchange(self, **kwargs):
@@ -412,7 +638,7 @@ async def test_reconnect_waits_for_original_refresh_and_cancel_observes_committe
     _, iid = await install(client)
     login_id, params = await begin(client, installation_id=iid)
     params["code"] = "replacement"
-    refreshing = asyncio.create_task(client.get(f"/api/connectors/{iid}/token"))
+    refreshing = asyncio.create_task(manager.get_access_token(iid, owner))
     callback = cancel = None
     try:
         await asyncio.wait_for(entered.wait(), 2)
@@ -426,10 +652,10 @@ async def test_reconnect_waits_for_original_refresh_and_cancel_observes_committe
         cancel = asyncio.create_task(client.post("/api/connectors/oauth/cancel", json={"login_id": login_id}))
         release.set()
         rotated, page, cancelled = await asyncio.wait_for(asyncio.gather(refreshing, callback, cancel), 3)
-        assert rotated.json()["access_token"] == "rotated-original"
+        assert rotated["access_token"] == "rotated-original"
         assert "Connected" in page.text
         assert cancelled.json()["status"] == "success" and cancelled.json()["installation_id"] == iid
-        assert (await client.get(f"/api/connectors/{iid}/token")).json()["access_token"] == "replacement"
+        assert (await manager.get_access_token(iid, owner))["access_token"] == "replacement"
         assert [row["id"] for row in (await client.get("/api/connectors")).json()] == [iid]
     finally:
         release.set()
@@ -442,7 +668,6 @@ async def test_enabled_custom_mcp_uses_replacement_grant_and_old_401_is_obsolete
     from mcp.client.streamable_http import streamable_http_client
 
     from server.config import settings
-    from server.harness.assembly import _http_entries
     from server.mcp_identity import mint
     from tests.callback_api import start_callback_api
 
@@ -471,9 +696,9 @@ async def test_enabled_custom_mcp_uses_replacement_grant_and_old_401_is_obsolete
     api = await start_callback_api(connectors.router, readiness_token=mint("readiness", user_id=owner))
     monkeypatch.setattr(settings, "port", api.port)
     try:
-        enabled = await manager.enabled_installations_for_agent(agent["id"])
-        entry, = _http_entries([], [(await manager.get(item.kind), item) for item in enabled], "agent-request", owner)
-        async with httpx.AsyncClient(headers={"Authorization": f"Bearer {entry.credential}"}, timeout=10) as http_client:
+        async with connector_run(manager.db, agent) as entries, httpx.AsyncClient(
+            headers={"Authorization": f"Bearer {entries[0].credential}"}, timeout=10,
+        ) as http_client:
             async with streamable_http_client(f"http://127.0.0.1:{api.port}/mcp/custom/mcp", http_client=http_client) as (read, write, _):
                 async with ClientSession(read, write) as session:
                     await session.initialize()

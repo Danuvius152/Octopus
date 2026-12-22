@@ -54,7 +54,7 @@ export function ChatComposer({ sessionId, editor, contextMeter, running, childre
       const field = event.target;
       if (field instanceof HTMLElement && (field.isContentEditable || field.closest("input, select, [role=dialog]") ||
           field.tagName === "TEXTAREA" && !field.closest(".chat-input-bar"))) return;
-      if (useSessionStore.getState().mainView !== "chat") return;
+      if (useSessionStore.getState().mainView !== "chat" || useSessionStore.getState().viewer !== null) return;
       event.preventDefault();
       stop();
     };
@@ -83,6 +83,20 @@ export function ChatComposer({ sessionId, editor, contextMeter, running, childre
     document.addEventListener("keydown", dismiss);
     return () => document.removeEventListener("keydown", dismiss);
   }, [showHint]);
+
+  useEffect(() => {
+    if (!showSlashMenu) return;
+    const dismiss = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape" || event.repeat || event.defaultPrevented || isImeComposing(event)) return;
+      const state = useSessionStore.getState();
+      if (state.mainView !== "chat" || state.viewer !== null) return;
+      if (event.target instanceof HTMLElement && event.target.closest("[role=dialog]")) return;
+      event.preventDefault();
+      setSlashDismissed(true);
+    };
+    document.addEventListener("keydown", dismiss);
+    return () => document.removeEventListener("keydown", dismiss);
+  }, [showSlashMenu]);
 
   const edit = (text: string) => {
     editor?.edit(text);
@@ -177,7 +191,9 @@ export function ChatComposer({ sessionId, editor, contextMeter, running, childre
             {hint}
           </div>}
           {showSlashMenu && <SlashCommandMenu commands={slashCommands} activeIndex={slashIndex}
-            onSelect={completeSlash} onHoverIndex={setSlashIndex} className="pointer-events-auto overflow-y-auto" />}
+            onSelect={completeSlash} onHoverIndex={setSlashIndex}
+            onDismiss={() => { setSlashDismissed(true); editor?.textarea.current?.focus(); }}
+            className="pointer-events-auto overflow-y-auto" />}
         </div>}
         <div className="zero-composer overflow-hidden rounded-[14px] border border-gray-400 bg-card transition-colors focus-within:border-primary focus-within:ring-[3px] focus-within:ring-primary/10">
           {children}

@@ -8,16 +8,20 @@ from urllib.parse import quote, unquote, urlsplit
 from uuid import UUID
 
 
-def identity(value):
-    if not isinstance(value, str):
-        return None
-    if re.fullmatch(r"[0-9a-f]{32}", value):
-        return "doc", value
-    if value.casefold().startswith("urn:uuid:"):
+def uid_key(value):
+    if isinstance(value, str) and value.casefold().startswith("urn:uuid:"):
         try:
-            return "uid", "urn:uuid:" + str(UUID(value[9:]))
+            return "urn:uuid:" + str(UUID(value[9:]))
         except ValueError:
             pass
+    return None
+
+
+def identity(value):
+    if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value):
+        return "doc", value
+    if (key := uid_key(value)) is not None:
+        return "uid", key
     return None
 
 

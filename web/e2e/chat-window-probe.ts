@@ -1,11 +1,11 @@
 import { createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { ChatView } from "../src/components/ChatView";
-import { useSessionStore, type Message, type SessionInfo } from "../src/stores/sessionStore";
+import { commitBrowserLogin, useSessionStore, type Message, type SessionInfo } from "../src/stores/sessionStore";
 import { applyTranscript } from "../src/lib/transcript";
 
 /** Native RO, variable rows and the real presentation owner; no size-tree mocks. */
-export function mountWindowProbe(count: number, footerHeight: number, tailMarkdown = "") {
+export async function mountWindowProbe(count: number, footerHeight: number, tailMarkdown = "") {
   const session = { id: "window-probe", name: "Window probe", backend: "codex", status: "running",
     created_at: "2026-11-17", working_dir: "/tmp", archived: false } as SessionInfo;
   const rows = (first: number): Message[] => Array.from({ length: count }, (_, index) => ({
@@ -13,7 +13,7 @@ export function mountWindowProbe(count: number, footerHeight: number, tailMarkdo
     content: `Saved row ${index}\n\n` + "A paragraph wrapping at the current font and viewport width. ".repeat(index % 7 + 1)
       + (index === count - 1 ? tailMarkdown : ""),
   }));
-  useSessionStore.getState().setToken("");
+  await commitBrowserLogin("");
   useSessionStore.setState({ activeSessionId: session.id, mainView: "chat", sessions: [session],
     archivedSessions: [], messages: {}, messageWindows: {}, oldestSeq: {}, lastAppliedSeq: {}, hasMoreMessages: {},
     agents: [], credentials: [], pendingQuestions: {}, subagents: {}, streamingItems: {},

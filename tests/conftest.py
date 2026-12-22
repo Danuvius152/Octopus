@@ -194,12 +194,6 @@ def _worker_master_key():
 
 
 @pytest.fixture
-def octopus_write_consumers():
-    """File consumers for bounded writes and retired launch counts for private peers."""
-    return {}
-
-
-@pytest.fixture
 def stable_test_master_key(monkeypatch, _worker_master_key):
     """Use a worker-local key for in-process tests of account behavior."""
     from server.config import settings

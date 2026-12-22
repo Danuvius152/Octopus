@@ -35,6 +35,7 @@ from starlette.types import Receive, Scope, Send
 from .db.base import DatabaseBusy
 from .mcp_identity import (
     current_scope,
+    entered_tool,
     mcp_input_gate,
     observe_call_effect,
     prepare_tool_entry,
@@ -182,7 +183,8 @@ def _install_input_tool_handlers(server: Any, namespace: str, limiter: CapacityL
                 enter = await prepare_tool_entry(namespace, path, name)
                 if not enter():
                     raise RuntimeError("Tool permission changed without yielding the event loop")
-                return await fn(**kwargs)
+                with entered_tool(namespace, name):
+                    return await fn(**kwargs)
 
             return invoke_async
 
@@ -193,7 +195,8 @@ def _install_input_tool_handlers(server: Any, namespace: str, limiter: CapacityL
             while True:
                 enter = anyio.from_thread.run(prepare_tool_entry, namespace, path, name)
                 if enter():
-                    return fn(**kwargs)
+                    with entered_tool(namespace, name):
+                        return fn(**kwargs)
 
         return invoke
 

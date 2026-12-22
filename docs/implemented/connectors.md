@@ -24,6 +24,25 @@ transactions protect different responsibilities: external refresh/binding versus
 atomic installation-and-secret writes. See the
 [account and MCP contract](multi-tenancy.md).
 
+Only the host adapter of an admitted connector tool may call the internal
+`GET /api/connectors/{installation_id}/token` and
+`POST /api/connectors/{installation_id}/mark-needs-reconnect` handlers.
+The host signs the method, namespace and tool with the original Run scope.
+The receiver requires the selected mount and installation, the same active
+account, work and lease, and the Agent's captured and current tool grant.
+When the host uses an input gate, these callbacks also bind the admitted input.
+Account and PAT bearers, CLI transport credentials and standalone diagnostic
+scopes cannot authorize either operation. Browser OAuth redirects continue to
+use the pending login's one-time state.
+
+At least one eligible waiter must remain when the installation reserves a
+GitHub rotation or starts another provider's refresh. Closing input admission
+withdraws that input's permission to start a new refresh. Each waiter rechecks its
+own grant before receiving the result. The installation completes a rotation
+once reserved. A resource rejection rechecks caller authority before queuing
+the database commit and compares the original grant stamp. An otherwise
+authorized repeat for the already marked stamp returns the original disposition.
+
 ## Agent binding writes
 
 An Agent binding read returns the committed installation IDs and any pending

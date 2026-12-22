@@ -2,6 +2,7 @@ import { accountFetch } from "./accountFetch";
 import { useSessionStore, type Schedule } from "../stores/sessionStore";
 import type { ListEventSource } from "./applicationList";
 import { ListWriteError, unreadList, type ListReadState, type RefreshResult } from "./listState";
+import { errorMessage } from "./utils";
 
 interface Scope { account: number; generation: string | null; token: string; connection: number }
 interface Read {
@@ -144,7 +145,7 @@ export class ScheduleList {
   private fail(read: Read, error: unknown): void {
     if (this.active !== read) return;
     if (!this.current(read.scope)) { this.retire({ state: "obsolete" }); return; }
-    const message = error instanceof Error ? error.message : "Could not load schedules";
+    const message = errorMessage(error, "Could not load schedules");
     this.retire({ state: "failed", message }); this.dirty = false; this.state({ error: message });
   }
 
@@ -175,7 +176,7 @@ export class ScheduleList {
     } catch (error) {
       if (!this.current(scope)) throw new ListWriteError("The operation belongs to an earlier connection", "obsolete");
       if (error instanceof ListWriteError) throw error;
-      throw new ListWriteError(error instanceof Error ? error.message : "Schedule result is unknown", "unknown");
+      throw new ListWriteError(errorMessage(error, "Schedule result is unknown"), "unknown");
     } finally { if (this.current(scope)) this.invalidate(); }
   }
   createFromText(input: ScheduleFromTextInput): Promise<Schedule> {

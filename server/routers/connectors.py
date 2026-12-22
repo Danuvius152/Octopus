@@ -1,9 +1,7 @@
 """REST endpoints for connectors (connectors.md §5.5).
 
-Installations are global (one OAuth-authorized account each); enablement is
-AGENT-scoped via the agent_connectors join (revision 2026-05-20). Secrets are
-never returned over the wire — the only consumer of a token is the connector
-MCP subprocess, which fetches it from the internal `/token` route at call time.
+Accounts own installations and Agents select them. Only the host connector
+adapter can fetch a token or report rejection for its selected installation.
 
 The OAuth callback is the one UNauthenticated route here: the third party
 redirects the user's browser to it, so it can't carry our bearer; the `state`
@@ -19,6 +17,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from ..auth import verify_token
 from ..config import settings
@@ -30,7 +29,8 @@ from ..connector_manager import (
 )
 from ..connectors.errors import ConnectorTokenError
 from ..connectors.oauth import ConnectorLoginError, ConnectorLoginManager
-from ..deps import AdminUser, ScopeUser
+from ..deps import AccountId, AdminUser, CurrentUser
+from ..mcp_identity import ConnectorCallback, verify_connector
 from ..models import (
     AgentConnectorBindingsResponse,
     AgentConnectorReservation,
@@ -125,7 +125,7 @@ def _callback_page(title: str, body: str) -> HTMLResponse:
 
 
 @router.get("/catalog", response_model=list[ConnectorCatalogEntry])
-async def list_catalog(_: str = Depends(verify_token)):
+async def list_catalog(_account: CurrentUser, _: str = Depends(verify_token)):
     """What this install can connect to — the kinds and whether each one has an
     OAuth client registered. Install-level and the same for everybody, which is
     why it carries no account scope: you cannot decide whether to connect GitHub
@@ -135,7 +135,7 @@ async def list_catalog(_: str = Depends(verify_token)):
 
 @router.get("/{kind}/oauth-client", response_model=ConnectorOAuthClientInfo)
 async def get_oauth_client(
-    kind: str, request: Request, _: str = Depends(verify_token)
+    kind: str, request: Request, _account: CurrentUser, _: str = Depends(verify_token)
 ):
     # Readable by any account: you cannot decide whether to connect GitHub
     # without knowing whether this install has a GitHub app registered. The
@@ -206,7 +206,7 @@ async def delete_custom_connector(kind: str, _operator: AdminUser):
 
 @router.get("", response_model=list[ConnectorInstallationInfo])
 async def list_installations(
-    user_id: ScopeUser = None, _: str = Depends(verify_token)
+    user_id: AccountId = None, _: str = Depends(verify_token)
 ):
     rows = await _require_manager().list_installations(user_id)
     return [_to_info(r) for r in rows]
@@ -223,7 +223,7 @@ async def list_installations(
 async def oauth_start(
     req: ConnectorOAuthStartRequest,
     request: Request,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ):
     mgr = _require_manager()
@@ -326,7 +326,7 @@ async def oauth_callback(
     "/oauth/status/{login_id}", response_model=ConnectorOAuthStatusResponse
 )
 async def oauth_status(
-    login_id: str, user_id: ScopeUser = None, _: str = Depends(verify_token)
+    login_id: str, user_id: AccountId = None, _: str = Depends(verify_token)
 ):
     pl = _login_mgr.get(login_id)
     # Scoped as well as unguessable: an id nobody can guess is a reason this has
@@ -343,7 +343,7 @@ async def oauth_status(
 @router.post("/oauth/cancel", response_model=ConnectorOAuthStatusResponse)
 async def oauth_cancel(
     req: ConnectorOAuthCancelRequest,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ):
     pl = _login_mgr.get(req.login_id)
@@ -361,7 +361,7 @@ async def oauth_cancel(
 async def update_installation(
     installation_id: str,
     req: UpdateConnectorRequest,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ):
     fields = req.model_dump(exclude_unset=True)
@@ -376,7 +376,7 @@ async def update_installation(
 
 @router.delete("/{installation_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_installation(
-    installation_id: str, user_id: ScopeUser = None, _: str = Depends(verify_token)
+    installation_id: str, user_id: AccountId = None, _: str = Depends(verify_token)
 ):
     try:
         await _require_manager().delete_installation(installation_id, user_id)
@@ -387,16 +387,24 @@ async def delete_installation(
 # --- internal routes (only the connector MCP subprocess calls these) -------
 
 
+async def connector_callback(
+    request: Request, installation_id: str, credentials: HTTPAuthorizationCredentials = Depends(HTTPBearer()),
+) -> ConnectorCallback:
+    callback = verify_connector(credentials.credentials, request.method, installation_id, _require_manager().db)
+    if callback is None or not await callback.authorized():
+        raise HTTPException(401, "Invalid token")
+    return callback
+
+
 @router.get("/{installation_id}/token", response_model=ConnectorTokenResponse)
 async def get_token(
-    installation_id: str, user_id: ScopeUser = None, _: str = Depends(verify_token)
+    installation_id: str, callback: ConnectorCallback = Depends(connector_callback),
 ):
-    # Called from inside a turn, so the bearer is the MCP scope and `user_id` is
-    # the session's owner: an installation id is not enough to read somebody
-    # else's access token.
     try:
-        out = await _require_manager().get_access_token(installation_id, user_id)
+        out = await _require_manager().get_access_token(installation_id, callback.scope.user_id, callback=callback)
     except ConnectorTokenError as error:
+        if error.code == "callback_retired":
+            raise HTTPException(401, "Invalid token") from error
         codes = {"temporary": 503, "reconnect": 409, "unavailable": 404,
                  "configuration": 400, "permission": 403, "unknown": 502}
         raise HTTPException(status_code=codes[error.kind], detail={
@@ -404,6 +412,9 @@ async def get_token(
         })
     except ConnectorError as e:
         raise _http_error(e)
+    # Refresh belongs to the installation. Each waiter must still be authorized.
+    if not await callback.authorized():
+        raise HTTPException(401, "Invalid token")
     return ConnectorTokenResponse(**out)
 
 
@@ -414,14 +425,15 @@ async def get_token(
 async def mark_needs_reconnect(
     installation_id: str,
     body: ConnectorRejectionRequest,
-    user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    callback: ConnectorCallback = Depends(connector_callback),
 ):
     try:
         disposition = await _require_manager().mark_needs_reconnect(
-            installation_id, body.grant_stamp, user_id=user_id,
+            installation_id, body.grant_stamp, user_id=callback.scope.user_id, before_commit=callback.check,
         )
         return ConnectorRejectionResponse(disposition=disposition)
+    except PermissionError as exc:
+        raise HTTPException(401, "Invalid token") from exc
     except ConnectorError as e:
         raise _http_error(e)
 
@@ -434,7 +446,7 @@ async def mark_needs_reconnect(
 )
 async def list_agent_connectors(
     agent_id: str,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ):
     try:
@@ -450,7 +462,7 @@ async def list_agent_connectors(
 async def set_agent_connectors(
     agent_id: str,
     req: SetAgentConnectorsRequest,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ):
     try:
@@ -470,7 +482,7 @@ async def toggle_agent_connector(
     agent_id: str,
     installation_id: str,
     req: ToggleAgentConnectorRequest | ApplyAgentConnectorRequest,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ):
     mgr = _require_manager()
@@ -494,7 +506,7 @@ async def reserve_agent_connector(
     agent_id: str,
     installation_id: str,
     req: ReserveAgentConnectorRequest,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ):
     try:
@@ -522,7 +534,7 @@ async def settle_agent_connector(
     agent_id: str,
     installation_id: str,
     operation_id: UUID,
-    user_id: ScopeUser = None,
+    user_id: AccountId = None,
     _: str = Depends(verify_token),
 ):
     try:

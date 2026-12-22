@@ -280,6 +280,218 @@ async def test_queued_source_change_rereads_then_resolves_its_candidate(jobs):
     assert resolved is not None
 
 
+@pytest.mark.parametrize("scenario", ["same_batch", "across_batches", "reread"])
+async def test_maintenance_aliases_dispatch_one_item_per_document(jobs, scenario):
+    path = "Library/note.md"
+    history = WikiHistory(jobs.store)
+    history.write(path, b"# Note\nOriginal words.\n", None, "human", "create")
+    note = jobs.store.read(path)
+    other_paths = []
+    if scenario == "across_batches":
+        other_paths = [f"Library/other-{number}.md" for number in range(3)]
+        for other in other_paths:
+            history.write(other, b"# Other\nIndependent words.\n", None, "human", "create")
+    selectors = [path, *other_paths, note["id"], note["metadata"]["uid"]]
+    job = jobs.maintain("aliases", "", "Review originals", selectors, None, [], "human")
+    assert job["payload"]["request"]["paths"] == selectors
+    if scenario == "reread":
+        jobs.store.path(path).write_text("# Note\nOriginal words.\n\nA changed condition.\n")
+
+    curator = Curator(jobs)
+    finished = await process(jobs, job, curator)
+    assert finished["status"] == "completed", finished["error"]
+    assert [item["path"] for item in finished["items"]] == [path, *other_paths]
+    assert [receipt["item_doc"] for receipt in finished["receipts"]].count(note["id"]) == 1
+    assert curator.turns == (2 if scenario == "across_batches" else 1)
+    if scenario == "reread":
+        assert finished["items"][0]["retry_count"] == 1
+        assert "A changed condition." in jobs.store.path(path).read_text()
+    assert jobs.maintain("aliases", "", "Review originals", selectors, None, [], "human")["id"] == job["id"]
+    with pytest.raises(WikiError, match="different maintenance request"):
+        jobs.maintain("aliases", "", "Review originals", [path, *other_paths], None, [], "human")
+    following = jobs.maintain("following", "", "Review again", [path], None, [], "human")
+    assert (await process(jobs, following, curator))["status"] == "completed"
+
+
+@pytest.mark.parametrize("retry", [False, True], ids=["queued", "retry"])
+@pytest.mark.parametrize("conflicting", [False, True], ids=["matching", "conflicting"])
+async def test_preexisting_duplicate_items_at_worker_dispatch(jobs, retry, conflicting):
+    path = "Library/note.md"
+    other = "Library/following.md"
+    history = WikiHistory(jobs.store)
+    history.write(path, b"# Note\nOriginal words.\n", None, "human", "create")
+    history.write(other, b"# Following\nIndependent words.\n", None, "human", "create")
+    job = jobs.maintain("preexisting-aliases", "", "Review the note", [path], None, [], "human")
+    item, = job["items"]
+    duplicate = dict(item)
+    if conflicting:
+        duplicate["retry_count"] = 1
+    original = [item, duplicate]
+    before = jobs.update(job["id"], status="failed" if retry else "queued", items=original)
+    if retry:
+        if conflicting:
+            with pytest.raises(WikiError, match="Duplicate maintenance items disagree") as error:
+                jobs.retry(job["id"], operation_id="legacy-retry")
+            assert error.value.status == 409
+        else:
+            admitted = jobs.retry(job["id"], operation_id="legacy-retry")
+            assert len(admitted["items"]) == 1
+            assert admitted["items"][0]["retry_count"] == 1
+    following = jobs.maintain("following-legacy", "", "Review the next note", [other], None, [], "human")
+    curator = Curator(jobs)
+    worker = WikiWorker()
+    worker.manager = curator
+    await worker.run(jobs.user_id)
+
+    settled = jobs.get(job["id"])
+    assert jobs.get(following["id"])["status"] == "completed"
+    if conflicting:
+        assert settled["status"] == "failed"
+        assert settled["items"] == original
+        assert not settled["receipts"]
+        assert jobs.store.path(path).read_bytes() == b"# Note\nOriginal words.\n"
+        assert curator.turns == curator.sessions == 1
+        if retry:
+            assert settled["state_version"] == before["state_version"]
+        else:
+            assert "Duplicate maintenance items disagree" in settled["error"]
+    else:
+        assert settled["status"] == "completed", settled["error"]
+        assert len(settled["items"]) == 1
+        assert [receipt["item_doc"] for receipt in settled["receipts"]] == [item["doc"]]
+        assert curator.turns == curator.sessions == 2
+
+
+async def test_scope_readmission_checks_every_alias_and_dispatches_one_item(jobs):
+    from server.wiki.registry import registry
+
+    path = "Library/note.md"
+    history = WikiHistory(jobs.store)
+    history.write(path, b"# Note\nOriginal words.\n", None, "human", "create")
+    history.write("Library/other.md", b"# Other\nIndependent words.\n", None, "human", "create")
+    note = jobs.store.read(path)
+    other = jobs.store.read("Library/other.md")
+    job = jobs.maintain("original", "", "Review note", [path], None, [], "human")
+    jobs.update(job["id"], status="failed")
+    registry.configure(jobs.user_id, jobs.store.root, "replacement-curator")
+    current = WikiJobs(jobs.user_id)
+    current.store.refresh()
+    selectors = [path, note["id"], note["metadata"]["uid"]]
+
+    with pytest.raises(WikiError, match="retained grant does not name these identities"):
+        current.readmit(job["id"], [*selectors, other["metadata"]["uid"]])
+    assert current.get(job["id"])["status"] == "failed"
+    accepted = current.readmit(job["id"], selectors, operation_id="alias-readmission")
+    replayed = current.readmit(job["id"], selectors, operation_id="alias-readmission")
+    assert accepted["state_version"] == replayed["state_version"]
+    assert accepted["payload"]["request"]["paths"] == [path]
+    curator = Curator(current)
+    finished = await process(current, accepted, curator)
+    assert finished["status"] == "completed", [(item["status"], item.get("error")) for item in finished["items"]]
+    assert [item["doc"] for item in finished["items"]] == [note["id"]]
+    assert [receipt["item_doc"] for receipt in finished["receipts"]] == [note["id"]]
+
+
+@pytest.mark.parametrize("operation", ["retry", "readmit"])
+async def test_conflicting_retained_aliases_disable_dispatch_but_keep_verification(jobs, client, operation):
+    from server.wiki.registry import registry
+
+    path = "Library/note.md"
+    WikiHistory(jobs.store).write(path, b"# Note\nOriginal words.\n", None, "human", "create")
+    job = jobs.maintain("conflicting-retained-aliases", "", "Review originals", [path], None, [], "human")
+    item, = job["items"]
+    original = [item, item | {"quality": "error"}]
+    stopped = jobs.update(job["id"], status="failed", items=original)
+    if operation == "readmit":
+        registry.configure(jobs.user_id, jobs.store.root, "replacement-curator")
+    current = WikiJobs(jobs.user_id)
+    entry = f"/api/wiki/jobs/{job['id']}"
+    detail = await client.get(f"{entry}/details", headers=client.headers)
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["actions"]["verify"] is True
+    assert detail.json()["actions"]["retry"] is detail.json()["actions"]["readmit"] is False
+    body = {"operation_id": "conflicting-alias-dispatch"}
+    if operation == "readmit":
+        body["paths"] = [path]
+    denied = await client.post(f"{entry}/{operation}", headers=client.headers, json=body)
+    assert denied.status_code == 409 and "Duplicate maintenance items disagree" in denied.text
+    assert current.get(job["id"])["state_version"] == stopped["state_version"]
+    curator = Curator(current)
+    verified = await current.verify(job["id"], curator)
+    assert verified["items"] == original
+    assert curator.turns == curator.sessions == 0
+
+
+def test_scope_readmission_merges_matching_retained_items_when_narrowing(jobs):
+    from server.wiki.registry import registry
+
+    paths = ["Library/selected.md", "Library/excluded.md"]
+    for path in paths:
+        WikiHistory(jobs.store).write(path, b"# Note\nOriginal words.\n", None, "human", "create")
+    job = jobs.maintain("retained-aliases", "", "Review both originals", paths, None, [], "human")
+    selected, excluded = job["items"]
+    # An earlier admission could persist two identical items for one grant.
+    jobs.update(job["id"], status="failed", items=[selected, excluded, dict(excluded)])
+    registry.configure(jobs.user_id, jobs.store.root, "replacement-curator")
+    current = WikiJobs(jobs.user_id)
+
+    accepted = current.readmit(job["id"], [paths[0]])
+
+    assert [(item["path"], item["status"]) for item in accepted["items"]] == [
+        (paths[0], "pending"), (paths[1], "excluded"),
+    ]
+
+
+def test_maintenance_aliases_with_conflicting_revisions_are_rejected_before_admission(jobs, monkeypatch):
+    path = "Library/note.md"
+    WikiHistory(jobs.store).write(path, b"# Note\nOriginal words.\n", None, "human", "create")
+    read = jobs.store.read
+    document = read(path)
+    alias = document["metadata"]["uid"]
+    selectors = [path, alias]
+
+    def edit_before_alias_read(selector, **kwargs):
+        if selector == alias:
+            jobs.store.path(path).write_text("# Note\nThe condition changed.\n")
+        return read(selector, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(jobs.store, "read", edit_before_alias_read)
+        with pytest.raises(WikiError, match="identity or revision changed before admission") as exc:
+            jobs.maintain("revision-conflict", "", "Review originals", selectors, None, [], "human")
+        assert exc.value.status == 409
+    job = jobs.maintain("revision-conflict", "", "Review originals", selectors, None, [], "human")
+    assert [item["revision"] for item in job["items"]] == [read(path)["revision"]]
+
+
+def test_maintenance_aliases_reject_path_rebinding_to_same_bytes_before_admission(jobs, monkeypatch):
+    path = "Library/note.md"
+    moved = "Library/moved.md"
+    raw = b"# Note\nOriginal words.\n"
+    history = WikiHistory(jobs.store)
+    history.write(path, raw, None, "human", "create")
+    read = jobs.store.read
+    document = read(path)
+
+    def replace_path_before_reading_old_identity(selector, **kwargs):
+        if selector == document["id"]:
+            jobs.store.path(path).rename(jobs.store.path(moved))
+            jobs.store.path(path).write_bytes(raw)
+            jobs.store.refresh()
+        return read(selector, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(jobs.store, "read", replace_path_before_reading_old_identity)
+        with pytest.raises(WikiError, match="identity or revision changed before admission") as exc:
+            jobs.maintain("rebound-path", "", "Review originals", [path, document["id"]], None, [], "human")
+        assert exc.value.status == 409
+
+    assert read(document["id"])["path"] == moved
+    assert read(path)["id"] != document["id"]
+    assert read(path)["revision"] == document["revision"]
+    assert not jobs.list(idempotency_key="rebound-path")["items"]
+
+
 @pytest.mark.parametrize("reservation_first", [True, False])
 async def test_reread_spends_only_the_original_material_budget(jobs, reservation_first):
     path = "Library/note.md"

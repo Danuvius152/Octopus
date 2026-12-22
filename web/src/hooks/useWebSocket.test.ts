@@ -276,7 +276,7 @@ it("ignores a superseded socket's close and open after a new bearer connects", (
   Socket.reset(0);
   vi.stubGlobal("WebSocket", Socket);
   vi.stubGlobal("fetch", vi.fn(async () => new Response("[]")));
-  useSessionStore.setState({ token: "first-bearer", activeSessionId: null, connected: false });
+  useSessionStore.getState().setToken("first-bearer");
   const hook = renderHook(() => useWebSocket());
   const old = Socket.instances[0];
   act(() => useSessionStore.getState().setToken("second-bearer"));

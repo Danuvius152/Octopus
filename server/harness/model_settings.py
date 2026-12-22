@@ -310,9 +310,8 @@ class ModelSettings:
         self.directory_revision: str | None = None
         self.current_projection: Callable[[], ModelSettings] | None = None
         self.native_evidence: NativeModelEvidence | None = None
-        # The same probe may have verified a different model at session/new.
-        # Harness consumes this separately, never as controls for the target.
-        self.initial_catalog: ModelSettings | None = None
+        # A switch can expose changed effort options for the startup model.
+        self.startup_efforts: tuple[str, ...] | None = None
         self.withdrawn_default = False
         self.unverified_control: Literal["model", "reasoning_effort"] | None = None
 

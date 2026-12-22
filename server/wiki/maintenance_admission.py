@@ -142,8 +142,7 @@ def _insert(jobs, db, key, request, items, task, *, aliases=()):
 
 def commit(jobs, key, request, review, task, *, selection_id=None, selection_ordinal=None, mcp_scope: McpScope | None = None, requester=None):
     """Caller holds history/account/registration locks; this is the final TX."""
-    with jobs.store.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+    with jobs.admission_write() as db:
         selections.require(db)
         if selection_id is not None:
             selections.check_item(db, selection_id, selection_ordinal, review, jobs.registration, jobs.user_id, request["actor"])
@@ -201,8 +200,7 @@ def admit_batch(jobs, selection_id, ordinals, actor, task, *, mcp_scope=None, re
         for review in reviews:
             prepare(jobs, review)
         with registry.registered(jobs.user_id, jobs.store, jobs.registration, caller=jobs.caller) as registration:
-            with jobs.store.connect() as db:
-                db.execute("BEGIN IMMEDIATE")
+            with jobs.admission_write() as db:
                 states = []
                 for ordinal, review in zip(ordinals, reviews, strict=True):
                     selections.check_item(db, selection_id, ordinal, review, registration, jobs.user_id, actor)

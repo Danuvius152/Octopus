@@ -22,7 +22,7 @@ from fastapi.routing import APIRoute
 from server import deps
 from server.auth import verify_token
 from server.main import app
-from server.routers import files
+from server.routers import connectors, files
 
 ROUTERS = pathlib.Path(__file__).resolve().parent.parent / "server" / "routers"
 _HTTP_METHODS = {"get", "post", "put", "patch", "delete", "websocket"}
@@ -32,6 +32,7 @@ _HTTP_METHODS = {"get", "post", "put", "patch", "delete", "websocket"}
 # strings in some routers and as objects in others, so both spellings appear.
 SCOPE_MARKERS = (
     "ScopeUser",
+    "AccountId",
     "scope_user_id",
     "CurrentUser",
     "current_user",
@@ -46,6 +47,7 @@ SCOPE_MARKERS = (
 SCOPE_GUARDS = (
     deps.scope_user_id, deps.authenticated_account, deps.current_user, deps.require_admin,
     deps.viewer_user_id,
+    connectors.connector_callback,
     # These resolve the original session and current file sources inside the worker.
     files._viewer_metadata, files._viewer_snapshot,
     files.viewer_sources, files.browse_viewer_source, files.find_viewer_files,
@@ -60,9 +62,6 @@ UNSCOPED_BY_DESIGN: dict[tuple[str, str], str] = {
             "reject_ambiguous_submission_path always returns 404 without looking up a session or submission"
         for method in ("GET", "POST", "DELETE")
     },
-    ("GET", "/api/backends"): (
-        "which harnesses this box has installed — a property of the install"
-    ),
     ("GET", "/api/auth/state"): (
         "whether this install has accounts yet; the sign-in screen cannot ask "
         "the right question without it, and it is answered before anyone is "
@@ -72,15 +71,6 @@ UNSCOPED_BY_DESIGN: dict[tuple[str, str], str] = {
     ("POST", "/api/auth/register"): "same, with an invite code",
     ("POST", "/api/auth/setup"): (
         "dedicated setup proof creates the first owned account on an empty install"
-    ),
-    ("GET", "/api/connectors/catalog"): (
-        "what this install can connect to: the kinds and whether each has an "
-        "OAuth client registered. Install-level and the same for everybody"
-    ),
-    ("GET", "/api/connectors/{kind}/oauth-client"): (
-        "the same install-level config, per kind, minus the secret — you cannot "
-        "decide whether to connect GitHub without being told this box has a "
-        "GitHub app"
     ),
     ("GET", "/api/connectors/oauth/callback"): (
         "the provider's browser redirect. It carries no bearer of ours at all; "
@@ -237,7 +227,7 @@ def test_every_route_is_scoped_or_listed_with_a_reason():
     assert not missing, (
         "these routes take no account scope and are not in "
         "UNSCOPED_BY_DESIGN:\n  " + "\n  ".join(sorted(missing)) + "\n\n"
-        "Add `user_id: ScopeUser = None` and pass it to the lookup, or list the "
+        "Add an account or tool guard and pass its identity to the lookup, or list the "
         "route above with the reason it needs none."
     )
 
@@ -286,7 +276,7 @@ def _endpoints_declaring_a_scope():
             declares = any(
                 a.arg == "user_id"
                 and a.annotation is not None
-                and "ScopeUser" in ast.unparse(a.annotation)
+                and ast.unparse(a.annotation) in {"ScopeUser", "AccountId"}
                 for a in args
             )
             if declares:

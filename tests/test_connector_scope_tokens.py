@@ -6,6 +6,7 @@ from threading import Barrier
 import httpx
 import pytest
 
+from server import mcp_identity
 from server.mcp_identity import (
     McpScope,
     current_scope,
@@ -21,8 +22,18 @@ def scoped_host(monkeypatch):
     monkeypatch.delenv("OCTOPUS_INSTALLATION_ID", raising=False)
     monkeypatch.setenv("OCTOPUS_API_BASE", "http://synthetic-host")
     monkeypatch.setattr(_host, "bearer", lambda: "synthetic-bearer")
+    monkeypatch.setattr(mcp_identity, "connector_bearer", lambda _method: "synthetic-callback")
     context = ConnectorContext()
     return context
+
+
+def test_diagnostic_tool_reports_the_missing_run_without_an_http_request(monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("A connector diagnostic contacted the callback API without a Run")
+
+    monkeypatch.setattr(httpx, "get", unexpected)
+    with pytest.raises(ConnectorTokenError, match="requires an active Run"):
+        call(ConnectorContext(), "diagnostic-user", "diagnostic-installation")
 
 
 def call(context, owner, installation):
