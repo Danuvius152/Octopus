@@ -8,14 +8,35 @@ The original saga owns that evidence and its resource/compensation ordering.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict
+from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, TypeGuard
 
 if TYPE_CHECKING:
     from .events import HarnessCredential
     from .run import HarnessRun
+
+_SAFE_NATIVE_ID = re.compile(r"[A-Za-z0-9._-]+", re.ASCII)
+
+
+def is_safe_native_session_id(value: object) -> TypeGuard[str]:
+    """Check that a native session/resume ID is a single safe path segment."""
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and not value.startswith(".")
+        and ".." not in value
+        and _SAFE_NATIVE_ID.fullmatch(value) is not None
+    )
+
+
+def require_safe_native_session_id(value: object, *, label: str = "native session id") -> str:
+    """Validate and return a safe single-segment native session/resume ID."""
+    if not is_safe_native_session_id(value):
+        raise ValueError(f"Unsafe {label}: {value!r}")
+    return value
 
 # Strategy tokens — used only inside the harness layer for clarity.
 NATIVE_TRANSCRIPT = "native_transcript"

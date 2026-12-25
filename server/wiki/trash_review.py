@@ -3,6 +3,8 @@
 import fcntl
 import hashlib
 import json
+import os
+import stat
 from contextlib import closing
 from pathlib import Path
 
@@ -80,9 +82,21 @@ def reconcile(user_id: str, receipt: Path | None = None) -> dict:
                 raise WikiError("Active account required", 403)
         state = registry.state(user_id)
         lock = state / "vault.lock"
-        if state.resolve() != state or lock.is_symlink() or not lock.is_file():
+        if state.resolve() != state:
             raise WikiError("Original Wiki lock is unavailable", 409)
-        with lock.open("rb") as handle, registry.registration_lock(user_id):
+        try:
+            descriptor = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError as exc:
+            raise WikiError("Original Wiki lock is unavailable", 409) from exc
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            os.close(descriptor)
+            raise WikiError("Original Wiki lock is unavailable", 409)
+        try:
+            lock_handle = os.fdopen(descriptor, "rb")
+        except BaseException:
+            os.close(descriptor)
+            raise
+        with lock_handle as handle, registry.registration_lock(user_id):
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             config, root, trash = _registration(database, user_id, state)
             journal = state / "external-change.json"

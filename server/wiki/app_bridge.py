@@ -7,13 +7,14 @@ import logging
 import re
 import uuid
 from pathlib import Path
+from typing import Any
 
 import httpx
 from starlette.datastructures import QueryParams
 
 from ..aio import complete_cleanup
 from ..app_proxy import own_response
-from . import app_trash, protocols
+from . import app_trash, protocols, storage
 from .history import WikiHistory, atomic, history_text
 from .registry import registry
 from .storage import file_effect
@@ -31,7 +32,7 @@ logger = logging.getLogger(__name__)
 def drain_blockers() -> tuple[str, ...]:
     if _pending or _preparations or _active:
         return ("preparation, file effect or unconfirmed journal cleanup",)
-    if any(protocols.external_pending(state) for _owner, state in registry.states()):
+    if any(protocols.external_pending(state) for _owner, state in registry.states(include_blocked=True)):
         return ("unconfirmed external-change journal",)
     return ()
 
@@ -99,7 +100,7 @@ class AppMutation:
         self._finish_lock = asyncio.Lock()
         _active.add(self)
 
-    async def forward(self, use, request):
+    async def forward(self, use: Any, request: Any) -> Any:
         """Own dispatch, receipt interpretation and the original client transfer."""
         self.use = use
         self._settled = False
@@ -146,7 +147,7 @@ class AppMutation:
             if endpoint == "delete" and response.status_code == 200:
                 await self.receipt(receipt)
             if response.status_code == 202:
-                job_id = receipt.get("id")
+                job_id = receipt.get("id") if isinstance(receipt, dict) else None
                 if not isinstance(job_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", job_id):
                     raise WikiError("Application returned no valid async job receipt", 502)
                 self.follow_job(client, str(request.url.copy_with(path="/", query=None)).rstrip("/"), job_id, use)
@@ -411,7 +412,10 @@ async def _begin(app_row, method, endpoint, query, body=b""):
     handle = None
     mutation = None
     try:
-        handle = (state / "vault.lock").open("a+b")
+        try:
+            handle = storage.open_lock_file(state / "vault.lock")
+        except OSError as exc:
+            raise WikiError("Wiki vault lock unavailable; state retained", 503) from exc
         while True:
             try:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)

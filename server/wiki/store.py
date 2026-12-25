@@ -271,8 +271,10 @@ def vault_read(function):
             except (OSError, WikiError, sqlite3.DatabaseError) as error:
                 if function.__name__ != "refresh":
                     raise
-                with self.connect() as db:
-                    db.execute("UPDATE index_state SET error=? WHERE singleton=1", (str(error),))
+                with contextlib.suppress(WikiError):
+                    with self.connect() as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        db.execute("UPDATE index_state SET error=? WHERE singleton=1", (str(error),))
                 self.events.needs_reconciliation = True
                 raise WikiError("Wiki reconciliation unavailable; existing index retained: " + str(error), 503) from error
 
@@ -282,7 +284,7 @@ def vault_read(function):
 class WikiStore:
     registration_generation: str | None = None
 
-    def _prepare(self, root, state, vault_id, health, recovery):
+    def _prepare(self, root: Path, state: Path, vault_id: str, health: ServiceHealth | None, recovery: Any) -> None:
         self.health = health if health is not None else ServiceHealth()
         self._lifecycle = threading.Condition()
         self._local = threading.local()
@@ -590,6 +592,7 @@ class WikiStore:
                 source_plans = source_plans or {}
                 changed.update(source_plans)
                 with self.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
                     if dirty:
                         changed.update(row[0] for row in db.execute("SELECT path FROM documents WHERE signature=''").fetchall())
                     if self.events.needs_reconciliation and (not self.root.is_dir() or self.root.is_symlink()):
@@ -609,6 +612,7 @@ class WikiStore:
                     raise WikiError("Vault unavailable; existing index retained", 503)
                 paths = set(changed)
                 with self.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
                     paths.update(self.apply_lifecycle(db, events.lifecycle, journal_moves))
                     for relative in sorted(changed):
                         target = self.root if relative == "" else self.observed_path(relative)
@@ -660,8 +664,10 @@ class WikiStore:
                 raise
             except (OSError, WikiError, sqlite3.DatabaseError) as error:
                 self.events.needs_reconciliation = True
-                with self.connect() as db:
-                    db.execute("UPDATE index_state SET error=? WHERE singleton=1", (str(error),))
+                with contextlib.suppress(WikiError):
+                    with self.connect() as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        db.execute("UPDATE index_state SET error=? WHERE singleton=1", (str(error),))
                 if journal_moves and isinstance(error, WikiError) and error.status == 409:
                     raise
                 raise WikiError("Known Wiki change awaits reconciliation: " + str(error), 503) from error
@@ -671,12 +677,17 @@ class WikiStore:
     @contextlib.contextmanager
     def connect(self):
         with self.operation():
-            with storage.connect(self.db_path, self.health, create=self._create_database) as db:
-                if self._schema_ready:
-                    from . import recovery_state
+            try:
+                with storage.connect(self.db_path, self.health, create=self._create_database) as db:
+                    if self._schema_ready:
+                        from . import recovery_state
 
-                    recovery_state.access(db, self.root, self.vault_id, self._recovery, health=self.health)
-                yield db
+                        recovery_state.access(db, self.root, self.vault_id, self._recovery, health=self.health)
+                    yield db
+            except sqlite3.OperationalError as error:
+                if storage.is_busy_error(error) and self.health.cause is None:
+                    raise WikiError(f"Wiki database is busy; retry: {error}", 503) from error
+                raise
 
     def path(self, relative: str) -> Path:
         return vault_path(self.root, relative)
@@ -1057,6 +1068,7 @@ class WikiStore:
         # Receipt must commit independently before any application transaction.
         queued = self.pending_changes()
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             self.apply_lifecycle(db, queued.lifecycle)
             # Replace this derived directory cache only with a complete scan.
             # Any walk/watch failure rolls back together with index changes.
@@ -1420,6 +1432,7 @@ class WikiStore:
         if location is not None and page is not None:
             raise WikiError("A source location cannot be combined with a page", 422)
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             identity = self.resolve_identity(doc, db=db)
             if identity is not None and identity[1] is None:
                 raise WikiError("Document not found", 404)

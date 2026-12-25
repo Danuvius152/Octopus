@@ -73,21 +73,17 @@ export function ChatComposer({ sessionId, editor, contextMeter, running, childre
   const showSlashMenu = slashCommands.length > 0 && !slashDismissed;
 
   // Hover leaves focus elsewhere. Handle Escape on document before the window listener can stop the turn.
+  // Always dismiss the send-action tooltip before the slash menu regardless of open order.
   useEffect(() => {
-    if (!showHint) return;
+    if (!showHint && !showSlashMenu) return;
     const dismiss = (event: globalThis.KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || isImeComposing(event)) return;
-      event.preventDefault();
-      setShowHint(false);
-    };
-    document.addEventListener("keydown", dismiss);
-    return () => document.removeEventListener("keydown", dismiss);
-  }, [showHint]);
-
-  useEffect(() => {
-    if (!showSlashMenu) return;
-    const dismiss = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== "Escape" || event.repeat || event.defaultPrevented || isImeComposing(event)) return;
+      if (showHint) {
+        event.preventDefault();
+        setShowHint(false);
+        return;
+      }
+      if (event.repeat) return;
       const state = useSessionStore.getState();
       if (state.mainView !== "chat" || state.viewer !== null) return;
       if (event.target instanceof HTMLElement && event.target.closest("[role=dialog]")) return;
@@ -96,7 +92,7 @@ export function ChatComposer({ sessionId, editor, contextMeter, running, childre
     };
     document.addEventListener("keydown", dismiss);
     return () => document.removeEventListener("keydown", dismiss);
-  }, [showSlashMenu]);
+  }, [showHint, showSlashMenu]);
 
   const edit = (text: string) => {
     editor?.edit(text);
@@ -112,6 +108,12 @@ export function ChatComposer({ sessionId, editor, contextMeter, running, childre
   };
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (!editor || isImeComposing(event.nativeEvent)) return;
+    if (showHint && event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      setShowHint(false);
+      return;
+    }
     if (showSlashMenu) {
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         const step = event.key === "ArrowDown" ? 1 : -1;

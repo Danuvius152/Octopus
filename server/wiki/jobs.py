@@ -6,11 +6,13 @@ import hashlib
 import json
 import logging
 import uuid
+from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 from ..aio import complete_cleanup
 from ..config import settings
@@ -212,7 +214,8 @@ class WikiJobs:
             result["error_truncated"] = len(error) > 1024
         return result
 
-    def list(self, offset=0, limit=30, *, view="full", idempotency_key=None, model_response=False):
+    def list(self, offset: int = 0, limit: int = 30, *, view: str = "full",
+             idempotency_key: str | None = None, model_response: bool = False) -> dict[str, Any]:
         if offset < 0 or not 1 <= limit <= 100:
             raise WikiError("Invalid maintenance pagination", 422)
         if view not in {"compact", "full"}:
@@ -264,7 +267,10 @@ class WikiJobs:
             raise WikiError(DUPLICATE_ITEM_CONFLICT, 409)
         return unique
 
-    def enqueue(self, key, payload, items, *, task=None, mcp_scope=None, requester=None, selectors=None):
+    def enqueue(self, key, payload, items, *, task=None, mcp_scope=None, requester=None, selectors=None,
+                initial_status: str = "queued"):
+        if initial_status not in {"queued", "completed"}:
+            raise ValueError("Unsupported initial job status")
         creation = payload.get("creation")
         grants.creation_policy(task, creation)
         replayed = self.replay(key, payload.get("request", payload), task=task, mcp_scope=mcp_scope, requester=requester)
@@ -323,7 +329,7 @@ class WikiJobs:
                     key,
                     digest,
                     raw,
-                    "queued",
+                    initial_status,
                     job_items.encode(items),
                     None,
                     None,
@@ -337,7 +343,8 @@ class WikiJobs:
             if created:
                 db.execute("UPDATE jobs SET items=? WHERE id=?", (job_items.encode([*items, *created]), job_id))
             self.subscribe(db, job_id, requester)
-        worker.wake(self.user_id)
+        if initial_status == "queued":
+            worker.wake(self.user_id)
         return self.get(job_id)
 
     def update(self, job_id, *, expected_status=None, **fields):
@@ -348,6 +355,7 @@ class WikiJobs:
         if "items" in fields:
             fields["items"] = job_items.encode(fields["items"])
         with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             retained_error = (",attempt_errors=CASE WHEN error IS NULL THEN attempt_errors ELSE json_set(attempt_errors,"
                               "'$.\"'||(SELECT attempt FROM wiki_job_state WHERE job_id=jobs.id)||'\"',error) END"
                               if "error" in fields else "")
@@ -493,12 +501,11 @@ class WikiJobs:
                                        requester=requester, alias_job=job["id"], alias_sources=refs)
             reused = materials.find(self.store, material.encode(), markdown_only=True)
             if reused and creation is None:
-                result = self.enqueue(key, payload, [{
+                return self.enqueue(key, payload, [{
                     "doc": reused["id"], "path": reused["path"], "revision": reused["revision"],
                     "quality": reused["quality"], "status": "done", "reused": True,
                     "output": reused["path"], "output_revision": reused["revision"],
-                }], task=task, mcp_scope=mcp_scope, requester=requester)
-                return self.update(result["id"], status="completed")
+                }], task=task, mcp_scope=mcp_scope, requester=requester, initial_status="completed")
             if target and self.store.path(target).exists():
                 raise WikiError("New-note target already exists with different material", 409)
         return self.enqueue(key, payload, selected, task=task, mcp_scope=mcp_scope, requester=requester, selectors=paths)
@@ -709,6 +716,7 @@ class WikiJobs:
 
     def recover_jobs(self, *, previous_writers_retired=False):
         with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             grants.block_ungranted(db, self.registration)
             rows = db.execute("SELECT id,items,session_id,status FROM jobs").fetchall()
             for row in rows:
@@ -746,6 +754,7 @@ class WikiJobs:
 
     def next_queued(self):
         with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             grants.block_ungranted(db, self.registration)
             row = db.execute(
                 """UPDATE jobs SET status='running',error=NULL,
@@ -789,6 +798,7 @@ class WikiJobs:
                       WHERE c.path=? AND c.reason=? AND c.status='applied' AND c.before_hash IS NULL
                         AND r.document_id=?""", (existing["path"], f"Ingest job {job_id}", existing["id"])).fetchone()
                 with self.store.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
                     grants.bind_document(db, job_id, existing["id"], existing["path"], existing["revision"], "material")
                 return existing | {"reused": not bool(own_creation)}
             target = self.store.path(path)
@@ -828,12 +838,13 @@ class WikiJobs:
         """A terminal database row cannot stand in for execution retirement."""
         job_execution.require_retired(self.store, job, manager=manager)
 
-    def readmit(self, job_id, paths, creation=None, *, expected_attempt=None, expected_vault_id=None, operation_id=None,
-                requester=None):
+    def readmit(self, job_id: str, paths: Sequence[str], creation: Any = None, *,
+                expected_attempt: int | None = None, expected_vault_id: str | None = None,
+                operation_id: str | None = None, requester: Any = None) -> dict[str, Any]:
         """Owner-only re-admission preserves the old job, key, payload and receipts."""
         from .contracts import GrantReadmissionRequest
 
-        intent = GrantReadmissionRequest(paths=paths, creation=creation).model_dump()
+        intent = GrantReadmissionRequest(paths=list(paths), creation=creation).model_dump()
         intent = {key: intent[key] for key in ("paths", "creation")}
         paths = intent["paths"]
         creation = intent["creation"]
@@ -1566,7 +1577,7 @@ class WikiWorker:
         settled = await _io(jobs.get, job["id"])
         return settled["settlement_phase"] == "confirmed"
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.manager = None
         self.loop = None
         self.tasks: dict[str | None, asyncio.Task] = {}
@@ -1784,7 +1795,7 @@ class WikiWorker:
             return
         if (job["grant"] is None or job["grant"]["registration_generation"] != config["registration_generation"]
                 or job["grant"]["vault_id"] != config["vault_id"]):
-            await _io(jobs.update, job_id, status="failed", session_id=None,
+            await _io(jobs.update, job_id, expected_status="running", status="failed", session_id=None,
                       error=json.dumps({"code": "scope_review_required", "reason": "A current trusted V2 grant is required"}))
             return
         job, conflicts = await _io(jobs.prepare_claimed_items, job)

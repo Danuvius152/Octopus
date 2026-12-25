@@ -36,6 +36,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from mcp.server.fastmcp import FastMCP  # noqa: E402
 
+from server.mcp_servers._host import path_segment  # noqa: E402
 from server.mcp_servers.connectors._shared import (  # noqa: E402
     ConnectorContext,
     ConnectorTokenError,
@@ -76,6 +77,10 @@ _BODY_JSON_OVERHEAD = 1024
 _BODY_TYPE_PRIORITY = {"text/plain": 3, "text/html": 2}
 
 
+def _gmail_message_id(message_id: str) -> str:
+    return path_segment(message_id, "Gmail message ID")
+
+
 async def _api(
     method: str, path: str, *, retry_safe: bool = False,
     operation: str = "", check: str = "Check the original Gmail resource.",
@@ -83,6 +88,8 @@ async def _api(
     **kw: Any,
 ) -> tuple[Any, str | None]:
     """Return a fully projected resource or an explicit tool error."""
+    if not path.startswith("/"):
+        raise ValueError("Gmail API path must start with '/'")
     with logical_resource(ctx) as result:
         try:
             info = await asyncio.to_thread(ctx.token_info)
@@ -90,7 +97,7 @@ async def _api(
             result.error_code = "token"
             return {}, token_failure_message(token_error)
         headers = {"Authorization": f"Bearer {info['access_token']}"}
-        url = path if path.startswith("http") else f"{_API}{path}"
+        url = f"{_API}{path}"
         operation = operation or f"{method} {url}"
         r, failure = await request_with_retry(
             method, url, retry_safe=retry_safe, operation=operation,
@@ -446,6 +453,12 @@ async def _read_body_part(
     path: str, part: _TextPart, available: int, budget: _BodyBudget, message_call: ResourceResult,
 ) -> str | None:
     if part.attachment_id:
+        if (
+            not part.attachment_id.strip()
+            or part.attachment_id in {".", ".."}
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in part.attachment_id)
+        ):
+            raise ResourceDecodeError("invalid Gmail attachment ID")
         budget.reads_left -= 1
         with message_call.independent_call():
             result, error = await _api(
@@ -515,9 +528,14 @@ async def search(query: str, limit: int = 10) -> str:
     out = []
     failures = []
     for message_id in listing["ids"]:
+        try:
+            encoded_id = _gmail_message_id(message_id)
+        except ValueError:
+            failures.append({"id": message_id, "error": "Error: invalid Gmail message ID."})
+            continue
         msg, merr = await _api(
             "GET",
-            f"/users/me/messages/{message_id}",
+            f"/users/me/messages/{encoded_id}",
             retry_safe=True, decode=_message_headers,
             params={
                 "format": "metadata",
@@ -538,9 +556,11 @@ async def search(query: str, limit: int = 10) -> str:
 @mcp.tool(name="get")
 async def get(message_id: str) -> str:
     """Full message headers and decoded body (plain text preferred to HTML)."""
-    if message_id in ("", ".", ".."):
+    try:
+        encoded_id = _gmail_message_id(message_id)
+    except ValueError:
         return "Error: invalid Gmail message ID."
-    path = f"/users/me/messages/{quote(message_id, safe='')}"
+    path = f"/users/me/messages/{encoded_id}"
     try:
         async with asyncio.timeout(_GET_BUDGET_SECONDS):
             message, error = await _api(
@@ -664,8 +684,12 @@ async def create_draft(
     if in_reply_to_message_id is not None:
         if not in_reply_to_message_id.strip():
             return "Error: reply Gmail message id must not be empty; no draft was created."
+        try:
+            encoded_reply_id = _gmail_message_id(in_reply_to_message_id)
+        except ValueError:
+            return "Error: invalid reply Gmail message id; no draft was created."
         parent, error = await _api(
-            "GET", f"/users/me/messages/{quote(in_reply_to_message_id, safe='')}", retry_safe=True,
+            "GET", f"/users/me/messages/{encoded_reply_id}", retry_safe=True,
             decode=lambda data: _reply_resource(data, in_reply_to_message_id, infer_recipient=to is None),
             params={"format": "metadata", "metadataHeaders": [
                 "Message-ID", "References", "In-Reply-To", "Subject", "Reply-To", "From",
@@ -735,9 +759,13 @@ def _label_receipt(value: Any, message_id: str, label_ids: list[str], *, adding:
 @mcp.tool(name="label")
 async def label(message_id: str, label_ids: list[str]) -> str:
     """Add labels to a message (label ids from list_labels)."""
+    try:
+        encoded_id = _gmail_message_id(message_id)
+    except ValueError:
+        return "Error: invalid Gmail message ID."
     data, err = await _api(
         "POST",
-        f"/users/me/messages/{message_id}/modify",
+        f"/users/me/messages/{encoded_id}/modify",
         json={"addLabelIds": label_ids},
         decode=lambda value: _label_receipt(value, message_id, label_ids, adding=True),
         operation=f"label message_id={message_id!r} label_ids={label_ids!r}",
@@ -751,9 +779,13 @@ async def label(message_id: str, label_ids: list[str]) -> str:
 @mcp.tool(name="unlabel")
 async def unlabel(message_id: str, label_ids: list[str]) -> str:
     """Remove labels from a message (label ids from list_labels)."""
+    try:
+        encoded_id = _gmail_message_id(message_id)
+    except ValueError:
+        return "Error: invalid Gmail message ID."
     data, err = await _api(
         "POST",
-        f"/users/me/messages/{message_id}/modify",
+        f"/users/me/messages/{encoded_id}/modify",
         json={"removeLabelIds": label_ids},
         decode=lambda value: _label_receipt(value, message_id, label_ids, adding=False),
         operation=f"unlabel message_id={message_id!r} label_ids={label_ids!r}",

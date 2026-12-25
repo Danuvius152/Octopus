@@ -36,6 +36,34 @@ _USER_COLUMNS = (
     "id, username, password_hash, dek_wrapped, is_admin, extra_roots, "
     "created_at, disabled_at"
 )
+_UPDATABLE_USER_FIELDS = frozenset(
+    {"username", "password_hash", "dek_wrapped", "is_admin", "extra_roots", "disabled_at"}
+)
+
+
+def _row_to_invite(row: Any) -> dict[str, Any]:
+    return {
+        "code": row[0],
+        "created_by": row[1],
+        "created_at": row[2],
+        "expires_at": row[3],
+        "max_uses": row[4],
+        "used_count": row[5],
+        "revoked_at": row[6],
+    }
+
+
+def _row_to_token(row: Any) -> dict[str, Any]:
+    return {
+        "token_hash": row[0],
+        "user_id": row[1],
+        "kind": row[2],
+        "label": row[3],
+        "created_at": row[4],
+        "expires_at": row[5],
+        "last_seen_at": row[6],
+        "revoked_at": row[7],
+    }
 
 
 async def owner_is_available(tx: Transaction, user_id: str | None) -> bool:
@@ -134,6 +162,8 @@ class UsersMixin(DatabaseBase):
     async def update_user_field(self, user_id: str, **fields: Any) -> None:
         """Set named columns. Same shape as `update_session_field` — the
         caller names what it means and the SQL is assembled once."""
+        if invalid := set(fields) - _UPDATABLE_USER_FIELDS:
+            raise ValueError(f"Unsupported user field(s): {', '.join(sorted(invalid))}")
         async with self.transaction(write=True) as tx:
             if not fields:
                 return
@@ -207,28 +237,15 @@ class UsersMixin(DatabaseBase):
             (code,),
         )
         row = await cursor.fetchone()
-        if not row:
-            return None
-        return {
-            "code": row[0],
-            "created_by": row[1],
-            "created_at": row[2],
-            "expires_at": row[3],
-            "max_uses": row[4],
-            "used_count": row[5],
-            "revoked_at": row[6],
-        }
+        return _row_to_invite(row) if row else None
 
     async def list_invites(self) -> list[dict[str, Any]]:
         async with self.transaction(write=False) as tx:
-            cursor = await tx.execute("SELECT code FROM invites ORDER BY created_at")
-            codes = [r[0] for r in await cursor.fetchall()]
-            out = []
-            for code in codes:
-                invite = await self._get_invite(tx, code)
-                if invite:
-                    out.append(invite)
-            return out
+            cursor = await tx.execute(
+                "SELECT code, created_by, created_at, expires_at, max_uses, "
+                " used_count, revoked_at FROM invites ORDER BY created_at"
+            )
+            return [_row_to_invite(r) for r in await cursor.fetchall()]
 
     async def _claim_invite(self, tx: Transaction, code: str) -> bool:
         """Evaluate the expiry on the SQLite worker as part of the update."""
@@ -293,18 +310,7 @@ class UsersMixin(DatabaseBase):
             (token_hash,),
         )
         row = await cursor.fetchone()
-        if not row:
-            return None
-        return {
-            "token_hash": row[0],
-            "user_id": row[1],
-            "kind": row[2],
-            "label": row[3],
-            "created_at": row[4],
-            "expires_at": row[5],
-            "last_seen_at": row[6],
-            "revoked_at": row[7],
-        }
+        return _row_to_token(row) if row else None
 
     async def get_token_user(self, token_hash: str, *, session_id: str | None = None) -> dict[str, Any] | None:
         """Read the bearer and its current account together, without a write."""
@@ -335,17 +341,12 @@ class UsersMixin(DatabaseBase):
     async def list_tokens(self, user_id: str) -> list[dict[str, Any]]:
         async with self.transaction(write=False) as tx:
             cursor = await tx.execute(
-                "SELECT token_hash FROM auth_tokens WHERE user_id = ? "
+                "SELECT token_hash, user_id, kind, label, created_at, expires_at, "
+                " last_seen_at, revoked_at FROM auth_tokens WHERE user_id = ? "
                 " AND revoked_at IS NULL ORDER BY created_at",
                 (user_id,),
             )
-            hashes = [r[0] for r in await cursor.fetchall()]
-            out = []
-            for h in hashes:
-                token = await self._get_token(tx, h)
-                if token:
-                    out.append(token)
-            return out
+            return [_row_to_token(r) for r in await cursor.fetchall()]
 
     async def touch_token(
         self, token_hash: str, *, at: str, if_older_than: str | None = None,

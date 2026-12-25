@@ -287,3 +287,40 @@ async def test_bound_app_selection_and_human_selection_keep_distinct_actor_scope
         assert stale.status_code == 409 and stale.json()["code"] == "registration_changed", stale.text
     finally:
         manager.shutdown()
+
+
+async def test_retention_collect_cleans_expired_unaccepted_selections_only(client, tmp_path, monkeypatch):
+    from server.wiki.history import WikiHistory
+
+    _, _, jobs = await prepare(client, tmp_path, FILES)
+    monkeypatch.setattr(settings, "wiki_selection_ttl_seconds", 60)
+    accepted_sel = await select(client, limit=1)
+    queued = await client.post("/api/wiki/maintain", headers=client.headers,
+                               json=submission(accepted_sel, accepted_sel["items"][0]))
+    assert queued.status_code == 200, queued.text
+    unaccepted_expired = await select(client, limit=1)
+    monkeypatch.setattr(settings, "wiki_selection_ttl_seconds", 3600)
+    unexpired_sel = await select(client, limit=1)
+
+    with jobs.store.connect() as db:
+        accepted_expiry = db.execute("SELECT expires_at FROM maintenance_selections WHERE id=?",
+                                     (accepted_sel["id"],)).fetchone()[0]
+        expired_expiry = db.execute("SELECT expires_at FROM maintenance_selections WHERE id=?",
+                                    (unaccepted_expired["id"],)).fetchone()[0]
+        unexpired_expiry = db.execute("SELECT expires_at FROM maintenance_selections WHERE id=?",
+                                      (unexpired_sel["id"],)).fetchone()[0]
+
+    future_cutoff = datetime.fromisoformat(max(accepted_expiry, expired_expiry)) + timedelta(seconds=1)
+    assert datetime.fromisoformat(unexpired_expiry) > future_cutoff
+
+    history = WikiHistory(jobs.store)
+    result = history.cleanup(now=future_cutoff)
+    assert result["expired_selections"] == 1
+    with jobs.store.connect() as db:
+        remaining = {row[0] for row in db.execute("SELECT id FROM maintenance_selections")}
+        expired_items = db.execute("SELECT count(*) FROM maintenance_selection_items WHERE selection_id=?",
+                                   (unaccepted_expired["id"],)).fetchone()[0]
+    assert unaccepted_expired["id"] not in remaining
+    assert expired_items == 0
+    assert accepted_sel["id"] in remaining
+    assert unexpired_sel["id"] in remaining

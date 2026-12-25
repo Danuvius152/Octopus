@@ -417,3 +417,99 @@ describe("HarnessPage model login 30s request deadlines", () => {
     expect(screen.getByLabelText("Label")).toHaveValue("Work Codex");
   });
 });
+
+describe("AgentFormPage connector reservation interruption", () => {
+  it.each(["save", "tab"] as const)(
+    "settles an unused connector reservation and drops stale intentId when interrupted by %s",
+    async (interruption) => {
+      const existing = makeAgent();
+      const reservation = deferred<Response>();
+      const saveReply = deferred<Response>();
+      const reservedIntents: string[] = [];
+      const settledOps: string[] = [];
+      let patches = 0;
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+          const target = String(url);
+          if (target.endsWith("/api/backends")) return Response.json(backendCatalogFixture(["claude-code"]));
+          if (target.endsWith("/connectors")) return Response.json({ installation_ids: [] });
+          if (target.endsWith("/operations") && init?.method === "POST") {
+            const body = JSON.parse(String(init.body)) as { intent_id: string };
+            reservedIntents.push(body.intent_id);
+            if (reservedIntents.length === 1) return reservation.promise;
+            return Response.json({ operation_id: "op-second", reserved: true });
+          }
+          if (target.endsWith("/settle") && init?.method === "POST") {
+            const match = target.match(/\/operations\/([^/]+)\/settle$/);
+            settledOps.push(match?.[1] ?? "");
+            return Response.json({ disposition: "not_sent", enabled: false });
+          }
+          if (init?.method === "PATCH") {
+            patches++;
+            if (target.includes("/connectors/")) return new Response(null, { status: 204 });
+            return saveReply.promise;
+          }
+          if (target.includes("/api/agents")) return Response.json([existing]);
+          return Response.json([]);
+        }),
+      );
+
+      useSessionStore.setState({
+        agents: [existing],
+        archivedAgents: [],
+        connectorInstallations: [{
+          id: "conn-1",
+          label: "GitHub Main",
+          kind: "github",
+          auth_type: "oauth",
+          scopes: [],
+          external_account_id: "1",
+          enable_by_default: false,
+          needs_reconnect: false,
+          token_expires_at: null,
+          last_refresh_error_code: null,
+          created_at: "2026-11-14",
+        }],
+      });
+      useSessionStore.getState().openAgentForm(existing.id);
+      await act(async () => {
+        render(<AgentFormPage onToggleSidebar={() => {}} />);
+      });
+
+      const checkbox = screen.getByRole("checkbox", { name: /GitHub Main/ });
+      fireEvent.click(checkbox);
+      expect(reservedIntents).toHaveLength(1);
+
+      if (interruption === "save") {
+        fireEvent.click(screen.getByRole("button", { name: "Save Agent" }));
+      } else {
+        fireEvent.click(screen.getByRole("button", { name: /^All\b/ }));
+      }
+
+      await act(async () => {
+        reservation.resolve(Response.json({ operation_id: "op-first", reserved: true }));
+      });
+      expect(settledOps).toEqual(["op-first"]);
+      expect(patches).toBe(interruption === "save" ? 1 : 0);
+
+      if (interruption === "save") {
+        await act(async () => {
+          saveReply.resolve(Response.json({ detail: "Conflict" }, { status: 409 }));
+        });
+      } else {
+        await act(async () => {
+          fireEvent.click(screen.getAllByRole("button", { name: "Edit" })[0]!);
+        });
+      }
+
+      const nextCheckbox = screen.getByRole("checkbox", { name: /GitHub Main/ });
+      await act(async () => {
+        fireEvent.click(nextCheckbox);
+      });
+      expect(reservedIntents).toHaveLength(2);
+      expect(reservedIntents[1]).not.toBe(reservedIntents[0]);
+    },
+  );
+});

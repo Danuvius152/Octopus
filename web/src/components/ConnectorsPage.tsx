@@ -421,9 +421,20 @@ export function ConnectorsPage({
               </DialogHeader>
 
               {flow.kind === "waiting" && (
-                <p className="text-sm text-muted-foreground">
-                  Waiting for sign-in in the opened tab…
-                </p>
+                <div className="space-y-1 text-sm text-muted-foreground">
+                  <p>Waiting for sign-in in the opened tab…</p>
+                  <p>
+                    {flow.popupBlocked ? "Pop-up was blocked by your browser. " : "Tab didn't open? "}
+                    <a
+                      href={flow.authorizeUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-primary underline"
+                    >
+                      Open sign-in page
+                    </a>
+                  </p>
+                </div>
               )}
               {flow.kind === "starting" && (
                 <p className="text-sm text-muted-foreground">Starting sign-in…</p>

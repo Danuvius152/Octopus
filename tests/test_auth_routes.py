@@ -1292,3 +1292,82 @@ async def test_an_account_cannot_open_its_own_hole_in_the_confinement(client):
         headers=_bearer(token),
     )
     assert res.status_code == 403, res.text
+
+
+@pytest.mark.asyncio
+async def test_change_password_throttles_repeated_wrong_current_password(client):
+    c, users, _db = client
+    user = await users.create_user(username="archer", password="password1")
+    token = await users.issue_token(user["id"])
+
+    for _ in range(8):
+        res = await c.post(
+            "/api/auth/password",
+            headers=_bearer(token),
+            json={"current_password": "wrong", "new_password": "a-new-password"},
+        )
+        assert res.status_code == 403
+    blocked = await c.post(
+        "/api/auth/password",
+        headers=_bearer(token),
+        json={"current_password": "password1", "new_password": "a-new-password"},
+    )
+    assert blocked.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_percent_encoded_app_cookie_authenticates_account_routes(client, monkeypatch):
+    from urllib.parse import quote
+
+    c, users, _db = client
+    user = await users.create_user(username="cookie-user", password="password1")
+    special_token = "tok@with+special=chars"
+    monkeypatch.setattr("server.users.new_token", lambda: special_token)
+    issued = await users.issue_token(user["id"])
+    assert issued == special_token
+
+    res = await c.post(
+        "/api/auth/logout",
+        headers={"Cookie": f"octopus_app_token={quote(special_token, safe='')}"},
+    )
+    assert res.status_code == 204, res.text
+    assert await users.resolve_token(special_token) is None
+
+
+@pytest.mark.asyncio
+async def test_account_route_with_verify_token_queries_auth_tokens_once(client):
+    c, users, db = client
+    user = await users.create_user(username="single-lookup", password="password1")
+    token = await users.issue_token(user["id"])
+    statements: list[str] = []
+    await db.conn.set_trace_callback(statements.append)
+    try:
+        res = await c.get("/api/auth/identity", headers=_bearer(token))
+    finally:
+        await db.conn.set_trace_callback(None)
+    assert res.status_code == 200
+    assert res.json()["user_id"] == user["id"]
+    token_reads = [s for s in statements if "auth_tokens" in s.lower() and s.lstrip().upper().startswith("SELECT")]
+    assert len(token_reads) == 1, token_reads
+
+
+@pytest.mark.asyncio
+async def test_request_token_cache_keeps_overridden_user_manager_isolated(client):
+    from server import deps
+    from server.main import app
+    from server.users import UserManager
+
+    c, users, db = client
+    owner = await users.create_user(username="primary", password="password1")
+    token = await users.issue_token(owner["id"])
+
+    class RejectingUserManager(UserManager):
+        async def resolve_token(self, token: str, *, touch: bool = True):
+            return None
+
+    app.dependency_overrides[deps.get_user_manager] = lambda: RejectingUserManager(db)
+    try:
+        res = await c.get("/api/auth/identity", headers=_bearer(token))
+    finally:
+        app.dependency_overrides.pop(deps.get_user_manager, None)
+    assert res.status_code == 401

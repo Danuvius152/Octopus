@@ -1748,6 +1748,7 @@ class OwnerRuntime:
                 raise RuntimeError("Could not settle prior work after accepting input") from error
         if request.delivery_id:
             session._delivery_receipts[request.delivery_id] = receipt
+            manager._watch_delivery_receipt_retention(session, request.delivery_id, receipt)
         self.changed()
         if queued and queue_entry in session._pending_queue:
             assert self.dispatch_notice is not None
@@ -2603,13 +2604,15 @@ class OwnerRuntime:
         ]
 
     def finish_unconfirmed_ended_requests(self, ended: EndedOwnerInputs) -> None:
-        execution = ended.execution
-        if execution is None or not ended.request_ids:
+        if not ended.request_ids:
             return
+        execution = ended.execution
         session = self.owner.session
-        requests: tuple[SessionRequest | PendingInput, ...] = (execution.request, *ended.inline, *ended.waiting_steers)
-        if ended.preparing is not None:
-            requests = (*requests, ended.preparing)
+        requests: tuple[SessionRequest | PendingInput, ...] = (
+            ((execution.request, *ended.inline) if execution is not None else ())
+            + ended.waiting_steers
+            + ((ended.preparing,) if ended.preparing is not None else ())
+        )
         for request in requests:
             if request.request_id not in ended.request_ids or request.request_id not in session._request_completions:
                 continue

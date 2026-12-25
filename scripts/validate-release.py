@@ -34,7 +34,13 @@ def raise_scan_error(error: OSError) -> None:
 
 def validate_dist(root: Path) -> dict:
     root = root.resolve()
-    dist = (root / "web/dist").resolve()
+    web = root / "web"
+    raw_dist = web / "dist"
+    if web.is_symlink() or raw_dist.is_symlink():
+        raise ValueError("Candidate web/dist path must not be a symlink")
+    dist = raw_dist.resolve()
+    if not dist.is_relative_to(root):
+        raise ValueError("Candidate web/dist resolves outside candidate root")
     entry = dist / "index.html"
     if not entry.resolve().is_relative_to(dist) or not entry.is_file() or not entry.stat().st_size:
         raise ValueError("Candidate has no usable web/dist/index.html")

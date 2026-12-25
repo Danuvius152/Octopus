@@ -212,6 +212,7 @@ export function QuestionPrompt({ question, sessionId, onSubmit, onSnooze, agentL
                         type={multi ? "checkbox" : "radio"}
                         name={inputName}
                         checked={isSelected}
+                        disabled={submitting || uncertain}
                         onChange={() => {
                           requestSnooze();
                           return multi
@@ -239,6 +240,7 @@ export function QuestionPrompt({ question, sessionId, onSubmit, onSnooze, agentL
                 className="question-other text-sm"
                 placeholder="Or type your own answer…"
                 value={answers[i]?.text || ""}
+                disabled={submitting || uncertain}
                 onChange={(e) => { requestSnooze(); setText(i, e.target.value); }}
               />
             </div>

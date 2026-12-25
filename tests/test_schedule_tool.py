@@ -410,14 +410,15 @@ async def test_auth_required(client):
 async def test_every_mutation_broadcasts(client, monkeypatch):
     """A schedule an agent sets for itself has to show up in the UI without a
     reload — the browser only refetches when it is told the list moved."""
-    seen: list[dict] = []
+    seen: list[tuple[dict, str | None]] = []
 
-    async def capture(payload):
-        seen.append(payload)
+    async def capture(payload, *, user_id=None):
+        seen.append((payload, user_id))
 
     monkeypatch.setattr(session_manager, "_broadcast", capture)
 
     sid = await _session(client)
+    owner_user_id = (await client.get("/api/auth/identity", headers=client.headers)).json()["user_id"]
     created = await client.post(
         f"/api/sessions/{sid}/schedules",
         json={"prompt": "x", "interval_seconds": 600},
@@ -431,5 +432,5 @@ async def test_every_mutation_broadcasts(client, monkeypatch):
     )
     await client.delete(f"/api/sessions/{sid}/schedules/{sched_id}", headers=client.headers)
 
-    kinds = [p["type"] for p in seen if p.get("type") == "schedules_changed"]
-    assert len(kinds) == 3
+    changes = [(p["type"], uid) for p, uid in seen if p.get("type") == "schedules_changed"]
+    assert changes == [("schedules_changed", owner_user_id)] * 3

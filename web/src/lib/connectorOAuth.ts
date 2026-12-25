@@ -8,7 +8,7 @@ import { useSessionStore } from "../stores/sessionStore";
 export type ConnectorOAuthFlow =
   | { kind: "idle" }
   | { kind: "starting" }
-  | { kind: "waiting" }
+  | { kind: "waiting"; authorizeUrl: string; popupBlocked: boolean }
   | { kind: "cancelling" }
   | { kind: "confirming" }
   | { kind: "error"; message: string };
@@ -32,8 +32,23 @@ export class ConnectorOAuthOperation {
     this.close = close;
     this.unsubscribe = useSessionStore.subscribe((state) => {
       if (state.accountGeneration !== this.account.accountGeneration
-        || state.token !== this.account.token
-        || state.dispatchGeneration !== this.account.dispatchGeneration) {
+        || state.token !== this.account.token) {
+        this.retire();
+        this.close();
+        return;
+      }
+      if (this.account.dispatchGeneration === null && state.retiredDispatchGenerations.length > 0) {
+        this.retire();
+        this.close();
+        return;
+      }
+      if (state.dispatchGeneration !== this.account.dispatchGeneration) {
+        if (this.account.dispatchGeneration === null
+          && state.retiredDispatchGenerations.length === 0
+          && state.dispatchGeneration !== null) {
+          this.account.dispatchGeneration = state.dispatchGeneration;
+          return;
+        }
         this.retire();
         this.close();
       }
@@ -113,8 +128,8 @@ export class ConnectorOAuthOperation {
             );
             return;
           }
-          window.open(safeUrl, "_blank", "noopener,noreferrer");
-          this.update({ kind: "waiting" });
+          const popup = window.open(safeUrl, "_blank", "noopener,noreferrer");
+          this.update({ kind: "waiting", authorizeUrl: safeUrl, popupBlocked: !popup });
         }
       }
       const deadline = Date.now() + 5 * 60 * 1000;

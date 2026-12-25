@@ -13,7 +13,7 @@ def git_caller() -> int | None:
             if status.split("(", 1)[1].rsplit(")", 1)[0] == "git":
                 return os.pidfd_open(pid)
             pid = int(status.rsplit(")", 1)[1].split()[1])
-        except (FileNotFoundError, ProcessLookupError):
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
             break
     return None
 

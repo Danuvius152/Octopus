@@ -840,3 +840,188 @@ async def test_job_command_note_survives_transfer_and_is_verified(transferable_w
         assert "command_note" not in copied.get(legacy)["payload"]
     finally:
         registry.close()
+
+
+def _rewrite_manifest(archive: Path, target: Path, mutate) -> None:
+    import json
+
+    with zipfile.ZipFile(archive) as package:
+        contents = {name: package.read(name) for name in package.namelist()}
+    manifest = json.loads(contents["manifest.json"])
+    mutate(manifest, contents)
+    contents["manifest.json"] = json.dumps(manifest).encode()
+    with zipfile.ZipFile(target, "w") as package:
+        for name, data in contents.items():
+            package.writestr(name, data)
+
+
+@pytest.mark.parametrize("wiki_value", [None, {}, "invalid", []])
+async def test_import_rejects_empty_or_invalid_wiki_manifest_with_undeclared_wiki_files(
+    transferable_wiki, tmp_path, wiki_value,
+):
+    home, config, owner, _, _, _ = transferable_wiki
+    archive = tmp_path / "source.zip"
+    export_account(config, owner["id"], archive, home=home)
+    tampered = tmp_path / "tampered.zip"
+    _rewrite_manifest(archive, tampered, lambda manifest, _contents: manifest.__setitem__("wiki", wiki_value))
+    destination = tmp_path / "target"
+    with pytest.raises(ValueError, match="Wiki"):
+        import_account(tampered, home=destination)
+    assert not destination.exists()
+
+
+async def test_import_rejects_undeclared_wiki_files_in_default_wiki_dir(transferable_wiki, tmp_path, monkeypatch):
+    home, config, owner, _, state, _ = transferable_wiki
+    default_wiki = Path(config.wiki_dir)
+    default_wiki.mkdir(parents=True, exist_ok=True)
+    archive = tmp_path / "source.zip"
+    export_account(config, owner["id"], archive, home=home)
+    account_wiki_rel = state.relative_to(home).as_posix()
+    default_wiki_rel = default_wiki.relative_to(home).as_posix()
+    tampered = tmp_path / "tampered-default.zip"
+
+    def move_to_default_and_clear(manifest, contents):
+        manifest["wiki"] = None
+        new_entries = {}
+        for name, meta in list(manifest["entries"].items()):
+            if name == account_wiki_rel or name.startswith(account_wiki_rel + "/"):
+                suffix = name[len(account_wiki_rel):]
+                target_name = default_wiki_rel + suffix
+                new_entries[target_name] = meta
+                if "files/" + name in contents:
+                    contents["files/" + target_name] = contents.pop("files/" + name)
+            else:
+                new_entries[name] = meta
+        manifest["entries"] = new_entries
+        parent = Path(default_wiki_rel).parent.as_posix()
+        if parent != "." and parent not in manifest["entries"]:
+            manifest["entries"][parent] = {"kind": "directory", "mode": 0o700}
+        if default_wiki_rel not in manifest["roots"]:
+            manifest["roots"].append(default_wiki_rel)
+
+    _rewrite_manifest(archive, tampered, move_to_default_and_clear)
+    destination = tmp_path / "target"
+    with pytest.raises(ValueError, match="Wiki"):
+        import_account(tampered, home=destination)
+    assert not destination.exists()
+
+
+async def test_export_excludes_wiki_journal_and_config_lock_and_import_rejects_wiki_sidecars(
+    transferable_wiki, tmp_path,
+):
+    home, config, owner, _, state, _ = transferable_wiki
+    # An empty rollback journal does not trigger hot-journal recovery on mode=ro
+    # while still verifying _copy_source's exclusion list.
+    (state / "index.sqlite3-journal").write_bytes(b"")
+    (state / "config.lock").write_bytes(b"")
+    archive = tmp_path / "source.zip"
+    export_account(config, owner["id"], archive, home=home)
+    wiki_rel = state.relative_to(home).as_posix()
+    with zipfile.ZipFile(archive) as package:
+        names = set(package.namelist())
+    assert f"files/{wiki_rel}/index.sqlite3-journal" not in names
+    assert f"files/{wiki_rel}/config.lock" not in names
+
+    tampered = tmp_path / "with-sidecar.zip"
+    sidecar_rel = f"{wiki_rel}/index.sqlite3-wal"
+    raw = b"wal-bytes"
+
+    def inject_sidecar(manifest, contents):
+        manifest["entries"][sidecar_rel] = {
+            "kind": "file", "mode": 0o600, "size": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        }
+        contents["files/" + sidecar_rel] = raw
+
+    _rewrite_manifest(archive, tampered, inject_sidecar)
+    destination = tmp_path / "target"
+    with pytest.raises(ValueError, match="sidecar"):
+        import_account(tampered, home=destination)
+    assert not destination.exists()
+
+
+async def test_cross_home_transfer_rebinds_path_reservations_and_allows_retry_and_readmit(
+    transferable_wiki, tmp_path, monkeypatch,
+):
+    from server.storage_verification import verify_wiki
+    from server.wiki import grants, schema
+    from server.wiki.jobs import WikiJobs
+    from server.wiki.store import WikiError
+
+    home, config, owner, _, state, _ = transferable_wiki
+    user = owner["id"]
+    registry = WikiRegistry()
+    try:
+        store = registry.store(user)
+        jobs = WikiJobs(user, store=store, registration=registry.config(user))
+        job = jobs.maintain(
+            "reserve-retry", "", "create page", [], None, [], "human",
+            creation={"purpose": "requested_knowledge_page", "paths": ["Library/created.md"]},
+        )
+        failed = jobs.update(job["id"], status="failed", error="transient error")
+        readmit_job = jobs.maintain(
+            "reserve-readmit", "", "create another", [], None, [], "human",
+            creation={"purpose": "requested_knowledge_page", "paths": ["Library/readmit.md"]},
+        )
+        jobs.update(readmit_job["id"], status="cancelled")
+        jobs.release_unused(failed["id"])
+        await jobs.settle_cancelled(readmit_job["id"], None)
+        with store.connect() as db:
+            res_before = {r["id"]: dict(r) for r in db.execute("SELECT * FROM wiki_path_reservations")}
+        assert len(res_before) == 2
+        assert all(r["state"] == "released" for r in res_before.values())
+    finally:
+        registry.close()
+
+    archive = tmp_path / "account.zip"
+    export_account(config, user, archive, home=home)
+    target_home = tmp_path / "target"
+    restored = import_account(archive, home=target_home)
+    for name, value in restored.model_dump().items():
+        monkeypatch.setattr(settings, name, value)
+
+    registry = WikiRegistry()
+    try:
+        copied_store = registry.store(user)
+        copied_config = registry.config(user)
+        assert copied_store.root == target_home / "vault"
+        with closing(sqlite3.connect(copied_store.db_path)) as db:
+            db.row_factory = sqlite3.Row
+            assert verify_wiki(db, copied_config) == schema.VERSION
+            db.execute("PRAGMA recursive_triggers=ON")
+            rows = list(db.execute("SELECT id, path, path_key FROM wiki_path_reservations"))
+            assert len(rows) == 2
+            for _rid, path, path_key in rows:
+                assert path_key == grants.reservation_path_key(copied_store.root, path)
+                assert str(home) not in path_key
+            # Immutability trigger must still reject updating path_key directly.
+            with pytest.raises(sqlite3.IntegrityError, match="Invalid Wiki reservation transition"):
+                db.execute("UPDATE wiki_path_reservations SET path_key='tampered'")
+
+        copied_jobs = WikiJobs(user, store=copied_store, registration=copied_config)
+        # Re-admit historical failed job under rotated generation (reacquires reservation under target path_key).
+        readmitted_failed = copied_jobs.readmit(
+            failed["id"], [],
+            creation={"purpose": "requested_knowledge_page", "paths": ["Library/created.md"]},
+        )
+        assert readmitted_failed["status"] == "queued"
+        # A new job cannot reserve the same logical path on the target home.
+        with pytest.raises(WikiError) as conflict:
+            copied_jobs.maintain(
+                "duplicate-path", "", "compete", [], None, [], "human",
+                creation={"purpose": "requested_knowledge_page", "paths": ["Library/created.md"]},
+            )
+        assert conflict.value.status == 409
+        # Failing and retrying the migrated job succeeds under the rebound path_key.
+        copied_jobs.update(failed["id"], status="failed", error="retry check")
+        copied_jobs.release_unused(failed["id"])
+        retried = copied_jobs.retry(failed["id"])
+        assert retried["status"] == "queued"
+        # Re-admit historical cancelled job also succeeds under rotated generation.
+        readmitted = copied_jobs.readmit(
+            readmit_job["id"], [],
+            creation={"purpose": "requested_knowledge_page", "paths": ["Library/readmit.md"]},
+        )
+        assert readmitted["status"] == "queued"
+    finally:
+        registry.close()

@@ -7,6 +7,7 @@ import { useStore } from "zustand";
 import { chatDraft, chatDraftOccupied, prefillChatDraft, rememberChatSubmission } from "../lib/chatDraft";
 import { canCloseHandoff, draftReceiptKey, type DraftReceipt } from "../lib/chatSnapshot";
 import { loadIdentity } from "../lib/loadIdentity";
+import { downloadBlob } from "../lib/downloadBlob";
 import { readConversationHandoff, type ConversationHandoffDraft, type ConversationHandoffSelection,
   type ConversationHandoffSource } from "../lib/conversationHandoff";
 import {
@@ -1383,7 +1384,7 @@ export function ChatView({
                   onClick={() => void archiveFeedback.confirm?.()}>Confirm original archive</Button>}
               </div>}
             </>}
-          {sessionId && <QuestionDraftRecovery sessionId={sessionId}
+          {sessionId && <QuestionDraftRecovery key={sessionId} sessionId={sessionId}
             composerOccupied={composerOccupied || archived}
             onAcceptedInput={retainSubmittedInput}
             onContinue={(key, content, attachments) => {
@@ -1402,10 +1403,7 @@ export function ChatView({
                 <pre className="max-h-40 overflow-auto whitespace-pre-wrap">{draft.text}</pre>
                 {draft.attachments.map((attachment) => <p key={attachment.uid}>
                   <button type="button" className="text-primary underline" onClick={() => {
-                    const url = URL.createObjectURL(attachment.file);
-                    const link = document.createElement("a");
-                    link.href = url; link.download = attachment.file.name; link.click();
-                    setTimeout(() => URL.revokeObjectURL(url), 0);
+                    downloadBlob(attachment.file, attachment.file.name);
                   }}>Download {attachment.file.name}</button></p>)}
               </details>
               {draft.uncertain && <Button size="sm" variant="outline" className="mt-2"

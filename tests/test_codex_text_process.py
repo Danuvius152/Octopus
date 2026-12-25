@@ -181,3 +181,43 @@ async def test_cancelled_worker_retires_native_control_and_its_descendant(text_b
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_worker_reuses_single_control_connection_across_options_auth_and_large_model_page(
+    text_backend, text_context, tmp_path, monkeypatch,
+):
+    state, endpoint = text_backend
+    counter = tmp_path / "control-spawns.txt"
+    stdin_eof = tmp_path / "control-eof.txt"
+    control = tmp_path / "native-reused"
+    control.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        f"with open({str(counter)!r}, 'a') as f: f.write('1\\n')\n"
+        "for line in sys.stdin:\n"
+        "  req = json.loads(line)\n"
+        "  if 'id' not in req: continue\n"
+        "  m = req['method']\n"
+        "  if m == 'initialize': res = {}\n"
+        "  elif m == 'config/read': res = {'config': {'model': 'hidden-model', 'model_reasoning_effort': None}}\n"
+        "  elif m == 'model/list':\n"
+        "    if req['params'].get('cursor') is None:\n"
+        "      assert req['params'].get('includeHidden') is True\n"
+        "      res = {'data': [{'model': 'filler', 'pad': 'x' * (1200 * 1024)}], 'nextCursor': 'page2'}\n"
+        "    else:\n"
+        "      res = {'data': [{'model': 'hidden-model', 'defaultReasoningEffort': 'high'}], 'nextCursor': None}\n"
+        "  elif m == 'getAuthStatus':\n"
+        "    res = {'authMethod': 'chatgpt', 'authToken': 'synthetic-token'}\n"
+        "  else: res = {}\n"
+        "  sys.stdout.write(json.dumps({'id': req['id'], 'result': res}) + '\\n')\n"
+        "  sys.stdout.flush()\n"
+        f"pathlib.Path({str(stdin_eof)!r}).write_text('eof')\n"
+    )
+    control.chmod(0o700)
+    monkeypatch.setattr("server.harness.spawn.which_with_fallback", lambda name: str(control))
+    ctx = replace(text_context, model=None, reasoning_effort=None)
+    assert await worker_harness(endpoint).run_oneshot(ctx) == "completed text"
+    assert counter.read_text().splitlines() == ["1"]
+    assert stdin_eof.read_text() == "eof"
+    assert state.requests[0]["model"] == "hidden-model"
+    assert state.requests[0]["reasoning"] == {"effort": "high"}

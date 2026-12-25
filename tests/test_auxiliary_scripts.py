@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -154,3 +155,67 @@ def test_codex_live_result_write_is_atomic(tmp_path, monkeypatch):
     payload = json.loads(report.read_text())
     assert "passed" in payload and "suites" in payload
     assert [p.name for p in output.iterdir() if p.name.startswith(".results-")] == []
+
+
+def test_backend_node_tools_explicitly_seeds_parse5_and_vitest_bin(tmp_path):
+    from scripts.backend_inputs import backend_node_tools
+
+    base = tmp_path / "node_modules"
+    for name in ("vitest", "openapi-typescript", "parse5"):
+        pkg = base / name
+        pkg.mkdir(parents=True)
+        (pkg / "package.json").write_text("{}\n")
+    bin_dir = base / ".bin"
+    bin_dir.mkdir()
+    for name in ("openapi-typescript", "vitest"):
+        (bin_dir / name).write_text("#!/bin/sh\n")
+
+    tools = backend_node_tools(base)
+    assert base / "parse5" in tools
+    assert bin_dir / "vitest" in tools
+
+
+def test_check_sh_aborts_immediately_on_preparation_error(tmp_path):
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir()
+    check_copy = scripts_dir / "check.sh"
+    check_copy.write_text((ROOT / "scripts/check.sh").read_text())
+    check_copy.chmod(0o755)
+    (scripts_dir / "toolchain-env.sh").write_text("return 1\n")
+
+    marker = tmp_path / "python-invoked"
+    fake_python = tmp_path / ".venv/bin/python"
+    fake_python.parent.mkdir(parents=True)
+    fake_python.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 0\n")
+    fake_python.chmod(0o755)
+
+    result = subprocess.run(
+        ["bash", str(check_copy)], cwd=tmp_path, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode != 0
+    assert not marker.exists()
+
+
+def test_validate_release_cli_rejects_symlinked_web_dist(tmp_path):
+    external_dist = tmp_path / "external-dist"
+    external_dist.mkdir()
+    (external_dist / "index.html").write_text('<script type="module" src="/main.js"></script>')
+    (external_dist / "main.js").write_text("window.external = true;")
+
+    candidate = tmp_path / "candidate"
+    (candidate / "web").mkdir(parents=True)
+    (candidate / "web/dist").symlink_to(external_dist, target_is_directory=True)
+
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/validate-release.py"), str(candidate)],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode != 0
+    assert "symlink" in result.stderr or "outside" in result.stderr
+
+
+def test_obsolete_deploy_unit_removed_and_excluded_from_ignored_inputs():
+    from scripts.backend_inputs import IGNORED_INPUTS
+
+    assert not (ROOT / "deploy/octopus-next.service").exists()
+    assert "deploy" not in IGNORED_INPUTS

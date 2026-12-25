@@ -108,6 +108,7 @@ class ScheduleRunner:
         self._session_mgr = session_mgr
         self._db = db
         self._closing = False
+        self._closing_event = asyncio.Event()
         self._registration_lock = asyncio.Lock()
         self._registrations: dict[str, _ScheduleRegistration] = {}
         self._unsettled_fires: set[ScheduleFire] = set()
@@ -132,6 +133,9 @@ class ScheduleRunner:
 
     def fire_reconciliation_pending(self, row: dict) -> bool:
         return row.get("active_fire_id") is not None and ScheduleFire.from_active(row) in self._unsettled_fires
+
+    def unsettled_delivery_ids(self) -> set[str]:
+        return {fire.delivery_id for fire in self._unsettled_fires}
 
     async def initialize(self, *, paused: bool = False) -> None:
         if self._closing:
@@ -417,11 +421,18 @@ class ScheduleRunner:
                 await asyncio.shield(receipt.retirement)
 
     async def _settle_with_retry(self, fire: ScheduleFire, session_id: str, receipt: SubmissionReceipt) -> bool:
-        while True:
+        while not self._closing:
             try:
                 return await settle_original_fire(self._session_mgr, fire, session_id, receipt=receipt)
             except DatabaseBusy:
-                await asyncio.sleep(_RETRY_DELAY.total_seconds())
+                if self._closing:
+                    return False
+                try:
+                    await asyncio.wait_for(self._closing_event.wait(), timeout=_RETRY_DELAY.total_seconds())
+                    return False
+                except TimeoutError:
+                    pass
+        return False
 
     async def _recheck_active_fires(self) -> None:
         """Revisit unresolved slots even when their future triggers are disabled."""
@@ -486,21 +497,68 @@ class ScheduleRunner:
             f"questions.\n\n{prompt}"
         )
 
+    async def _resolve_change_owner(
+        self,
+        *,
+        caller: ScheduleCaller | None = None,
+        request: AdmittedRequest | None = None,
+        knowledge_context: str | None = None,
+        agent_id: str | None = None,
+    ) -> str | None:
+        if caller is not None and caller.user_id is not None:
+            return caller.user_id
+        if request is not None and request.reference.user_id is not None:
+            return request.reference.user_id
+        if knowledge_context:
+            context = decode_context(knowledge_context)
+            if context is not None and context.origin.user_id is not None:
+                return context.origin.user_id
+        if agent_id:
+            agent = await self._db.get_agent(agent_id)
+            if agent is not None and agent.get("user_id") is not None:
+                return agent["user_id"]
+        return None
+
     async def create(self, schedule_id: str, **definition: Any) -> None:
-        await self._change(schedule_id, lambda: self._db.save_schedule(
-            schedule_id=schedule_id, require_future=True, **definition,
-        ))
+        async def resolve_owner() -> str | None:
+            return await self._resolve_change_owner(
+                caller=definition.get("caller"),
+                request=definition.get("request"),
+                knowledge_context=definition.get("knowledge_context"),
+                agent_id=definition.get("agent_id"),
+            )
+
+        await self._change(
+            schedule_id,
+            lambda: self._db.save_schedule(schedule_id=schedule_id, require_future=True, **definition),
+            resolve_owner=resolve_owner,
+        )
 
     async def update(self, existing: dict, updates: dict, *, request: AdmittedRequest | None = None,
                      caller: ScheduleCaller | None = None, require_future: bool = False) -> dict:
-        committed = await self._change(existing["id"], lambda: self._db.update_schedule(
-            existing["id"], expected=existing, request=request, caller=caller, require_future=require_future, **updates,
-        ))
+        async def resolve_owner() -> str | None:
+            return await self._resolve_change_owner(
+                caller=caller,
+                request=request,
+                knowledge_context=existing.get("knowledge_context"),
+                agent_id=existing.get("agent_id"),
+            )
+
+        committed = await self._change(
+            existing["id"],
+            lambda: self._db.update_schedule(
+                existing["id"], expected=existing, request=request, caller=caller, require_future=require_future, **updates,
+            ),
+            resolve_owner=resolve_owner,
+        )
         return committed if committed is not None else existing
 
     async def delete(self, schedule_id: str, *, request: AdmittedRequest | None = None,
                      agent_id: str | None = None, caller: ScheduleCaller | None = None) -> None:
+        owner_hint: dict[str, Any] | None = None
+
         async def delete_visible() -> None:
+            nonlocal owner_hint
             expected = None
             if request is not None:
                 expected = await self._db.get_schedule_definition(
@@ -508,11 +566,30 @@ class ScheduleRunner:
                 )
                 if expected is None:
                     raise ScheduleNotFound
+                owner_hint = expected
+            elif caller is None:
+                owner_hint = await self._db.get_schedule_definition(schedule_id, agent_id=agent_id)
             await self._db.delete_schedule(schedule_id, expected=expected, request=request, caller=caller)
 
-        await self._change(schedule_id, delete_visible)
+        async def resolve_owner() -> str | None:
+            if owner_hint is None and caller is None and request is None:
+                return None
+            return await self._resolve_change_owner(
+                caller=caller,
+                request=request,
+                knowledge_context=owner_hint.get("knowledge_context") if owner_hint is not None else None,
+                agent_id=owner_hint.get("agent_id") if owner_hint is not None else None,
+            )
 
-    async def _change(self, schedule_id: str, write: Callable[[], Awaitable[dict | None]] | None = None) -> dict | None:
+        await self._change(schedule_id, delete_visible, resolve_owner=resolve_owner)
+
+    async def _change(
+        self,
+        schedule_id: str,
+        write: Callable[[], Awaitable[dict | None]] | None = None,
+        *,
+        resolve_owner: Callable[[], Awaitable[str | None]] | None = None,
+    ) -> dict | None:
         """Take ownership before the first DB/registration wait, until convergence.
 
         Each edit is a distinct operation. Cancelling a waiter cannot cancel an
@@ -537,9 +614,11 @@ class ScheduleRunner:
                 raise ScheduleRegistrationError(schedule_id) from exc
             if write is not None:
                 try:
-                    await self._session_mgr._broadcast({"type": "schedules_changed"})
+                    owner_user_id = await resolve_owner() if resolve_owner is not None else None
+                    if owner_user_id is not None or await self._db.count_users() == 0:
+                        await self._notify_fire_change(owner_user_id)
                 except Exception:
-                    logger.debug("schedules_changed broadcast failed", exc_info=True)
+                    logger.debug("schedules_changed notification resolution failed", exc_info=True)
             return committed
 
         task = asyncio.create_task(finish(), name=f"schedule-control-{schedule_id}")
@@ -652,6 +731,7 @@ class ScheduleRunner:
         if self._closing:
             return
         self._closing = True
+        self._closing_event.set()
         self._shutdown_controls = tuple(self._control_tasks)
         self._shutdown_tasks = tuple(getattr(self._executor, "_pending_futures", ()))
         if self._scheduler.running:

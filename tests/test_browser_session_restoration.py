@@ -396,3 +396,53 @@ async def test_deletion_does_not_finish_an_original_restore_that_is_still_publis
         manager.remove_broadcast("hold-delete")
     assert (await client.get(path + "/restoration", params=identity)).json()["state"] == "finished"
     assert (await client.get(path)).status_code == 404
+
+
+async def test_browser_restorations_evict_oldest_terminal_without_dropping_running(restoration, monkeypatch):
+    client, manager, _users, _user, sid = restoration
+    monkeypatch.setattr(manager, "_MAX_BROWSER_RESTORATIONS", 3)
+    path = f"/api/sessions/{sid}"
+    generation = (await client.get(path + "/restoration")).json()["service_generation"]
+
+    # Seal 4 operations -> oldest evicted, newest 3 retained.
+    sealed_ids = [f"seal-{i}" for i in range(4)]
+    for op_id in sealed_ids:
+        resp = await client.post(path + "/restoration/seal", json={"operation_id": op_id, "service_generation": generation})
+        assert resp.status_code == 200
+        assert resp.json()["state"] == "sealed"
+    assert len(manager._browser_restorations) == 3
+    assert sealed_ids[0] not in manager._browser_restorations
+    assert set(sealed_ids[1:]) == set(manager._browser_restorations)
+
+    # Start an in-flight restoration and seal 4 more while it is running.
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def observe(event):
+        if event.get("type") == "session_unarchived":
+            entered.set()
+            await release.wait()
+
+    manager.on_broadcast("hold-eviction", observe)
+    running_id = "running-restore"
+    restoring = asyncio.create_task(client.post(path + "/unarchive", json={"operation_id": running_id, "service_generation": generation}))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        more_sealed = [f"seal-more-{i}" for i in range(4)]
+        for op_id in more_sealed:
+            resp = await client.post(path + "/restoration/seal", json={"operation_id": op_id, "service_generation": generation})
+            assert resp.status_code == 200
+        assert running_id in manager._browser_restorations
+        assert manager._browser_restorations[running_id].state == "running"
+        terminal_count = sum(1 for r in manager._browser_restorations.values() if r.state != "running")
+        assert terminal_count == 3
+    finally:
+        release.set()
+        done = await asyncio.wait_for(restoring, 3)
+        manager.remove_broadcast("hold-eviction")
+
+    assert done.json()["state"] == "finished"
+    # Newly finished operation is kept as most recent; total terminal entries stay bounded at 3.
+    assert running_id in manager._browser_restorations
+    assert len(manager._browser_restorations) == 3
+    assert manager._browser_restorations[running_id].state == "finished"
+    assert list(manager._browser_restorations)[-1] == running_id

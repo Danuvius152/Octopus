@@ -635,3 +635,117 @@ def test_legacy_v4_ledger_history_marker_and_nonempty_lock_auto_cold_run(pytest_
     assert (row["action"], row["executed_files"], row["reused_files"]) == ("run", 1, 0)
     upgraded = read_whole_gate_pass(ledger_dir / "backend.json")
     assert upgraded is not None and upgraded.nodes == 1
+
+
+def _setup_codex_live_checkout(root, env, tmp_path, monkeypatch, boundary):
+    (root / "tests/test_gate.py").write_text(
+        "import pytest\n"
+        "def test_gate(): pass\n"
+        "@pytest.mark.real\n@pytest.mark.real_codex\ndef test_live(): pass\n"
+    )
+    (root / "tests/conftest.py").write_text(
+        'def pytest_addoption(parser): parser.addoption("--run-real", action="store_true")\n'
+    )
+    for name in ("codex_live_selection.py", "codex_live_evidence.py"):
+        shutil.copy2(PROJECT / "scripts" / name, root / "scripts")
+    (root / "scripts/codex_live.py").write_text(f"""
+import sys
+from pathlib import Path
+sys.path.insert(0, {str(PROJECT)!r})
+from scripts import codex_live
+codex_live.ROOT = Path.cwd()
+execute = codex_live.execute
+def controlled(*args, **kwargs):
+    kwargs["proxy"].record("models.example", 443, "forwarded")
+    return execute(*args, **kwargs)
+codex_live.execute = controlled
+raise SystemExit(codex_live.main())
+""")
+    git(root, env, "add", "tests", "scripts")
+    login = tmp_path / "selected"
+    login.mkdir()
+    (login / "auth.json").write_text("fixture")
+    (login / "codex").symlink_to(sys.executable)
+    boundary.allow_fake_executable(login / "codex")
+    monkeypatch.setenv("CODEX_HOME", str(login))
+    monkeypatch.setenv("PATH", str(login), prepend=os.pathsep)
+    monkeypatch.setenv("PYTEST_XDIST_AUTO_NUM_WORKERS", "1")
+    monkeypatch.setattr(runner, "__file__", str(root / "scripts/check_runner.py"))
+    backend = make_backend_gate(root)
+    [live] = [g for g in runner.release_gates(root, supervisor=False, codex_full=True) if g.id == "codex-live-pytest"]
+    return backend, live, login
+
+
+def test_release_codex_live_confirms_once_on_clean_pass(
+    pytest_checkout, tmp_path, monkeypatch, _hermetic_execution_boundary,
+):
+    from scripts import codex_live as real_codex_live
+
+    root, env = pytest_checkout
+    backend, live, _ = _setup_codex_live_checkout(root, env, tmp_path, monkeypatch, _hermetic_execution_boundary)
+
+    confirm_calls = 0
+    original_confirm = real_codex_live.confirm_live_inputs
+
+    def count_confirm(*args, **kwargs):
+        nonlocal confirm_calls
+        confirm_calls += 1
+        return original_confirm(*args, **kwargs)
+
+    monkeypatch.setattr(real_codex_live, "confirm_live_inputs", count_confirm)
+    output = tmp_path / "release-clean"
+    assert runner.run_checks(root, [backend, live], output, cold=True, publish_ledger=True) == 0
+    receipt = json.loads((output / "results.json").read_text())
+    _, live_row = receipt["gates"]
+    assert receipt["success"] is True
+    assert receipt["inputs_changed"] is False
+    assert receipt["codex_login_unchanged"] is True
+    assert live_row["status"] == "passed"
+    assert live_row["live_scope_checked"] is True
+    assert confirm_calls == 1
+
+
+def test_release_codex_live_confirmation_failure_blocks_gate_row(
+    pytest_checkout, tmp_path, monkeypatch, _hermetic_execution_boundary,
+):
+    from scripts import codex_live as real_codex_live
+
+    root, env = pytest_checkout
+    backend, live, _ = _setup_codex_live_checkout(root, env, tmp_path, monkeypatch, _hermetic_execution_boundary)
+
+    def fail_confirm(*args, **kwargs):
+        raise ValueError("Could not verify selected Codex login")
+
+    monkeypatch.setattr(real_codex_live, "confirm_live_inputs", fail_confirm)
+    output = tmp_path / "release-confirm-fail"
+    assert runner.run_checks(root, [backend, live], output, cold=True, publish_ledger=True) == 1
+    receipt = json.loads((output / "results.json").read_text())
+    backend_row, live_row = receipt["gates"]
+    assert receipt["success"] is False
+    assert backend_row["status"] == "passed"
+    assert "codex-live-pytest" in receipt["blockers"]
+    assert live_row["status"] == "failed"
+    assert "Could not verify selected Codex login" in live_row["evidence_error"]
+
+
+def test_release_vitest_does_not_confirm_codex_live_before_live_check(
+    vitest_checkout, tmp_path, monkeypatch, _hermetic_execution_boundary,
+):
+    from scripts import codex_live as real_codex_live
+
+    root, env = vitest_checkout
+    backend, live, _ = _setup_codex_live_checkout(root, env, tmp_path, monkeypatch, _hermetic_execution_boundary)
+    vitest_gate = make_vitest_gates(root, "frontend")[0]
+    git(root, env, "add", "web")
+
+    def leave_unconfirmed(*args, **kwargs):
+        # Simulate confirm_live_inputs returning early without calling verification.confirm.
+        return None
+
+    monkeypatch.setattr(real_codex_live, "confirm_live_inputs", leave_unconfirmed)
+    output = tmp_path / "release-unconfirmed"
+    runner.run_checks(root, [backend, vitest_gate, live], output, cold=True, publish_ledger=True)
+    receipt = json.loads((output / "results.json").read_text())
+    _, _, live_row = receipt["gates"]
+    assert receipt["inputs_changed"] is not False
+    assert live_row["live_scope_checked"] is not True

@@ -28,6 +28,7 @@ import logging
 import os
 import time
 import uuid
+import weakref
 from collections import deque
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
@@ -211,8 +212,15 @@ class AppAgentManager:
         self._turns: dict[str, _Turn] = {}
         # Serializes each app's admission through asynchronous session creation.
         # A cancelled waiter owns no slot; admitted turns live in _turns.
-        self._admission_locks: dict[str, asyncio.Lock] = {}
+        self._admission_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self._closing = False
+
+    def _admission_lock(self, app_id: str) -> asyncio.Lock:
+        lock = self._admission_locks.get(app_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._admission_locks[app_id] = lock
+        return lock
 
     def bind(
         self,
@@ -227,7 +235,7 @@ class AppAgentManager:
         session_mgr.on_broadcast(_BUS_KEY, self._on_broadcast, required=True)
 
     def drain_blockers(self) -> tuple[str, ...]:
-        return ("admission, response or original execution",) if self._turns or any(lock.locked() for lock in self._admission_locks.values()) else ()
+        return ("admission, response or original execution",) if self._turns or any(lock.locked() for lock in list(self._admission_locks.values())) else ()
 
     def begin_shutdown(self) -> None:
         self._closing = True
@@ -402,7 +410,7 @@ class AppAgentManager:
         if mgr is None:
             return 0
         assert mgr.db is not None
-        async with self._admission_locks.setdefault(app_id, asyncio.Lock()):
+        async with self._admission_lock(app_id):
             if self._closing:
                 raise AppAgentError("Application agent admission is closed", status_code=503)
             victims = await mgr.db.application_conversation_ids(app_id)
@@ -542,15 +550,30 @@ class AppAgentManager:
 
         # One app's creation and registration form one admission boundary.
         # Other apps remain independent; cancellation releases the lock.
-        async with self._admission_locks.setdefault(app_id, asyncio.Lock()):
-            assert mgr.db is not None
-            current = await mgr.db.get_application(app_id)
-            if current is None or current.get("deletion") is not None:
-                raise AppAgentError("Application is unavailable or deletion is unfinished", status_code=409)
-            session, first_turn, turn = await self._register_turn(
-                app_row, conversation_id=conversation_id, agent=agent, title=title,
-                observe_stream=observe_stream, status_url_prefix=status_url_prefix,
-            )
+        # Idle waiting for an existing busy conversation runs outside the lock,
+        # then re-acquires it to recheck deletion, shutdown, quota and ownership.
+        deadline = time.monotonic() + IDLE_WAIT_SECONDS
+        while True:
+            wait_session: Session | None = None
+            async with self._admission_lock(app_id):
+                if self._closing:
+                    raise AppAgentError("Application agent admission is closed", status_code=503)
+                assert mgr.db is not None
+                current = await mgr.db.get_application(app_id)
+                if current is None or current.get("deletion") is not None:
+                    raise AppAgentError("Application is unavailable or deletion is unfinished", status_code=409)
+                session, first_turn, turn = await self._register_turn(
+                    app_row, conversation_id=conversation_id, agent=agent, title=title,
+                    observe_stream=observe_stream, status_url_prefix=status_url_prefix,
+                    deadline=deadline,
+                )
+                if turn is not None:
+                    break
+                wait_session = session
+            if not await self._await_idle(wait_session, deadline=deadline):
+                if self._closing:
+                    raise AppAgentError("Application agent admission is closed", status_code=503)
+                raise AppAgentError("this conversation is busy", status_code=409)
 
         async def admit():
             body = self._compose_turn(
@@ -572,8 +595,22 @@ class AppAgentManager:
                                              only_empty_application=app_id, only_empty_origin="app")
                 raise
             # Register observation before a cancelled HTTP waiter can leave.
-            turn.observer = asyncio.create_task(self._observe_completion(turn, receipt),
-                                               name=f"app-reply-{turn.request_id}")
+            observer = asyncio.create_task(
+                self._observe_completion(turn, receipt),
+                name=f"app-reply-{turn.request_id}",
+            )
+
+            def _observe_done(done: asyncio.Task[None]) -> None:
+                if done.cancelled():
+                    return
+                if (error := done.exception()) is not None:
+                    logger.error(
+                        "App reply observer failed app=%s session=%s request=%s",
+                        turn.app_id, turn.session_id, turn.request_id, exc_info=error,
+                    )
+
+            observer.add_done_callback(_observe_done)
+            turn.observer = observer
 
         try:
             await complete_cleanup(admit())
@@ -593,7 +630,9 @@ class AppAgentManager:
     async def _register_turn(
         self, app_row: dict[str, Any], *, conversation_id: str | None,
         agent: str | None, title: str | None, observe_stream: bool, status_url_prefix: str,
-    ) -> tuple[Session, bool, _Turn]:
+        deadline: float,
+    ) -> tuple[Session, bool, _Turn | None]:
+        mgr = self._require_session_mgr()
         app_id = app_row["id"]
         active = sum(1 for t in self._turns.values() if t.app_id == app_id)
         if active >= MAX_ACTIVE_TURNS_PER_APP:
@@ -618,20 +657,13 @@ class AppAgentManager:
                 "another one",
                 status_code=409,
             )
-        if not await self._await_idle(session):
-            # Still running after the grace period: someone is typing into the
-            # same thread from the chat view, or the previous turn is long.
-            # Starting now would queue behind them and hand us their events.
+        if mgr.session_is_executing(session):
+            if not first_turn and time.monotonic() < deadline:
+                return session, first_turn, None
+            # Still running after the grace period (or a newly opened session
+            # is already executing): someone is typing into the same thread
+            # from the chat view, or the previous turn is long.
             raise AppAgentError("this conversation is busy", status_code=409)
-        if session.id in self._turns:
-            # Another caller claimed it while we waited. The check is
-            # re-done rather than assumed: registration below is only atomic
-            # because nothing awaits between here and it.
-            raise AppAgentError(
-                "this conversation is already answering — wait for it or start "
-                "another one",
-                status_code=409,
-            )
 
         turn = _Turn(session_id=session.id, app_id=app_id, backend=session.backend, status_url_prefix=status_url_prefix)
         if observe_stream:
@@ -642,15 +674,16 @@ class AppAgentManager:
 
     # -------------------------------------------------------------- internals
 
-    async def _await_idle(self, session: Any) -> bool:
+    async def _await_idle(self, session: Any, *, deadline: float | None = None) -> bool:
         """Wait out a turn that is still unwinding. True once the session is
-        free, False if it's genuinely busy with someone else's turn."""
-        deadline = time.monotonic() + IDLE_WAIT_SECONDS
+        free, False if shutdown started or it's genuinely busy."""
+        if deadline is None:
+            deadline = time.monotonic() + IDLE_WAIT_SECONDS
         while self._require_session_mgr().session_is_executing(session):
-            if time.monotonic() >= deadline:
+            if self._closing or time.monotonic() >= deadline:
                 return False
             await asyncio.sleep(_IDLE_POLL_SECONDS)
-        return True
+        return not self._closing
 
     async def _open_conversation(
         self,

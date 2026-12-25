@@ -162,3 +162,75 @@ async def test_background_return_after_human_follow_up_keeps_original_work_and_d
     assert manager.dispatch_snapshot(parent.id)["items"] == original_return
     assert delegations.get_delegation(rec.delegation_id) is rec and rec.state == "completed"
     assert work_is_open(rec.work_id)
+
+
+async def test_terminal_and_deleted_delegation_rounds_are_bounded_without_dropping_running(runtime, monkeypatch):
+    boot, starts = runtime
+    current = await boot()
+    delegations = current.delegations
+    monkeypatch.setattr(delegations, "_MAX_TERMINAL_ROUNDS", 2)
+
+    # Start 1 delegation that stays running while others complete.
+    running_rec = await delegations.start_delegation(
+        parent_session_id=current.parent_id, agent_name="Worker", request="held stay running",
+    )
+    try:
+        await asyncio.wait_for(starts.get(), 5)
+        assert running_rec.state == "running"
+
+        completed = []
+        for idx in range(4):
+            rec = await delegations.start_delegation(
+                parent_session_id=current.parent_id, agent_name="Worker", request=f"done-{idx}",
+            )
+            await asyncio.wait_for(starts.get(), 5)
+            await wait_finished(current.manager, rec)
+            await delegations.confirm_recording()
+            completed.append(rec)
+
+        assert running_rec.work_id in delegations._rounds
+        assert delegations._records.get(running_rec.delegation_id) is running_rec
+        terminal_rounds = [r for r in delegations._rounds.values() if r.state != "running"]
+        assert len(terminal_rounds) == 2
+        assert all(r.work_id not in delegations._rounds for r in completed[:2])
+        assert all(r.work_id in delegations._rounds for r in completed[2:])
+
+        # Hard-deleting sessions should evict deleted rounds before live terminal rounds.
+        deleted_ids = []
+        for rec in completed[2:]:
+            assert await current.manager.delete_session(rec.delegation_id)
+            deleted_ids.append(rec.work_id)
+        await delegations.confirm_recording()
+        fresh_live = []
+        for idx in range(2):
+            rec = await delegations.start_delegation(
+                parent_session_id=current.parent_id, agent_name="Worker", request=f"live-{idx}",
+            )
+            await asyncio.wait_for(starts.get(), 5)
+            await wait_finished(current.manager, rec)
+            await delegations.confirm_recording()
+            fresh_live.append(rec)
+
+        assert running_rec.work_id in delegations._rounds
+        assert all(wid not in delegations._rounds for wid in deleted_ids)
+        assert all(r.work_id in delegations._rounds for r in fresh_live)
+        assert len([r for r in delegations._rounds.values() if r.state != "running"]) == 2
+
+        # Follow-up on an evicted live delegation reloads its persisted round instead of 404.
+        evicted_live = completed[0]
+        assert evicted_live.work_id not in delegations._rounds
+        assert delegations.get_delegation(evicted_live.delegation_id) is None
+        resumed = await delegations.follow_up_delegation(
+            parent_session_id=current.parent_id,
+            delegation_id=evicted_live.delegation_id,
+            request="follow up after eviction",
+        )
+        await asyncio.wait_for(starts.get(), 5)
+        await wait_finished(current.manager, resumed)
+        await delegations.confirm_recording()
+        assert resumed.work_id != evicted_live.work_id
+        assert resumed.state == "completed"
+    finally:
+        await delegations.cancel_delegation(running_rec.delegation_id, work_id=running_rec.work_id)
+        await current.manager.await_session_execution(running_rec.delegation_id, timeout=5)
+        await delegations.confirm_recording()

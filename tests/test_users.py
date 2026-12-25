@@ -928,3 +928,39 @@ async def test_a_registered_account_gets_its_workspace_provisioned(users):
 
     ws = paths_for(nancy["id"]).workspace
     assert ws.is_dir(), "a registered account's workspace was not created"
+
+
+@pytest.mark.asyncio
+async def test_update_user_field_rejects_unknown_columns_and_lists_use_single_select(users, monkeypatch):
+    mgr, db = users
+    admin = await mgr.create_user(username="allowlist-owner", password="password1", is_admin=True)
+    with pytest.raises(ValueError, match="Unsupported user field"):
+        await db.update_user_field(admin["id"], id="hijacked")
+    with pytest.raises(ValueError, match="Unsupported user field"):
+        await db.update_user_field(admin["id"], **{"password_hash = 'x' --": "y"})
+
+    await mgr.create_invite(created_by=admin["id"], max_uses=1, ttl_days=1)
+    await mgr.create_invite(created_by=admin["id"], max_uses=2, ttl_days=1)
+    await mgr.issue_token(admin["id"])
+    await mgr.issue_token(admin["id"])
+
+    queries: list[str] = []
+    from server.db.transaction import Transaction
+
+    original_execute = Transaction.execute
+
+    async def spy_execute(self, sql, parameters=()):
+        queries.append(sql)
+        return await original_execute(self, sql, parameters)
+
+    monkeypatch.setattr(Transaction, "execute", spy_execute)
+
+    queries.clear()
+    invites = await db.list_invites()
+    assert len(invites) == 2
+    assert len([q for q in queries if q.lstrip().upper().startswith("SELECT")]) == 1
+
+    queries.clear()
+    tokens = await db.list_tokens(admin["id"])
+    assert len(tokens) == 2
+    assert len([q for q in queries if q.lstrip().upper().startswith("SELECT")]) == 1

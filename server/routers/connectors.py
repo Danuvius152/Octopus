@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from html import escape
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -96,16 +97,51 @@ def _to_info(row: dict) -> ConnectorInstallationInfo:
     })
 
 
+def _first_forwarded(value: str | None) -> str:
+    if not value:
+        return ""
+    return value.split(",", 1)[0].strip()
+
+
+def _valid_authority(value: str) -> str | None:
+    if (
+        not value
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in "@/\\?#" for ch in value)
+    ):
+        return None
+    parsed = urlsplit(f"http://{value}")
+    try:
+        _ = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme != "http"
+        or parsed.netloc != value
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+    ):
+        return None
+    return value
+
+
 def _public_base(request: Request) -> str:
     """Explicit public base first, otherwise the browser-facing request base.
 
     Preserve the existing forwarding-header behavior for remote/tunnel users
-    who have no server configuration access.
+    who have no server configuration access, taking only the first validated
+    hop value and falling back to the request origin when invalid.
     """
     if settings.public_base_url:
         return settings.public_base_url
-    proto = request.headers.get("x-forwarded-proto") or request.url.scheme
-    host = request.headers.get("x-forwarded-host") or request.headers.get("host")
+    forwarded_proto = _first_forwarded(request.headers.get("x-forwarded-proto")).lower()
+    proto = forwarded_proto if forwarded_proto in {"http", "https"} else request.url.scheme
+    forwarded_host = _valid_authority(_first_forwarded(request.headers.get("x-forwarded-host")))
+    request_host = _valid_authority((request.headers.get("host") or "").strip())
+    host = forwarded_host or request_host
     return f"{proto}://{host}" if host else str(request.base_url).rstrip("/")
 
 

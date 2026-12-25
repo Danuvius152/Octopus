@@ -338,7 +338,8 @@ class AppServerDriver(RunDriver):
         if (evidence is not None and evidence.kind == "start" and evidence.thread_id and evidence.turn_id
                 and self._input_history_path is not None and self._input_history_prompt is not None
                 and codex_input_installed(self._input_history_path, evidence.thread_id,
-                                          evidence.turn_id, self._input_history_prompt)):
+                                          evidence.turn_id, self._input_history_prompt,
+                                          should_stop=should_stop)):
             return evidence.thread_id
         return None
 
@@ -856,7 +857,12 @@ class AppServerDriver(RunDriver):
                     await observer.close(deadline=asyncio.get_running_loop().time())
             await io.emit_event(HarnessEvent(type="session_started", session_id=thread_id))
             if context.resume_id and context.operation == "message":
-                checkpoint = await asyncio.to_thread(_latest_checkpoint, thread["path"], thread_id)
+                thread_path = thread.get("path")
+                checkpoint = (
+                    await asyncio.to_thread(_latest_checkpoint, thread_path, thread_id)
+                    if isinstance(thread_path, str) and thread_path
+                    else None
+                )
                 if checkpoint != controller:
                     await self._request("thread/inject_items", {"threadId": thread_id, "items": [{
                         "type": "message", "role": "developer", "content": [{"type": "input_text", "text": controller}],

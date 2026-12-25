@@ -274,3 +274,34 @@ async def test_owned_memory_and_explicit_roots_survive_repeated_database_reopen(
             await db.close()
     finally:
         await db.close()
+
+
+@pytest.mark.parametrize(
+    ("user_id", "agent_ids"),
+    [
+        ("../escape", ["a1"]),
+        ("/etc", ["a1"]),
+        (".hidden", ["a1"]),
+        ("shared-memory", ["a1"]),
+        ("", ["a1"]),
+        ("u1", ["../escape"]),
+        ("u1", ["/tmp"]),
+        ("u1", [".dot"]),
+        ("u1", ["shared-memory"]),
+        ("u1", ["a\0b"]),
+    ],
+)
+def test_verify_pending_agent_paths_rejects_invalid_identities_before_open(tmp_path, monkeypatch, user_id, agent_ids):
+    users = tmp_path / "users"
+    users.mkdir()
+    opened: list[object] = []
+    real_open = os.open
+
+    def spy_open(*args, **kwargs):
+        opened.append(args)
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(os, "open", spy_open)
+    with pytest.raises(agent_memory.directory_cleanup.DirectoryBindingError, match="identity"):
+        agent_memory.verify_pending_agent_paths(users, user_id, agent_ids)
+    assert opened == []

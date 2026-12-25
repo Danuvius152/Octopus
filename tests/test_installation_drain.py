@@ -611,3 +611,239 @@ async def test_failed_app_bridge_cleanup_remains_a_handoff_blocker(installation,
     mutation.history.recover()
     response = await running.client.post("/api/installation/quiesce", json={"request_id": str(uuid4())})
     assert response.status_code == 200
+
+
+async def test_quiesce_blocks_on_blocked_wiki_account_and_recovery_gate_or_handle(installation, tmp_path):
+    running = installation
+    user_id = running.session.user_id
+    root = tmp_path / "wiki-vault"
+    root.mkdir()
+    running.registry.configure(user_id, root, "curator")
+    state = running.registry.state(user_id)
+
+    # 1. Account in _blocked blocks quiesce.
+    running.registry.block(user_id)
+    try:
+        response = await running.client.post("/api/installation/quiesce", json={"request_id": str(uuid4())})
+        assert response.status_code == 409
+        assert any("transition" in reason or "wiki" in reason.lower() for reason in response.json()["blockers"])
+    finally:
+        running.registry.unblock(user_id)
+
+    # 2. Active RecoveryManager handle blocks quiesce.
+    recoveries = running.registry.recoveries()
+    key = recoveries.key(user_id)
+    recoveries._handles[key] = object()
+    try:
+        response = await running.client.post("/api/installation/quiesce", json={"request_id": str(uuid4())})
+        assert response.status_code == 409
+        assert any("recovery" in reason.lower() for reason in response.json()["blockers"])
+    finally:
+        recoveries._handles.pop(key, None)
+
+    # 3. Held RecoveryManager.gate blocks quiesce.
+    entered, release = threading.Event(), threading.Event()
+    def hold_gate():
+        with recoveries.gate(user_id):
+            entered.set()
+            assert release.wait(5)
+
+    holder = threading.Thread(target=hold_gate)
+    holder.start()
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        response = await running.client.post("/api/installation/quiesce", json={"request_id": str(uuid4())})
+        assert response.status_code == 409
+        assert any("recovery" in reason.lower() for reason in response.json()["blockers"])
+    finally:
+        release.set()
+        holder.join(timeout=5)
+
+    # 4. Notifications and app bridge drain blockers inspect _blocked accounts.
+    journal = state / "external-change.json"
+    journal.write_text(json.dumps({"id": "pending", "phase": "prepared"}))
+    running.registry.block(user_id)
+    try:
+        assert app_bridge.drain_blockers()
+        with closing(sqlite3.connect(state / "index.sqlite3")) as db, db:
+            db.execute("PRAGMA recursive_triggers=ON")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("INSERT INTO jobs(id,request_key,payload_hash,payload,status,items,created_at,updated_at) "
+                       "VALUES('j1','k1','h1','{}','queued','[]','2026-01-01','2026-01-01')")
+            db.execute("INSERT INTO wiki_job_subscribers(id,job_id,owner,kind,target,request_id,client_id,created_at) "
+                       "VALUES('s1','j1',?,'human','t1','r1','', '2026-01-01')", (user_id,))
+        assert job_notifications.drain_blockers()
+    finally:
+        journal.unlink(missing_ok=True)
+        running.registry.unblock(user_id)
+
+    # 5. Nested handoff_guard -> begin_shutdown succeeds once idle, and
+    # RecoveryManager._require_open rejects admission afterwards.
+    with running.registry.handoff_guard():
+        running.registry.begin_shutdown()
+    with pytest.raises(WikiError) as failure:
+        with recoveries.gate(user_id):
+            pytest.fail("Recovery gate opened after admission was sealed")
+    assert failure.value.status == 503
+
+
+async def test_stop_all_held_processes_retires_remaining_sessions_after_timeout(installation, monkeypatch):
+    from server.sessions import processes as processes_mod
+
+    running = installation
+    manager = running.manager
+    agent = await running.db.get_system_agent()
+    s1 = running.session
+    s2 = await manager.create_session(agent["id"], "Second held")
+    s3 = await manager.create_session(agent["id"], "Third held")
+
+    monkeypatch.setattr(processes_mod, "_HELD_STOP_TIMEOUT", 0.15)
+    for idx, sess in enumerate((s1, s2, s3), start=1):
+        sess._run.backend = SimpleNamespace(name=f"backend-{idx}")
+        sess._run.held_since = time.monotonic()
+
+    retired: list[str] = []
+    hang = asyncio.Event()
+
+    async def fake_retire(session, backend, *, reason="process_ended"):
+        retired.append(session.id)
+        if session.id == s1.id:
+            await hang.wait()
+
+    async def fake_await_retirement(session, *, timeout=None):
+        if session.id == s1.id:
+            await hang.wait()
+
+    monkeypatch.setattr(manager, "_retire_backend", fake_retire)
+    monkeypatch.setattr(manager, "_await_backend_retirement", fake_await_retirement)
+
+    try:
+        with pytest.raises(RuntimeError, match="Held process retirement remains unconfirmed") as exc_info:
+            await manager.stop_all_held_processes()
+        assert s1.id in str(exc_info.value)
+        assert set(retired) == {s1.id, s2.id, s3.id}
+    finally:
+        hang.set()
+        for sess in (s1, s2, s3):
+            sess._run.backend = None
+            sess._run.held_since = None
+
+
+async def test_stop_all_held_processes_runs_concurrently_and_aggregates_failures(installation, monkeypatch):
+    from server.sessions import processes as processes_mod
+
+    running = installation
+    manager = running.manager
+    agent = await running.db.get_system_agent()
+    s1 = running.session
+    s2 = await manager.create_session(agent["id"], "Healthy held")
+    s3 = await manager.create_session(agent["id"], "Second hanging held")
+
+    timeout = 0.15
+    monkeypatch.setattr(processes_mod, "_HELD_STOP_TIMEOUT", timeout)
+    for idx, sess in enumerate((s1, s2, s3), start=1):
+        sess._run.backend = SimpleNamespace(name=f"backend-{idx}")
+        sess._run.held_since = time.monotonic()
+
+    retired: list[str] = []
+    hang = asyncio.Event()
+
+    async def fake_retire(session, backend, *, reason="process_ended"):
+        retired.append(session.id)
+        if session.id in {s1.id, s3.id}:
+            await hang.wait()
+
+    async def fake_await_retirement(session, *, timeout=None):
+        if session.id in {s1.id, s3.id}:
+            await hang.wait()
+
+    monkeypatch.setattr(manager, "_retire_backend", fake_retire)
+    monkeypatch.setattr(manager, "_await_backend_retirement", fake_await_retirement)
+
+    try:
+        started = time.monotonic()
+        with pytest.raises(RuntimeError, match="Held process retirement remains unconfirmed") as exc_info:
+            await manager.stop_all_held_processes()
+        elapsed = time.monotonic() - started
+        message = str(exc_info.value)
+        assert s1.id in message and s3.id in message
+        assert set(retired) == {s1.id, s2.id, s3.id}
+        assert elapsed < timeout * 2, f"Expected concurrent shutdown (< {timeout * 2:.2f}s), took {elapsed:.2f}s"
+    finally:
+        hang.set()
+        for sess in (s1, s2, s3):
+            sess._run.backend = None
+            sess._run.held_since = None
+
+
+async def test_drain_turns_from_owned_task_does_not_spin_and_waits_for_peer(installation):
+    manager = installation.manager
+    peer_finished = asyncio.Event()
+
+    async def peer():
+        await asyncio.sleep(0.05)
+        peer_finished.set()
+
+    peer_task = asyncio.create_task(peer(), name="peer-owned-task")
+    manager._own_task(peer_task)
+
+    async def caller():
+        return await manager.drain_turns(timeout=1.0)
+
+    caller_task = asyncio.create_task(caller(), name="caller-owned-task")
+    manager._own_task(caller_task)
+
+    active = await asyncio.wait_for(caller_task, timeout=1.0)
+    assert active == 0
+    assert peer_finished.is_set()
+    assert peer_task.done()
+
+
+async def test_start_compact_after_admission_closed_returns_closed_or_idempotent_receipt(installation):
+    from server.sessions.client_submissions import input_digest
+    from server.submission_models import SubmissionConflict
+
+    manager = installation.manager
+    session = installation.session
+    db = installation.db
+
+    # Persist an existing compact submission and an existing message submission
+    # before closing admission so we can verify idempotency and conflict checks.
+    await db.admit_client_submission(
+        session.id, "existing-compact", input_digest({"kind": "compact"}), "req-existing-compact",
+        payload={"operation": {"kind": "compact"}, "source": "human", "delivery_id": None,
+                 "work_id": None, "order": 1, "question_session_id": None, "question_id": None,
+                 "native_session_id": None},
+        receipt={"accepted": True, "disposition": "accepted"},
+    )
+    await db.admit_client_submission(
+        session.id, "existing-msg",
+        input_digest({"content": "hello", "attachment_ids": [], "wiki_mode": None}),
+        "req-existing-msg",
+        payload={"operation": {"kind": "message", "content": "hello", "attachment_ids": [], "wiki_mode": None},
+                 "source": "human", "delivery_id": None, "work_id": None, "order": 2,
+                 "question_session_id": None, "question_id": None},
+        receipt={"accepted": True, "disposition": "accepted"},
+    )
+
+    manager.close_admission()
+    assert id(session) not in manager._session_owners
+
+    # 1. New compact after shutdown closure is refused without creating an owner.
+    closed_receipt = await manager.start_compact(session.id, client_request_id="new-compact")
+    assert closed_receipt.accepted is False
+    assert closed_receipt.disposition == "closed"
+    completion = await closed_receipt.wait()
+    assert completion.state == "shutdown" and completion.reason == "shutdown"
+    assert id(session) not in manager._session_owners
+
+    # 2. Existing compact returns idempotent receipt without creating an owner.
+    existing_receipt = await manager.start_compact(session.id, client_request_id="existing-compact")
+    assert existing_receipt.accepted is True
+    assert existing_receipt.request_id == "req-existing-compact"
+    assert id(session) not in manager._session_owners
+
+    # 3. Conflicting existing client_request_id raises SubmissionConflict.
+    with pytest.raises(SubmissionConflict):
+        await manager.start_compact(session.id, client_request_id="existing-msg")
+    assert id(session) not in manager._session_owners

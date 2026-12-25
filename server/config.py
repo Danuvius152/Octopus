@@ -203,6 +203,9 @@ class Settings(BaseSettings):
     # Cloudflare Tunnel (opt-in)
     enable_tunnel: bool = False
 
+    # Webhook outbound destinations default to public HTTP(S) endpoints only.
+    allow_private_webhooks: bool = False
+
 
     # If an AskUserQuestion goes unanswered for this long, the server
     # synthesizes an "act autonomously" reply so the session doesn't

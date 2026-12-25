@@ -66,6 +66,9 @@ _PORTABLE_SETTINGS = {
     "wiki_selection_ttl_seconds",
 }
 _SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
+_WIKI_SIDECARS = tuple(f"index.sqlite3{suffix}" for suffix in _SQLITE_SIDECARS)
+_WIKI_MARKER_NAMES = ("config.json", "index.sqlite3", *_WIKI_SIDECARS)
+_WIKI_EXCLUDED_FILES = ("index.sqlite3", *_WIKI_SIDECARS, "observer.lock", "vault.lock", "config.lock")
 
 
 class _ArchiveSettings(Settings):
@@ -378,7 +381,7 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path, refe
             app_id: home / data for app_id, targets in app_files.targets.items() if (data := targets.get("data"))
         })
         roots.append(Path(wiki["root"]))
-        excluded.update(state / name for name in ("index.sqlite3", "index.sqlite3-wal", "index.sqlite3-shm", "observer.lock", "vault.lock"))
+        excluded.update(state / name for name in _WIKI_EXCLUDED_FILES)
     fork_root = account_fork_root(account)
     managed_forks = managed_fork_entries(fork_root)
     business_roots = roots[1:]  # The account traversal root is not a business registration.
@@ -610,6 +613,9 @@ def _read_manifest(package: zipfile.ZipFile) -> dict:
         raise ValueError("Malformed account migration configuration")
     if config.keys() - _PORTABLE_SETTINGS:
         raise ValueError("Archive contains configuration outside the account migration allowlist")
+    wiki = manifest.get("wiki")
+    if wiki is not None and not isinstance(wiki, dict):
+        raise ValueError("Malformed account migration Wiki declaration")
     expected = {"manifest.json"}
     roots = [PurePosixPath(str(_safe_relative(root))) for root in manifest["roots"]]
     if any(root.as_posix() not in manifest["entries"] for root in roots):
@@ -679,6 +685,17 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
         db_relative = _relative(Path(config.db_path), home)
         if any(db_relative + suffix in manifest["entries"] for suffix in _SQLITE_SIDECARS):
             raise ValueError("Account archive contains a SQLite sidecar")
+        account_wiki_dir = Path(config.users_root) / manifest["user_id"] / "wiki"
+        default_wiki_dir = Path(config.wiki_dir)
+        wiki_dirs = (_relative(account_wiki_dir, home), _relative(default_wiki_dir, home))
+        wiki_db_relatives = tuple(f"{wiki_rel}/index.sqlite3" for wiki_rel in wiki_dirs)
+        for wiki_rel in wiki_dirs:
+            if any(f"{wiki_rel}/{sidecar}" in manifest["entries"] for sidecar in _WIKI_SIDECARS):
+                raise ValueError("Account archive contains a Wiki SQLite sidecar")
+        if not manifest.get("wiki"):
+            for wiki_rel in wiki_dirs:
+                if any(f"{wiki_rel}/{name}" in manifest["entries"] for name in _WIKI_MARKER_NAMES):
+                    raise ValueError("Archive contains undeclared Wiki files")
         key_relative = _relative(Path(config.master_key_file), home)
         user_id = manifest["user_id"]
         key = package.read("files/" + key_relative).decode().strip()
@@ -706,6 +723,9 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
                 raise ValueError("Account import control files overlap the host Antigravity home")
         _empty_targets(home, [*roots, env_relative])
         _require_no_database_sidecars(home / db_relative)
+        if manifest.get("wiki"):
+            for wiki_db_rel in wiki_db_relatives:
+                _require_no_database_sidecars(home / wiki_db_rel)
         existing = home
         while not existing.exists():
             existing = existing.parent
@@ -746,12 +766,22 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
             )
             staged_database = staging / db_relative
             rebind_account(staged_database, user_id, map_path, {app_id: str(home / path) for app_id, path in app_addresses.items()})
-            if manifest["wiki"]:
+            if manifest.get("wiki"):
                 from .wiki.portability import rebind_wiki
 
-                rebind_wiki(staging, home, source_home, manifest["wiki"], Path(config.users_root) / user_id / "wiki",
+                for wiki_db_rel in wiki_db_relatives:
+                    _require_no_database_sidecars(staging / wiki_db_rel)
+                rebind_wiki(staging, home, source_home, manifest["wiki"], account_wiki_dir,
                             application_data={app_id: staging / data for app_id, targets in manifest["applications"].items()
                                               if (data := targets.get("data"))})
+                for wiki_db_rel in wiki_db_relatives:
+                    _require_no_database_sidecars(staging / wiki_db_rel)
+            else:
+                for wiki_rel in wiki_dirs:
+                    for name in _WIKI_MARKER_NAMES:
+                        candidate = staging / wiki_rel / name
+                        if candidate.exists() or candidate.is_symlink():
+                            raise ValueError("Archive contains undeclared Wiki files")
             staged_env = staging / env_relative
             staged_env.parent.mkdir(parents=True, exist_ok=True)
             staged_env.write_text(_service_environment(config, include=set(values)))
@@ -776,6 +806,9 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
             try:
                 _empty_targets(home, [*roots, env_relative])
                 _require_no_database_sidecars(home / db_relative)
+                if manifest.get("wiki"):
+                    for wiki_db_rel in wiki_db_relatives:
+                        _require_no_database_sidecars(home / wiki_db_rel)
                 # Check the completed staging tree and the ordinary target
                 # directories it will join. Required content was verified
                 # solely against the archive declarations above.

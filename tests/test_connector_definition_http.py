@@ -147,3 +147,33 @@ async def test_inflight_http_request_keeps_old_credentials_and_cannot_bind_repla
     finally:
         old.release.set()
         await asyncio.gather(work, return_exceptions=True)
+
+
+@pytest.mark.parametrize(("field", "bad_url"), [
+    ("authorize_url", "javascript:alert(1)"),
+    ("authorize_url", "file:///etc/passwd"),
+    ("authorize_url", "https://user:pass@provider.test/authorize"),
+    ("authorize_url", "https://provider.test/authorize#frag"),
+    ("authorize_url", "https://provider.test:99999/authorize"),
+    ("token_url", "ftp://provider.test/token"),
+    ("token_url", "https://user:pass@provider.test/token"),
+    ("token_url", "https://provider.test/token#frag"),
+    ("api_base", "https://provider.test/api?x=1"),
+    ("api_base", "https://provider.test/api#frag"),
+    ("api_base", "https://user:pass@provider.test/api"),
+    ("api_base", "https:///no-host"),
+    ("api_base", "https://provider.test/api\n"),
+])
+async def test_create_custom_connector_rejects_invalid_urls(http_definitions, field, bad_url):
+    client, manager, _, _, _ = http_definitions
+    payload = {
+        "kind": "bad-url", "display_name": "Bad",
+        "authorize_url": "https://provider.test/authorize",
+        "token_url": "https://provider.test/token",
+        "api_base": "https://provider.test/api",
+        "scopes": [], "pkce": False, "client_id": "cid", "client_secret": "csec",
+        field: bad_url,
+    }
+    response = await client.post("/api/connectors/custom", json=payload)
+    assert response.status_code == 400, response.text
+    assert await manager.db.get_custom_connector("bad-url") is None

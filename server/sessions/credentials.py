@@ -16,7 +16,7 @@ from ..credential_bindings import (
     validate_credential_binding,
 )
 from ..credential_use import CredentialUse
-from ..crypto import decrypt, encrypt
+from ..crypto import decrypt_async, encrypt
 from ..diagnostics import diagnostic_text, exception_diagnostic
 from ..harness import HarnessCredential, get_harness
 from ..harness.model_settings import effective_settings
@@ -56,7 +56,7 @@ class CredentialsMixin(SessionManagerBase):
         # Decode the saved representation without refreshing or requiring that
         # it could authenticate a request now; actual input resolves it anew.
         try:
-            secret = decrypt(row["secret_encrypted"], key)
+            secret = await decrypt_async(row["secret_encrypted"], key)
             auth_type = "api_key"
             if row["auth_type"] == "oauth" and secret.startswith("{"):
                 bundle = json.loads(secret)
@@ -173,7 +173,7 @@ class CredentialsMixin(SessionManagerBase):
             )
             return None
         try:
-            plaintext = decrypt(row["secret_encrypted"], secret_key)
+            plaintext = await decrypt_async(row["secret_encrypted"], secret_key)
         except ValueError:
             logger.warning(
                 "Could not decrypt credential %s",

@@ -129,7 +129,8 @@ fork 预填只持当前选择的记录、进入版本和是否已处理，寿命
 聊天的全局 Escape 只在聊天主视图、当前选中 live 会话确实 running 时沿原
 interrupt 路径生效。事件已被消费、原生 `isComposing` 或兼容 `keyCode === 229`
 均在业务效果之前退出，隐藏但保持挂载的 ChatView 不获得停止资格。
-打开的 `SlashCommandMenu`（焦点在输入框、菜单选项或非弹窗聊天区域时）以及已打开的
+打开的 `SlashCommandMenu`（焦点在输入框、菜单选项或非弹窗聊天区域时）、重绕弹窗
+（`ForkDialog`，采用模态 Dialog 并对输入法组合态保护 `Escape`）以及已打开的
 文件查看器预览同样优先消费 Escape（菜单从选项关闭后回焦输入框，输入法组合态受到保护），
 不触发当前请求中断。
 

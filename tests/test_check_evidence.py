@@ -461,6 +461,8 @@ def test_focused_parallel_diagnostics_attribute_worker_collection_internal_and_c
     ("tooling", "web/tests/smoke.test.ts", True),
     ("frontend", "web/tests/vitestEvidence.ts", True),
     ("tooling", "web/tests/vitestEvidence.ts", True),
+    ("frontend", "web/src/lib/wsProducerFixtures.json", True),
+    ("tooling", "web/src/lib/wsProducerFixtures.json", True),
     ("frontend", "scripts/check_temp.py", True),
 ])
 def test_vitest_project_input_boundaries(project, path, expected):
@@ -1487,6 +1489,70 @@ test('controlled failure', () => expect(existsSync({json.dumps(str(failure))})).
     assert (frontend["action"], frontend["executed_files"], frontend["reused_files"]) == ("reuse", 0, 1)
     assert (tooling["action"], tooling["executed_files"], tooling["reused_files"]) == ("run", 1, 0)
     assert tooling["retest_passed_files"] == [str(test_file)]
+
+
+def test_ws_producer_fixture_invalidates_vitest_tooling_and_triggers_staged_run(vitest_checkout, tmp_path):
+    root, env = vitest_checkout
+    fixture = root / "web/src/lib/wsProducerFixtures.json"
+    fixture.parent.mkdir(parents=True, exist_ok=True)
+    fixture.write_text('{"events": []}\n')
+    git(root, env, "add", "--", "web")
+    commit_fixture(root, env)
+
+    def run_check(name, *args):
+        output = tmp_path / name
+        result = subprocess.run(
+            ["./scripts/check.sh", *args, "--output", str(output)], cwd=root, env=env,
+            text=True, capture_output=True, timeout=25,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        return json.loads((output / "results.json").read_text())["gates"]
+
+    [seed] = run_check("seed", "--gate", "vitest-tooling")
+    assert (seed["action"], seed["executed_files"], seed["reused_files"]) == ("run", 1, 0)
+
+    fixture.write_text('{"events": [{"type": "updated"}]}\n')
+    git(root, env, "add", "--", "web/src/lib/wsProducerFixtures.json")
+
+    _, staged_tooling = run_check("staged", "--staged-vitest")
+    assert (staged_tooling["action"], staged_tooling["executed_files"], staged_tooling["reused_files"]) == ("run", 1, 0)
+
+    fixture.write_text('{"events": [{"type": "updated-again"}]}\n')
+    [rerun] = run_check("rerun", "--gate", "vitest-tooling")
+    assert (rerun["action"], rerun["executed_files"], rerun["reused_files"]) == ("run", 1, 0)
+
+    fixture.write_text("{broken json\n")
+    [corrupt] = run_check("corrupt", "--gate", "vitest-tooling")
+    assert (corrupt["action"], corrupt["executed_files"], corrupt["reused_files"]) == ("run", 1, 0)
+
+    fixture.unlink()
+    git(root, env, "rm", "-q", "--", "web/src/lib/wsProducerFixtures.json")
+    _, staged_deleted = run_check("deleted", "--staged-vitest")
+    assert (staged_deleted["action"], staged_deleted["executed_files"], staged_deleted["reused_files"]) == ("run", 1, 0)
+
+
+def test_staged_vitest_fresh_runs_cold_instead_of_reusing(vitest_checkout, tmp_path):
+    root, env = vitest_checkout
+    git(root, env, "add", "--", "web")
+
+    def run_staged(name, *extra):
+        output = tmp_path / name
+        result = subprocess.run(
+            ["./scripts/check.sh", "--staged-vitest", *extra, "--output", str(output)],
+            cwd=root, env=env, text=True, capture_output=True, timeout=25,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        return json.loads((output / "results.json").read_text())["gates"]
+
+    seed_frontend, seed_tooling = run_staged("seed")
+    assert [row["action"] for row in (seed_frontend, seed_tooling)] == ["run", "run"]
+
+    warm_frontend, warm_tooling = run_staged("warm")
+    assert [row["action"] for row in (warm_frontend, warm_tooling)] == ["reuse", "reuse"]
+
+    cold_frontend, cold_tooling = run_staged("cold", "--fresh")
+    assert [row["action"] for row in (cold_frontend, cold_tooling)] == ["run", "run"]
+    assert [row["reused_files"] for row in (cold_frontend, cold_tooling)] == [0, 0]
 
 
 COMBINED_RELEASE = ("./scripts/check.sh", "--release", "--gate", "pytest", "--gate", "vitest-tooling", "--output")

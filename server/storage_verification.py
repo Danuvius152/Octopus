@@ -953,7 +953,8 @@ def verify_wiki(db: sqlite3.Connection, registration: dict) -> int:
         elif actual[key] == value:
             continue
         elif key in replaceable and actual[key][0] == value[0]:
-            if replaceable[key] is None or actual[key] in replaceable[key]:
+            allowed = replaceable[key]
+            if allowed is None or actual[key] in allowed:
                 continue
         raise RuntimeError("Wiki ledger does not have the current durable structure")
     # Registration reads receipts and their source observations. Check their tables first.
@@ -973,6 +974,14 @@ def verify_wiki(db: sqlite3.Connection, registration: dict) -> int:
     binding = db.execute("SELECT root,vault_id FROM filesystem_state WHERE singleton=1").fetchone()
     if binding is None or dict(binding) != {key: registration[key] for key in ("root", "vault_id")}:
         raise RuntimeError("Wiki registration has a different durable ledger binding")
+    expected_root = Path(registration["root"])
+    for path, path_key in db.execute("SELECT path,path_key FROM wiki_path_reservations"):
+        try:
+            expected_key = grants.reservation_path_key(expected_root, path)
+        except ValueError as error:
+            raise RuntimeError("Wiki path reservation has an invalid path") from error
+        if path_key != expected_key:
+            raise RuntimeError("Wiki path reservation has a different durable ledger binding")
     for row in db.execute("SELECT items,payload FROM jobs"):
         job_items.decode(row[0])
         job_items.decode_payload(row[1])

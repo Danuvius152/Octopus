@@ -219,7 +219,7 @@ async def test_delete_custom_cascades_installations(db):
     owner, _ = await create_account(db)
     m = ConnectorManager(db)
     await m.create_custom_connector(
-        kind="linear", display_name="Linear", authorize_url="a", token_url="t",
+        kind="linear", display_name="Linear", authorize_url="https://l/auth", token_url="https://l/tok",
         scopes=[], pkce=False, api_base="https://api.linear.app",
         client_id="cid", client_secret="csec",
     )

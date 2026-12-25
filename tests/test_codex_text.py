@@ -217,3 +217,150 @@ def test_invalid_or_api_key_login_cannot_start_subscription_request(tmp_path, mo
     monkeypatch.setattr(codex_text, "native", native)
     with pytest.raises(ValueError):
         codex_text.credentials("synthetic-codex", tmp_path)
+
+
+def test_effective_options_paginates_with_include_hidden(tmp_path, monkeypatch):
+    requests = []
+
+    async def native(binary, home, method, params):
+        requests.append((method, dict(params)))
+        if method == "config/read":
+            return {"config": {"model": "hidden-model", "model_reasoning_effort": None}}
+        if params.get("cursor") is None:
+            return {"data": [{"model": "other-model", "isDefault": False, "defaultReasoningEffort": "low"}],
+                    "nextCursor": "page-2"}
+        return {"data": [{"model": "hidden-model", "hidden": True, "isDefault": False, "defaultReasoningEffort": "xhigh"}],
+                "nextCursor": None}
+
+    monkeypatch.setattr(codex_text, "native", native)
+    assert codex_text.effective_options("synthetic", tmp_path, str(tmp_path), None, None) == ("hidden-model", "xhigh")
+    assert requests == [
+        ("config/read", {"includeLayers": False, "cwd": str(tmp_path)}),
+        ("model/list", {"includeHidden": True}),
+        ("model/list", {"includeHidden": True, "cursor": "page-2"}),
+    ]
+
+
+@pytest.mark.parametrize("cursors", [["",], ["p1", "p1"]])
+def test_effective_options_rejects_empty_or_cyclic_model_cursor(tmp_path, monkeypatch, cursors):
+    index = 0
+
+    async def native(binary, home, method, params):
+        nonlocal index
+        if method == "config/read":
+            return {"config": {}}
+        cursor = cursors[min(index, len(cursors) - 1)]
+        index += 1
+        return {"data": [{"model": "m1", "isDefault": False, "defaultReasoningEffort": "low"}], "nextCursor": cursor}
+
+    monkeypatch.setattr(codex_text, "native", native)
+    with pytest.raises(codex_text.NativeProtocolError, match="invalid cursor"):
+        codex_text.effective_options("synthetic", tmp_path, str(tmp_path), None, None)
+
+
+def test_effective_options_reuses_single_control_connection_and_closes_stdin(tmp_path):
+    import sys
+
+    counter = tmp_path / "spawns.txt"
+    stdin_eof = tmp_path / "stdin-eof.txt"
+    control = tmp_path / "fake-codex"
+    control.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        f"with open({str(counter)!r}, 'a') as f: f.write('1\\n')\n"
+        "for line in sys.stdin:\n"
+        "  req = json.loads(line)\n"
+        "  if 'id' not in req: continue\n"
+        "  m = req['method']\n"
+        "  if m == 'initialize': res = {}\n"
+        "  elif m == 'config/read': res = {'config': {'model': 'hidden-m', 'model_reasoning_effort': None}}\n"
+        "  elif m == 'model/list':\n"
+        "    if req['params'].get('cursor') is None:\n"
+        "      assert req['params'].get('includeHidden') is True\n"
+        "      res = {'data': [{'model': 'filler', 'padding': 'x' * (1200 * 1024)}], 'nextCursor': 'p2'}\n"
+        "    else:\n"
+        "      res = {'data': [{'model': 'hidden-m', 'defaultReasoningEffort': 'medium'}], 'nextCursor': None}\n"
+        "  else: res = {}\n"
+        "  sys.stdout.write(json.dumps({'id': req['id'], 'result': res}) + '\\n')\n"
+        "  sys.stdout.flush()\n"
+        f"pathlib.Path({str(stdin_eof)!r}).write_text('eof')\n"
+    )
+    control.chmod(0o700)
+    assert codex_text.effective_options(str(control), tmp_path, str(tmp_path), None, None) == ("hidden-m", "medium")
+    assert counter.read_text().splitlines() == ["1"]
+    assert stdin_eof.read_text() == "eof"
+
+
+def test_control_session_closes_stdin_on_error(tmp_path):
+    import asyncio
+    import sys
+
+    stdin_eof = tmp_path / "stdin-eof.txt"
+    control = tmp_path / "fake-codex-err"
+    control.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        "for line in sys.stdin:\n"
+        "  req = json.loads(line)\n"
+        "  if 'id' not in req: continue\n"
+        "  if req['method'] == 'initialize':\n"
+        "    sys.stdout.write(json.dumps({'id': req['id'], 'result': {}}) + '\\n')\n"
+        "  else:\n"
+        "    sys.stdout.write(json.dumps({'id': req['id'], 'error': {'code': -1, 'message': 'boom'}}) + '\\n')\n"
+        "  sys.stdout.flush()\n"
+        f"pathlib.Path({str(stdin_eof)!r}).write_text('eof')\n"
+    )
+    control.chmod(0o700)
+
+    async def run():
+        async with codex_text.control_session(str(control), tmp_path) as request:
+            await request("config/read", {"includeLayers": False, "cwd": str(tmp_path)})
+
+    with pytest.raises(ValueError, match="control request failed"):
+        asyncio.run(run())
+    assert stdin_eof.read_text() == "eof"
+
+
+def test_control_session_cancellation_still_terminates_and_waits_for_child(tmp_path):
+    import asyncio
+    import os
+    import sys
+
+    started = tmp_path / "started.txt"
+    pid_file = tmp_path / "pid.txt"
+    control = tmp_path / "fake-codex-cancel"
+    control.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys, time\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        "req = json.loads(sys.stdin.readline())\n"
+        "sys.stdout.write(json.dumps({'id': req['id'], 'result': {}}) + '\\n')\n"
+        "sys.stdout.flush()\n"
+        "sys.stdin.readline()\n"
+        f"pathlib.Path({str(started)!r}).write_text('ready')\n"
+        "time.sleep(30)\n"
+    )
+    control.chmod(0o700)
+
+    async def run():
+        async with codex_text.control_session(str(control), tmp_path):
+            while not started.exists():
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(30)
+
+    async def cancel_inside_finally():
+        task = asyncio.create_task(run())
+        while not started.exists():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(cancel_inside_finally())
+    pid = int(pid_file.read_text())
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        pass
+    else:
+        pytest.fail(f"Control child {pid} survived cancellation")

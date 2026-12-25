@@ -313,3 +313,51 @@ async def test_new_registration_readmission_reacquires_the_same_released_path(cl
     assert accepted.json()["grant"]["allowed_new_paths"] == ["Library/new.md"]
     assert accepted.json()["items"][0]["reservation_id"] == next(iter(old))
     assert accepted.json()["items"][0]["status"] == "pending"
+
+
+async def test_block_ungranted_preserves_cancelled_and_completed_jobs(client, tmp_path):
+    from server.wiki import grants
+
+    root = tmp_path / "vault"
+    root.mkdir()
+    cancelled_job, _ = await proposed(client, root, paths=["Library/cancelled.md"], key="cancelled-key")
+    completed_job, _ = await proposed(client, root, paths=["Library/completed.md"], key="completed-key")
+    queued_job, _ = await proposed(client, root, paths=["Library/queued.md"], key="queued-key")
+    jobs = WikiJobs((await wiki_api.session_manager.db.get_system_agent())["user_id"])
+    assert (await client.post(f"/api/wiki/jobs/{cancelled_job['id']}/cancel", headers=client.headers)).status_code == 200
+    jobs.update(completed_job["id"], status="completed")
+
+    # Simulate a stale registration so all three jobs are ungranted.
+    stale_reg = dict(jobs.registration, registration_generation="other-generation")
+    with jobs.store.connect() as db:
+        grants.block_ungranted(db, stale_reg)
+        assert db.in_transaction
+
+    assert jobs.get(cancelled_job["id"])["status"] == "cancelled"
+    assert jobs.get(completed_job["id"])["status"] == "completed"
+    assert jobs.get(queued_job["id"])["status"] == "failed"
+
+    # Also verify SQL guard rejects overwriting a job cancelled concurrently
+    # between SELECT and UPDATE inside block_ungranted.
+    race_job, _ = await proposed(client, root, paths=["Library/race.md"], key="race-key")
+    original_review_required = grants.review_required
+
+    class RaceConnection:
+        def __init__(self, inner):
+            self._inner = inner
+
+        @property
+        def in_transaction(self):
+            return self._inner.in_transaction
+
+        def execute(self, sql, params=()):
+            if sql.startswith("UPDATE jobs SET status='failed'"):
+                self._inner.execute("UPDATE jobs SET status='cancelled' WHERE id=?", (race_job["id"],))
+            return self._inner.execute(sql, params)
+
+    with jobs.store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        grants.block_ungranted(RaceConnection(db), stale_reg)
+    assert grants.review_required is original_review_required
+    assert jobs.get(race_job["id"])["status"] == "cancelled"
+    assert jobs.get(race_job["id"])["settlement_phase"] == "pending"

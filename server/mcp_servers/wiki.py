@@ -311,7 +311,11 @@ def maintenance_selection(selection_id: str, limit: int | None = None, cursor: s
     eligibility must be rechecked at maintain admission. Expiration rejects
     new admissions but preserves jobs already accepted with this evidence.
     """
-    return call("GET", "maintenance-selections/" + selection_id,
+    try:
+        encoded_selection_id = _host.path_segment(selection_id, "selection_id")
+    except ValueError as err:
+        return {"error": str(err), "status": 422}
+    return call("GET", "maintenance-selections/" + encoded_selection_id,
                 params={key: value for key, value in {"limit": limit, "cursor": cursor}.items() if value is not None})
 
 
@@ -544,7 +548,12 @@ def cancel_job(job_id: str, expected_attempt: int | None = None, expected_vault_
     Supply the attempt and vault from the current job to reject a stale control.
     Previously accepted content and operation receipts are retained.
     """
-    return call("POST", f"jobs/{job_id}/cancel", body={"expected_attempt": expected_attempt, "expected_vault_id": expected_vault_id})
+    try:
+        encoded_job_id = _host.path_segment(job_id, "job_id")
+    except ValueError as err:
+        _host.rejected(str(err))
+        return {"error": str(err), "status": 422}
+    return call("POST", f"jobs/{encoded_job_id}/cancel", body={"expected_attempt": expected_attempt, "expected_vault_id": expected_vault_id})
 
 
 @mcp.tool()
@@ -557,7 +566,12 @@ def retry_job(job_id: str, expected_attempt: int | None = None, expected_vault_i
     An accepted continuation returns to this dispatching request; old chat subscriptions
     do not own its result. Do not pre-review the note merely to resume retained work.
     """
-    return call("POST", f"jobs/{job_id}/retry", body={"expected_attempt": expected_attempt, "expected_vault_id": expected_vault_id})
+    try:
+        encoded_job_id = _host.path_segment(job_id, "job_id")
+    except ValueError as err:
+        _host.rejected(str(err))
+        return {"error": str(err), "status": 422}
+    return call("POST", f"jobs/{encoded_job_id}/retry", body={"expected_attempt": expected_attempt, "expected_vault_id": expected_vault_id})
 
 
 @mcp.tool()
@@ -573,9 +587,15 @@ def jobs(job_id: str | None = None, offset: int = 0, limit: int = 30,
     """
     if job_id and idempotency_key is not None:
         return {"error": "Choose job_id or idempotency_key", "status": 422}
+    path = "jobs"
+    if job_id is not None:
+        try:
+            path = f"jobs/{_host.path_segment(job_id, 'job_id')}"
+        except ValueError as err:
+            return {"error": str(err), "status": 422}
     result = call(
         "GET",
-        f"jobs/{job_id}" if job_id else "jobs",
+        path,
         params={"offset": offset, "limit": limit, "view": view,
                 **({"idempotency_key": idempotency_key} if idempotency_key is not None else {})},
     )

@@ -326,13 +326,13 @@ def evidence(db, job_id):
     return result
 
 
-def cleanup(db):
+def cleanup(db: sqlite3.Connection, *, now: datetime | None = None) -> int:
     """Remove expired unaccepted observations; accepted evidence stays immutable."""
     if not db.in_transaction:
         raise ValueError("Selection cleanup requires an explicit transaction")
     require(db)
     condition = """SELECT id FROM maintenance_selections s WHERE expires_at<=?
                    AND NOT EXISTS(SELECT 1 FROM job_selection_evidence e WHERE e.selection_id=s.id)"""
-    cutoff = utcnow().isoformat()
+    cutoff = (now or utcnow()).isoformat()
     db.execute("DELETE FROM maintenance_selection_items WHERE selection_id IN (" + condition + ")", (cutoff,))
-    db.execute("DELETE FROM maintenance_selections WHERE id IN (" + condition + ")", (cutoff,))
+    return db.execute("DELETE FROM maintenance_selections WHERE id IN (" + condition + ")", (cutoff,)).rowcount

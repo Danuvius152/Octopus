@@ -64,7 +64,7 @@ async def test_agy_ask_post_stream_loss_retires_the_original_relay_calls(
         if middleware.name != "ask":
             return forward
         if scope["method"] == "DELETE":
-            deleted_sessions.append(headers[b"mcp-session-id"].decode())
+            deleted_sessions.append(headers["mcp-session-id"])
         if scope["method"] != "POST" or streaming.is_set():
             return forward
         ended = False

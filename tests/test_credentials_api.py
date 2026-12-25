@@ -783,3 +783,37 @@ async def test_a_claude_signin_credential_belongs_to_the_account(client, monkeyp
         assert decrypt(row["secret_encrypted"], key).startswith("sk-ant-nancy")
     finally:
         deps.set_user_manager(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status_code", "message"), [(404, "no such account"), (401, "A current account is required")])
+async def test_credential_write_maps_user_error_from_data_key_lookup(client, monkeypatch, status_code, message):
+    from server.users import UserError, UserManager
+
+    c, _db = client
+    created = await c.post(
+        "/api/credentials",
+        json={"backend": "claude-code", "label": "Existing", "secret": "orig"},
+        headers=c.headers,
+    )
+    assert created.status_code == 201
+    cid = created.json()["id"]
+
+    async def failing_data_key(self, user_id):
+        raise UserError(message, status_code=status_code)
+
+    monkeypatch.setattr(UserManager, "data_key_for", failing_data_key)
+    post_res = await c.post(
+        "/api/credentials",
+        json={"backend": "claude-code", "label": "New", "secret": "sec"},
+        headers=c.headers,
+    )
+    assert post_res.status_code == status_code
+    assert post_res.json()["detail"] == message
+    patch_res = await c.patch(
+        f"/api/credentials/{cid}",
+        json={"secret": "rotated"},
+        headers=c.headers,
+    )
+    assert patch_res.status_code == status_code
+    assert patch_res.json()["detail"] == message

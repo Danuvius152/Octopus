@@ -405,3 +405,135 @@ class TestServedToolCalls:
         assert "mcp/bg: POST -> 400" in logged[0]
         assert "Missing session ID" in logged[0]
         assert "mcp-session-id=absent" in logged[0]
+
+
+class TestScopeMiddlewareDuplicateHeaders:
+    @pytest.fixture
+    async def mounted(self, tool_owner):
+        import asyncio
+
+        from fastapi import FastAPI
+        from mcp.server.fastmcp import FastMCP
+
+        from tests.callback_api import _own_namespaces
+
+        app = FastAPI()
+        servers = {"cleanup": FastMCP("Duplicate header check")}
+        mcp_http.mount_all(app, servers)
+        ready, release = asyncio.Event(), asyncio.Event()
+        owner_task = asyncio.create_task(_own_namespaces(app, servers, ready, release))
+        try:
+            await asyncio.wait_for(ready.wait(), 3)
+            yield app, servers["cleanup"].session_manager, tool_owner["id"]
+        finally:
+            release.set()
+            await asyncio.wait_for(owner_task, 3)
+
+    @staticmethod
+    async def _send_raw(app, method: str, path: str, headers: list[tuple[bytes, bytes]], body: bytes = b""):
+        messages: list[dict] = []
+        sent_request = False
+
+        async def receive():
+            nonlocal sent_request
+            if not sent_request:
+                sent_request = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            messages.append(message)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": method,
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "root_path": "",
+            "headers": [(b"host", b"127.0.0.1:8000"), *headers],
+            "client": ("127.0.0.1", 12345),
+            "server": ("127.0.0.1", 8000),
+        }
+        await app(scope, receive, send)
+        start = next(m for m in messages if m["type"] == "http.response.start")
+        payload = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
+        return start["status"], dict(start.get("headers") or []), payload
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["POST", "GET", "DELETE"])
+    @pytest.mark.parametrize("order", ["victim_first", "unknown_first"])
+    async def test_duplicate_mcp_session_id_is_rejected_and_preserves_transport(self, mounted, method, order):
+        import json
+
+        app, manager, owner_id = mounted
+        victim_bearer = f"Bearer {mint('victim', user_id=owner_id)}".encode()
+        attacker_bearer = f"Bearer {mint('attacker', user_id=owner_id)}".encode()
+        init_body = json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                       "clientInfo": {"name": "victim", "version": "1"}},
+        }).encode()
+        status, resp_headers, _ = await self._send_raw(
+            app, "POST", "/mcp/cleanup/mcp",
+            [
+                (b"authorization", victim_bearer),
+                (b"accept", b"application/json, text/event-stream"),
+                (b"content-type", b"application/json"),
+            ],
+            init_body,
+        )
+        assert status == 200
+        victim_sid = resp_headers[b"mcp-session-id"]
+        assert victim_sid.decode() in manager._server_instances
+
+        pair = (
+            [(b"mcp-session-id", victim_sid), (b"mcp-session-id", b"unknown-id")]
+            if order == "victim_first"
+            else [(b"mcp-session-id", b"unknown-id"), (b"mcp-session-id", victim_sid)]
+        )
+        status, _, body = await self._send_raw(
+            app, method, "/mcp/cleanup/mcp",
+            [
+                (b"authorization", attacker_bearer),
+                (b"accept", b"application/json, text/event-stream"),
+                (b"content-type", b"application/json"),
+                *pair,
+            ],
+        )
+        assert status == 400
+        assert b"Duplicate" in body
+        assert victim_sid.decode() in manager._server_instances
+
+        # Single foreign session ID remains rejected with 404.
+        status, _, _ = await self._send_raw(
+            app, "DELETE", "/mcp/cleanup/mcp",
+            [(b"authorization", attacker_bearer), (b"mcp-session-id", victim_sid)],
+        )
+        assert status == 404
+        assert victim_sid.decode() in manager._server_instances
+
+        # Single owner DELETE retires the transport normally.
+        status, _, _ = await self._send_raw(
+            app, "DELETE", "/mcp/cleanup/mcp",
+            [(b"authorization", victim_bearer), (b"mcp-session-id", victim_sid)],
+        )
+        assert status == 200
+        assert victim_sid.decode() not in manager._server_instances
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("header_name,first,second", [
+        (b"authorization", b"Bearer a", b"Bearer b"),
+        (b"x-octopus-agy-ask-relay", b"1", b"0"),
+    ])
+    async def test_duplicate_auth_or_relay_header_is_rejected(self, mounted, header_name, first, second):
+        app, _, owner_id = mounted
+        headers = [(header_name, first), (header_name, second)]
+        if header_name != b"authorization":
+            headers.append((b"authorization", f"Bearer {mint('s', user_id=owner_id)}".encode()))
+        status, _, body = await self._send_raw(app, "POST", "/mcp/cleanup/mcp", headers)
+        assert status == 400
+        assert b"Duplicate" in body

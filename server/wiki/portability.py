@@ -10,7 +10,7 @@ from contextlib import closing
 from pathlib import Path
 
 from ..storage_verification import _reader, verify_wiki
-from . import app_trash, job_events, protocols
+from . import app_trash, grants, job_events, protocols
 from . import store as document_storage
 from .event_inbox import read_state
 from .store import WikiError, WikiStore, file_revision, stat_revision
@@ -118,6 +118,22 @@ def rebind_wiki(staging: Path, home: Path, source_home: Path, registration: dict
     with closing(sqlite3.connect(state / "index.sqlite3")) as db, db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA recursive_triggers=ON")
+        db.execute("BEGIN IMMEDIATE")
+        source_root = Path(registration["root"])
+        target_root = Path(restored["root"])
+        reservations = db.execute("SELECT id, path, path_key FROM wiki_path_reservations").fetchall()
+        for row in reservations:
+            expected_source = grants.reservation_path_key(source_root, row["path"])
+            if row["path_key"] != expected_source:
+                raise ValueError("Wiki path reservation belongs to another vault root")
+        if reservations and restored["root"] != registration["root"]:
+            rebound = [
+                (grants.reservation_path_key(target_root, row["path"]), row["id"])
+                for row in reservations
+            ]
+            db.execute("DROP TRIGGER wiki_reservation_transition")
+            db.executemany("UPDATE wiki_path_reservations SET path_key=? WHERE id=?", rebound)
+            db.execute(grants.TRIGGERS["wiki_reservation_transition"])
         db.execute("UPDATE filesystem_state SET root=? WHERE singleton=1", (restored["root"],))
         for identifier, path in db.execute("SELECT id,path FROM document_identities WHERE path IS NOT NULL").fetchall():
             target = _within(root, path)

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts.pytest_capabilities import REQUIREMENTS, reason
 from server.harness import (
     Harness,
     HarnessOneshotError,
@@ -27,10 +28,8 @@ from server.process_groups import (
 from tests.harness_profiles import oneshot_with_builder, process_profile
 
 
+@pytest.mark.skipif(not REQUIREMENTS["linux-procfs"].available(), reason=reason("linux-procfs"))
 async def test_group_exit_accepts_only_exited_members_then_an_empty_group():
-    from scripts.pytest_capabilities import require
-
-    require("linux-procfs")
     with subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True) as child:
         # Keep the sole member waitable so PID 1 and subreaper timing cannot
         # collapse this case into the empty-group control below.

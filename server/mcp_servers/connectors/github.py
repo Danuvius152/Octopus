@@ -31,6 +31,7 @@ if str(_REPO_ROOT) not in sys.path:
 from mcp.server.fastmcp import FastMCP  # noqa: E402
 
 from server.connectors.github import GITHUB_REFRESH_SECONDS  # noqa: E402
+from server.mcp_servers._host import path_segment  # noqa: E402
 from server.mcp_servers.connectors._shared import (  # noqa: E402
     ConnectorContext,
     ConnectorTokenError,
@@ -90,6 +91,24 @@ def _github_retry_delay(response: httpx.Response, attempt: int) -> float | None:
     return max(float(2**attempt), delay if delay is not None else 60.0)
 
 
+def _repo_path(repo: str) -> str:
+    if not isinstance(repo, str):
+        raise ValueError("repo must be owner/name with two nonempty safe segments and no dot segments.")
+    parts = repo.split("/")
+    if len(parts) != 2:
+        raise ValueError("repo must be owner/name with two nonempty safe segments and no dot segments.")
+    try:
+        return "/".join(path_segment(part, "repo") for part in parts)
+    except ValueError as error:
+        raise ValueError("repo must be owner/name with two nonempty safe segments and no dot segments.") from error
+
+
+def _positive_number(number: int) -> int:
+    if type(number) is not int or number <= 0:
+        raise ValueError("issue/PR number must be a positive integer.")
+    return number
+
+
 async def _gh(
     method: str, path: str, *, retry_safe: bool = False,
     operation: str = "", check: str = "Check the original GitHub resource.",
@@ -100,6 +119,8 @@ async def _gh(
     The callback owns fallible resource parsing; tool-level formatting follows
     the single terminal sample and cannot mark malformed input as success.
     """
+    if not path.startswith("/"):
+        raise ValueError("GitHub API path must start with '/'")
     with logical_resource(ctx) as result:
         try:
             info = await asyncio.to_thread(ctx.token_info)
@@ -107,7 +128,7 @@ async def _gh(
             result.error_code = "token"
             return {}, token_failure_message(token_error)
         headers = {**_GH_HEADERS, "Authorization": f"Bearer {info['access_token']}"}
-        url = path if path.startswith("http") else f"{_API}{path}"
+        url = f"{_API}{path}"
         operation = operation or f"{method} {url}"
         r, failure = await request_with_retry(
             method, url, retry_safe=retry_safe, operation=operation,
@@ -186,7 +207,12 @@ def _issue(value: Any) -> Any:
 async def get_issue(repo: str, number: int) -> str:
     """Full issue: title, state, author, labels, and body. `repo` is
     'owner/name'."""
-    data, err = await _gh("GET", f"/repos/{repo}/issues/{number}", retry_safe=True, decode=_issue)
+    try:
+        encoded_repo = _repo_path(repo)
+        issue_number = _positive_number(number)
+    except ValueError as validation_error:
+        return f"Error: {validation_error}"
+    data, err = await _gh("GET", f"/repos/{encoded_repo}/issues/{issue_number}", retry_safe=True, decode=_issue)
     if err:
         return err
     return truncate(to_text(data))
@@ -212,7 +238,12 @@ def _pr(value: Any) -> Any:
 async def get_pr(repo: str, number: int) -> str:
     """Full pull request: title, state, head→base branches, merge state,
     and body. `repo` is 'owner/name'."""
-    data, err = await _gh("GET", f"/repos/{repo}/pulls/{number}", retry_safe=True, decode=_pr)
+    try:
+        encoded_repo = _repo_path(repo)
+        pr_number = _positive_number(number)
+    except ValueError as validation_error:
+        return f"Error: {validation_error}"
+    data, err = await _gh("GET", f"/repos/{encoded_repo}/pulls/{pr_number}", retry_safe=True, decode=_pr)
     if err:
         return err
     return truncate(to_text(data))
@@ -261,13 +292,13 @@ def _file_content(data: Any) -> Any:
 async def get_file(repo: str, path: str, ref: str | None = None) -> str:
     """Read a file's text from a repo. `repo` is 'owner/name'; `path` is a raw
     repository-relative path (empty lists the root); `ref` is a branch/tag/sha."""
-    repo_parts = repo.split("/")
-    if len(repo_parts) != 2 or any(part in {"", ".", ".."} for part in repo_parts):
-        return "Error: repo must be owner/name with two nonempty segments and no dot segments."
+    try:
+        encoded_repo = _repo_path(repo)
+    except ValueError as validation_error:
+        return f"Error: {validation_error}"
     path_parts = path.split("/")
-    if path and any(part in {"", ".", ".."} for part in path_parts):
+    if path and any(part in {"", ".", ".."} or "\\" in part or any(ord(ch) < 32 or ord(ch) == 127 for ch in part) for part in path_parts):
         return "Error: path must be repository-relative with no empty or dot segments."
-    encoded_repo = "/".join(quote(part, safe="") for part in repo_parts)
     encoded_path = "/".join(quote(part, safe="") for part in path_parts)
     params = {"ref": ref} if ref else None
     data, err = await _gh("GET", f"/repos/{encoded_repo}/contents/{encoded_path}", retry_safe=True, decode=_file_content, params=params)
@@ -335,8 +366,12 @@ def _issue_receipt(value: Any, repo: str) -> dict:
 async def create_issue(repo: str, title: str, body: str = "") -> str:
     """Open a new issue. This WRITES to GitHub — explain what you're filing
     before calling. `repo` is 'owner/name'."""
+    try:
+        encoded_repo = _repo_path(repo)
+    except ValueError as validation_error:
+        return f"Error: {validation_error}"
     data, err = await _gh(
-        "POST", f"/repos/{repo}/issues", json={"title": title, "body": body},
+        "POST", f"/repos/{encoded_repo}/issues", json={"title": title, "body": body},
         decode=lambda value: _issue_receipt(value, repo),
         operation=f"create_issue repo={repo!r} title={title!r}",
         check=f"Check issues in https://github.com/{repo}/issues for the original title and body.",
@@ -350,11 +385,16 @@ async def create_issue(repo: str, title: str, body: str = "") -> str:
 async def comment(repo: str, number: int, body: str) -> str:
     """Comment on an issue or PR. This WRITES to GitHub. `repo` is
     'owner/name'; `number` is the issue/PR number."""
+    try:
+        encoded_repo = _repo_path(repo)
+        issue_number = _positive_number(number)
+    except ValueError as validation_error:
+        return f"Error: {validation_error}"
     data, err = await _gh(
-        "POST", f"/repos/{repo}/issues/{number}/comments", json={"body": body},
-        decode=lambda value: {"created": True, "url": _receipt_url(object_data(value), repo, number, comment=True)},
-        operation=f"comment repo={repo!r} number={number} body={body!r}",
-        check=f"Check comments on https://github.com/{repo}/issues/{number} for the original text.",
+        "POST", f"/repos/{encoded_repo}/issues/{issue_number}/comments", json={"body": body},
+        decode=lambda value: {"created": True, "url": _receipt_url(object_data(value), repo, issue_number, comment=True)},
+        operation=f"comment repo={repo!r} number={issue_number} body={body!r}",
+        check=f"Check comments on https://github.com/{repo}/issues/{issue_number} for the original text.",
     )
     if err:
         return err

@@ -490,7 +490,7 @@ class LifecycleMixin(SessionManagerBase):
                     if self._schedule_runner is not None:
                         await self._schedule_runner.suspend_agent(agent_id)
                     await self.evict_agent_sessions(agent_id)
-                    await manager.archive_agent(agent_id)
+                    await manager.archive_agent(agent_id, user_id=user_id)
                     result = await manager.get_agent(agent_id, user_id)
                     if result is None:
                         raise AgentError("Agent not found")
@@ -1287,6 +1287,18 @@ class LifecycleMixin(SessionManagerBase):
             raise RestoreRefused("Session not found", 404)
         return binding
 
+    def _prune_browser_restorations(self) -> None:
+        limit = self._MAX_BROWSER_RESTORATIONS
+        if len(self._browser_restorations) <= limit:
+            return
+        terminal_ids = [
+            op_id for op_id, rec in self._browser_restorations.items()
+            if rec.state != "running" and rec.task is None
+        ]
+        excess = len(terminal_ids) - limit
+        for op_id in terminal_ids[:max(0, excess)]:
+            self._browser_restorations.pop(op_id, None)
+
     def _browser_restore_record(self, session_id: str, user_id: str | None, operation_id: str) -> RestoreOperation | None:
         record = self._browser_restorations.get(operation_id)
         if record is not None and (record.actor, record.session_id) != (user_id, session_id):
@@ -1320,6 +1332,7 @@ class LifecycleMixin(SessionManagerBase):
         if record is None and seal:
             record = RestoreOperation(user_id, session_id, request.service_generation, "sealed")
             self._browser_restorations[request.operation_id] = record
+            self._prune_browser_restorations()
         return self._browser_restore_status(request.operation_id, record)
 
     async def browser_restore(self, session_id: str, user_id: str | None,
@@ -1339,8 +1352,10 @@ class LifecycleMixin(SessionManagerBase):
             if record is None:
                 record = RestoreOperation(user_id, session_id, request.service_generation, "running")
                 self._browser_restorations[request.operation_id] = record
+                self._prune_browser_restorations()
                 if (user_id, session_id) in self._active_browser_restorations:
                     record.state, record.status_code, record.message = "finished", 409, "Another restoration is still running"
+                    self._prune_browser_restorations()
                 else:
                     self._active_browser_restorations[user_id, session_id] = request.operation_id
 
@@ -1367,6 +1382,10 @@ class LifecycleMixin(SessionManagerBase):
                             original.status_code, original.message = result
                         if self._active_browser_restorations.get((user_id, session_id)) == request.operation_id:
                             self._active_browser_restorations.pop((user_id, session_id))
+                        if self._browser_restorations.get(request.operation_id) is original:
+                            self._browser_restorations.pop(request.operation_id, None)
+                            self._browser_restorations[request.operation_id] = original
+                        self._prune_browser_restorations()
 
                     task.add_done_callback(ended)
                     self._own_task(task)

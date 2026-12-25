@@ -1538,3 +1538,50 @@ async def test_shutdown_cleanup_failure_is_reported_without_claiming_next_job(jo
         # Release the test's completed failed-owner metadata after observing
         # the public failure; no running curator or writer is discarded.
         worker.tasks.clear()
+
+
+async def test_reused_material_commits_completed_atomically_without_waking_worker(jobs, monkeypatch):
+    from server.wiki import jobs as wiki_jobs
+
+    history = WikiHistory(jobs.store)
+    history.write("Library/existing.md", b"Reusable exact material", None, "human", "create")
+    wakes: list[str | None] = []
+    monkeypatch.setattr(wiki_jobs.worker, "wake", wakes.append)
+
+    reused = jobs.maintain("reuse-atomic", "Reusable exact material", "organize", [], None, [], "human")
+    assert reused["status"] == "completed"
+    assert reused["state_version"] == 1
+    assert reused["settlement_phase"] == "none"
+    assert wakes == []
+
+
+async def test_worker_grant_mismatch_does_not_overwrite_concurrently_cancelled_job(jobs, monkeypatch):
+    from server.wiki.jobs import WikiWorker
+    from server.wiki.registry import registry
+
+    history = WikiHistory(jobs.store)
+    history.write("Library/note.md", b"# Note\ncontent\n", None, "human", "create")
+    job = jobs.maintain("cancel-vs-grant-mismatch", "", "check", ["Library/note.md"], None, [], "human")
+    assert jobs.next_queued() == job["id"]
+
+    # Rotate the registration generation so the job's grant is stale while the
+    # worker holds the current registration.
+    config = registry.config(jobs.user_id)
+    registry.configure(jobs.user_id, jobs.store.root, config["curator_agent_id"], app_id="other-app")
+    current_jobs = WikiJobs(jobs.user_id)
+
+    original_update = current_jobs.update
+    def cancel_then_update(*args, **kwargs):
+        with current_jobs.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE jobs SET status='cancelled' WHERE id=?", (job["id"],))
+        return original_update(*args, **kwargs)
+
+    monkeypatch.setattr(current_jobs, "update", cancel_then_update)
+    worker = WikiWorker()
+    worker.manager = wiki_api.session_manager
+    await worker._process(current_jobs, job["id"])
+
+    current = current_jobs.get(job["id"])
+    assert current["status"] == "cancelled"
+    assert current["settlement_phase"] == "pending"

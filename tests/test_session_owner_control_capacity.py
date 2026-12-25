@@ -145,7 +145,7 @@ async def test_full_control_capacity_releases_original_waiters_after_owner_failu
 
     async def control(kind):
         if kind == "runtime":
-            return await manager.interrupt(session.id)
+            return await manager.resume_dispatch(session.id)
         return await manager.answer_question(session.id, question_id, [{"selected": ["B"]}])
 
     async def drain_original_owners():
@@ -261,4 +261,121 @@ async def test_full_control_capacity_releases_original_waiters_after_owner_failu
         await asyncio.wait_for(asyncio.gather(
             *(task for task in waiting if task is not None), return_exceptions=True,
         ), 3)
+        await asyncio.wait_for(manager.close_session_owners(), 3)
+
+
+async def test_urgent_controls_bypass_full_control_mailbox_and_preempt_queued_controls(
+    question_host, monkeypatch,
+):
+    from server.sessions.owner_runtime import (
+        CancelRequest,
+        CloseExecution,
+        CloseWork,
+        Interrupt,
+        Resume,
+    )
+
+    manager, session, _client, _events = question_host
+    receipt = await manager.start_message(
+        session.id, "Active turn for urgent bypass", source="bg",
+        request_id="urgent-bypass-active-input",
+    )
+    assert receipt.accepted
+    owner = manager._session_owners[id(session)]
+    async with asyncio.timeout(2):
+        while owner.runtime.current is None:
+            await asyncio.sleep(0.01)
+    # Hold the owner loop so queued controls accumulate in _controls.
+    read_started = asyncio.Event()
+    release_read = asyncio.Event()
+    original_has_notice = manager.db.has_delivery_notice
+
+    async def hold_owner(session_id, delivery_id):
+        if session_id == session.id and delivery_id == "hold-urgent-bypass":
+            read_started.set()
+            await release_read.wait()
+        return await original_has_notice(session_id, delivery_id)
+
+    monkeypatch.setattr(manager.db, "has_delivery_notice", hold_owner)
+    hold_notice = asyncio.create_task(manager.retain_result_notice(
+        session.id, "hold-urgent-bypass", "Hold owner loop to saturate control mailbox",
+    ))
+    queued_controls: list[asyncio.Task] = []
+    non_urgent_waiter: asyncio.Task | None = None
+    urgent_tasks: dict[str, asyncio.Task] = {}
+    entered_wait = asyncio.Event()
+    original_wait = owner._control_space.wait
+
+    async def observe_wait():
+        entered_wait.set()
+        return await original_wait()
+
+    monkeypatch.setattr(owner._control_space, "wait", observe_wait)
+    handled_order: list[str] = []
+    original_handle = owner.runtime.handle
+
+    async def observe_handle(command, *, stop=None):
+        handled_order.append(type(command).__name__)
+        return await original_handle(command, stop=stop)
+
+    monkeypatch.setattr(owner.runtime, "handle", observe_handle)
+    try:
+        await asyncio.wait_for(read_started.wait(), 2)
+        # Fill control mailbox with 256 non-urgent controls.
+        queued_controls = [
+            asyncio.create_task(owner.call_runtime(Resume(resume_queue=False)))
+            for _ in range(256)
+        ]
+        # Allow tasks to enqueue into _controls.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert owner._control_count == 256
+
+        # Non-urgent control must wait on _control_space.
+        non_urgent_waiter = asyncio.create_task(owner.call_runtime(Resume(resume_queue=False)))
+        await asyncio.wait_for(entered_wait.wait(), 2)
+        assert not non_urgent_waiter.done()
+
+        # Urgent controls bypass _control_space immediately even while mailbox is full.
+        execution = owner.runtime.current
+        assert execution is not None
+        urgent_tasks["interrupt"] = asyncio.create_task(owner.call_runtime(Interrupt()))
+        urgent_tasks["close_work"] = asyncio.create_task(owner.call_runtime(CloseWork("nonexistent-work")))
+        urgent_tasks["cancel_active"] = asyncio.create_task(
+            owner.call_runtime(CancelRequest(execution.request.request_id))
+        )
+        urgent_tasks["close_exec"] = asyncio.create_task(owner.call_runtime(CloseExecution("shutdown")))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+        # All four urgent controls must already be queued in _controls with count 260,
+        # without having entered _control_space.wait().
+        assert owner._control_count == 260, f"expected 260 queued controls, got {owner._control_count}"
+        assert owner.stop_waiting
+
+        # Release the owner loop; all urgent and queued controls must drain cleanly.
+        release_read.set()
+        await asyncio.wait_for(asyncio.gather(
+            hold_notice, *urgent_tasks.values(), *queued_controls, non_urgent_waiter,
+            return_exceptions=True,
+        ), 5)
+        for name, task in urgent_tasks.items():
+            assert task.done() and not task.cancelled(), f"{name} did not finish"
+            assert task.exception() is None, f"{name} raised {task.exception()!r}"
+        assert non_urgent_waiter.done()
+        assert handled_order[:4] == ["Interrupt", "CancelRequest", "CloseWork", "CloseExecution"], (
+            f"expected urgent controls to preempt queued Resume controls, got {handled_order[:6]}"
+        )
+        assert set(handled_order[:4]) == {"Interrupt", "CancelRequest", "CloseWork", "CloseExecution"}
+        assert "Resume" not in handled_order[:4]
+    finally:
+        release_read.set()
+        for task in (hold_notice, non_urgent_waiter, *urgent_tasks.values(), *queued_controls):
+            if task is not None and not task.done():
+                task.cancel()
+        await asyncio.gather(
+            *(task for task in (hold_notice, non_urgent_waiter, *urgent_tasks.values(), *queued_controls)
+              if task is not None),
+            return_exceptions=True,
+        )
         await asyncio.wait_for(manager.close_session_owners(), 3)

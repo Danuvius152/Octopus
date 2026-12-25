@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 import tomllib
 from pathlib import Path
@@ -14,6 +15,7 @@ from typing import Any
 from ..codex_identity import select_home
 from . import spawn
 from .events import HarnessCredential
+from .fork import require_safe_native_session_id
 from .harness import Harness
 from .login import LoginMethod, OAuthCompletion, OAuthCredentialWriter
 from .model_settings import ModelOption, ModelSettings
@@ -405,6 +407,9 @@ def _codex_sessions_dir(credential: HarnessCredential | None) -> Path:
     return Path(home) / "sessions"
 
 
+_LEGACY_ROLLOUT_TIMESTAMP = re.compile(r"rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}", re.ASCII)
+
+
 async def _cleanup_legacy_fork(
     working_dir: str,  # unused: rollouts live under CODEX_HOME, not the cwd
     resume_id_hint: str | None,
@@ -418,29 +423,34 @@ async def _cleanup_legacy_fork(
     named by the hint exists)."""
     if not resume_id_hint:
         return
+    safe_hint = require_safe_native_session_id(resume_id_hint, label="Codex resume_id_hint")
     sessions = _codex_sessions_dir(credential)
     # The caller minted this id for the incomplete fork, so exact id suffixes
     # identify its artifacts without reading a possibly unreadable transcript.
     # Include the old filename format for copies made by earlier versions.
     if not sessions.is_dir():
         return
-    patterns = (
-        f"rollout-????-??-??T??-??-??-{resume_id_hint}.jsonl",
-        f"rollout-fork-{resume_id_hint}.jsonl",
-    )
-    for copied in (p for pattern in patterns for p in sessions.rglob(pattern)):
-        try:
-            copied.unlink()
-        except FileNotFoundError:
-            pass  # already gone — idempotent
-        except OSError:
-            # RE-RAISE: a returning cleanup is read as success and the caller
-            # then deletes the DB row, which would strand this rollout. Keep the
-            # row by surfacing the failure for a later retry.
-            logger.exception(
-                "fork %s: failed to remove copied rollout %s", fork_id, copied
-            )
-            raise
+    exact_legacy = f"rollout-fork-{safe_hint}.jsonl"
+    suffix = f"-{safe_hint}.jsonl"
+    for root, _, files in os.walk(sessions, followlinks=False):
+        for name in files:
+            if name != exact_legacy and not (
+                name.endswith(suffix) and _LEGACY_ROLLOUT_TIMESTAMP.fullmatch(name[:-len(suffix)]) is not None
+            ):
+                continue
+            copied = Path(root) / name
+            try:
+                copied.unlink()
+            except FileNotFoundError:
+                pass  # already gone — idempotent
+            except OSError:
+                # RE-RAISE: a returning cleanup is read as success and the caller
+                # then deletes the DB row, which would strand this rollout. Keep the
+                # row by surfacing the failure for a later retry.
+                logger.exception(
+                    "fork %s: failed to remove copied rollout %s", fork_id, copied
+                )
+                raise
 
 
 # ------------------------------------------------------------------ login driver

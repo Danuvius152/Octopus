@@ -40,7 +40,7 @@ async def list_models(request: Callable[[str, dict[str, Any]], Awaitable[dict[st
         if not isinstance(cursor, str) or not cursor or cursor in cursors:
             raise NativeProtocolError("Codex model catalog returned an invalid cursor")
         cursors.add(cursor)
-        params["cursor"] = cursor
+        params = {"includeHidden": True, "cursor": cursor}
 
 
 class NativeRpcError(NativeProtocolError):

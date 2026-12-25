@@ -150,3 +150,24 @@ it.each(["current", "reconnect", "token", "account"])("handles a successful rewi
   expect(fetcher.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
   sessions.disconnect(second);
 });
+
+it("exposes dialog semantics and closes on Escape while ignoring IME Escape", async () => {
+  useSessionStore.getState().setToken("fork-escape");
+  useSessionStore.setState({ dispatchGeneration: "service", activeSessionId: "parent", mainView: "chat" });
+  vi.stubGlobal("fetch", vi.fn(async (url: string) =>
+    url.includes("fork-preview") ? Response.json(makePreview()) : Response.json({ messages: [] })));
+  const onClose = vi.fn();
+  render(<ForkDialog sessionId="parent" parentName="Parent" initialSeq={2} onClose={onClose} onForked={vi.fn()} />);
+
+  const dialog = screen.getByRole("dialog");
+  expect(dialog).toHaveAttribute("aria-modal", "true");
+  expect(dialog).toHaveAttribute("data-testid", "fork-dialog");
+
+  for (const ime of [{ isComposing: true, keyCode: 27 }, { isComposing: false, keyCode: 229 }]) {
+    fireEvent(dialog, new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true, ...ime }));
+  }
+  expect(onClose).not.toHaveBeenCalled();
+
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  expect(onClose).toHaveBeenCalledOnce();
+});

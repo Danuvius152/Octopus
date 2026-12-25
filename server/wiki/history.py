@@ -10,11 +10,21 @@ import os
 import tempfile
 import threading
 import uuid
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from ..fs_sync import sync_directory
-from . import app_trash, history_restore, job_items, origins, protocols, source_bindings
+from . import (
+    app_trash,
+    history_restore,
+    job_items,
+    origins,
+    protocols,
+    source_bindings,
+    storage,
+)
 from .storage import file_effect
 from .store import (
     DocumentTooLarge,
@@ -218,7 +228,7 @@ class WikiHistory:
             yield
 
     @contextlib.contextmanager
-    def _under_existing_lock(self, handle):
+    def _under_existing_lock(self, handle: Any) -> Iterator[None]:
         """The app bridge transfers its already-held exclusive flock to a worker."""
         if handle.closed:
             raise RuntimeError("The external vault lock has already been released")
@@ -238,7 +248,7 @@ class WikiHistory:
             yield
 
     @contextlib.contextmanager
-    def _locked(self, *, shared=False):
+    def _locked(self, *, shared: bool = False) -> Iterator[None]:
         held: dict[str, bool] = getattr(_owners, "held", {})
         key = str(self.state.resolve())
         if key in held:
@@ -246,7 +256,11 @@ class WikiHistory:
                 raise RuntimeError("An exclusive vault lock is required; shared lock upgrades are forbidden")
             yield
             return
-        with (self.state / "vault.lock").open("a+b") as handle:
+        try:
+            handle = storage.open_lock_file(self.state / "vault.lock")
+        except OSError as exc:
+            raise WikiError("Wiki vault lock unavailable; state retained", 503) from exc
+        with handle:
             fcntl.flock(handle, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
             _owners.held = held | {key: shared}
             try:
@@ -342,6 +356,8 @@ class WikiHistory:
             "created_at": datetime.now(UTC).isoformat(),
         }
         with self._connection(transaction) as db:
+            if not db.in_transaction:
+                db.execute("BEGIN IMMEDIATE")
             if publication:
                 from . import grants
 
@@ -454,6 +470,8 @@ class WikiHistory:
 
     def status(self, change_id, value, *, transaction=None):
         with self._connection(transaction) as db:
+            if not db.in_transaction:
+                db.execute("BEGIN IMMEDIATE")
             db.execute("UPDATE changes SET status=? WHERE id=?", (value, change_id))
             if value == "applied":
                 change = db.execute(
@@ -489,6 +507,7 @@ class WikiHistory:
 
     def restore_effect(self, change_id, stamp=None, *, parent=None, rejected=False):
         with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             if rejected:
                 db.execute("UPDATE changes SET status='rejected' WHERE id=? AND status='prepared'", (change_id,))
             else:
@@ -636,6 +655,7 @@ class WikiHistory:
             return False
         original, side = restore.groups()
         with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             previous = db.execute("""SELECT c.*,t.document_id FROM changes c JOIN change_retention t ON t.change_id=c.id
                 WHERE c.id=?""", (original,)).fetchone()
             if (previous is None or previous[f"{side}_hash"] != row["after_hash"]
@@ -945,6 +965,7 @@ class WikiHistory:
         if raw is not None and history_text(relative):
             try:
                 with self.store.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
                     if publication:
                         self.store.require_indexed(db, relative)
                         db.execute("UPDATE job_publications SET indexed=1 WHERE change_id=?", (row["id"],))
@@ -961,6 +982,7 @@ class WikiHistory:
                 raise
         elif raw is None:
             with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
                 # An external replacement can prevent status() from detaching
                 # the path. Retiring its old projection still invalidates pages.
                 self.store._remove_projection(db, relative)
@@ -1309,6 +1331,7 @@ class WikiHistory:
     def resolve_proposals(self, change_ids):
         with self.locked():
             with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
                 self._resolve_proposals(db, change_ids)
 
     @staticmethod
@@ -1343,6 +1366,7 @@ class WikiHistory:
         self.store.synchronize()
         result = {}
         with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             for relative in self.text_paths() if paths is None else paths:
                 path = self.store.path(relative)
                 if not history_text(relative) or not path.is_file():
@@ -1580,6 +1604,7 @@ class WikiHistory:
             source_plans=policies,
         )
         with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             for old, new in moves:
                 expected = before[old]["document_id"]
                 source = db.execute("SELECT id FROM document_identities WHERE path=?", (old,)).fetchone()
@@ -1702,6 +1727,8 @@ class WikiHistory:
             )
             if raw is None and not any(old == relative for old, _ in moves):
                 with self._connection(transaction) as db:
+                    if not db.in_transaction:
+                        db.execute("BEGIN IMMEDIATE")
                     # The event stream may have moved a successor here since
                     # the deletion snapshot. Only the original binding ends.
                     if db.execute("SELECT 1 FROM document_identities WHERE path=? AND id=?",
@@ -1709,6 +1736,8 @@ class WikiHistory:
                         self.store.detach_path(db, relative)
             elif raw is not None:
                 with self._connection(transaction) as db:
+                    if not db.in_transaction:
+                        db.execute("BEGIN IMMEDIATE")
                     self.store._index(db, relative, raw=raw)
                     if verifies_destination:
                         app_trash.verify_destination(self.store, entry)

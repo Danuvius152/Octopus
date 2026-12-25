@@ -291,6 +291,10 @@ def update_schedule(
     api, sid, hdrs = ctx
     if not (schedule_id or "").strip():
         return "Error: `schedule_id` is required — call mcp__schedule__list first."
+    try:
+        encoded_schedule_id = _host.path_segment(schedule_id.strip(" "), "schedule_id")
+    except ValueError as err:
+        return _host.rejected(f"Error: {err}")
 
     body: dict[str, Any] = {}
     for key, value in (
@@ -314,7 +318,7 @@ def update_schedule(
     try:
         with _host.observe_write() as observe:
             r = observe(httpx.patch(
-                f"{api}/api/sessions/{sid}/schedules/{schedule_id.strip()}", json=body, headers=hdrs, timeout=_TIMEOUT,
+                f"{api}/api/sessions/{sid}/schedules/{encoded_schedule_id}", json=body, headers=hdrs, timeout=_TIMEOUT,
             ))
     except httpx.HTTPError as e:
         return f"Error: failed to reach Octopus to update the schedule: {e}"
@@ -344,11 +348,15 @@ def delete_schedule(schedule_id: str) -> str:
     api, sid, hdrs = ctx
     if not (schedule_id or "").strip():
         return "Error: `schedule_id` is required — call mcp__schedule__list first."
+    try:
+        encoded_schedule_id = _host.path_segment(schedule_id.strip(" "), "schedule_id")
+    except ValueError as err:
+        return _host.rejected(f"Error: {err}")
 
     try:
         with _host.observe_write() as observe:
             r = observe(httpx.delete(
-                f"{api}/api/sessions/{sid}/schedules/{schedule_id.strip()}", headers=hdrs, timeout=_TIMEOUT,
+                f"{api}/api/sessions/{sid}/schedules/{encoded_schedule_id}", headers=hdrs, timeout=_TIMEOUT,
             ))
     except httpx.HTTPError as e:
         return f"Error: failed to reach Octopus to delete the schedule: {e}"

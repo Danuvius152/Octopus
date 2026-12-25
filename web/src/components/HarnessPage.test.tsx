@@ -546,3 +546,65 @@ it.each([
   expect(screen.getByRole("button", { name: "Back" })).toBeVisible();
   expect(screen.getAllByRole("button", { name: "Close" }).length).toBeGreaterThan(0);
 });
+
+it("clears reauthId, label, and code when returning to the backend chooser after a re-auth error", async () => {
+  const expired: CredentialInfo = {
+    id: "cred-old",
+    label: "Old Cred",
+    backend: "claude-code",
+    auth_type: "oauth",
+    created_at: "now",
+    status: "needs_reconnect",
+    needs_reconnect: true,
+  };
+  let startCount = 0;
+  let completedBody: Record<string, unknown> | null = null;
+  let codexStartBody: Record<string, unknown> | null = null;
+  vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(url);
+    if (path.endsWith("/oauth/start")) {
+      startCount++;
+      if (startCount === 1 || startCount === 3) return Response.json({ detail: "Temporary start failure" }, { status: 503 });
+      return Response.json({ login_id: "fresh-claude", device_url: "https://claude.ai/oauth/authorize" });
+    }
+    if (path.endsWith("/oauth/complete")) {
+      completedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return Response.json({ id: "cred-new" });
+    }
+    if (path.endsWith("/codex/start")) {
+      codexStartBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return Response.json({ login_id: "fresh-codex" });
+    }
+    return Response.json([expired]);
+  }));
+
+  await act(async () => { render(<HarnessPage onToggleSidebar={() => {}} />); });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Re-authorize →" })); });
+  expect(screen.getByText(/Temporary start failure/)).toBeVisible();
+
+  fireEvent.click(screen.getByRole("button", { name: "Back" }));
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: /Claude Code.*Sign in with Anthropic/ })); });
+  expect(screen.getByLabelText("Label")).toHaveValue("");
+  expect(screen.getByLabelText("Code from browser")).toHaveValue("");
+
+  fireEvent.change(screen.getByLabelText("Label"), { target: { value: "Fresh Claude" } });
+  fireEvent.change(screen.getByLabelText("Code from browser"), { target: { value: "fresh-code" } });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Finish sign-in" })); });
+  expect(completedBody).toEqual({
+    login_id: "fresh-claude",
+    code: "fresh-code",
+    label: "Fresh Claude",
+    credential_id: null,
+  });
+
+  // Also ensure Codex chooser path starts with empty label and null reauth_credential_id.
+  fireEvent.click(screen.getAllByRole("button", { name: "Close" })[0]);
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Re-authorize →" })); });
+  expect(screen.getByText(/Temporary start failure/)).not.toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Back" }));
+  fireEvent.click(screen.getByRole("button", { name: /Codex.*Sign in with ChatGPT/ }));
+  expect(screen.getByLabelText("Label")).toHaveValue("");
+  fireEvent.change(screen.getByLabelText("Label"), { target: { value: "Fresh Codex" } });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Continue" })); });
+  expect(codexStartBody).toEqual({ label: "Fresh Codex", reauth_credential_id: null });
+});

@@ -8,13 +8,31 @@ import json
 import os
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
+if TYPE_CHECKING or __package__:
+    from .codex_rpc import FRAME_LIMIT_BYTES, NativeProtocolError, list_models
+else:
+    import importlib.util
+
+    _rpc_spec = importlib.util.spec_from_file_location(
+        "_codex_rpc", Path(__file__).with_name("codex_rpc.py")
+    )
+    assert _rpc_spec is not None and _rpc_spec.loader is not None
+    _rpc_mod = importlib.util.module_from_spec(_rpc_spec)
+    sys.modules[_rpc_spec.name] = _rpc_mod
+    _rpc_spec.loader.exec_module(_rpc_mod)
+    FRAME_LIMIT_BYTES = _rpc_mod.FRAME_LIMIT_BYTES
+    NativeProtocolError = _rpc_mod.NativeProtocolError
+    list_models = _rpc_mod.list_models
+
 RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses"
+_ALLOWED_CONTROL_METHODS = frozenset({"getAuthStatus", "model/list", "config/read"})
+ControlRequest = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
 
 
 def response_events(response: httpx.Response) -> Iterator[dict[str, Any]]:
@@ -57,40 +75,86 @@ async def initialize_control(proc: asyncio.subprocess.Process) -> None:
     await proc.stdin.drain()
 
 
-async def native(binary: str, home: Path, method: str, params: dict) -> dict:
-    """Read native settings or refresh native auth; never start a model thread.
+@contextlib.asynccontextmanager
+async def control_session(binary: str, home: Path) -> AsyncIterator[ControlRequest]:
+    """Own one `codex app-server` control connection across sequential reads.
 
     The common one-shot process group owns this child as well. No separate
     OAuth writer or model/tool execution is installed in this control client.
     """
-    if method not in {"getAuthStatus", "model/list", "config/read"}:
-        raise ValueError("Unsupported one-shot native control operation")
     with tempfile.TemporaryDirectory(prefix="octopus-text-control-") as cwd:
         proc = await asyncio.create_subprocess_exec(
             binary, "app-server", cwd=cwd, env={**os.environ, "CODEX_HOME": str(home)},
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-            limit=1024 * 1024,
+            limit=FRAME_LIMIT_BYTES,
         )
         try:
             async with asyncio.timeout(30):
                 await initialize_control(proc)
-                return await control_request(proc, 2, method, params)
+            identifier = 1
+
+            async def request(method: str, params: dict[str, Any]) -> dict[str, Any]:
+                nonlocal identifier
+                if method not in _ALLOWED_CONTROL_METHODS:
+                    raise ValueError("Unsupported one-shot native control operation")
+                identifier += 1
+                async with asyncio.timeout(30):
+                    return await control_request(proc, identifier, method, params)
+
+            yield request
         finally:
+            pending_cancel: BaseException | None = None
+            if proc.stdin is not None and not proc.stdin.is_closing():
+                with contextlib.suppress(OSError):
+                    proc.stdin.close()
+            if proc.returncode is None:
+                try:
+                    await asyncio.wait_for(proc.wait(), 0.5)
+                except TimeoutError:
+                    pass
+                except BaseException as exc:
+                    pending_cancel = exc
             if proc.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
                     proc.terminate()
-            try:
-                await asyncio.wait_for(proc.wait(), 2)
-            except TimeoutError:
-                with contextlib.suppress(ProcessLookupError):
-                    proc.kill()
-                await proc.wait()
+                try:
+                    await asyncio.wait_for(proc.wait(), 2)
+                except TimeoutError:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                    await proc.wait()
+            if pending_cancel is not None:
+                raise pending_cancel
 
 
-def credentials(binary: str, home: Path, *, refresh: bool = False) -> tuple[str, str | None]:
+async def _native_default(binary: str, home: Path, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    """Read native settings or refresh native auth; never start a model thread."""
+    if method not in _ALLOWED_CONTROL_METHODS:
+        raise ValueError("Unsupported one-shot native control operation")
+    async with control_session(binary, home) as request:
+        return await request(method, params)
+
+
+native: Callable[[str, Path, str, dict[str, Any]], Awaitable[dict[str, Any]]] = _native_default
+
+
+@contextlib.asynccontextmanager
+async def _control_requester(binary: str, home: Path) -> AsyncIterator[ControlRequest]:
+    if native is _native_default:
+        async with control_session(binary, home) as session_request:
+            yield session_request
+        return
+
+    async def invoke(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        return await native(binary, home, method, params)
+
+    yield invoke
+
+
+async def _credentials_with(request: ControlRequest, *, refresh: bool = False) -> tuple[str, str | None]:
     # This installed native control operation resolves the selected keystore
     # itself. Never infer native storage selection from a leftover auth.json.
-    data = asyncio.run(native(binary, home, "getAuthStatus", {"includeToken": True, "refreshToken": refresh}))
+    data = await request("getAuthStatus", {"includeToken": True, "refreshToken": refresh})
     if not isinstance(data, dict) or data.get("authMethod") != "chatgpt":
         raise ValueError("A managed ChatGPT subscription login is required")
     token = data.get("authToken")
@@ -108,21 +172,46 @@ def credentials(binary: str, home: Path, *, refresh: bool = False) -> tuple[str,
     return token, account
 
 
-def resolve_and_complete(client: httpx.Client, *, home: Path, binary: str, prompt: str,
-                         model: str, effort: str | None = None, tier: str = "default") -> str:
-    captured = credentials(binary, home)
+def credentials(binary: str, home: Path, *, refresh: bool = False) -> tuple[str, str | None]:
+    async def run() -> tuple[str, str | None]:
+        async with _control_requester(binary, home) as request:
+            return await _credentials_with(request, refresh=refresh)
+
+    return asyncio.run(run())
+
+
+async def _resolve_and_complete_with(
+    client: httpx.Client, *, request: ControlRequest, prompt: str,
+    model: str, effort: str | None = None, tier: str = "default",
+) -> str:
+    captured = await _credentials_with(request)
     try:
-        return complete(client, token=captured[0], account=captured[1], prompt=prompt,
-                        model=model, effort=effort, tier=tier)
+        return complete(
+            client, token=captured[0], account=captured[1], prompt=prompt,
+            model=model, effort=effort, tier=tier,
+        )
     except httpx.HTTPStatusError as error:
         if error.response.status_code != 401:
             raise
     # A concurrent native refresh or reauthorization takes precedence. Only a
     # rejected, still-current login asks Codex to refresh its own auth store.
-    current = credentials(binary, home)
-    token, account = credentials(binary, home, refresh=True) if current == captured else current
-    return complete(client, token=token, account=account, prompt=prompt,
-                    model=model, effort=effort, tier=tier)
+    current = await _credentials_with(request)
+    token, account = await _credentials_with(request, refresh=True) if current == captured else current
+    return complete(
+        client, token=token, account=account, prompt=prompt,
+        model=model, effort=effort, tier=tier,
+    )
+
+
+def resolve_and_complete(client: httpx.Client, *, home: Path, binary: str, prompt: str,
+                         model: str, effort: str | None = None, tier: str = "default") -> str:
+    async def run() -> str:
+        async with _control_requester(binary, home) as request:
+            return await _resolve_and_complete_with(
+                client, request=request, prompt=prompt, model=model, effort=effort, tier=tier,
+            )
+
+    return asyncio.run(run())
 
 
 def complete(client: httpx.Client, *, token: str, account: str | None, prompt: str,
@@ -159,26 +248,44 @@ def complete(client: httpx.Client, *, token: str, account: str | None, prompt: s
     raise ValueError("One-shot stream ended before completion")
 
 
-def effective_options(binary: str, home: Path, cwd: str, model: str | None,
-                      effort: str | None) -> tuple[str, str | None]:
+async def _effective_options_with(
+    request: ControlRequest, cwd: str, model: str | None, effort: str | None,
+) -> tuple[str, str | None]:
     if model is not None and effort is not None:
         return model, effort
-    config = asyncio.run(native(binary, home, "config/read", {"includeLayers": False, "cwd": cwd}))["config"]
+    config = (await request("config/read", {"includeLayers": False, "cwd": cwd}))["config"]
     model = model or config.get("model")
     effort = effort or config.get("model_reasoning_effort")
     if model and effort:
         return model, effort
-    cursor = None
-    while True:
-        page = asyncio.run(native(binary, home, "model/list", {"cursor": cursor}))
-        for option in page["data"]:
-            if option.get("model") == model or model is None and option.get("isDefault"):
-                return option["model"], effort or option.get("defaultReasoningEffort")
-        cursor = page.get("nextCursor")
-        if cursor is None:
-            if model is not None:
-                return model, effort
-            raise ValueError("Codex did not advertise a default model")
+    async for option in list_models(request):
+        if option.get("model") == model or model is None and option.get("isDefault"):
+            return option["model"], effort or option.get("defaultReasoningEffort")
+    if model is not None:
+        return model, effort
+    raise ValueError("Codex did not advertise a default model")
+
+
+def effective_options(binary: str, home: Path, cwd: str, model: str | None,
+                      effort: str | None) -> tuple[str, str | None]:
+    if model is not None and effort is not None:
+        return model, effort
+
+    async def run() -> tuple[str, str | None]:
+        async with _control_requester(binary, home) as request:
+            return await _effective_options_with(request, cwd, model, effort)
+
+    return asyncio.run(run())
+
+
+async def _run_main(args: argparse.Namespace) -> str:
+    async with _control_requester(args.codex, args.home) as request:
+        model, effort = await _effective_options_with(request, os.getcwd(), args.model, args.effort)
+        with httpx.Client(timeout=60) as client:
+            return await _resolve_and_complete_with(
+                client, request=request, prompt=args.prompt, model=model, effort=effort,
+                tier="priority" if args.tier == "fast" else args.tier,
+            )
 
 
 def main() -> int:
@@ -191,14 +298,10 @@ def main() -> int:
     parser.add_argument("prompt")
     args = parser.parse_args()
     try:
-        model, effort = effective_options(args.codex, args.home, os.getcwd(), args.model, args.effort)
-        with httpx.Client(timeout=60) as client:
-            text = resolve_and_complete(client, home=args.home, binary=args.codex, prompt=args.prompt,
-                                        model=model, effort=effort,
-                                        tier="priority" if args.tier == "fast" else args.tier)
+        text = asyncio.run(_run_main(args))
         print(json.dumps({"text": text}))
         return 0
-    except (OSError, ValueError, TimeoutError, httpx.HTTPError) as error:
+    except (OSError, ValueError, TimeoutError, NativeProtocolError, httpx.HTTPError) as error:
         # Provider/CLI diagnostics may contain bearer tokens. Report only the
         # failure class and HTTP status; the parent owns final outcome mapping.
         status = f" status={error.response.status_code}" if isinstance(error, httpx.HTTPStatusError) else ""

@@ -1820,6 +1820,88 @@ async def test_closed_build_request_preserves_previous_application_state(am, db,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fail_at", ["create_session", "start_message"])
+async def test_request_build_maps_session_admission_closed_to_409(am, db, mgr, sent, monkeypatch, fail_at):
+    row = await _create_app(am, db)
+    if fail_at == "create_session":
+        await mgr.delete_session(row["session_id"])
+
+        async def refuse_create(*args, **kwargs):
+            raise SessionAdmissionClosed("Session admission closed during build")
+
+        monkeypatch.setattr(mgr, "create_session", refuse_create)
+    else:
+        async def refuse_start(*args, **kwargs):
+            raise SessionAdmissionClosed("Session admission closed during build")
+
+        monkeypatch.setattr(mgr, "start_message", refuse_start)
+
+    with pytest.raises(ApplicationError) as exc:
+        await am.request_build(row["id"], "Rebuild after close")
+    assert exc.value.status_code == 409
+    assert "closed" in exc.value.message.lower()
+
+
+@pytest.mark.asyncio
+async def test_request_build_http_returns_409_on_session_admission_closed(am, db, mgr, sent, monkeypatch):
+    row = await _create_app(am, db)
+    await mgr.delete_session(row["session_id"])
+
+    async def refuse_create(*args, **kwargs):
+        raise SessionAdmissionClosed("Admission closed")
+
+    monkeypatch.setattr(mgr, "create_session", refuse_create)
+    monkeypatch.setattr(applications_mod, "_manager", am)
+    users = UserManager(db)
+    token = await users.issue_token(row["user_id"])
+    deps.set_user_manager(users)
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+            headers={"Authorization": f"Bearer {token}"},
+        ) as client:
+            resp = await client.post(f"/api/applications/{row['id']}/build", json={"prompt": "Retry"})
+        assert resp.status_code == 409
+    finally:
+        deps.set_user_manager(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("admit_fails", [True, False])
+async def test_request_build_finally_busy_reread_does_not_mask_outcome(am, db, mgr, sent, monkeypatch, admit_fails):
+    from server.db.base import DatabaseBusy
+
+    row = await _create_app(am, db)
+    orig_get = db.get_application
+    calls = 0
+
+    async def busy_on_finally(app_id, user_id=None):
+        nonlocal calls
+        calls += 1
+        # First call is request_build's initial check; second is _admit_build's read;
+        # when admit_fails=False, third is _admit_build's return read.
+        fail_call = 3 if admit_fails else 4
+        if calls == fail_call:
+            raise DatabaseBusy("transient sqlite busy in finally")
+        return await orig_get(app_id, user_id)
+
+    monkeypatch.setattr(db, "get_application", busy_on_finally)
+    if admit_fails:
+        async def refuse_start(*args, **kwargs):
+            raise SessionAdmissionClosed("closed during build")
+
+        monkeypatch.setattr(mgr, "start_message", refuse_start)
+        with pytest.raises(ApplicationError) as exc:
+            await am.request_build(row["id"], "Trigger busy finally on failure")
+        assert exc.value.status_code == 409
+    else:
+        updated = await am.request_build(row["id"], "Trigger busy finally on success")
+        assert updated["id"] == row["id"]
+    assert calls >= (3 if admit_fails else 4)
+
+
+@pytest.mark.asyncio
 async def test_request_build_opens_a_new_session_when_the_old_one_is_gone(
     am, db, mgr, sent
 ):

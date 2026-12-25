@@ -164,3 +164,21 @@ async def test_real_idempotent_and_pending_alias_receipts_keep_job_facts(client,
     assert reused["reused_count"] == 1
     assert reused["reused_items"][0]["output"] == "Library/note.md"
     assert not (vault / "Library/redundant.md").exists()
+
+
+@pytest.mark.parametrize("bad_id", ["", ".", "..", "../blocks", "id/extra", "id?x=1", "id#frag", "id\\x", "id\n"])
+def test_wiki_id_tools_reject_unsafe_path_segments_without_http(monkeypatch, bad_id):
+    from server.mcp_identity import observe_call_effect
+
+    called = []
+    monkeypatch.setattr(wiki, "call", lambda *a, **kw: called.append((a, kw)))
+
+    assert wiki.maintenance_selection(bad_id)["status"] == 422
+    with observe_call_effect(None) as effect:
+        assert wiki.cancel_job(bad_id)["status"] == 422
+    assert effect.outcome == "rejected"
+    with observe_call_effect(None) as effect:
+        assert wiki.retry_job(bad_id)["status"] == 422
+    assert effect.outcome == "rejected"
+    assert wiki.jobs(job_id=bad_id)["status"] == 422
+    assert called == []

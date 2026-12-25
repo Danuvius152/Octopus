@@ -30,7 +30,11 @@ IGNORED_PATHS = (
     *(f":(exclude,literal)web/{name}" for name in GENERATED_WEB),
     ":(exclude,glob)web/**/node_modules/**",
 )
-SHARED_FIXTURES = {"tests/fixtures/codex-file-change-result.json", "tests/fixtures/wiki-command-cases.json"}
+SHARED_FIXTURES = {
+    "tests/fixtures/codex-file-change-result.json",
+    "tests/fixtures/wiki-command-cases.json",
+    "web/src/lib/wsProducerFixtures.json",
+}
 SHARED_CHECK_INPUTS = {"lefthook.yml", "scripts/check.sh", "scripts/toolchain-env.sh", "scripts/check_runner.py", "scripts/check_evidence.py",
                        "scripts/backend_inputs.py", "scripts/check_temp.py", "scripts/staged_source.py", "scripts/vitest_project.py"}
 

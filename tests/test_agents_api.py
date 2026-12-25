@@ -1932,3 +1932,39 @@ async def test_agent_changes_are_broadcast(client, monkeypatch):
         await client.delete(f"/api/agents/{b['id']}", headers=client.headers)
     ).status_code == 204
     assert [e["type"] for e in events if "agent" in e] == ["agent_deleted"]
+
+
+@pytest.mark.asyncio
+async def test_archive_agent_enforces_user_id_scope(client):
+    from server.agent_manager import AgentError
+
+    db = session_manager.db
+    user_a = await db.get_user_by_username("agent-owner")
+    assert user_a is not None
+    user_b, token_b = await create_account(db, username="other-agent-owner")
+
+    agent = await _create_agent(client, name="Scoped Worker")
+    mgr = AgentManager(db)
+
+    with pytest.raises(AgentError, match="Agent not found"):
+        await mgr.archive_agent(agent["id"], user_id=user_b["id"])
+    still_live = await mgr.get_agent(agent["id"], user_id=user_a["id"])
+    assert still_live is not None and not still_live["archived"]
+
+    resp = await client.post(
+        f"/api/agents/{agent['id']}/archive",
+        headers={"Authorization": f"Bearer {token_b}"},
+    )
+    assert resp.status_code == 404
+    still_live = await mgr.get_agent(agent["id"], user_id=user_a["id"])
+    assert still_live is not None and not still_live["archived"]
+
+    await mgr.archive_agent(agent["id"], user_id=user_a["id"])
+    archived = await mgr.get_agent(agent["id"], user_id=user_a["id"])
+    assert archived is not None and archived["archived"]
+
+    # Default user_id=None remains supported for unscoped internal callers.
+    internal_agent = await _create_agent(client, name="Internal Worker")
+    await mgr.archive_agent(internal_agent["id"])
+    archived_internal = await mgr.get_agent(internal_agent["id"], user_id=user_a["id"])
+    assert archived_internal is not None and archived_internal["archived"]

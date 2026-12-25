@@ -203,7 +203,7 @@ async def logout(users: UserMgr, authentication: AuthenticatedAccount) -> None:
 
 @router.post("/password", status_code=status.HTTP_204_NO_CONTENT)
 async def change_password(
-    req: PasswordChangeRequest, users: UserMgr, authentication: AuthenticatedAccount,
+    req: PasswordChangeRequest, request: Request, users: UserMgr, authentication: AuthenticatedAccount,
 ) -> None:
     """Change your own password, which signs your other devices out.
 
@@ -212,7 +212,8 @@ async def change_password(
     to take the account over.
     """
     try:
-        verified_user = await users.authenticate(authentication.user["username"], req.current_password)
+        with _login_throttle.attempt(_throttle_key(authentication.user["username"], request)):
+            verified_user = await users.authenticate(authentication.user["username"], req.current_password)
     except UserError as e:
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "Current password is wrong"

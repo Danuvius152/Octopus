@@ -257,3 +257,22 @@ def test_candidate_preparation_rejects_the_actual_interpreters_dependency_drift(
                             capture_output=True, text=True, timeout=15)
     assert result.returncode != 0, "assets alone must not approve an incompatible runtime"
     assert "packaging" in result.stderr
+
+
+@pytest.mark.parametrize("link_path", ["web", "web/dist"])
+@pytest.mark.parametrize("outside", [True, False])
+def test_candidate_rejects_symlinked_web_or_dist(tmp_path, link_path, outside):
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    target = (tmp_path / "external" if outside else candidate / "internal")
+    dist_target = target / "dist" if link_path == "web" else target
+    dist_target.mkdir(parents=True)
+    (dist_target / "index.html").write_text('<script type="module" src="/main.js"></script>')
+    (dist_target / "main.js").write_text("window.candidate = true;")
+
+    link = candidate / link_path
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(target if link_path == "web" else dist_target, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="symlink|outside candidate root"):
+        release.validate_dist(candidate)

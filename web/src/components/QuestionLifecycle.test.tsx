@@ -1,6 +1,6 @@
 import { Socket } from "../test-support/socket";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { VirtuosoMockContext } from "react-virtuoso";
 import { ChatView } from "./ChatView";
 import { mockChatViewport } from "./chatViewport.test-support";
@@ -509,4 +509,71 @@ it("clears live questions on a service generation change and rejects the retired
   });
   expect(screen.getByRole("button", { name: "Submit" })).toBeTruthy();
   expect(useSessionStore.getState().pendingQuestions[sid][0].question_id).toBe("q2");
+});
+
+it("isolates recovery receipt errors per draft card and clears/guards them across session switches", async () => {
+  const otherSid = "question-lifecycle-other";
+  const q1 = { ...requested, question_id: "q-err-1", attempt_id: "a-err-1" };
+  const q2 = { ...requested, question_id: "q-err-2", attempt_id: "a-err-2", seq: 3 };
+  const otherQ = { ...requested, session_id: otherSid, question_id: "q-other", attempt_id: "a-other", seq: 1 };
+  const deferredResult = deferred<Response>();
+
+  useSessionStore.setState((state) => ({
+    token: "draft-recovery-token",
+    sessions: [
+      ...state.sessions,
+      { ...state.sessions[0], id: otherSid, name: "Other session" },
+    ],
+  }));
+  vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL) => {
+    const path = String(url);
+    if (path.includes("/questions/q-err-1/result")) return deferredResult.promise;
+    if (path.endsWith("/submissions")) return Response.json({ items: [], next_cursor: null });
+    return Response.json([]);
+  }));
+
+  handleWsMessage(q1);
+  handleWsMessage(q2);
+  handleWsMessage(otherQ);
+  renderChat();
+
+  const inputs = await screen.findAllByPlaceholderText("Or type your own answer…");
+  fireEvent.change(inputs[0]!, { target: { value: "Draft one" } });
+  fireEvent.change(inputs[1]!, { target: { value: "Draft two" } });
+  act(() => {
+    handleWsMessage({ ...closed, question_id: "q-err-1" });
+    handleWsMessage({ ...closed, question_id: "q-err-2", seq: 4 });
+    handleWsMessage({ ...closed, session_id: otherSid, question_id: "q-other", seq: 2 });
+  });
+
+  const checkButtons = await screen.findAllByRole("button", { name: "Check original receipt" });
+  expect(checkButtons).toHaveLength(2);
+  const firstCard = checkButtons[0]!.closest('[role="status"]') as HTMLElement;
+
+  // Trigger a receipt check on draft 1 that fails after switching to another session.
+  fireEvent.click(within(firstCard).getByRole("button", { name: "Check original receipt" }));
+  act(() => useSessionStore.setState({ activeSessionId: otherSid }));
+  await act(async () => {
+    deferredResult.resolve(new Response(null, { status: 500 }));
+    await Promise.resolve();
+  });
+  expect(screen.queryByRole("alert")).toBeNull();
+
+  // Switch back and verify a failed check on draft 1 only shows its alert inside draft 1's card.
+  act(() => useSessionStore.setState({ activeSessionId: sid }));
+  const backButtons = await screen.findAllByRole("button", { name: "Check original receipt" });
+  const backFirst = backButtons[0]!.closest('[role="status"]') as HTMLElement;
+  const backSecond = backButtons[1]!.closest('[role="status"]') as HTMLElement;
+  vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL) => {
+    const path = String(url);
+    if (path.includes("/questions/q-err-1/result")) return new Response(null, { status: 500 });
+    return Response.json({ items: [], next_cursor: null });
+  }));
+  fireEvent.click(within(backFirst).getByRole("button", { name: "Check original receipt" }));
+  expect(await within(backFirst).findByRole("alert")).toBeVisible();
+  expect(within(backSecond).queryByRole("alert")).toBeNull();
+
+  // Switching sessions resets/unmounts recovery state cleanly.
+  act(() => useSessionStore.setState({ activeSessionId: otherSid }));
+  expect(screen.queryByRole("alert")).toBeNull();
 });

@@ -4,24 +4,27 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+_SAFE_ASCII_MARKER = re.compile(r"[A-Za-z0-9._:-]+")
 
-def read_complete_records(
+
+def read_complete_lines(
     path: Path, line_limit: int, *, tail_bytes: int | None = None, should_stop: Callable[[], bool] | None = None,
-) -> Iterator[dict[str, Any]]:
-    def open_nonblocking(path: str, flags: int) -> int:
-        return os.open(path, flags | os.O_NONBLOCK)
+) -> Iterator[bytes]:
+    def open_nonblocking(target: str, flags: int) -> int:
+        return os.open(target, flags | os.O_NONBLOCK)
 
-    with open(path, "rb", opener=open_nonblocking if tail_bytes is not None else None) as handle:
+    with open(path, "rb", opener=open_nonblocking) as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Native input history is not a regular file")
         remaining = None
         if tail_bytes is not None:
-            info = os.fstat(handle.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                raise ValueError("Native input history is not a regular file")
             remaining = min(info.st_size, tail_bytes)
             offset = info.st_size - remaining
             if offset:
@@ -43,28 +46,55 @@ def read_complete_records(
                 raise ValueError("Incomplete native input history")
             if remaining is not None:
                 remaining -= len(raw)
-            yield json.loads(raw)
+            yield raw
 
 
-def codex_input_installed(path: str, thread_id: str, turn_id: str, text: str) -> bool:
+def read_complete_records(
+    path: Path, line_limit: int, *, tail_bytes: int | None = None, should_stop: Callable[[], bool] | None = None,
+) -> Iterator[dict[str, Any]]:
+    for raw in read_complete_lines(path, line_limit, tail_bytes=tail_bytes, should_stop=should_stop):
+        yield json.loads(raw)
+
+
+def codex_input_installed(
+    path: str, thread_id: str, turn_id: str, text: str, *, should_stop: Callable[[], bool] | None = None,
+) -> bool:
     from .codex_items import NATIVE_LINE_BYTES
 
+    if should_stop is not None and should_stop():
+        return False
+    turn_marker = turn_id.encode("ascii") if _SAFE_ASCII_MARKER.fullmatch(turn_id) else None
     try:
-        records = read_complete_records(Path(path), NATIVE_LINE_BYTES)
-        first = next(records)
-        if first.get("type") != "session_meta" or first.get("payload", {}).get("id") != thread_id:
+        lines = read_complete_lines(Path(path), NATIVE_LINE_BYTES, should_stop=should_stop)
+        first = json.loads(next(lines))
+        first_payload = first.get("payload") if isinstance(first, dict) else None
+        if (not isinstance(first, dict) or first.get("type") != "session_meta"
+                or not isinstance(first_payload, dict) or first_payload.get("id") != thread_id):
             return False
         installed = False
-        for row in records:
-            payload = row.get("payload", {})
-            if row.get("type") == "compacted" or (
-                    row.get("type") == "event_msg" and payload.get("type") == "thread_rolled_back"):
+        for raw in lines:
+            if not (b'"compacted"' in raw or b'"thread_rolled_back"' in raw
+                    or (b"internal_chat_message_metadata_passthrough" in raw
+                        and (turn_marker is None or turn_marker in raw))):
+                continue
+            row = json.loads(raw)
+            if not isinstance(row, dict):
+                continue
+            payload = row.get("payload")
+            if not isinstance(payload, dict):
+                payload = {}
+            row_type = row.get("type")
+            if row_type == "compacted" or (
+                    row_type == "event_msg" and payload.get("type") == "thread_rolled_back"):
                 installed = False
-            elif row.get("type") == "response_item" and payload.get("type") == "message":
-                metadata = payload.get("internal_chat_message_metadata_passthrough") or {}
-                if (payload.get("role") == "user" and metadata.get("turn_id") == turn_id
+            elif row_type == "response_item" and payload.get("type") == "message":
+                metadata = payload.get("internal_chat_message_metadata_passthrough")
+                if (isinstance(metadata, dict) and payload.get("role") == "user"
+                        and metadata.get("turn_id") == turn_id
                         and payload.get("content") == [{"type": "input_text", "text": text}]):
                     installed = True
+        if should_stop is not None and should_stop():
+            return False
         return installed
     except (OSError, ValueError, StopIteration, TypeError, AttributeError):
         return False

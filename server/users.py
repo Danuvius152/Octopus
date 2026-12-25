@@ -40,7 +40,7 @@ from typing import TYPE_CHECKING, Any
 import anyio.to_thread
 
 from .aio import complete_cleanup
-from .crypto import new_dek, unwrap_dek, wrap_dek
+from .crypto import new_dek, unwrap_dek, unwrap_dek_async, wrap_dek
 from .db.users import active_token_user
 from .db.users import owner_is_available as _owner_is_available
 from .expiry import is_expired
@@ -313,7 +313,8 @@ class UserManager:
 
         Unwrapped on demand rather than held: the master key is already in
         memory, so caching the plaintext DEK would only widen what a heap dump
-        gives away in exchange for a PBKDF2 that is already cached.
+        gives away. New ciphertexts use fast HKDF-SHA256 (`v2:`); legacy
+        PBKDF2 blobs unwrap in a worker thread via `unwrap_dek_async`.
         A caller holding a SQL transaction supplies its captured master key.
         """
         wrapped = user.get("dek_wrapped")
@@ -330,7 +331,12 @@ class UserManager:
         user = await self.db.get_user(user_id)
         if user is None:
             raise UserError("no such account", status_code=404)
-        return self.data_key(user)
+        wrapped = user.get("dek_wrapped")
+        if not wrapped:
+            raise UserError(
+                f"user {user.get('username')!r} has no data key", status_code=500
+            )
+        return await unwrap_dek_async(wrapped)
 
     async def authenticate(self, username: str, password: str) -> dict[str, Any]:
         """The user, or `UserError(401)` — never which half was wrong.

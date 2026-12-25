@@ -1974,3 +1974,48 @@ def test_ignored_sigchld_refuses_gate_before_losing_exit_seven(tmp_path, save_ev
     assert result.returncode == 0, result.stderr
     observed = json.loads(result.stdout)
     assert observed["refused"] and not marker.exists(), observed
+
+
+def test_confirm_vitest_inputs_uses_filtered_git_when_caller_present(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from scripts import vitest_project
+
+    gate_def = runner.Gate("vitest-frontend", "frontend", ("bun", "run", "test"), tmp_path, "test", "vitest", vitest_project="frontend")
+    env_obs = vitest_project.ProjectEnvironment({}, {"tools": "a" * 64, "GIT_EXEC_PATH": "b" * 64})
+    inputs = SimpleNamespace(
+        git=SimpleNamespace(head="head-sha"),
+        uses_path=lambda _name: True,
+        changed_paths=lambda _after: set(),
+    )
+    completion = runner.VitestCompletion(gate_def, {"id": "vitest-frontend"}, inputs, env_obs, None)  # type: ignore[arg-type]
+    verification = runner.InputVerification({"gates": [completion.row], "evidence_errors": []}, {"vitest-frontend"})
+
+    filtered_calls = []
+    direct_calls = []
+
+    def fake_filtered(caller, cwd, *args, **kwargs):
+        filtered_calls.append((caller, cwd, args))
+        return b""
+
+    def fake_direct(*args, **kwargs):
+        direct_calls.append(args)
+        raise AssertionError("git_bytes must not be used when caller is present")
+
+    monkeypatch.setattr(runner, "check_git_caller", lambda _caller: None)
+    monkeypatch.setattr(runner, "stop_if_requested", lambda _dir: None)
+    monkeypatch.setattr(runner, "run_filtered_git", fake_filtered)
+    monkeypatch.setattr(runner, "git_bytes", fake_direct)
+    monkeypatch.setattr(runner, "read_git_index", lambda _root: SimpleNamespace(head="head-sha"))
+    monkeypatch.setattr(vitest_project, "project_environment", lambda *_args: env_obs)
+
+    def fake_read_git_inputs(root, run_git, ignored, *, index=None, diff_paths=None):
+        run_git(root, "status")
+        return SimpleNamespace()
+
+    monkeypatch.setattr(runner, "read_git_inputs", fake_read_git_inputs)
+    monkeypatch.setattr(runner, "worktree_inputs", lambda *_args: inputs)
+
+    assert runner.confirm_vitest_inputs(tmp_path, tmp_path / "out", verification, [completion], caller=123, index=None)
+    assert filtered_calls == [(123, tmp_path, ("status",))]
+    assert direct_calls == []

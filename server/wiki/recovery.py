@@ -17,7 +17,7 @@ import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ..config import settings
 from ..service_health import ServiceHealth
@@ -131,7 +131,10 @@ class Metadata:
                 raise WikiError("Filesystem recovery not found", 404)
         else:
             row = ledger.active(db) or db.execute("SELECT * FROM filesystem_recoveries ORDER BY updated_at DESC,id DESC LIMIT 1").fetchone()
-        if row is not None and (row["root"], row["vault_id"]) != (str(self.root), self.config["vault_id"]):
+        if row is not None and (
+            row["vault_id"] != self.config["vault_id"]
+            or (row["phase"] != "complete" and row["root"] != str(self.root))
+        ):
             raise WikiError("Filesystem recovery belongs to another binding", 409)
         return row
 
@@ -325,15 +328,16 @@ class Handle:
 
 
 class RecoveryManager:
-    def __init__(self, registry):
+    def __init__(self, registry: WikiRegistry) -> None:
         self.registry = registry
         self.health = registry.health
         self._lock = threading.RLock()
-        self._handles = {}
-        self._gates = {}
+        self._handles: dict[tuple[str | None, str], Handle] = {}
+        self._gates: dict[tuple[str | None, str], Any] = {}
+        self._active_gates = 0
         self._closing = False
         self._drained = False
-        self._close_gate = threading.Lock()
+        self._close_gate = threading.RLock()
 
     def key(self, user_id):
         return user_id, str(self.registry.state(user_id).resolve())
@@ -349,11 +353,38 @@ class RecoveryManager:
                 self._require_open()
                 if incarnation != self.registry._incarnation:
                     raise WikiError("Filesystem recovery lifecycle changed before admission", 503)
-            yield
+                self._active_gates += 1
+            try:
+                yield
+            finally:
+                with self._lock:
+                    self._active_gates -= 1
+
+    @contextlib.contextmanager
+    def handoff_guard(self):
+        if not self._close_gate.acquire(blocking=False):
+            raise WikiError("Wiki filesystem recovery cleanup is busy", 409)
+        try:
+            if not self._lock.acquire(blocking=False):
+                raise WikiError("Wiki filesystem recovery admission is busy", 409)
+            try:
+                if self._handles or self._active_gates or (self._closing and not self._drained):
+                    raise WikiError("Wiki filesystem recovery remains active", 409)
+                with contextlib.ExitStack() as stack:
+                    for gate in tuple(self._gates.values()):
+                        if not gate.acquire(blocking=False):
+                            raise WikiError("Wiki filesystem recovery gate is busy", 409)
+                        stack.callback(gate.release)
+                    yield
+            finally:
+                self._lock.release()
+        finally:
+            self._close_gate.release()
 
     def _require_open(self):
         self.health.require_healthy()
         if (self._closing or self.registry._closing or self.registry._stopped
+                or self.registry._admission_closed
                 or self.registry.health is not self.health):
             raise WikiError("Filesystem recovery cleanup is in progress", 503)
 

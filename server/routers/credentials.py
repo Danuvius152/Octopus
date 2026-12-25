@@ -45,7 +45,7 @@ from ..models import (
 from ..oauth_credentials import OAuthCredentials
 from ..oauth_errors import OAuthLoginError
 from ..sessions.configuration import SessionConfigurationError
-from ..users import UserManager
+from ..users import UserError, UserManager
 
 logger = logging.getLogger(__name__)
 
@@ -105,7 +105,10 @@ async def create_credential(
     db = _require_db()
     cid = uuid.uuid4().hex[:12]
     created_at = datetime.now(UTC).isoformat()
-    secret_key = await UserManager(db).data_key_for(user_id)
+    try:
+        secret_key = await UserManager(db).data_key_for(user_id)
+    except UserError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.message) from e
     await db.save_credential(
         credential_id=cid,
         backend=req.backend.value,
@@ -132,7 +135,10 @@ async def update_credential(
     _: str = Depends(verify_token),
 ):
     db = _require_db()
-    secret_key = await UserManager(db).data_key_for(user_id)
+    try:
+        secret_key = await UserManager(db).data_key_for(user_id)
+    except UserError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.message) from e
     return await _update_credential(db, credential_id, req, user_id, secret_key)
 
 

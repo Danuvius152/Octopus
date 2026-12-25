@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from . import storage
 from .store import WikiError
 
 if TYPE_CHECKING:
@@ -91,7 +92,7 @@ class VaultEvents:
 
                 raise WikiError("Filesystem observer belongs to another service generation", 503)
             if observer is None or observer._closed:
-                owner = (state / "observer.lock").open("a+b")
+                owner = storage.open_lock_file(state / "observer.lock")
                 try:
                     fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     observer = cls(root, health=health)

@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import json
+import logging
 import os
 import sqlite3
 from dataclasses import replace
@@ -1452,3 +1454,118 @@ async def test_app_id_survives_a_restart(db, apps_root, mgr, am, aam, turns):
     assert session is not None
     assert session.app_id == row["id"]
     assert session.origin == ORIGIN_APP
+
+
+@pytest.mark.asyncio
+async def test_busy_conversation_idle_wait_does_not_block_sibling_or_delete(db, apps_root, mgr, am, aam, turns, monkeypatch):
+    row = await _make_app(am, db)
+    first = await aam.ask(row, message="first")
+    second = await aam.ask(row, message="second")
+    first_id, second_id = first["conversation_id"], second["conversation_id"]
+    busy = {first_id: True}
+    orig_exec = mgr.session_is_executing
+    monkeypatch.setattr(mgr, "session_is_executing", lambda s: True if busy.get(s.id) else orig_exec(s))
+
+    waiting = asyncio.create_task(aam.begin_turn(row, conversation_id=first_id, message="follow-up"))
+    await asyncio.sleep(0.05)
+    assert not waiting.done()
+
+    sibling = await asyncio.wait_for(aam.begin_turn(row, conversation_id=second_id, message="sibling turn"), 1.0)
+    await asyncio.wait_for(sibling.done.wait(), 2.0)
+
+    busy[first_id] = False
+    resumed = await asyncio.wait_for(waiting, 2.0)
+    await asyncio.wait_for(resumed.done.wait(), 2.0)
+
+    # Also verify delete_conversations_for_app is not blocked by an idle wait.
+    busy[first_id] = True
+    waiting2 = asyncio.create_task(aam.begin_turn(row, conversation_id=first_id, message="follow-up 2"))
+    await asyncio.sleep(0.05)
+    assert not waiting2.done()
+    deleted = await asyncio.wait_for(aam.delete_conversations_for_app(row["id"]), 2.0)
+    assert deleted == 2
+    busy[first_id] = False
+    with pytest.raises(AppAgentError) as exc:
+        await asyncio.wait_for(waiting2, 2.0)
+    assert exc.value.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["deleting", "claimed", "cap_full", "shutdown_during_wait", "shutdown_before_entry", "busy_again"])
+async def test_begin_turn_rechecks_state_after_idle_wait(db, apps_root, mgr, am, aam, turns, monkeypatch, reason):
+    row = await _make_app(am, db)
+    first = await aam.ask(row, message="first")
+    first_id = first["conversation_id"]
+    busy = True
+    orig_exec = mgr.session_is_executing
+    monkeypatch.setattr(mgr, "session_is_executing", lambda s: True if s.id == first_id and busy else orig_exec(s))
+
+    if reason == "shutdown_before_entry":
+        aam.begin_shutdown()
+        with pytest.raises(AppAgentError) as exc:
+            await aam.begin_turn(row, conversation_id=first_id, message="after shutdown")
+        assert exc.value.status_code == 503
+        return
+
+    if reason == "busy_again":
+        monkeypatch.setattr(app_agent_mod, "IDLE_WAIT_SECONDS", 0.08)
+
+    waiting = asyncio.create_task(aam.begin_turn(row, conversation_id=first_id, message="retry"))
+    await asyncio.sleep(0.03)
+    assert not waiting.done()
+
+    if reason == "deleting":
+        await db.set_application_deletion(row["id"], {"phase": "retiring", "keep_files": False, "error": None})
+        busy = False
+        expected = 409
+    elif reason == "claimed":
+        aam._turns[first_id] = app_agent_mod._Turn(session_id=first_id, app_id=row["id"], backend="claude-code")
+        busy = False
+        expected = 409
+    elif reason == "cap_full":
+        monkeypatch.setattr(app_agent_mod, "MAX_ACTIVE_TURNS_PER_APP", 1)
+        aam._turns["other-conv"] = app_agent_mod._Turn(session_id="other-conv", app_id=row["id"], backend="claude-code")
+        busy = False
+        expected = 429
+    elif reason == "shutdown_during_wait":
+        aam.begin_shutdown()
+        expected = 503
+    else:
+        expected = 409
+
+    with pytest.raises(AppAgentError) as exc:
+        await asyncio.wait_for(waiting, 2.0)
+    assert exc.value.status_code == expected
+    busy = False
+    aam._turns.clear()
+
+
+@pytest.mark.asyncio
+async def test_turn_observer_exception_is_logged_and_retains_turn(db, apps_root, mgr, am, aam, monkeypatch, caplog):
+    row = await _make_app(am, db)
+    receipt = accepted_receipt("obs-err-req")
+
+    async def boom_observe(turn, _receipt):
+        raise RuntimeError("observer boom")
+
+    monkeypatch.setattr(mgr, "start_message", lambda *a, **kw: asyncio.sleep(0, result=receipt))
+    monkeypatch.setattr(aam, "_observe_completion", boom_observe)
+
+    with caplog.at_level(logging.ERROR, logger="server.app_agent"):
+        turn = await aam.begin_turn(row, message="trigger observer error")
+        assert turn.observer is not None
+        with pytest.raises(RuntimeError, match="observer boom"):
+            await asyncio.wait_for(asyncio.shield(turn.observer), 2.0)
+        await asyncio.sleep(0)
+
+    assert any("App reply observer failed" in rec.message for rec in caplog.records)
+    assert aam._turns.get(turn.session_id) is turn
+
+
+@pytest.mark.asyncio
+async def test_admission_locks_use_weak_references(db, apps_root, mgr, am, aam, turns):
+    row = await _make_app(am, db)
+    out = await aam.ask(row, message="hi")
+    assert out["conversation_id"]
+    gc.collect()
+    assert row["id"] not in aam._admission_locks

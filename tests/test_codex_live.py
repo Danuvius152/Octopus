@@ -1573,6 +1573,26 @@ def test_live_reconstruction_rejects_incomplete_or_substituted_evidence(tmp_path
     assert read_coverage([Path(live["report"])])["rejected"]
 
 
+def test_coverage_accepts_single_pass_receipt_and_rejects_confirmation_blocked_receipt(tmp_path, monkeypatch, matrix):
+    path = run_matrix(matrix, "single-pass", expected=0)
+    receipt = json.loads(path.read_text())
+    assert receipt["codex_login_unchanged"] is True
+    assert receipt["gates"][0]["live_scope_checked"] is True
+    assert receipt["live_receipt_sha256"]
+    assert not read_coverage([path])["rejected"]
+
+    blocked = copy.deepcopy(receipt)
+    blocked["success"] = False
+    blocked["exit_code"] = 1
+    blocked["evidence_errors"] = ["Could not verify selected Codex login"]
+    blocked["blockers"] = {"codex-live-pytest": ["Could not verify selected Codex login"]}
+    blocked["gates"][0].update(status="failed", evidence_error="Could not verify selected Codex login")
+    blocked["live_receipt_sha256"] = receipt_digest(blocked)
+    blocked_path = tmp_path / "blocked-results.json"
+    blocked_path.write_text(json.dumps(blocked))
+    assert read_coverage([blocked_path])["rejected"]
+
+
 @pytest.mark.parametrize("failure", ["sixth", "gap", "skip", "teardown", "empty"])
 def test_full_live_matrix_preserves_only_a_verified_ordered_prefix(tmp_path, monkeypatch, live_checkout, failure):
     path = "tests/test_matrix.py"

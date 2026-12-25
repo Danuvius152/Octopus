@@ -1,6 +1,7 @@
 """Batch facts and token-checked maintenance summaries, without actor grants."""
 
 from collections import defaultdict
+from typing import Any
 
 from . import maintenance_dependencies, maintenance_inputs, source_bindings
 from .formats import is_markdown_maintenance
@@ -157,7 +158,7 @@ class Batch:
                 result.append({"job_id": receipt["job_id"], "recovery": "publication_unconfirmed" if receipt["change_status"] != "applied" else "index_recovery"})
         return result
 
-    def calculate(self):
+    def calculate(self) -> dict[str, dict[str, Any] | None]:
         """Only detached scalar maps are used; no DB work while calculating."""
         result: dict[str, dict[str, object] | None] = {}
         for identifier in self.identifiers:

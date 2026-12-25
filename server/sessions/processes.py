@@ -122,8 +122,11 @@ class ProcessesMixin(SessionManagerBase):
         session: nothing else closes their stdin, and they are waiting on it
         rather than on a parent that just died.
         """
-        stopped = 0
-        for session in list(self.sessions.values()):
+        sessions = list(self.sessions.values())
+        if not sessions:
+            return 0
+
+        async def retire_one(session: Session) -> int:
             backend = session._run.backend
             # The same sweep budget covers the original writer handoff and
             # resource confirmation. A blocked writer still owns its command
@@ -137,9 +140,32 @@ class ProcessesMixin(SessionManagerBase):
             except TimeoutError as error:
                 if not deadline.expired():
                     raise
-                raise RuntimeError("Held process retirement remains unconfirmed") from error
-            if backend is not None:
-                stopped += 1
+                raise RuntimeError(
+                    f"Held process retirement remains unconfirmed (session={session.id})"
+                ) from error
+            return 1 if backend is not None else 0
+
+        results = await asyncio.gather(
+            *(retire_one(session) for session in sessions),
+            return_exceptions=True,
+        )
+        stopped = 0
+        failures: list[tuple[Session, BaseException]] = []
+        for session, result in zip(sessions, results, strict=True):
+            if isinstance(result, BaseException):
+                failures.append((session, result))
+            else:
+                stopped += result
+        if failures:
+            for _, error in failures:
+                if not isinstance(error, Exception):
+                    raise error
+            if len(failures) == 1:
+                raise failures[0][1]
+            details = "; ".join(f"{session.id}: {error}" for session, error in failures)
+            raise RuntimeError(
+                f"Held process retirement remains unconfirmed for {len(failures)} session(s): {details}"
+            ) from failures[0][1]
         return stopped
 
     async def stop_reaper(self) -> None:

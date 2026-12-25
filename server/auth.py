@@ -14,16 +14,17 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 _bearer = HTTPBearer()
 
 
-async def _allowed(presented: str) -> bool:
+async def _allowed(presented: str, *, request: Request | None = None) -> bool:
     from .deps import resolve_principal
 
-    return await resolve_principal(presented) is not None
+    return await resolve_principal(presented, request=request) is not None
 
 
 async def verify_token(
+    request: Request,
     creds: HTTPAuthorizationCredentials = Depends(_bearer),
 ) -> str:
-    if not await _allowed(creds.credentials):
+    if not await _allowed(creds.credentials, request=request):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token")
     return creds.credentials
 

@@ -451,7 +451,6 @@ def do_monitor(args) -> None:
     functions serve the API without carrying presentation with them.
     """
     import asyncio
-    import os
 
     import aiosqlite
 
@@ -459,12 +458,13 @@ def do_monitor(args) -> None:
     from .monitor import query
 
     async def run() -> int:
-        if not os.path.exists(settings.metrics_db_path):
+        metrics_path = Path(settings.metrics_db_path).expanduser().resolve()
+        if not metrics_path.exists():
             print(f"No metrics file yet at {settings.metrics_db_path}.")
             print("It is created when the server starts; give it a few minutes of traffic.")
             return 1
         conn = await aiosqlite.connect(
-            f"file:{settings.metrics_db_path}?mode=ro", uri=True
+            f"{metrics_path.as_uri()}?mode=ro", uri=True
         )
         try:
             if args.report == "overview":

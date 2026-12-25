@@ -565,7 +565,8 @@ function AgentFormInstance({
         return;
       }
       if (!canEditBinding() || startedBeforeSave !== saveVersion.current) {
-        publishBinding(installationId, { status: "not_sent", intentId });
+        void settleAgentConnector(token, agentId, installationId, operationId).catch(() => {});
+        publishBinding(installationId, { status: "not_sent" });
         return;
       }
       publishBinding(installationId, { status: "writing", enabled });

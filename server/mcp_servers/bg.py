@@ -181,7 +181,11 @@ def bg_cancel(task_id: str) -> str:
     hdrs = _headers()
     if not (api and sid and hdrs):
         return "Error: bg server is misconfigured (env vars missing)."
-    url = f"{api}/api/sessions/{sid}/bg-tasks/{task_id}/cancel"
+    try:
+        encoded_task_id = _host.path_segment(task_id, "task_id")
+    except ValueError as err:
+        return _host.rejected(f"Error: {err}")
+    url = f"{api}/api/sessions/{sid}/bg-tasks/{encoded_task_id}/cancel"
     try:
         with _host.observe_write() as observe:
             r = observe(httpx.post(url, headers=hdrs, timeout=10.0))

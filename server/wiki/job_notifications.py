@@ -17,7 +17,7 @@ def drain_blockers() -> tuple[str, ...]:
     """Read original ACK obligations, including polling and failure gaps."""
     if _active:
         return ("notification receive, return or ACK",)
-    for _user_id, state in registry.states():
+    for _user_id, state in registry.states(include_blocked=True):
         if not (state / "config.json").is_file():
             continue
         try:

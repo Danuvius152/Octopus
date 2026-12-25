@@ -283,3 +283,42 @@ it.each(["Decline", "Cancel"] as const)("recovers an ACP %s with the original sa
   expect(onSubmit).toHaveBeenCalledTimes(1);
   expect(useSessionStore.getState().questionDrafts).toEqual({});
 });
+
+it.each([false, true])("disables standard radio, checkbox, and free-text inputs while submission is pending or unknown (multi=%s)", async (multi) => {
+  const standard: PendingQuestion = {
+    question_id: multi ? "std-multi" : "std-single",
+    request_id: "request",
+    attempt_id: "attempt",
+    wait_mode: "blocking",
+    questions: [{
+      question: "Pick one or more",
+      multiSelect: multi,
+      options: [{ label: "Alpha" }, { label: "Beta" }],
+    }],
+  };
+  useSessionStore.setState({ pendingQuestions: { session: [standard] } });
+  const reply = deferred<SubmissionReply>();
+  const onSubmit = vi.fn(() => reply.promise);
+  render(<QuestionPrompt sessionId="session" question={standard} onSubmit={onSubmit} />);
+
+  const alpha = screen.getByLabelText("Alpha");
+  const beta = screen.getByLabelText("Beta");
+  const text = screen.getByPlaceholderText("Or type your own answer…");
+  expect(alpha).toBeEnabled();
+  expect(beta).toBeEnabled();
+  expect(text).toBeEnabled();
+
+  fireEvent.click(alpha);
+  fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+  expect(alpha).toBeDisabled();
+  expect(beta).toBeDisabled();
+  expect(text).toBeDisabled();
+
+  await act(async () => {
+    reply.resolve({ accepted: false, state: "unknown" });
+    await reply.promise;
+  });
+  expect(alpha).toBeDisabled();
+  expect(beta).toBeDisabled();
+  expect(text).toBeDisabled();
+});

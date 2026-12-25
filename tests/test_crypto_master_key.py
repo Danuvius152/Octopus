@@ -90,3 +90,57 @@ def test_key_wrapping_cannot_succeed_or_cache_a_key_before_durable_storage(monke
     wrapped = crypto.wrap_dek("account data key")
     crypto._MASTER_CACHE.clear()
     assert crypto.unwrap_dek(wrapped) == "account data key"
+
+
+def test_encrypt_uses_v2_hkdf_prefix_without_plaintext_dek_cache():
+    assert not hasattr(crypto._hkdf_key_from_secret, "cache_info")
+    secret = crypto.new_dek()
+    ciphertext = crypto.encrypt("owned-secret", secret)
+    assert ciphertext.startswith("v2:")
+    assert crypto.is_legacy_ciphertext(ciphertext) is False
+    assert crypto.decrypt(ciphertext, secret) == "owned-secret"
+    with pytest.raises(ValueError):
+        crypto.decrypt(ciphertext, crypto.new_dek())
+
+
+@pytest.mark.asyncio
+async def test_legacy_pbkdf2_ciphertext_decrypts_in_worker_thread_and_v2_runs_inline(monkeypatch):
+    import threading
+
+    from cryptography.fernet import Fernet
+
+    loop_thread = threading.get_ident()
+    secret = crypto.new_dek()
+    legacy_wrapped = Fernet(crypto._pbkdf2_key_from_secret(crypto.master_key())).encrypt(secret.encode("utf-8")).decode("ascii")
+    legacy_ciphertext = Fernet(crypto._pbkdf2_key_from_secret(secret)).encrypt(b"legacy-secret").decode("ascii")
+    v2_ciphertext = crypto.encrypt("modern-secret", secret)
+
+    observed_threads: list[int] = []
+    orig_pbkdf2 = crypto._pbkdf2_key_from_secret
+    orig_hkdf = crypto._hkdf_key_from_secret
+
+    def track_pbkdf2(value: str) -> bytes:
+        observed_threads.append(threading.get_ident())
+        return orig_pbkdf2(value)
+
+    def track_hkdf(value: str) -> bytes:
+        observed_threads.append(threading.get_ident())
+        return orig_hkdf(value)
+
+    monkeypatch.setattr(crypto, "_pbkdf2_key_from_secret", track_pbkdf2)
+    monkeypatch.setattr(crypto, "_hkdf_key_from_secret", track_hkdf)
+
+    assert crypto.is_legacy_ciphertext(legacy_ciphertext) is True
+    assert crypto.decrypt(legacy_ciphertext, secret) == "legacy-secret"
+    observed_threads.clear()
+
+    assert await crypto.unwrap_dek_async(legacy_wrapped) == secret
+    assert observed_threads and all(tid != loop_thread for tid in observed_threads)
+    observed_threads.clear()
+
+    assert await crypto.decrypt_async(legacy_ciphertext, secret) == "legacy-secret"
+    assert observed_threads and all(tid != loop_thread for tid in observed_threads)
+    observed_threads.clear()
+
+    assert await crypto.decrypt_async(v2_ciphertext, secret) == "modern-secret"
+    assert observed_threads == [loop_thread]

@@ -12,8 +12,10 @@ from ..deps import AccountId
 from ..models import (
     CreateNotifierRequest,
     NotifierInfo,
+    NotifierType,
     UpdateNotifierRequest,
 )
+from ..notifiers.webhook import WebhookURLValidationError, validate_webhook_config
 
 router = APIRouter(prefix="/api/notifiers", tags=["notifiers"])
 
@@ -59,6 +61,11 @@ async def create_notifier(
     _: str = Depends(verify_token),
 ):
     db = _require_db()
+    if req.type == NotifierType.webhook:
+        try:
+            await validate_webhook_config(req.config)
+        except WebhookURLValidationError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
     nid = uuid.uuid4().hex[:12]
     created_at = datetime.now(UTC).isoformat()
     await db.save_notifier(
@@ -91,6 +98,10 @@ async def update_notifier(
     if req.label is not None:
         updates["label"] = req.label
     if req.config is not None:
+        try:
+            await validate_webhook_config(req.config)
+        except WebhookURLValidationError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
         updates["config"] = req.config
     if req.enabled is not None:
         updates["enabled"] = req.enabled

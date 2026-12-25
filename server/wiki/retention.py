@@ -5,7 +5,7 @@ import os
 import re
 from datetime import UTC, datetime, timedelta
 
-from . import job_items
+from . import job_items, maintenance_selections
 from .history import atomic, history_text, sync_directory
 from .storage import file_effect
 from .store import WikiError
@@ -79,6 +79,7 @@ def collect(history, now=None):
     with history.locked():
         history.store.refresh()
         with history.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
                 "SELECT c.*,r.document_id,r.before_available,r.after_available,r.resolved_at FROM changes c JOIN change_retention r ON r.change_id=c.id ORDER BY c.created_at DESC,c.rowid DESC"
             ).fetchall()
@@ -218,6 +219,7 @@ def collect(history, now=None):
                     ).rowcount
             # Commit unavailable-side flags BEFORE unlinking any object. If
             # interrupted, another pass safely collects the remaining orphans.
+            expired_selections = maintenance_selections.cleanup(db, now=now)
         removed, removed_bytes = 0, 0
         try:
             files = list(history.blobs.iterdir())
@@ -238,6 +240,7 @@ def collect(history, now=None):
             "policy": POLICY,
             "expired_sides": expired_sides,
             "expired_proposals": expired_proposals,
+            "expired_selections": expired_selections,
             "removed_objects": removed,
             "removed_bytes": removed_bytes,
             "protected_objects": len(roots),

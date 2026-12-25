@@ -227,6 +227,7 @@ def bind_delete(history, entry, before, after):
                 **{name: json.dumps(old[name]) for name in ("management", "origin_state", "source_plan")}}
     check_binding(expected, item)
     with store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
         prior = db.execute("SELECT * FROM app_trash WHERE trash_id=?", (tid,)).fetchone()
         identity = db.execute("SELECT path,file_key FROM document_identities WHERE id=?", (old["document_id"],)).fetchone()
         if prior and dict(prior) != expected:

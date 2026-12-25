@@ -1,4 +1,5 @@
 import { accountFetch as fetch } from "./accountFetch";
+import { RequestDeadline } from "./requestDeadline";
 import { commitBrowserLogin, useSessionStore, type Identity } from "../stores/sessionStore";
 
 /** Ask who this browser is signed in as, and act on what the server says.
@@ -60,22 +61,25 @@ export async function loadIdentity(): Promise<void> {
     promise: Promise.resolve(),
   };
   read.promise = (async () => {
+    const deadline = new RequestDeadline();
     try {
-      const res = await fetch(`${window.location.origin}/api/auth/identity`, {
+      const res = await deadline.wait(fetch(`${window.location.origin}/api/auth/identity`, {
         headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!canCommit(read)) return;
+        signal: deadline.signal,
+      }));
+      if (!res || !canCommit(read)) return;
       if (res.status === 401) {
         await commitBrowserLogin("", () => canCommit(read));
         return;
       }
       if (res.ok) {
-        const identity = (await res.json()) as Identity;
-        if (canCommit(read)) setIdentity(identity);
+        const identity = (await deadline.wait(res.json())) as Identity | null;
+        if (identity && canCommit(read)) setIdentity(identity);
       }
     } catch {
       // Unreachable server (offline / mid-restart): keep the token, stay put.
     } finally {
+      deadline.finish();
       if (inFlight === read) inFlight = null;
     }
   })();

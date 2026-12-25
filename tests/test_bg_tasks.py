@@ -2083,6 +2083,24 @@ def test_mcp_bg_list_summary(monkeypatch):
     assert "return=unknown (Original ACK lost)" in out
 
 
+@pytest.mark.parametrize("task_id", ["", ".", "..", "../delegations/d1/cancel", "t/extra", "t?x=1", "t#frag", "t\\x", "t\n"])
+def test_mcp_bg_cancel_rejects_unsafe_task_id_without_http(monkeypatch, task_id):
+    import httpx
+
+    from server.mcp_identity import observe_call_effect
+
+    monkeypatch.setenv("OCTOPUS_API_BASE", "http://x")
+    monkeypatch.setenv("OCTOPUS_SESSION_ID", "s")
+    monkeypatch.setenv("OCTOPUS_AUTH_TOKEN", "t")
+    called = []
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: called.append(a))
+    with observe_call_effect(None) as effect:
+        out = _call("bg_cancel", task_id=task_id)
+    assert out.startswith("Error:")
+    assert called == []
+    assert effect.outcome == "rejected"
+
+
 # ---------------------------------------------------------------------------
 # build_args integration
 # ---------------------------------------------------------------------------

@@ -85,7 +85,7 @@ class Requirement:
     description: str
     available: Callable[[], bool]
     # Only explicit platform restrictions may excuse a skipped test.
-    platform_test: str | None = None
+    platform_tests: frozenset[tuple[str, str]] = frozenset()
 
 
 AGY_MOUNT = frozenset({"tests/test_antigravity_acp_questions.py", "tests/test_ask_mcp.py"})
@@ -105,13 +105,23 @@ REQUIREMENTS = {
     "search-only": Requirement(FORK, "search-only helper directory", lambda: denies(0o111, os.R_OK)),
     "no-search": Requirement(FORK, "hook directory without search permission", lambda: denies(0o600, os.X_OK)),
     "linux-procfs": Requirement(
-        frozenset({"tests/test_foundation_review_boundaries.py"}), "Linux procfs thread state", lambda: sys.platform == "linux",
-        "test_zombie_leader_with_a_live_thread_is_not_a_retired_group",
+        frozenset({
+            "tests/test_foundation_review_boundaries.py",
+            "tests/test_harness_start_retirement.py",
+        }),
+        "Linux procfs thread state",
+        lambda: sys.platform == "linux",
+        frozenset({
+            ("tests/test_foundation_review_boundaries.py", "test_zombie_leader_with_a_live_thread_is_not_a_retired_group"),
+            ("tests/test_harness_start_retirement.py", "test_group_exit_accepts_only_exited_members_then_an_empty_group"),
+        }),
     ),
     "unprivileged-viewer": Requirement(
         frozenset({"tests/test_file_viewer.py"}), "root can traverse a directory without execute bits",
         lambda: os.geteuid() != 0 or denies(0o600, os.X_OK),
-        "test_viewer_keeps_reading_cwd_when_another_source_is_not_traversable",
+        frozenset({
+            ("tests/test_file_viewer.py", "test_viewer_keeps_reading_cwd_when_another_source_is_not_traversable"),
+        }),
     ),
 }
 
@@ -147,8 +157,8 @@ def classify(nodeid: str, phase: str, message: str) -> tuple[str, str]:
     file, _, test = nodeid.partition("::")
     if file not in rule.files or phase == "teardown":
         return "conflict", code
-    if rule.platform_test:
-        if phase != "setup" or test.partition("[")[0] != rule.platform_test:
+    if rule.platform_tests:
+        if phase != "setup" or (file, test.partition("[")[0]) not in rule.platform_tests:
             return "conflict", code
         return "platform", code
     return "required", code

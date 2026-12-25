@@ -1,12 +1,14 @@
 """Delegated return material is prepared before the original caller is restored."""
 
 import asyncio
+import json
 
 import pytest
 
 from server.agent_manager import AgentManager
-from server.mcp_identity import close_work
+from server.mcp_identity import close_work, work_is_open
 from server.sessions.runtime_types import SessionOwnerUnavailable
+from server.sessions.submission import ReturnRefused, SubmissionReceipt
 from tests.session_runtime import fail_destination_owner
 from tests.test_delegation_restart_security import wait_live_scope
 from tests.test_delegation_work import work_runtime as work_runtime
@@ -246,3 +248,125 @@ async def test_unconfirmed_return_recovers_original_input_after_source_loss_and_
         # Retire the deliberately failed Owner through its real lifecycle
         # before the fixture's ordinary Stop cleanup reaches it.
         await manager.archive_session(parent.id, replace=False)
+
+
+async def test_nested_follow_up_rejection_closes_work_and_withdraws_parent_child_responsibility(
+    work_runtime, monkeypatch, tmp_path,
+):
+    manager, delegations, parent, starts = work_runtime
+    await AgentManager(manager.db).create_agent(name="Leaf", backend="codex", user_id=parent.user_id)
+    caller = await delegations.start_delegation(
+        parent_session_id=parent.id, agent_name="Worker", request="held nested caller",
+    )
+    scope = await wait_live_scope(await asyncio.wait_for(starts.get(), 3))
+    leaf = await delegations.start_delegation(
+        parent_session_id=caller.delegation_id, agent_name="Leaf", request="round one leaf", scope=scope,
+    )
+    await asyncio.wait_for(starts.get(), 3)
+    # Complete round 1 so follow_up_delegation is eligible.
+    (tmp_path / "release").touch()
+    async with asyncio.timeout(3):
+        while leaf.state == "running":
+            await asyncio.sleep(0.01)
+    await asyncio.wait_for(delegations.confirm_recording(), 3)
+    assert leaf.state == "completed"
+
+    async def refuse_child(*args, **kwargs):
+        return SubmissionReceipt.closed("follow-up-refused-req", "withdrawn")
+
+    async def refuse_parent_return(target, *, prepare, wait_for_lifecycle=True):
+        if target.delivery_id.startswith("agent-terminal:") and target.session_id == caller.delegation_id:
+            return ReturnRefused("admission_closed", RuntimeError("parent return refused"))
+        return await original_admit_return(target, prepare=prepare, wait_for_lifecycle=wait_for_lifecycle)
+
+    original_admit_return = manager.admit_return
+    monkeypatch.setattr(delegations, "_submit_child", refuse_child)
+    monkeypatch.setattr(manager, "admit_return", refuse_parent_return)
+
+    round2 = await delegations.follow_up_delegation(
+        parent_session_id=caller.delegation_id, delegation_id=leaf.delegation_id,
+        request="round two rejected", scope=scope,
+    )
+    assert round2.state == "cancelled"
+    assert not work_is_open(round2.work_id)
+    assert round2._terminal_disposition == "closed"
+    assert round2.work_id not in caller._child_work_ids
+
+    persisted = await manager.db.load_delegation_state(
+        caller.delegation_id, parent_session_id=parent.id, user_id=parent.user_id,
+    )
+    assert persisted is not None
+    assert round2.work_id not in json.loads(persisted).get("child_work_ids", [])
+
+
+@pytest.mark.parametrize("disposition", ["closed", "unknown"])
+async def test_nested_follow_up_rejection_waits_for_concurrent_terminal_injection(
+    work_runtime, monkeypatch, tmp_path, disposition,
+):
+    manager, delegations, parent, starts = work_runtime
+    await AgentManager(manager.db).create_agent(name="Leaf", backend="codex", user_id=parent.user_id)
+    caller = await delegations.start_delegation(
+        parent_session_id=parent.id, agent_name="Worker", request="held nested caller",
+    )
+    scope = await wait_live_scope(await asyncio.wait_for(starts.get(), 3))
+    leaf = await delegations.start_delegation(
+        parent_session_id=caller.delegation_id, agent_name="Leaf", request="round one leaf", scope=scope,
+    )
+    await asyncio.wait_for(starts.get(), 3)
+    (tmp_path / "release").touch()
+    async with asyncio.timeout(3):
+        while leaf.state == "running":
+            await asyncio.sleep(0.01)
+    await asyncio.wait_for(delegations.confirm_recording(), 3)
+    assert leaf.state == "completed"
+
+    injected_started = asyncio.Event()
+    release_injection = asyncio.Event()
+    original_inject = delegations._inject_terminal
+    observer_task: asyncio.Task[None] | None = None
+
+    async def refuse_child(*args, **kwargs):
+        return SubmissionReceipt.closed("follow-up-concurrent-req", "withdrawn")
+
+    async def fake_concurrent_observer(rec):
+        injected_started.set()
+        await release_injection.wait()
+        rec._terminal_disposition = disposition
+        rec._terminal_injecting = False
+
+    async def intercept_inject(rec, *, request_id=None):
+        nonlocal observer_task
+        if rec.delegation_id == leaf.delegation_id and rec.state == "cancelled" and observer_task is None:
+            rec._terminal_injecting = True
+            observer_task = asyncio.create_task(fake_concurrent_observer(rec))
+            rec._terminal_command = observer_task
+            await injected_started.wait()
+            return
+        await original_inject(rec, request_id=request_id)
+
+    monkeypatch.setattr(delegations, "_submit_child", refuse_child)
+    monkeypatch.setattr(delegations, "_inject_terminal", intercept_inject)
+
+    follow_up = asyncio.create_task(delegations.follow_up_delegation(
+        parent_session_id=caller.delegation_id, delegation_id=leaf.delegation_id,
+        request="round two concurrent rejection", scope=scope,
+    ))
+    try:
+        await asyncio.wait_for(injected_started.wait(), 3)
+        await asyncio.sleep(0.05)
+        assert not follow_up.done(), "follow_up must wait for the concurrent terminal observer"
+        release_injection.set()
+        round2 = await asyncio.wait_for(follow_up, 3)
+        assert round2.state == "cancelled"
+        assert not work_is_open(round2.work_id)
+        assert round2._terminal_disposition == disposition
+        if disposition == "unknown":
+            assert round2.work_id in caller._child_work_ids
+        else:
+            assert round2.work_id not in caller._child_work_ids
+    finally:
+        release_injection.set()
+        if observer_task is not None and not observer_task.done():
+            await observer_task
+        if not follow_up.done():
+            await follow_up

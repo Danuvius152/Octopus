@@ -37,7 +37,7 @@ FRONTEND_ONLY_FILES = frozenset({
     "web/tsconfig.app.json", "web/tsconfig.e2e.json", "web/tsconfig.json", "web/tsconfig.node.json",
     "web/vite.config.ts",
 })
-IGNORED_INPUTS = ("conftest.py", "server", "scripts", "tests", "deploy", "docs/reference", "web/dist")
+IGNORED_INPUTS = ("conftest.py", "server", "scripts", "tests", "docs/reference", "web/dist")
 GENERATED_DIRS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
 TEST_IMPORT_BASELINE = "scripts/test-case-imports-baseline.json"
 # test_service_layout runs the account race by node ID in a separate pytest process.
@@ -541,9 +541,9 @@ def python_package_directories() -> set[Path]:
 
 def backend_node_tools(base: Path) -> list[Path]:
     """The hook fixtures run Vitest and the contract generator, including their installed imports."""
-    pending = {base / "vitest", base / "openapi-typescript"}
+    pending = {base / "vitest", base / "openapi-typescript", base / "parse5"}
     seen: set[Path] = set()
-    paths = [base / ".bin/openapi-typescript"]
+    paths = [base / ".bin/openapi-typescript", base / ".bin/vitest"]
     while pending:
         package = pending.pop()
         if package in seen or not package.exists():
@@ -622,8 +622,9 @@ def formal_backend_environment(root: Path) -> dict[str, str]:
     search = os.get_exec_path(environment)
     environment["PATH"] = fixture_search_path(search)
     for name in tuple(environment):
-        if (name.lower().endswith("_proxy") or name.startswith(("LC_", "OCTOPUS_MCP_BEARER_"))
-                or name in {"LANGUAGE", "OCTOPUS_VITEST_OUTPUT", "OCTOPUS_VITEST_EVIDENCE_DIR"}):
+        if (name.lower().endswith("_proxy") or name.startswith(("LC_", "OCTOPUS_MCP_BEARER_", "UVICORN_"))
+                or name in {"LANGUAGE", "OCTOPUS_VITEST_OUTPUT", "OCTOPUS_VITEST_EVIDENCE_DIR",
+                            "WEB_CONCURRENCY", "INVOCATION_ID"}):
             del environment[name]
     # Offline tests supply their own proxy fixtures. A live retry can change
     # the host route without changing the environment of any pytest child.

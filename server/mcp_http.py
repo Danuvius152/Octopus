@@ -30,6 +30,7 @@ import anyio.to_thread
 from anyio import CapacityLimiter
 from anyio.lowlevel import checkpoint_if_cancelled
 from fastapi import FastAPI
+from starlette.datastructures import Headers
 from starlette.types import Receive, Scope, Send
 
 from .db.base import DatabaseBusy
@@ -315,8 +316,15 @@ class _ScopeMiddleware:
             await self.app(scope, receive, send)
             return
         bearer: str | None = None
-        headers = dict(scope.get("headers") or [])
-        raw = headers.get(b"authorization", b"").decode("latin-1")
+        headers = Headers(scope=scope)
+        for header_name in ("mcp-session-id", "authorization", "x-octopus-agy-ask-relay"):
+            if len(headers.getlist(header_name)) > 1:
+                logger.warning("mcp/%s: %s rejected reason=duplicate_header header=%s",
+                               self.name, scope.get("method"), header_name)
+                await send({"type": "http.response.start", "status": 400, "headers": []})
+                await send({"type": "http.response.body", "body": b"Duplicate control header"})
+                return
+        raw = headers.get("authorization", "")
         if raw.lower().startswith("bearer "):
             bearer = raw[7:].strip()
         resolved = verify(bearer, transport_only=True)
@@ -326,7 +334,7 @@ class _ScopeMiddleware:
         # Keep the signature purpose after revocation removes the run's input gate.
         owner = (resolved, transport_only)
         transport = None
-        session_id = headers.get(b"mcp-session-id", b"").decode("latin-1")
+        session_id = headers.get("mcp-session-id", "")
         if self.manager is not None and session_id:
             transport = self.manager._server_instances.get(session_id)
         owns_transport = transport is not None and self._owners.get(transport) == owner
@@ -353,8 +361,8 @@ class _ScopeMiddleware:
 
         async def owned_send(message):
             if self.manager is not None and message["type"] == "http.response.start":
-                response_headers = dict(message.get("headers") or [])
-                created = response_headers.get(b"mcp-session-id", b"").decode("latin-1")
+                response_headers = Headers(raw=list(message.get("headers") or ()))
+                created = response_headers.get("mcp-session-id", "")
                 current = self.manager._server_instances.get(created)
                 if current is not None:
                     self._owners.setdefault(current, owner)
@@ -362,7 +370,7 @@ class _ScopeMiddleware:
 
         ask_response_done: asyncio.Future[None] | None = None
         if (self.name == "ask" and owns_transport and scope["method"] == "POST"
-                and headers.get(b"x-octopus-agy-ask-relay") == b"1"):
+                and headers.get("x-octopus-agy-ask-relay") == "1"):
             # The private relay abandons this RPC when its unresumable POST
             # ends. Other MCP clients retain the standard disconnect behavior.
             ask_response_done = asyncio.get_running_loop().create_future()
@@ -379,7 +387,7 @@ class _ScopeMiddleware:
                 ask_response_done.set_result(None)
             reset_current_scope(token)
 
-    def _log_bad_request(self, scope: Scope, headers: dict[bytes, bytes], send: Send) -> Send:
+    def _log_bad_request(self, scope: Scope, headers: Headers, send: Send) -> Send:
         """Log why the SDK answered 400, then pass the response through.
 
         Every CLI start draws one 400 per namespace immediately before a
@@ -399,8 +407,8 @@ class _ScopeMiddleware:
                     self.name,
                     scope.get("method"),
                     message.get("body", b"")[:300].decode("utf-8", "replace"),
-                    "present" if b"mcp-session-id" in headers else "absent",
-                    headers.get(b"mcp-protocol-version", b"-").decode("latin-1"),
+                    "present" if "mcp-session-id" in headers else "absent",
+                    headers.get("mcp-protocol-version", "-"),
                 )
             await send(message)
 

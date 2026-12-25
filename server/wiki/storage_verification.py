@@ -2,6 +2,7 @@
 
 import sqlite3
 from contextlib import closing
+from typing import Any
 
 from ..sqlite_schema import definition
 
@@ -20,7 +21,7 @@ def _catalog(db):
     return result
 
 
-def _reference():
+def _reference() -> tuple[dict[tuple[str, str], tuple[Any, ...]], dict[str, int], dict[tuple[str, str], str], dict[tuple[str, str], frozenset[tuple[Any, ...]] | None]]:
     from . import maintenance_inputs, schema_ddl
 
     with closing(sqlite3.connect(":memory:")) as reference:

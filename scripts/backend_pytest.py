@@ -465,7 +465,7 @@ def verify_skips(
     observed = files | {node.partition("::")[0] for node in data["phases"]}
     for code, available in capabilities.items():
         rule = REQUIREMENTS[code]
-        if available or rule.platform_test:
+        if available or rule.platform_tests:
             continue
         missing = rule.files & observed
         for file in sorted(missing.difference(item["file"] for item in gaps if item["code"] == code)):

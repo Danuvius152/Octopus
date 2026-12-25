@@ -143,3 +143,71 @@ it("does not dismiss the background slash menu when a dialog holds foreground Es
   expect(screen.getByRole("listbox")).toBeVisible();
   expect(interrupt).not.toHaveBeenCalled();
 });
+
+it("closes ForkDialog on Escape while running without interrupting the active request", async () => {
+  const originalFetch = vi.mocked(globalThis.fetch).getMockImplementation()!;
+  vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(url);
+    if (path.includes("/messages")) return Response.json({ messages: [], next_before_seq: null });
+    return originalFetch(url, init);
+  }));
+  const interrupt = await mount();
+  const input = screen.getByRole("textbox");
+  fireEvent.change(input, { target: { value: "/rewind" } });
+  fireEvent.click(screen.getByRole("button", { name: "Open rewind dialog" }));
+
+  const dialog = await screen.findByRole("dialog");
+  expect(dialog).toHaveAttribute("data-testid", "fork-dialog");
+  expect(dialog).toHaveAttribute("aria-modal", "true");
+
+  for (const ime of [{ isComposing: true, keyCode: 27 }, { isComposing: false, keyCode: 229 }]) {
+    fireEvent(dialog, new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true, ...ime }));
+  }
+  expect(screen.getByRole("dialog")).toBeVisible();
+  expect(interrupt).not.toHaveBeenCalled();
+
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(interrupt).not.toHaveBeenCalled();
+
+  // Once the dialog is gone, foreground Escape returns to stopping the active request.
+  fireEvent.keyDown(document.body, { key: "Escape" });
+  expect(interrupt).toHaveBeenCalledExactlyOnceWith(a.id, dispatch, expect.any(Number));
+});
+
+it("consumes overlay/body Escape for ForkDialog while running without interrupting", async () => {
+  const originalFetch = vi.mocked(globalThis.fetch).getMockImplementation()!;
+  vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(url);
+    if (path.includes("/messages")) return Response.json({ messages: [], next_before_seq: null });
+    return originalFetch(url, init);
+  }));
+  const interrupt = await mount();
+  const input = screen.getByRole("textbox");
+  fireEvent.change(input, { target: { value: "/rewind" } });
+  fireEvent.click(screen.getByRole("button", { name: "Open rewind dialog" }));
+
+  expect(await screen.findByTestId("fork-dialog")).toBeVisible();
+  fireEvent.keyDown(document.body, { key: "Escape" });
+  expect(screen.queryByTestId("fork-dialog")).toBeNull();
+  expect(interrupt).not.toHaveBeenCalled();
+});
+
+it("dismisses the send-action tooltip before a slash menu opened earlier", async () => {
+  const interrupt = await mount();
+  const input = screen.getByRole("textbox");
+  fireEvent.change(input, { target: { value: "/" } });
+  expect(screen.getByRole("listbox", { name: "Slash commands" })).toBeVisible();
+
+  fireEvent.pointerOver(screen.getByRole("button", { name: "Send action details" }), { pointerType: "mouse" });
+  expect(screen.getByRole("tooltip")).toBeVisible();
+
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(screen.queryByRole("tooltip")).toBeNull();
+  expect(screen.getByRole("listbox", { name: "Slash commands" })).toBeVisible();
+  expect(interrupt).not.toHaveBeenCalled();
+
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(screen.queryByRole("listbox", { name: "Slash commands" })).toBeNull();
+  expect(interrupt).not.toHaveBeenCalled();
+});

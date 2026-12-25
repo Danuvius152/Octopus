@@ -99,7 +99,9 @@ def test_lefthook_routes_direct_nested_cross_directory_and_renamed_inputs(hooks)
         ("scripts/dump-openapi.py", {"ruff", "contracts"}),
         ("scripts/toolchain-env.sh", {"ruff", "eslint", "tsc", "contracts"}),
         ("lefthook.yml", {"ruff", "eslint", "tsc", "contracts"}),
-        ("pyproject.toml", {"ruff", "mypy", "contracts"}),
+        ("pyproject.toml", {"ruff", "mypy", "python-pins", "contracts"}),
+        ("constraints-python.txt", {"ruff", "mypy", "python-pins", "contracts"}),
+        ("scripts/python_environment.py", {"ruff", "python-pins"}),
         ("constraints-wiki.txt", {"contracts"}),
         ("web/bun.lock", {"eslint", "tsc", "contracts"}),
         ("web/src/api/contracts.ts", {"eslint", "tsc", "contracts"}),
@@ -129,18 +131,45 @@ def test_lefthook_routes_direct_nested_cross_directory_and_renamed_inputs(hooks)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "EXECUTED:contracts" in result.stdout
 
+    # Pure deletions must still trigger index, lint, typecheck, pin and contract checks.
+    deletion_cases = [
+        ("docs/implemented/memory.md", {"docs-index"}),
+        ("server/sessions/owner.py", {"ruff", "mypy", "contracts"}),
+        ("web/src/components/ChatView.tsx", {"eslint", "tsc"}),
+        ("constraints-python.txt", {"python-pins", "ruff", "mypy", "contracts"}),
+    ]
+    for path, _ in deletion_cases:
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.touch()
+        git(root, env, "add", "--", path)
+    commit_fixture(root, env)
+    for path, expected in deletion_cases:
+        git(root, env, "rm", "-q", "--", path)
+        result = run_pre_commit(root, env)
+        assert result.returncode == 0, result.stdout + result.stderr
+        executed = set(re.findall(r"EXECUTED:([a-z-]+)", result.stdout)) - {"backend-evidence", "vitest-evidence"}
+        assert expected <= executed, (path, expected, executed)
+        git(root, env, "checkout", "HEAD", "--", path)
+
 
 def test_lefthook_and_contract_inputs_declare_expected_patterns():
     config = yaml.safe_load((PROJECT / "lefthook.yml").read_text())["pre-commit"]["commands"]
-    assert set(config) >= {"ruff", "mypy", "eslint", "tsc", "vitest-evidence", "backend-evidence", "docs-index", "contracts"}
-    assert config["eslint"]["glob"] == config["tsc"]["glob"]
+    assert set(config) >= {
+        "python-pins", "ruff", "mypy", "eslint", "tsc",
+        "vitest-evidence", "backend-evidence", "docs-index", "contracts",
+    }
+    for name in ("python-pins", "ruff", "mypy", "eslint", "tsc", "docs-index"):
+        assert "skip" in config[name] and "glob" not in config[name], name
+    assert config["eslint"]["skip"] == config["tsc"]["skip"]
+    frontend_skip = config["eslint"]["skip"][0]["run"]
     for required in (
         "web/release-entry-assets.mjs", "web/bun.lock", "web/patches/*.patch",
         "tests/fixtures/codex-file-change-result.json", "tests/fixtures/wiki-command-cases.json",
         "tests/fixtures/legacy-message-extension.json",
         "server/app_agent_client.js", "lefthook.yml", "scripts/toolchain-env.sh",
     ):
-        assert required in config["eslint"]["glob"]
+        assert required in frontend_skip
     assert set(SNAPSHOT_PATHS) <= set(HOOK_PATHS)
     for path in (
         "server", "scripts/dump-openapi.py", "scripts/generate-contracts.sh",
@@ -1209,6 +1238,40 @@ def test_formal_backend_ignores_unlaunchable_cyclic_link(monkeypatch, tmp_path):
     assert runner.formal_inputs(PROJECT, "loadfile") == fingerprint
 
 
+def test_formal_backend_strips_service_process_env_vars(pytest_checkout, tmp_path, monkeypatch):
+    service_env = {
+        "WEB_CONCURRENCY": "2",
+        "UVICORN_WORKERS": "4",
+        "UVICORN_HOST": "0.0.0.0",
+        "INVOCATION_ID": "11" * 16,
+    }
+    for key, value in service_env.items():
+        monkeypatch.setenv(key, value)
+    formal = formal_backend_environment(PROJECT)
+    for key in service_env:
+        assert key not in formal
+
+    root, env = pytest_checkout
+    (root / "tests/test_gate.py").write_text(
+        "import os\n"
+        "def test_no_service_env():\n"
+        "    for key in ('WEB_CONCURRENCY', 'UVICORN_WORKERS', 'UVICORN_HOST', 'INVOCATION_ID'):\n"
+        "        assert key not in os.environ, f'{key} leaked into pytest'\n"
+    )
+    clean_env = {k: v for k, v in env.items() if k not in service_env}
+    first, first_row = backend_check(root, clean_env, tmp_path / "clean")
+    assert first.returncode == 0 and first_row["action"] == "run", first.stdout + first.stderr
+
+    polluted_env = {**clean_env, **service_env}
+    second, second_row = backend_check(root, polluted_env, tmp_path / "polluted")
+    assert second.returncode == 0 and second_row["action"] == "reuse", second.stdout + second.stderr
+    assert second_row["inputs"]["env_sha256"] == first_row["inputs"]["env_sha256"]
+
+    cold, cold_row = backend_check(root, polluted_env, tmp_path / "polluted-fresh", "--fresh")
+    assert cold.returncode == 0 and cold_row["action"] == "run", cold.stdout + cold.stderr
+    assert cold_row["inputs"]["env_sha256"] == first_row["inputs"]["env_sha256"]
+
+
 def test_fixture_search_checks_only_colliding_names(monkeypatch, tmp_path):
     first, second = tmp_path / "first", tmp_path / "second"
     for directory in (first, second):
@@ -1451,6 +1514,41 @@ def test_backend_plan_leaves_split_index_untouched(pytest_checkout, tmp_path):
     assert result.returncode == 0 and json.loads(Path(row["execution_context"]).read_text())["targets"] == plan["targets"]
 
 
+def test_staged_tree_leaves_split_index_untouched(pytest_checkout, tmp_path):
+    from scripts.staged_source import staged_tree
+
+    root, env = pytest_checkout
+    git(root, env, "config", "core.splitIndex", "true")
+    git(root, env, "config", "splitIndex.maxPercentChange", "0")
+    (root / "tests/test_a.py").write_text("def test_a(): pass\n")
+    (root / "tests/test_b.py").write_text("def test_b(): pass\n")
+    git(root, env, "add", "tests")
+    git(root, env, "update-index", "--split-index")
+    # Update an entry with unstaged->staged write-tree trigger while maxPercentChange=0.
+    (root / "tests/test_a.py").write_text("def test_a(): assert True\n")
+    git(root, env, "add", "tests/test_a.py")
+    calls = []
+    real_check_output = subprocess.check_output
+
+    def spy_check_output(cmd, *args, **kwargs):
+        calls.append(list(cmd))
+        return real_check_output(cmd, *args, **kwargs)
+
+    def indexes():
+        paths = [root / ".git/index", *(root / ".git").glob("sharedindex.*")]
+        return {p: (p.stat().st_ino, p.stat().st_size, p.read_bytes()) for p in paths}
+
+    before = indexes()
+    assert len(before) > 1
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(subprocess, "check_output", spy_check_output)
+        tree = staged_tree(root, tmp_path / "index.copy", env=env)
+    assert re.fullmatch(r"[0-9a-f]{40,64}", tree)
+    assert indexes() == before
+    write_tree_cmds = [cmd for cmd in calls if "write-tree" in cmd]
+    assert write_tree_cmds and write_tree_cmds[0][:3] == ["git", "-c", "core.splitIndex=false"]
+
+
 @pytest.mark.parametrize("kind", ["backend", "vitest"])
 def test_index_time_collision_rechecks_equal_size_edit(vitest_checkout, tmp_path, kind):
     root, env = vitest_checkout
@@ -1531,6 +1629,7 @@ def test_backend_plan_rejects_output_and_filtered_environment(pytest_checkout, t
     output = tmp_path / "unused"
     for args, extra, message in [
         (["--gate", "pytest", "--output", str(output)], {}, "--output"),
+        (["--gate", "pytest", "--fresh"], {}, "--fresh"),
         (["--gate", "ruff"], {}, "--gate pytest"),
         (["--gate", "pytest"], {"PYTEST_ADDOPTS": "-k pass_only"}, "PYTEST_ADDOPTS"),
     ]:
@@ -1562,6 +1661,28 @@ def test_backend_plan_waits_for_writer_without_claiming_old_passes(pytest_checko
     assert hit["targets"] == [] and hit["nodes"] == 1
     assert hit["sources"] == [row["report"]] and "reused_files" not in hit
     assert artifacts() == before
+
+
+def test_fresh_rejects_release_and_ci_and_runs_cold_staged_backend(pytest_checkout, tmp_path):
+    root, env = pytest_checkout
+    for mode in ("--release", "--ci"):
+        rejected = subprocess.run(
+            ["./scripts/check.sh", mode, "--fresh", "--output", str(tmp_path / f"reject-{mode[2:]}")],
+            cwd=root, env=env, text=True, capture_output=True, timeout=15,
+        )
+        assert rejected.returncode == 2 and "--fresh" in rejected.stderr
+
+    (root / "tests/test_gate.py").write_text("def test_staged_fresh(): pass\n")
+    git(root, env, "add", "--", "tests/test_gate.py")
+    first, first_row = backend_check(root, env, tmp_path / "seed", staged=True)
+    assert first.returncode == 0 and first_row["action"] == "run", first.stdout + first.stderr
+
+    warm, warm_row = backend_check(root, env, tmp_path / "warm", staged=True)
+    assert warm.returncode == 0 and warm_row["action"] == "reuse", warm.stdout + warm.stderr
+
+    cold, cold_row = backend_check(root, env, tmp_path / "cold", "--fresh", staged=True)
+    assert cold.returncode == 0, cold.stdout + cold.stderr
+    assert cold_row["action"] == "run" and cold_row["executed_files"] >= 1 and cold_row["reused_files"] == 0
 
 
 def test_backend_resamples_after_preview_and_lock_wait(pytest_checkout, tmp_path):
@@ -2202,3 +2323,29 @@ def test_whole_gate_pass_rejects_legacy_corrupt_and_partial_edits(pytest_checkou
     (root / "tests/test_peer.py").write_text("def test_peer(): assert True\n")
     edited = backend_inputs(root, output=tmp_path / "out")
     assert loaded.matches(edited, "env-1", {"pidfd": True}) == (False, "backend inputs changed")
+
+
+def test_git_caller_handles_hidepid_permission_error(monkeypatch):
+    from scripts.backend_staged import git_caller
+
+    real_read_text = Path.read_text
+
+    def deny_proc_stat(self, *args, **kwargs):
+        if str(self).startswith("/proc/") and self.name == "stat":
+            raise PermissionError("hidepid")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", deny_proc_stat)
+    assert git_caller() is None
+
+    def git_parent_stat(self, *args, **kwargs):
+        if str(self).startswith("/proc/") and self.name == "stat":
+            return f"{self.parent.name} (git) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 1 0\n"
+        return real_read_text(self, *args, **kwargs)
+
+    def deny_pidfd_open(_pid):
+        raise PermissionError("hidepid")
+
+    monkeypatch.setattr(Path, "read_text", git_parent_stat)
+    monkeypatch.setattr(os, "pidfd_open", deny_pidfd_open)
+    assert git_caller() is None

@@ -299,8 +299,18 @@ octopus import-account /private/account.zip --home /home/target
 
 Import validates the inventory, hashes, build, key and empty target paths before
 writing. It restores privately, rebinds defined account paths and current Wiki
-registration/file identities, and verifies the entire staged primary database
-before publishing under the installation lock. The database must contain only
+registration/file identities (including validating and rebinding
+`wiki_path_reservations.path_key` to the target vault root while preserving Wiki
+format 17 and its immutability trigger), and verifies the entire staged primary
+database before publishing under the installation lock. Manifest `wiki` may
+only be `null` or an object; when empty, import rejects archives containing
+`config.json`, `index.sqlite3` or SQLite sidecars in either the account Wiki
+directory or the default `wiki_dir`. Export excludes Wiki `index.sqlite3-journal`
+and `config.lock`, and import rejects Wiki SQLite sidecars in the archive,
+staging directory or target. Completed historical `filesystem_recoveries`
+records retain their source `root` provenance and remain readable and
+exportable by matching `vault_id`; unfinished recoveries still require an exact
+current `root` match. The database must contain only
 the declared account, allowed account relationships and permitted archive rows.
 All retained Agent configurations must pass verification. Account archives
 carry a standalone primary SQLite file. Import rejects recovery sidecars in the

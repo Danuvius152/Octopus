@@ -147,3 +147,68 @@ it.each(["Set up", "Add custom connector"] as const)(
     expect(screen.getByLabelText(field)).toHaveValue("fresh-draft");
   },
 );
+
+it("adopts the first server dispatch generation during cold start and still retires on a later generation change", async () => {
+  useSessionStore.setState({
+    ...useSessionStore.getInitialState(),
+    token: "oauth-account",
+    dispatchGeneration: null,
+    retiredDispatchGenerations: [],
+  });
+  vi.mocked(api.cancelConnectorOAuth).mockResolvedValue({ status: "cancelled", installation_id: null, message: null });
+
+  render(<ConnectorsPage onToggleSidebar={() => {}} />);
+  fireEvent.click(screen.getByRole("button", { name: "+ New Connector" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Connect" }));
+  await screen.findByText("Waiting for sign-in in the opened tab…");
+
+  act(() => {
+    useSessionStore.setState({ dispatchGeneration: "service-1", retiredDispatchGenerations: [] });
+  });
+  expect(screen.getByText("Waiting for sign-in in the opened tab…")).toBeVisible();
+  expect(api.cancelConnectorOAuth).not.toHaveBeenCalled();
+
+  act(() => {
+    useSessionStore.setState({ dispatchGeneration: "service-2", retiredDispatchGenerations: ["service-1"] });
+  });
+  await waitFor(() => expect(api.cancelConnectorOAuth).toHaveBeenCalledWith("oauth-account", "original-login"));
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("retires cold-start OAuth when retiredDispatchGenerations becomes non-empty", async () => {
+  useSessionStore.setState({
+    ...useSessionStore.getInitialState(),
+    token: "oauth-account",
+    dispatchGeneration: null,
+    retiredDispatchGenerations: [],
+  });
+  vi.mocked(api.cancelConnectorOAuth).mockResolvedValue({ status: "cancelled", installation_id: null, message: null });
+
+  render(<ConnectorsPage onToggleSidebar={() => {}} />);
+  fireEvent.click(screen.getByRole("button", { name: "+ New Connector" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Connect" }));
+  await screen.findByText("Waiting for sign-in in the opened tab…");
+
+  act(() => {
+    useSessionStore.setState({ dispatchGeneration: null, retiredDispatchGenerations: ["service-old"] });
+  });
+  await waitFor(() => expect(api.cancelConnectorOAuth).toHaveBeenCalledWith("oauth-account", "original-login"));
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it.each([
+  { blocked: true, guidance: "Pop-up was blocked by your browser." },
+  { blocked: false, guidance: "Tab didn't open?" },
+])("renders a clickable manual sign-in link in waiting state (popupBlocked=$blocked)", async ({ blocked, guidance }) => {
+  vi.spyOn(window, "open").mockReturnValue(blocked ? null : ({} as Window));
+  render(<ConnectorsPage onToggleSidebar={() => {}} />);
+  fireEvent.click(screen.getByRole("button", { name: "+ New Connector" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Connect" }));
+  await screen.findByText("Waiting for sign-in in the opened tab…");
+
+  expect(screen.getByText(new RegExp(guidance))).toBeVisible();
+  const link = screen.getByRole("link", { name: "Open sign-in page" });
+  expect(link).toHaveAttribute("href", "https://fake.test/auth");
+  expect(link).toHaveAttribute("target", "_blank");
+  expect(link).toHaveAttribute("rel", "noopener noreferrer");
+});

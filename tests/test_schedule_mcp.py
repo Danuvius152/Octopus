@@ -258,6 +258,27 @@ def test_delete_needs_an_id(env):
     assert "schedule_id" in _call("delete_schedule", schedule_id="")
 
 
+@pytest.mark.parametrize("schedule_id", [".", "..", "../delegations/d1/cancel", "s/extra", "s?x=1", "s#frag", "s\\x", "s\n"])
+def test_schedule_tools_reject_unsafe_schedule_id_without_http(env, monkeypatch, schedule_id):
+    import httpx
+
+    from server.mcp_identity import observe_call_effect
+
+    called = []
+    monkeypatch.setattr(httpx, "patch", lambda *a, **k: called.append(a))
+    monkeypatch.setattr(httpx, "delete", lambda *a, **k: called.append(a))
+
+    with observe_call_effect(None) as effect:
+        out = _call("update_schedule", schedule_id=schedule_id, enabled=False)
+    assert out.startswith("Error:") and effect.outcome == "rejected"
+
+    with observe_call_effect(None) as effect:
+        out = _call("delete_schedule", schedule_id=schedule_id)
+    assert out.startswith("Error:") and effect.outcome == "rejected"
+
+    assert called == []
+
+
 # --- the tool surface itself ----------------------------------------------- #
 
 

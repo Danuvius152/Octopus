@@ -17,11 +17,23 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from urllib.parse import quote
 
 import httpx
 
 from ..config import settings
 from ..mcp_identity import McpScope, current_scope, note_call_effect
+
+
+def path_segment(value: str, label: str = "identifier") -> str:
+    """Validate and percent-encode a single URL path segment."""
+    if not isinstance(value, str) or not value or not value.strip():
+        raise ValueError(f"{label} must be a non-empty path segment.")
+    if value in {".", ".."} or any(
+        ch in "/\\?#" or ord(ch) < 32 or ord(ch) == 127 for ch in value
+    ):
+        raise ValueError(f"{label} must be a single safe path segment.")
+    return quote(value, safe="")
 
 
 def rejected(message: str) -> str:

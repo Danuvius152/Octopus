@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
+from urllib.parse import unquote
 
 from fastapi import Depends, HTTPException, Query, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -105,19 +106,71 @@ _BearerCreds = Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)]
 _QueryToken = Annotated[str | None, Query()]
 
 
+APP_TOKEN_COOKIE = "octopus_app_token"
+
+
+_UNSET: Any = object()
+
+
+def presented_token(
+    request: Request,
+    creds: HTTPAuthorizationCredentials | None = None,
+    query_token: str | None = _UNSET,
+) -> str:
+    """The bearer this request carries, from any of the three places one can
+    travel: the header, `?token=` (a WebSocket or iframe cannot set headers)
+    and the percent-encoded application cookie."""
+    if creds is not None and creds.credentials:
+        return creds.credentials
+    if creds is None:
+        auth = request.headers.get("authorization") or ""
+        if auth.lower().startswith("bearer "):
+            presented = auth[7:].strip()
+            if presented:
+                return presented
+    if query_token is _UNSET:
+        from_query = request.query_params.get("token")
+        if from_query:
+            return from_query
+    elif query_token:
+        return query_token
+    return unquote(request.cookies.get(APP_TOKEN_COOKIE) or "")
+
+
 def _presented(
     request: Request,
     creds: HTTPAuthorizationCredentials | None,
     query_token: str | None,
 ) -> str:
-    """The bearer this request carries, from any of the three places one can
-    travel: the header, `?token=` (a WebSocket cannot set headers) and the
-    application cookie (neither can an iframe)."""
-    if creds is not None and creds.credentials:
-        return creds.credentials
-    if query_token:
-        return query_token
-    return request.cookies.get("octopus_app_token") or ""
+    return presented_token(request, creds, query_token)
+
+
+async def _resolve_account_token(
+    request: Request | None,
+    manager: UserManager,
+    token: str,
+    *,
+    touch: bool = True,
+) -> dict[str, Any] | None:
+    if not token:
+        return None
+    cache: dict[tuple[int, str], tuple[dict[str, Any] | None, bool, UserManager]] | None = None
+    key: tuple[int, str] | None = None
+    if request is not None:
+        cache = getattr(request.state, "_resolved_account_tokens", None)
+        if cache is None:
+            cache = {}
+            request.state._resolved_account_tokens = cache
+        key = (id(manager), token_digest(token))
+        cached = cache.get(key)
+        if cached is not None and cached[2] is manager:
+            user, touched, _ = cached
+            if not touch or touched:
+                return user
+    user = await manager.resolve_token(token, touch=touch)
+    if cache is not None and key is not None:
+        cache[key] = (user, touch, manager)
+    return user
 
 
 @dataclass(frozen=True)
@@ -141,7 +194,7 @@ async def authenticated_account(
     distinguished them would tell an attacker which.
     """
     presented = _presented(request, creds, token)
-    user = await manager.resolve_token(presented)
+    user = await _resolve_account_token(request, manager, presented)
     if user is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token")
     return AccountAuthentication(user, token_digest(presented))
@@ -173,7 +226,7 @@ async def scope_user_id(
 ) -> str | None:
     """Resolve a current account for both human and authorized runtime requests."""
     presented = _presented(request, creds, token)
-    user = await manager.resolve_token(presented)
+    user = await _resolve_account_token(request, manager, presented)
     if user is not None:
         return user["id"]
     # A host tool calls back as its session's owner (§7). Only the callback
@@ -206,17 +259,17 @@ class Principal:
             run_lease_id=scope.run_lease_id if scope else None)
 
 
-async def _account_for_bearer(token: str) -> dict[str, Any] | None:
+async def _account_for_bearer(token: str, *, request: Request | None = None) -> dict[str, Any] | None:
     if _user_manager is None:
         return None
-    return await _user_manager.resolve_token(token, touch=False)
+    return await _resolve_account_token(request, _user_manager, token, touch=False)
 
 
-async def resolve_principal(token: str) -> Principal | None:
+async def resolve_principal(token: str, *, request: Request | None = None) -> Principal | None:
     """Validate once, read only. Runtime scopes keep their live authority checks."""
     if not token:
         return None
-    user = await _account_for_bearer(token)
+    user = await _account_for_bearer(token, request=request)
     if user is not None:
         return Principal(user["id"], "account")
     scope = verify_mcp_scope(token)

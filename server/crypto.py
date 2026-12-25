@@ -30,8 +30,8 @@ while they are offline.
 
 from __future__ import annotations
 
+import asyncio
 import base64
-import functools
 import hashlib
 import logging
 import os
@@ -40,15 +40,19 @@ import tempfile
 from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from .fs_sync import sync_directory
 
 logger = logging.getLogger(__name__)
 
-# Static salt — fine here because the input (OCTOPUS_AUTH_TOKEN) already
-# has user-controlled entropy. PBKDF2 only protects against weak tokens.
+# Legacy PBKDF2 parameters kept solely to read existing unprefixed ciphertexts.
 _SALT = b"octopus-credentials-v1"
 _ITERATIONS = 200_000
+_HKDF_PREFIX = "v2:"
+_HKDF_SALT = b"octopus-credentials-v2"
+_HKDF_INFO = b"octopus-fernet-key"
 
 
 def is_sha256_hexdigest(candidate: str | None) -> bool:
@@ -56,28 +60,56 @@ def is_sha256_hexdigest(candidate: str | None) -> bool:
     return candidate is not None and len(candidate) == 64 and all(char in "0123456789abcdef" for char in candidate)
 
 
-@functools.lru_cache(maxsize=4)
-def _key_from_secret(secret: str) -> bytes:
-    """Derive a 32-byte Fernet key from the auth token."""
+def _hkdf_key_from_secret(secret: str) -> bytes:
+    """Derive a 32-byte Fernet key using HKDF-SHA256 without caching the secret."""
+    raw = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=_HKDF_SALT,
+        info=_HKDF_INFO,
+    ).derive(secret.encode("utf-8"))
+    return base64.urlsafe_b64encode(raw)
+
+
+def _pbkdf2_key_from_secret(secret: str) -> bytes:
+    """Derive a legacy 32-byte Fernet key via PBKDF2-SHA256 without caching the secret."""
     raw = hashlib.pbkdf2_hmac(
         "sha256", secret.encode("utf-8"), _SALT, _ITERATIONS, dklen=32
     )
     return base64.urlsafe_b64encode(raw)
 
 
+def is_legacy_ciphertext(ciphertext: str) -> bool:
+    """Whether `ciphertext` uses the legacy unprefixed PBKDF2 format."""
+    return not ciphertext.startswith(_HKDF_PREFIX)
+
+
 def encrypt(plaintext: str, secret: str) -> str:
     """Encrypt `plaintext` with a key derived from `secret`. Returns ASCII."""
-    f = Fernet(_key_from_secret(secret))
-    return f.encrypt(plaintext.encode("utf-8")).decode("ascii")
+    f = Fernet(_hkdf_key_from_secret(secret))
+    return f"{_HKDF_PREFIX}{f.encrypt(plaintext.encode('utf-8')).decode('ascii')}"
 
 
 def decrypt(ciphertext: str, secret: str) -> str:
-    """Inverse of encrypt(). Raises ValueError on bad ciphertext or wrong key."""
-    f = Fernet(_key_from_secret(secret))
+    """Inverse of encrypt(), accepting both v2 HKDF and legacy PBKDF2 blobs."""
+    if ciphertext.startswith(_HKDF_PREFIX):
+        key = _hkdf_key_from_secret(secret)
+        token = ciphertext[len(_HKDF_PREFIX):]
+    else:
+        key = _pbkdf2_key_from_secret(secret)
+        token = ciphertext
+    f = Fernet(key)
     try:
-        return f.decrypt(ciphertext.encode("ascii")).decode("utf-8")
-    except InvalidToken as e:
+        return f.decrypt(token.encode("ascii")).decode("utf-8")
+    except (InvalidToken, UnicodeEncodeError) as e:
         raise ValueError("could not decrypt — wrong key or corrupted data") from e
+
+
+async def decrypt_async(ciphertext: str, secret: str) -> str:
+    """Decrypt without blocking the event loop on legacy PBKDF2 blobs."""
+    if not is_legacy_ciphertext(ciphertext):
+        return decrypt(ciphertext, secret)
+    return await asyncio.to_thread(decrypt, ciphertext, secret)
 
 
 # ---------------------------------------------------------------------------
@@ -159,3 +191,8 @@ def wrap_dek(dek: str, *, key: str | None = None) -> str:
 
 def unwrap_dek(wrapped: str, *, key: str | None = None) -> str:
     return decrypt(wrapped, key or master_key())
+
+
+async def unwrap_dek_async(wrapped: str, *, key: str | None = None) -> str:
+    """Unwrap a stored DEK without blocking the event loop on legacy PBKDF2."""
+    return await decrypt_async(wrapped, key or master_key())

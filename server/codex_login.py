@@ -15,6 +15,7 @@ Status polling only observes that operation and current credential availability.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
 import logging
 import os
@@ -47,8 +48,12 @@ logger = logging.getLogger(__name__)
 _LOGIN_TTL_SECONDS = 20 * 60  # device codes expire in ~15 min; pad a little
 _SCRAPE_TIMEOUT_SECONDS = 30.0
 _REAP_TIMEOUT_SECONDS = 5.0
+_STDOUT_CHUNK_BYTES = 8192
+_SCRAPE_BUFFER_LIMIT = 64 * 1024
+_MAX_INCOMPLETE_ANSI_CHARS = 64
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_INCOMPLETE_ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*)?$")
 _URL_RE = re.compile(r"https?://\S+")
 # One-time code like "FGAF-NRHWK" (groups of uppercase letters/digits).
 _CODE_RE = re.compile(r"\b[A-Z0-9]{3,8}-[A-Z0-9]{3,8}\b")
@@ -306,13 +311,35 @@ class CodexLoginManager:
         """Read codex's output: scrape url+code, then await exit and classify."""
         proc = session._proc
         assert proc is not None and proc.stdout is not None
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        ansi_tail = ""
         buf = ""
         try:
-            async for raw in proc.stdout:
-                line = _ANSI_RE.sub("", raw.decode(errors="replace"))
-                buf += line
-                if not session._scraped.is_set():
-                    self._try_scrape(session, buf)
+            while True:
+                chunk = await proc.stdout.read(_STDOUT_CHUNK_BYTES)
+                if not chunk:
+                    if not session._scraped.is_set():
+                        tail = _ANSI_RE.sub("", ansi_tail + decoder.decode(b"", final=True))
+                        if tail:
+                            buf = (buf + tail)[-_SCRAPE_BUFFER_LIMIT:]
+                        self._try_scrape(session, buf, eof=True)
+                    break
+                if session._scraped.is_set():
+                    continue
+                chunk_text = ansi_tail + decoder.decode(chunk, final=False)
+                cleaned = _ANSI_RE.sub("", chunk_text)
+                incomplete = _INCOMPLETE_ANSI_RE.search(cleaned)
+                if incomplete is not None and len(incomplete.group(0)) <= _MAX_INCOMPLETE_ANSI_CHARS:
+                    ansi_tail = incomplete.group(0)
+                    cleaned = cleaned[:incomplete.start()]
+                else:
+                    ansi_tail = ""
+                if cleaned:
+                    buf = (buf + cleaned)[-_SCRAPE_BUFFER_LIMIT:]
+                    self._try_scrape(session, buf, eof=False)
+                    if session._scraped.is_set():
+                        buf = ""
+                        ansi_tail = ""
         except Exception:
             logger.debug("Codex login %s: stdout read error", session.id, exc_info=True)
 
@@ -392,14 +419,14 @@ class CodexLoginManager:
             session._cleanup_task = task
         return task
 
-    def _try_scrape(self, session: CodexLoginSession, buf: str) -> None:
+    def _try_scrape(self, session: CodexLoginSession, buf: str, *, eof: bool = False) -> None:
         if session.verification_url is None:
             m = _URL_RE.search(buf)
-            if m:
+            if m and (eof or m.end() < len(buf)):
                 session.verification_url = m.group(0).rstrip(".")
         if session.user_code is None:
             m = _CODE_RE.search(buf)
-            if m:
+            if m and (eof or m.end() < len(buf)):
                 session.user_code = m.group(0)
         if session.device_code_ready:
             session._scraped.set()

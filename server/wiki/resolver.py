@@ -3,6 +3,7 @@
 import json
 from dataclasses import dataclass
 from pathlib import PurePosixPath
+from typing import Any
 
 from . import format
 from .extract import TEXT_SUFFIXES
@@ -79,7 +80,8 @@ def index(db, row, metadata):
     return previous | current
 
 
-def resolve(db, reference, parent, *, source_doc=None, overlay=None, check_anchor=True, documents=None):
+def resolve(db: Any, reference: Any, parent: str, *, source_doc: str | None = None, overlay: dict[str, Any] | None = None,
+            check_anchor: bool = True, documents: TargetDocuments | None = None) -> Resolution:
     """Resolve indexed identities, loading anchor facts only for fragments."""
     keys = candidate_keys(reference, parent, source_doc)
     if reference.namespace == "external":

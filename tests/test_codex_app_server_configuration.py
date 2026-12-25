@@ -293,3 +293,61 @@ async def test_jsonl_budget_counts_utf8_without_truncating_input(native_runtime,
         assert status["execution"]["native_inputs"][0]["state"] == "not_sent"
         assert status["execution"]["recoverable_input"]
         assert not (tmp_path / "native-business.jsonl").exists()
+
+
+async def test_resume_with_truncated_tail_line_reinjects_controller_checkpoint(native_runtime, tmp_path, monkeypatch):
+    from server.harness.codex_app_server import AppServerDriver
+
+    manager, _, session, _, _, _ = native_runtime
+    await submit_client_message(manager, session.id, "Establish history", [], "first", wiki_mode=None)
+    await wait_dispatch_idle(manager, session.id)
+    assert (await submission_status(manager, session.id, "first"))["outcome"]["status"] == "success"
+    history_path = tmp_path / "native-history.jsonl"
+    original_bytes = history_path.read_bytes()
+    history_path.write_bytes(
+        original_bytes
+        + b'{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"<octopus_controller'
+    )
+    original_request = AppServerDriver._request
+    injected_methods: list[str] = []
+
+    async def restore_after_checkpoint_scan(self, method, params, **kwargs):
+        if method == "thread/inject_items":
+            injected_methods.append(method)
+            # fake_app_server.py blindly json.loads every line during turn/start,
+            # so restore the clean prefix only after _latest_checkpoint already
+            # scanned the truncated tail and decided to reinject.
+            history_path.write_bytes(original_bytes)
+        return await original_request(self, method, params, **kwargs)
+
+    monkeypatch.setattr(AppServerDriver, "_request", restore_after_checkpoint_scan)
+    await submit_client_message(manager, session.id, "Resume after crash tail", [], "second", wiki_mode=None)
+    await wait_dispatch_idle(manager, session.id)
+    assert (await submission_status(manager, session.id, "second"))["outcome"]["status"] == "success"
+    assert injected_methods
+    frames = [json.loads(line) for line in (tmp_path / "native-frames.jsonl").read_text().splitlines()]
+    assert any(frame.get("method") == "thread/inject_items" for frame in frames)
+
+
+async def test_resume_without_thread_path_reinjects_controller_checkpoint(native_runtime, tmp_path, monkeypatch):
+    from server.harness.codex_app_server import AppServerDriver
+
+    manager, _, session, _, _, _ = native_runtime
+    await submit_client_message(manager, session.id, "Establish history", [], "first", wiki_mode=None)
+    await wait_dispatch_idle(manager, session.id)
+    original_request = AppServerDriver._request
+
+    async def strip_resume_path(self, method, params, **kwargs):
+        result = await original_request(self, method, params, **kwargs)
+        if method == "thread/resume" and isinstance(result.get("thread"), dict):
+            thread = dict(result["thread"])
+            thread.pop("path", None)
+            return {**result, "thread": thread}
+        return result
+
+    monkeypatch.setattr(AppServerDriver, "_request", strip_resume_path)
+    await submit_client_message(manager, session.id, "Resume without path", [], "second", wiki_mode=None)
+    await wait_dispatch_idle(manager, session.id)
+    assert (await submission_status(manager, session.id, "second"))["outcome"]["status"] == "success"
+    frames = [json.loads(line) for line in (tmp_path / "native-frames.jsonl").read_text().splitlines()]
+    assert any(frame.get("method") == "thread/inject_items" for frame in frames)

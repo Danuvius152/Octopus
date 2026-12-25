@@ -267,6 +267,10 @@ def remove_agent_dir(agent_id: str, user_id: str | None = None) -> None:
 
 def verify_pending_agent_paths(users_root: Path, user_id: str, agent_ids: list[str]) -> None:
     """Check offline copies using the same mount and proof rules as deletion."""
+    if not valid_private_agent_identity("probe", user_id) or any(
+        not valid_private_agent_identity(agent_id, user_id) for agent_id in agent_ids
+    ):
+        raise directory_cleanup.DirectoryBindingError("Invalid pending Agent identity")
     with ExitStack() as stack:
         def open_directory(name: str, parent: int | None = None) -> int:
             fd = os.open(name, directory_cleanup.OPEN_DIRECTORY, dir_fd=parent)

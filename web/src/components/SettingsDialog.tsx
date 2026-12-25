@@ -19,6 +19,7 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from "./ui/tabs";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Label } from "./ui/label";
+import { useCopyFeedback } from "../hooks/useCopyFeedback";
 import { useSessionStore } from "../stores/sessionStore";
 
 interface Props {
@@ -35,16 +36,18 @@ const API = `${window.location.origin}/api`;
 export function SettingsDialog({ open, onOpenChange, onSignOut }: Props) {
   const token = useSessionStore((s) => s.token);
   const account = useSessionStore((s) => s.accountGeneration);
-  const [copied, setCopied] = useState(false);
+  const { copied, copy: copyText, reset: resetCopied } = useCopyFeedback(1500);
 
   const serverUrl =
     typeof window !== "undefined" ? window.location.origin : "";
   const appVersion = "0.1.0";
 
+  useEffect(() => {
+    resetCopied();
+  }, [open, token, account, resetCopied]);
+
   const copyToken = () => {
-    navigator.clipboard?.writeText(token).catch(() => {});
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    void copyText(token);
   };
 
   return (

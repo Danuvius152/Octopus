@@ -43,7 +43,7 @@ class WikiTask:
 
 
 class WikiTasks:
-    def __init__(self):
+    def __init__(self) -> None:
         self.active: dict[str, WikiTask] = {}
         self.assignments: dict[str, dict] = {}
         self.run_bindings: dict[str, str] = {}

@@ -74,8 +74,24 @@ retains those links. The form's read and retry rules are described in
 The router uses a nonempty `OCTOPUS_PUBLIC_BASE_URL` before any request-derived
 address. Without it, the existing request rule remains: forwarded proto before
 request scheme, and forwarded host before Host, otherwise the request base URL.
+For forwarded headers, only the first comma-separated hop value is used:
+`X-Forwarded-Proto` must be `http` or `https` and `X-Forwarded-Host` must parse
+as a valid `host[:port]` authority without userinfo, path, query, fragment or
+control characters; otherwise the resolver falls back to the request scheme or
+host.
 This preserves remote and tunneled access without substituting localhost or
 changing which forwarding headers the deployment trusts.
+
+Custom connector creation validates `authorize_url`, `token_url` and `api_base`
+before persistence: each must be an absolute HTTP(S) URL with a valid host and
+port, no whitespace/control characters, no embedded credentials and no fragment;
+`api_base` also rejects query strings.
+
+GitHub `repo` arguments require exactly two nonempty segments without dot
+segments, `/`, `\`, `?`, `#`, or control characters; `get_file` repository
+paths additionally reject `\`, control characters, empty segments and dot
+segments while preserving raw characters such as `#`, `?` and `%` via
+percent-encoding.
 
 Settings alone normalizes the explicit URL: surrounding whitespace is removed,
 empty or whitespace-only values mean unconfigured, and every other value must

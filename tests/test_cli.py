@@ -251,3 +251,30 @@ class TestDoPull:
         # Verify a JSONL file was written
         jsonl_files = list(tmp_path.glob("*.jsonl"))
         assert len(jsonl_files) == 1
+
+
+class TestDoMonitor:
+    def test_opens_metrics_db_path_containing_uri_special_chars(self, tmp_path, monkeypatch, capsys):
+        import sqlite3
+
+        from server.cli import do_monitor
+        from server.config import settings
+        from server.monitor.store import _SCHEMA
+
+        special_dir = tmp_path / "metrics?dir#1"
+        special_dir.mkdir()
+        db_path = special_dir / "metrics?v1#a.db"
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.executescript(_SCHEMA)
+            conn.commit()
+        finally:
+            conn.close()
+
+        monkeypatch.setattr(settings, "metrics_db_path", str(db_path))
+        args = build_parser().parse_args(["monitor", "overview"])
+        with pytest.raises(SystemExit) as exc:
+            do_monitor(args)
+        assert exc.value.code == 0
+        out = capsys.readouterr().out
+        assert "Octopus — last" in out

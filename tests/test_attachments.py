@@ -692,3 +692,21 @@ async def test_current_reopen_preserves_messages_without_attachments(tmp_path):
     assert msgs[0]["attachments"] == []  # default for legacy rows
     assert (await db.get_session_binding("legacy"))["user_id"] == owner["id"]
     await db.close()
+
+
+@pytest.mark.asyncio
+async def test_download_sets_cache_control_no_store(client, account_user_id):
+    agent = await session_manager.db.get_system_agent(account_user_id)
+    assert agent is not None
+    sid = (await client.post(
+        "/api/sessions", headers=client.headers, json={"agent_id": agent["id"], "name": "Cache"}
+    )).json()["id"]
+    aid = (await client.post(
+        f"/api/sessions/{sid}/attachments",
+        headers=client.headers,
+        files={"file": ("secret.txt", b"private-bytes", "text/plain")},
+    )).json()["id"]
+    download = await client.get(f"/api/sessions/{sid}/attachments/{aid}", headers=client.headers)
+    assert download.status_code == 200
+    assert download.content == b"private-bytes"
+    assert download.headers.get("cache-control") == "no-store"

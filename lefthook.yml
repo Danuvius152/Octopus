@@ -7,7 +7,8 @@
 # Or run the bundled bootstrap:
 #   ./scripts/setup-hooks.sh
 #
-# What it does, by what you touched:
+# What it does, by what you touched (including pure deletions):
+# - pyproject.toml / constraints-python.txt / python_environment.py → python-pins
 # - Python in server/ or tests/  → ruff and mypy
 # - staged backend inputs      → automatic hermetic backend verification
 # - frontend code, fixtures/config/lock → eslint and typecheck
@@ -30,49 +31,38 @@ pre-commit:
   # Suites keep their own worker budgets. Run one hook job at a time.
   parallel: false
   commands:
+    python-pins:
+      tags: backend
+      skip:
+        - run: git diff --cached --quiet --no-renames -- pyproject.toml constraints-python.txt scripts/python_environment.py
+      run: .venv/bin/python scripts/python_environment.py check --extra test --extra dev
+      fail_text: "Python dependency pins are out of sync. Run '.venv/bin/python scripts/python_environment.py check --extra test --extra dev'."
+
     ruff:
       tags: backend
-      glob:
-        - "{server,tests,scripts}/*.py"
-        - "{server,tests,scripts}/**/*.py"
-        - "{pyproject.toml,constraints-python.txt,lefthook.yml}"
-        - "scripts/{check,toolchain-env,setup-hooks}.sh"
+      skip:
+        - run: git diff --cached --quiet --no-renames -- ':(glob)server/**/*.py' ':(glob)tests/**/*.py' ':(glob)scripts/**/*.py' pyproject.toml constraints-python.txt lefthook.yml scripts/check.sh scripts/toolchain-env.sh scripts/setup-hooks.sh
       run: .venv/bin/ruff check .
       fail_text: "Ruff found problems. Run '.venv/bin/ruff check .' (many are auto-fixable with --fix)."
 
     mypy:
       tags: backend
-      glob:
-        - "server/*.py"
-        - "server/**/*.py"
-        - "pyproject.toml"
-        - "constraints-python.txt"
+      skip:
+        - run: git diff --cached --quiet --no-renames -- ':(glob)server/**/*.py' pyproject.toml constraints-python.txt
       run: .venv/bin/mypy
       fail_text: "mypy found type errors. Run '.venv/bin/mypy' for detail."
 
     eslint:
       tags: frontend
-      # Lefthook's glob requires a slash for **/: list direct children too.
-      # These fixtures/scripts are read by frontend tests across directories.
-      glob: &frontend_inputs
-        - "web/{src,e2e,tests}/*.{ts,tsx,js,jsx,json}"
-        - "web/{src,e2e,tests}/**/*.{ts,tsx,js,jsx,json}"
-        - "web/*.{ts,js,json}"
-        - "web/release-entry-assets.mjs"
-        - "web/bun.lock"
-        - "web/patches/*.patch"
-        - "tests/fixtures/codex-file-change-result.json"
-        - "tests/fixtures/legacy-message-extension.json"
-        - "tests/fixtures/wiki-command-cases.json"
-        - "server/app_agent_client.js"
-        - "lefthook.yml"
-        - "scripts/toolchain-env.sh"
+      # Match staged additions, edits, renames and pure deletions via Git pathspecs.
+      skip: &frontend_skip
+        - run: git diff --cached --quiet --no-renames -- ':(glob)web/src/**/*.ts' ':(glob)web/src/**/*.tsx' ':(glob)web/src/**/*.js' ':(glob)web/src/**/*.jsx' ':(glob)web/src/**/*.json' ':(glob)web/e2e/**/*.ts' ':(glob)web/e2e/**/*.tsx' ':(glob)web/e2e/**/*.js' ':(glob)web/e2e/**/*.jsx' ':(glob)web/e2e/**/*.json' ':(glob)web/tests/**/*.ts' ':(glob)web/tests/**/*.tsx' ':(glob)web/tests/**/*.js' ':(glob)web/tests/**/*.jsx' ':(glob)web/tests/**/*.json' ':(glob)web/*.ts' ':(glob)web/*.js' ':(glob)web/*.json' web/release-entry-assets.mjs web/bun.lock ':(glob)web/patches/*.patch' tests/fixtures/codex-file-change-result.json tests/fixtures/legacy-message-extension.json tests/fixtures/wiki-command-cases.json server/app_agent_client.js lefthook.yml scripts/toolchain-env.sh
       run: cd web && bun run lint
       fail_text: "ESLint found problems. Run 'cd web && bun run lint' for detail."
 
     tsc:
       tags: frontend
-      glob: *frontend_inputs
+      skip: *frontend_skip
       run: cd web && bun run typecheck
       fail_text: "TypeScript errors. Run 'cd web && bun run typecheck' for detail."
 
@@ -98,11 +88,8 @@ pre-commit:
     docs-index:
       tags: docs
       # Current contracts and unfinished plans each own their index metadata.
-      glob:
-        - "docs/catalog.md"
-        - "docs/{implemented,plans}/*.md"
-        - "docs/{implemented,plans}/**/*.md"
-        - "scripts/gen-docs-index.py"
+      skip:
+        - run: git diff --cached --quiet --no-renames -- docs/catalog.md ':(glob)docs/implemented/**/*.md' ':(glob)docs/plans/**/*.md' scripts/gen-docs-index.py
       run: .venv/bin/python scripts/gen-docs-index.py --check
       fail_text: "Documentation indexes are stale or invalid. Run '.venv/bin/python scripts/gen-docs-index.py'."
 

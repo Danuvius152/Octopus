@@ -19,7 +19,7 @@ import mimetypes
 import os
 from collections.abc import AsyncGenerator, Callable
 from importlib.resources import files
-from urllib.parse import quote, unquote, unquote_to_bytes, urlencode
+from urllib.parse import quote, unquote_to_bytes, urlencode
 
 import anyio
 import httpx
@@ -270,25 +270,8 @@ async def delete_application(
 
 
 def _presented_token(request: Request) -> str:
-    """The bearer this request carries, from any of the three places one can
-    travel on `/apps/*`: the header, `?token=` (an iframe can't set headers)
-    and the cookie.
-
-    The cookie is percent-decoded, because the client writes it with
-    `encodeURIComponent` — it has to, or a token containing `;` or `,` would
-    truncate the header. Starlette's cookie parser strips quoting but does not
-    decode escapes, so a token with any character JS encodes (`@` in a real
-    one) arrived here as `%40` and failed to match. Every token without such a
-    character is unaffected either way, which is why that survived until
-    somebody rotated to a token that had one.
-    """
-    auth = request.headers.get("authorization") or ""
-    presented = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-    return (
-        presented
-        or request.query_params.get("token")
-        or unquote(request.cookies.get(APP_TOKEN_COOKIE) or "")
-    )
+    """The bearer this request carries on `/apps/*`."""
+    return deps.presented_token(request)
 
 
 async def _application_for_request(request: Request, app_id: str) -> dict:

@@ -2932,7 +2932,7 @@ class SessionsMixin(DatabaseBase):
         require_current_directory: Callable[[], None],
     ) -> tuple[str | None, int]:
         """Commit prepared artifacts; a pending delivery still needs admission."""
-        async with self.transaction() as tx:
+        async with self.transaction(before_commit=require_current_directory) as tx:
             require_current_directory()
             updated = await tx.execute(
                 """UPDATE sessions SET claude_session_id=?, fork_needs_replay=?, fork_status='ready'

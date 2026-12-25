@@ -354,13 +354,13 @@ class DelegationManager:
     """
 
     BROADCAST_KEY = "delegation_manager"
+    _MAX_TERMINAL_ROUNDS = 1024
 
     def __init__(self) -> None:
         # Keyed by delegation_id (== child session id). Records stay
         # around after their terminal state so list_agent_tasks can
-        # render recently-finished entries; a future LRU/retention
-        # policy can trim this, but at single-user scale a flat dict
-        # is fine.
+        # render recently-finished entries; settled rounds beyond
+        # _MAX_TERMINAL_ROUNDS are pruned (deleted and superseded first).
         self._records: dict[str, DelegationRunState] = {}
         self._rounds: dict[str, DelegationRunState] = {}
         self._commands: dict[asyncio.Task[Any], _CommandRecording] = {}
@@ -397,6 +397,7 @@ class DelegationManager:
                 rec._question_recording_closed = True
         self._sealed_question_parents.discard(session_id)
         self._retire_delivery_failures()
+        self._prune_terminal_rounds()
 
     def _snapshot(self, rec: DelegationRunState) -> str:
         progress = {
@@ -476,6 +477,7 @@ class DelegationManager:
 
     def _forget_command(self, task: asyncio.Task[Any]) -> None:
         self._commands.pop(task, None)
+        self._prune_terminal_rounds()
 
     def _retire_delivery_failures(self) -> None:
         # Existing reentry can hand an unfinished diagnostic to its new owned
@@ -720,6 +722,21 @@ class DelegationManager:
             parent._persisted_state = self._snapshot(changed)
             return snapshot
 
+    async def _settle_setup_terminal_return(self, rec: DelegationRunState) -> None:
+        await self._inject_terminal(rec)
+        observer = rec._terminal_command
+        if rec._terminal_injecting or (
+            observer is not None and observer is not asyncio.current_task() and not observer.done()
+        ):
+            # A concurrent cancellation may own this observation;
+            # setup still owns the subsequent responsibility exit.
+            assert observer is not None and observer is not asyncio.current_task()
+            await asyncio.wait({observer})
+            observer.result()
+        # An unknown handoff still depends on the original receipt or consumption.
+        if rec._terminal_disposition != "unknown":
+            await self._withdraw_child_responsibility(rec)
+
     async def _withdraw_child_responsibility(self, child: DelegationRunState) -> None:
         parent = self._records.get(child.parent_session_id)
         if parent is not None and parent.work_id == child.parent_work_id:
@@ -865,24 +882,56 @@ class DelegationManager:
             raise RuntimeError("Invalid persisted delegation state") from None
         await self._command(self._restore(rows))
 
+    def _record_from_persisted(
+        self, child_id: str, parent_session_id: str, agent_id: str,
+        saved: str, data: PersistedRound,
+    ) -> DelegationRunState:
+        return DelegationRunState(
+            delegation_id=child_id, parent_session_id=parent_session_id,
+            target_agent_id=agent_id, target_agent_name=data.target_agent_name,
+            request=data.request, work_id=data.work_id,
+            _publication=_RoundPublication(self._publications.create_scope(data.work_id)),
+            parent_work_id=data.parent_work_id, created_at=data.created_at,
+            state=data.state, finished_at=data.finished_at, error=data.error,
+            _persisted_state=saved, _metric_recorded=True,
+            _terminal_disposition=data.terminal_disposition or "not_replayed",
+            terminal_delivery_error=data.terminal_delivery_error,
+            _child_work_ids=set(data.child_work_ids), _candidate_request_id=data.candidate_request_id,
+            owned_context=decode_owned(data.knowledge_context),
+            human_caller=data.human_caller,
+            review_ticket_id=data.review_ticket_id,
+        )
+
+    async def _load_persisted_round(self, parent: Session, delegation_id: str) -> DelegationRunState | None:
+        """Reload a live child delegation whose terminal round was evicted from memory."""
+        assert self.db is not None
+        saved = await self.db.load_delegation_state(
+            delegation_id, parent_session_id=parent.id, user_id=parent.user_id,
+        )
+        if saved is None:
+            return None
+        binding = await self.db.get_session_binding(delegation_id)
+        if binding is None or binding["user_id"] != parent.user_id:
+            return None
+        existing = self._records.get(delegation_id)
+        if existing is not None:
+            return existing
+        try:
+            data = PersistedRound.model_validate_json(saved)
+        except ValidationError:
+            raise DelegationError("Invalid persisted delegation state", status_code=409) from None
+        rec = self._record_from_persisted(delegation_id, parent.id, binding["agent_id"], saved, data)
+        if rec.state != "running":
+            close_work(rec.work_id)
+        self._register_round(rec)
+        return rec
+
     async def _restore(self, rows: list[tuple[dict[str, Any], PersistedRound]]) -> None:
         assert self.db is not None
         for row, data in rows:
             saved = row["delegation_state"]
-            rec = DelegationRunState(
-                delegation_id=row["id"], parent_session_id=row["parent_session_id"],
-                target_agent_id=row["agent_id"], target_agent_name=data.target_agent_name,
-                request=data.request, work_id=data.work_id,
-                _publication=_RoundPublication(self._publications.create_scope(data.work_id)),
-                parent_work_id=data.parent_work_id, created_at=data.created_at,
-                state=data.state, finished_at=data.finished_at, error=data.error,
-                _persisted_state=saved, _metric_recorded=True,
-                _terminal_disposition=data.terminal_disposition or "not_replayed",
-                terminal_delivery_error=data.terminal_delivery_error,
-                _child_work_ids=set(data.child_work_ids), _candidate_request_id=data.candidate_request_id,
-                owned_context=decode_owned(data.knowledge_context),
-                human_caller=data.human_caller,
-                review_ticket_id=data.review_ticket_id,
+            rec = self._record_from_persisted(
+                row["id"], row["parent_session_id"], row["agent_id"], saved, data,
             )
             changes: dict[str, Any] = {}
             if rec.state == "running":
@@ -912,6 +961,72 @@ class DelegationManager:
             close_work(rec.work_id)
         self._records[rec.delegation_id] = rec
         self._rounds[rec.work_id] = rec
+        self._prune_terminal_rounds()
+
+    def _active_round_work_ids(self) -> tuple[set[str], set[str]]:
+        active_works: set[str] = set()
+        active_delegations: set[str] = set()
+        for handoff in self._completion_handoffs.values():
+            active_works.add(handoff.round.work_id)
+            active_delegations.add(handoff.round.delegation_id)
+        for observation in self._question_parent_observations.values():
+            active_works.add(observation.round.work_id)
+            active_delegations.add(observation.round.delegation_id)
+        for recording in self._commands.values():
+            if recording.completion_input is not None:
+                active_works.add(recording.completion_input[0].work_id)
+                active_delegations.add(recording.completion_input[0].delegation_id)
+            if recording.parent_work_id is not None:
+                active_works.add(recording.parent_work_id)
+            if recording.child_session_id is not None:
+                active_delegations.add(recording.child_session_id)
+            if recording.parent_session_id is not None:
+                active_delegations.add(recording.parent_session_id)
+        return active_works, active_delegations
+
+    def _is_evictable_round(
+        self, rec: DelegationRunState, active_works: set[str], active_delegations: set[str],
+    ) -> bool:
+        if (rec.state in {"pending", "queued", "running"}
+                or rec._terminal_injecting
+                or rec._save_lock.locked()
+                or rec._question_deliveries
+                or rec.work_id in active_works
+                or rec.delegation_id in active_delegations):
+            return False
+        for task in (rec._terminal_command, rec._retirement_command):
+            if task is not None and (not task.done() or task in self._commands):
+                return False
+        if rec._relationship_deleted:
+            return True
+        if rec._terminal_disposition in {None, "unknown"}:
+            return False
+        return rec._round_recording_closed or self._snapshot(rec) == rec._persisted_state
+
+    def _prune_terminal_rounds(self) -> None:
+        limit = self._MAX_TERMINAL_ROUNDS
+        if len(self._rounds) <= limit:
+            return
+        active_works, active_delegations = self._active_round_work_ids()
+        deleted: list[DelegationRunState] = []
+        superseded: list[DelegationRunState] = []
+        terminal: list[DelegationRunState] = []
+        for rec in self._rounds.values():
+            if not self._is_evictable_round(rec, active_works, active_delegations):
+                continue
+            if rec._relationship_deleted:
+                deleted.append(rec)
+            elif self._records.get(rec.delegation_id) is not rec:
+                superseded.append(rec)
+            else:
+                terminal.append(rec)
+        evictable = [*deleted, *superseded, *terminal]
+        excess = len(evictable) - limit
+        for rec in evictable[:max(0, excess)]:
+            self._rounds.pop(rec.work_id, None)
+            if self._records.get(rec.delegation_id) is rec:
+                self._records.pop(rec.delegation_id, None)
+            rec._publication.release()
 
     def drain_blockers(self) -> tuple[str, ...]:
         if (self._commands or self._question_parent_observations or self._completion_handoffs or self._publications.pending
@@ -1060,19 +1175,6 @@ class DelegationManager:
             review_ticket_id=review_ticket_id,
         )
 
-        async def settle_initial_terminal_return() -> None:
-            await self._inject_terminal(rec)
-            if rec._terminal_injecting:
-                # A concurrent cancellation may own this observation;
-                # setup still owns the subsequent responsibility exit.
-                observer = rec._terminal_command
-                assert observer is not None and observer is not asyncio.current_task()
-                await asyncio.wait({observer})
-                observer.result()
-            # An unknown handoff still depends on the original receipt or consumption.
-            if rec._terminal_disposition != "unknown":
-                await self._withdraw_child_responsibility(rec)
-
         async def withdraw_unadmitted_setup() -> None:
             assert self.session_mgr is not None
             await self._withdraw_child_responsibility(rec)
@@ -1133,7 +1235,7 @@ class DelegationManager:
                 # The original archive task still reports its failure. The
                 # committed child terminal still belongs to the parent.
                 try:
-                    await settle_initial_terminal_return()
+                    await self._settle_setup_terminal_return(rec)
                 except ServiceUnavailable:
                     raise
                 except Exception as return_failure:
@@ -1148,7 +1250,7 @@ class DelegationManager:
                     self._commands[task].delivery_failed = False
                 raise
             admission.finish_admission()
-            await settle_initial_terminal_return()
+            await self._settle_setup_terminal_return(rec)
 
         # Commit before publishing, then register before child admission:
         # a fast child can synchronously broadcast its complete result there.
@@ -1406,6 +1508,8 @@ class DelegationManager:
         parent_work_id = caller.work_id
         self._require_parent_admission(parent, scope, parent_work_id)
         previous = self._records.get(delegation_id)
+        if previous is None:
+            previous = await self._load_persisted_round(parent, delegation_id)
         if previous is None or previous.parent_session_id != parent_session_id:
             raise DelegationError(f"No delegation {delegation_id!r} owned by this session", status_code=404)
         formal = previous.review_ticket_id is not None
@@ -1536,13 +1640,16 @@ class DelegationManager:
                 raise DelegationError(str(exc), status_code=409) from exc
             admission = "accepted" if receipt.accepted else "refused"
             if not receipt.accepted:
-                await self._save_round(
+                saved = await self._save_round(
                     rec, running_only=True, state="cancelled",
                     error="Child request suppressed: admission is closed",
                     finished_at=datetime.now(UTC).isoformat(),
                 )
+                if saved is None:
+                    return rec
+                close_work(rec.work_id)
                 recording.finish_admission()
-                await self._inject_terminal(rec)
+                await self._settle_setup_terminal_return(rec)
             else:
                 await self._child_admitted(rec, parent, receipt)
         except (DelegationError, DatabaseBusy) as error:
@@ -2619,6 +2726,7 @@ class DelegationManager:
                 return
         finally:
             rec._terminal_injecting = False
+            self._prune_terminal_rounds()
 
     async def _acknowledge_terminal(self, rec: DelegationRunState, receipt: SubmissionReceipt) -> None:
         if receipt.accepted:

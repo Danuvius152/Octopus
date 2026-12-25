@@ -4,8 +4,10 @@ import json
 import os
 import sqlite3
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
+from typing import Any
 
 from . import job_items, maintenance_inputs, protocols
 from .formats import is_markdown_maintenance
@@ -126,7 +128,9 @@ def current_generation(db, grant):
     return accepted[0] if accepted else grant["registration_generation"]
 
 
-def block_ungranted(db, registration=None):
+def block_ungranted(db: sqlite3.Connection, registration: Mapping[str, Any] | None = None) -> None:
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
     require(db)
     invalid = "g.job_id IS NULL"
     params: tuple[str, ...] = ()
@@ -137,7 +141,7 @@ def block_ungranted(db, registration=None):
     rows = db.execute("""SELECT j.* FROM jobs j LEFT JOIN wiki_job_grants g ON g.job_id=j.id
         WHERE j.status IN ('queued','running','interrupted') AND (""" + invalid + ")", params).fetchall()
     for job in rows:
-        db.execute("UPDATE jobs SET status='failed',error=? WHERE id=?", (
+        db.execute("UPDATE jobs SET status='failed',error=? WHERE id=? AND status IN ('queued','running','interrupted')", (
             review_required(db, job, "A current trusted V2 scope is required; re-admit this original job"), job["id"]))
 
 
@@ -173,6 +177,20 @@ def require(db):
         raise unavailable()
 
 
+def reservation_path_key(root: Path, relative: str) -> str:
+    """Compute the normalized absolute path key for a validated vault-relative path."""
+    if not isinstance(relative, str) or not relative:
+        raise ValueError("Invalid vault-relative reservation path")
+    logical = PurePosixPath(relative)
+    if (
+        logical.is_absolute()
+        or "\\" in relative
+        or any(part in {"", ".", "..", ".git"} for part in relative.split("/"))
+    ):
+        raise ValueError("Invalid vault-relative reservation path")
+    return os.path.normcase(str(root.joinpath(*logical.parts)))
+
+
 def targets(store, paths):
     """Prepare literal/physical names before entering the admission writer."""
     if len(paths) > 16 or len(set(paths)) != len(paths):
@@ -186,7 +204,7 @@ def targets(store, paths):
         target = store.path(path)
         if target.exists():
             raise WikiError("The requested creation target is already occupied", 409)
-        result.append({"path": path, "path_key": os.path.normcase(str(target))})
+        result.append({"path": path, "path_key": reservation_path_key(store.root, path)})
     if len({item["path_key"] for item in result}) != len(result):
         raise WikiError("Creation paths identify the same physical target", 409)
     return result

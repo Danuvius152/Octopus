@@ -449,9 +449,15 @@ class TurnsMixin(SessionManagerBase):
                 if execution is not None:
                     await asyncio.shield(execution.completed)
                 await self._await_backend_retirement(owner.session)
-            while any(not task.done() for task in self._owned_tasks):
-                await asyncio.gather(*(asyncio.shield(task) for task in tuple(self._owned_tasks)
-                                       if task is not asyncio.current_task()), return_exceptions=True)
+            current = asyncio.current_task()
+            while True:
+                pending = tuple(
+                    task for task in tuple(self._owned_tasks)
+                    if task is not current and not task.done()
+                )
+                if not pending:
+                    break
+                await asyncio.gather(*(asyncio.shield(task) for task in pending), return_exceptions=True)
             await self.join_mcp_question_calls()
             await drain_git_executions()
         return active
@@ -499,6 +505,22 @@ class TurnsMixin(SessionManagerBase):
         return first
 
 
+    async def _closed_admission_receipt(
+        self, session: Session, identity: str | None, payload: dict[str, Any], *,
+        request_id: str | None = None, schedule: ScheduleAdmission | None = None,
+    ) -> SubmissionReceipt:
+        from ..submission_models import SubmissionConflict
+        from .client_submissions import input_digest
+
+        if identity:
+            row = await self.input_database().get_client_submission(session.id, identity)
+            if row is not None:
+                if (row["payload_sha256"] != input_digest(payload)
+                        or schedule is not None and not schedule.matches_input(row)):
+                    raise SubmissionConflict("This submission identity already belongs to different input.")
+                return observed_input_receipt(row, session)
+        return SubmissionReceipt.closed(request_id or uuid.uuid4().hex, "shutdown")
+
     async def start_message(
         self, session_id: str, prompt: str, attachment_ids: list[str] | None = None, *,
         steerable: bool = False, wiki_mode: str | None = None, source: str = "human",
@@ -513,28 +535,20 @@ class TurnsMixin(SessionManagerBase):
         handoff_source: ConversationHandoffSource | None = None,
         expected_wiki_registration: tuple[str, str] | None = None,
     ) -> SubmissionReceipt:
-        database = self.input_database()
+        self.input_database()
         session = self.sessions.get(session_id)
         if session is None:
             raise SessionAdmissionClosed(f"Session {session_id} not found")
         if self._admission_closed:
-            from ..submission_models import SubmissionConflict
-            from .client_submissions import input_digest
-
             identity = client_request_id or (source_submission_client_id(source, delivery_id) if delivery_id else request_id)
-            if identity:
-                row = await database.get_client_submission(session.id, identity)
-                if row is not None:
-                    payload: dict[str, Any] = {"content": prompt, "attachment_ids": list(attachment_ids or []), "wiki_mode": wiki_mode}
-                    if recovery_of_client_id:
-                        payload["recovery_of_client_id"] = recovery_of_client_id
-                    if handoff_source is not None:
-                        payload["handoff_source"] = handoff_source.model_dump()
-                    if (row["payload_sha256"] != input_digest(payload)
-                            or schedule is not None and not schedule.matches_input(row)):
-                        raise SubmissionConflict("This submission identity already belongs to different input.")
-                    return observed_input_receipt(row, session)
-            return SubmissionReceipt.closed(request_id or uuid.uuid4().hex, "shutdown")
+            payload: dict[str, Any] = {"content": prompt, "attachment_ids": list(attachment_ids or []), "wiki_mode": wiki_mode}
+            if recovery_of_client_id:
+                payload["recovery_of_client_id"] = recovery_of_client_id
+            if handoff_source is not None:
+                payload["handoff_source"] = handoff_source.model_dump()
+            return await self._closed_admission_receipt(
+                session, identity, payload, request_id=request_id, schedule=schedule,
+            )
         from .client_submissions import _files
 
         if session.user_id is None:
@@ -562,9 +576,12 @@ class TurnsMixin(SessionManagerBase):
     async def start_compact(
         self, session_id: str, *, client_request_id: str, expected_backend: str | None = None,
     ) -> SubmissionReceipt:
+        self.input_database()
         session = self.sessions.get(session_id)
         if session is None:
             raise SessionAdmissionClosed(f"Session {session_id} not found")
+        if self._admission_closed:
+            return await self._closed_admission_receipt(session, client_request_id, {"kind": "compact"})
         owner = self._session_owners.get(id(session)) or self._session_owner(session)
         return await owner.call_runtime(Submit(CompactRequest(), client_id=client_request_id, expected_backend=expected_backend))
 

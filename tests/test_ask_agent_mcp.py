@@ -608,3 +608,36 @@ def test_list_agent_tasks_summary(monkeypatch):
     assert all("d1" in line and "Vera" in line and "failed" in line for line in (current, previous))
     assert "work_id=work-02" in current and "work_id=work-01" in previous
     assert "current error" in current and "return=stopped" in current and "original parent closed" in current
+
+
+@pytest.mark.parametrize("delegation_id", [".", "..", "../bg-tasks/t1/cancel", "d/extra", "d?x=1", "d#frag", "d\\x", "d\n"])
+async def test_ask_agent_tools_reject_unsafe_delegation_id_without_http(monkeypatch, delegation_id):
+    monkeypatch.setenv("OCTOPUS_API_BASE", "http://x")
+    monkeypatch.setenv("OCTOPUS_SESSION_ID", "s")
+    monkeypatch.setenv("OCTOPUS_AUTH_TOKEN", "t")
+    called = []
+
+    async def fake_async_post(self, url, **kwargs):
+        called.append(url)
+        raise AssertionError("unexpected async loopback call")
+
+    def fake_sync_post(url, **kwargs):
+        called.append(url)
+        raise AssertionError("unexpected sync loopback call")
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_async_post)
+    monkeypatch.setattr(httpx, "post", fake_sync_post)
+
+    with observe_call_effect(None) as effect:
+        out = await ask_agent(ctx=Context(), delegation_id=delegation_id, request="r")
+    assert out.startswith("Error:") and effect.outcome == "rejected"
+
+    with observe_call_effect(None) as effect:
+        out = _call("cancel_agent_task", delegation_id=delegation_id)
+    assert out.startswith("Error:") and effect.outcome == "rejected"
+
+    with observe_call_effect(None) as effect:
+        out = _call("answer_agent_question", delegation_id=delegation_id, choice="A")
+    assert out.startswith("Error:") and effect.outcome == "rejected"
+
+    assert called == []

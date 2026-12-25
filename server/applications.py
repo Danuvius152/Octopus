@@ -733,16 +733,31 @@ class ApplicationManager:
         await self.get_application(app_id, user_id)
         if not (prompt or "").strip():
             raise ApplicationError("prompt must be a non-empty string")
+        failed = False
         try:
             async with self._build_updates.setdefault(app_id, asyncio.Lock()):
                 return await self._admit_build(app_id, prompt, user_id)
-        except AgentConfigurationError as error:
+        except (SessionAdmissionClosed, AgentConfigurationError) as error:
+            failed = True
             raise ApplicationError(f"The build did not start: {error}", status_code=409) from error
+        except BaseException:
+            failed = True
+            raise
         finally:
             async def publish() -> None:
-                row = await self._require_db().get_application(app_id, user_id)
-                if row is not None:
-                    await self._broadcast_application("application_updated", row)
+                try:
+                    row = await self._require_db().get_application(app_id, user_id)
+                    if row is not None:
+                        await self._broadcast_application("application_updated", row)
+                except Exception as cleanup_error:
+                    self._require_db().health.require_healthy()
+                    if failed or isinstance(cleanup_error, DatabaseBusy):
+                        logger.warning(
+                            "Application build cleanup notification failed app=%s error_type=%s",
+                            app_id, type(cleanup_error).__name__, exc_info=True,
+                        )
+                        return
+                    raise
             # A subscriber may request the next build. Publishing never holds
             # the application lock, including on refusal or caller cancellation.
             await complete_cleanup(publish())

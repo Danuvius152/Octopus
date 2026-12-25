@@ -35,8 +35,11 @@ from .owner_runtime import (
     AdmittedStop,
     ApplyTicketBatchInstruction,
     CancelRequest,
+    CloseExecution,
+    CloseWork,
     IdleEvent,
     IdlePublication,
+    Interrupt,
     OwnerRuntime,
     PublicationOrigin,
     RuntimeCommand,
@@ -230,17 +233,22 @@ class SessionOwner:
         if isinstance(command, ApplyTicketBatchInstruction):
             size += len(command.message.encode("utf-8"))
         ordinary = isinstance(command, Submit)
+        stop: AdmittedStop | None = None
         if ordinary:
             if len(self._commands) >= 256 or (self._commands and self._command_bytes + size > 1024 * 1024):
                 raise SessionMailboxFull("Session command capacity is full; retry this input later")
         else:
-            while self._control_full(size):
-                self._control_space.clear()
-                await self._control_space.wait()
-                self.require_available()
+            urgent = isinstance(command, (Interrupt, CloseExecution, CloseWork))
+            stop = self.runtime.admit_stop(command)
+            if not urgent and stop is None:
+                while self._control_full(size):
+                    self._control_space.clear()
+                    await self._control_space.wait()
+                    self.require_available()
+                stop = self.runtime.admit_stop(command)
         reply = asyncio.get_running_loop().create_future()
         reply.add_done_callback(self._observe_reply)
-        envelope = _RuntimeCommand(command, reply, size)
+        envelope = _RuntimeCommand(command, reply, size, stop=stop)
         if ordinary:
             self._commands.append(envelope)
             self._command_bytes += size
@@ -248,7 +256,6 @@ class SessionOwner:
             self._controls.append(envelope)
             self._control_count += 1
             self._control_bytes += size
-            envelope.stop = self.runtime.admit_stop(command)
         self._idle.clear()
         self._commands_drained.clear()
         self._wake.set()
@@ -306,6 +313,13 @@ class SessionOwner:
 
     def _admitted_stop(self) -> _RuntimeCommand | None:
         return next((entry for entry in self._controls if isinstance(entry, _RuntimeCommand) and entry.stop is not None), None)
+
+    def _urgent_control(self) -> _RuntimeCommand | None:
+        return next(
+            (entry for entry in self._controls
+             if isinstance(entry, _RuntimeCommand) and isinstance(entry.command, (CloseExecution, CloseWork))),
+            None,
+        )
 
     @property
     def stop_waiting(self) -> bool:
@@ -439,12 +453,13 @@ class SessionOwner:
                 self.questions.flush_notifications()
                 self.runtime.flush_ready()
                 admitted_stop = self._admitted_stop()
-                control = admitted_stop or next((entry for entry in self._controls
+                urgent_control = admitted_stop or self._urgent_control()
+                control = urgent_control or next((entry for entry in self._controls
                                 if not isinstance(entry, _RuntimeCommand) or self.runtime.can_handle(entry.command)), None)
                 if control is not None or self._commands:
                     current: _NoticeCommand | _QuestionCommand | _RuntimeCommand
                     captured_observation = False
-                    if control is not None and (admitted_stop is not None or not self._commands or self._control_burst < 8):
+                    if control is not None and (urgent_control is not None or not self._commands or self._control_burst < 8):
                         self._controls.remove(control)
                         current = self._current = control
                         captured_observation = (isinstance(current, _RuntimeCommand)

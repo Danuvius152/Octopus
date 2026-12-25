@@ -197,3 +197,56 @@ async def test_token_unavailable_returns_error(monkeypatch):
     monkeypatch.setattr(gh.ctx, "token_info", unavailable)
     out = await gh.search_issues(query="x")
     assert "reconnect" in out.lower() or "unavailable" in out.lower()
+
+
+_BAD_REPOS = [
+    "", "owner", "owner/name/extra", "owner/../other", "../name",
+    "owner/name?x=1", "owner/name#frag", "owner\\name", "owner/name\n", " /name",
+]
+
+
+@pytest.mark.parametrize("repo", _BAD_REPOS)
+async def test_github_repo_tools_reject_malformed_repo_without_http(monkeypatch, authed, repo):
+    called = []
+    _patch_request(monkeypatch, lambda m, u, **kw: called.append((m, u)) or FakeResp(json_body={}))
+    assert (await gh.get_issue(repo=repo, number=1)).startswith("Error: repo must be")
+    assert (await gh.get_pr(repo=repo, number=1)).startswith("Error: repo must be")
+    assert (await gh.create_issue(repo=repo, title="T")).startswith("Error: repo must be")
+    assert (await gh.comment(repo=repo, number=1, body="B")).startswith("Error: repo must be")
+    assert called == []
+
+
+async def test_github_repo_tools_percent_encode_segments_and_check_number(monkeypatch, authed):
+    seen = []
+
+    def handler(method, url, **kw):
+        seen.append((method, url))
+        if method == "POST" and url.endswith("/comments"):
+            return httpx.Response(201, json={"id": 9, "html_url": "https://github.com/owner/re.po-s_1/issues/2#issuecomment-9"})
+        if method == "POST":
+            return httpx.Response(201, json={"number": 2, "html_url": "https://github.com/owner/re.po-s_1/issues/2"})
+        return FakeResp(json_body={"number": 2, "title": "T", "state": "open", "html_url": "https://github.com/owner/re.po-s_1/issues/2"})
+
+    _patch_request(monkeypatch, handler)
+    assert "Error:" in await gh.get_issue(repo="owner/re.po-s_1", number=0)
+    assert "Error:" in await gh.get_pr(repo="owner/re.po-s_1", number=-1)
+    assert "Error:" in await gh.comment(repo="owner/re.po-s_1", number=0, body="B")
+    assert seen == []
+    await gh.get_issue(repo="owner/re.po-s_1", number=2)
+    await gh.get_pr(repo="owner/re.po-s_1", number=2)
+    await gh.create_issue(repo="owner/re.po-s_1", title="T")
+    await gh.comment(repo="owner/re.po-s_1", number=2, body="B")
+    assert [u for _, u in seen] == [
+        "https://api.github.com/repos/owner/re.po-s_1/issues/2",
+        "https://api.github.com/repos/owner/re.po-s_1/pulls/2",
+        "https://api.github.com/repos/owner/re.po-s_1/issues",
+        "https://api.github.com/repos/owner/re.po-s_1/issues/2/comments",
+    ]
+
+
+async def test_github_api_rejects_absolute_url_path(monkeypatch, authed):
+    called = []
+    _patch_request(monkeypatch, lambda m, u, **kw: called.append(u) or FakeResp(json_body={}))
+    with pytest.raises(ValueError, match="start with '/'"):
+        await gh._gh("GET", "https://evil.example/steal", retry_safe=True, decode=lambda v: v)
+    assert called == []

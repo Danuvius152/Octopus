@@ -5,6 +5,7 @@ test_codex_app_server_fork.py and its real product-history counterpart.
 """
 
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -201,3 +202,148 @@ def test_codex_native_copy_auth_uses_the_selected_isolated_home(tmp_path, monkey
         (selected / "auth.json").write_text("{}")
     monkeypatch.setenv("CODEX_HOME", str(selected))
     assert codex_home_with_auth() == (str(selected) if authenticated else None)
+
+
+_UNSAFE_IDS = [
+    "../escape",
+    "a/b",
+    "a\\b",
+    ".hidden",
+    "a..b",
+    "a\x00b",
+    "id*",
+    "id?",
+    "id[1]",
+    "id\n",
+]
+
+
+@pytest.mark.asyncio
+async def test_claude_fork_copy_runs_in_worker_thread_and_uses_utf8(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    parent_wd, dest_wd = "/proj/parent", "/home/u/.octopus/fork/parent-utf8"
+    d = cc._claude_project_dir(parent_wd)
+    d.mkdir(parents=True, exist_ok=True)
+    src = d / "pid-utf8.jsonl"
+    non_ascii = "你好世界 — café"
+    src.write_text(
+        json.dumps({"type": "user", "sessionId": "pid-utf8", "cwd": parent_wd, "message": non_ascii}, ensure_ascii=False)
+        + "\n"
+        + f"raw fallback {non_ascii}\n",
+        encoding="utf-8",
+    )
+
+    event_loop_thread = threading.get_ident()
+    open_calls: list[tuple[str, int, str | None]] = []
+    real_open = Path.open
+
+    def tracking_open(self, mode="r", buffering=-1, encoding=None, *args, **kwargs):
+        if self.name.startswith(("pid-utf8", "nid-utf8")):
+            open_calls.append((self.name, threading.get_ident(), encoding))
+        return real_open(self, mode, buffering, encoding, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", tracking_open)
+
+    art = await cc._fork_copy(
+        parent_working_dir=parent_wd, parent_resume_id="pid-utf8",
+        dest_working_dir=dest_wd, new_resume_id="nid-utf8",
+    )
+    assert art.resume_id == "nid-utf8" and art.needs_replay is False
+    assert open_calls, "Expected Path.open to be invoked for transcript copy"
+    assert all(tid != event_loop_thread for _, tid, _ in open_calls)
+    assert all(enc == "utf-8" for _, _, enc in open_calls)
+
+    dest = cc._claude_project_dir(dest_wd) / "nid-utf8.jsonl"
+    lines = dest.read_text(encoding="utf-8").splitlines()
+    assert json.loads(lines[0])["message"] == non_ascii
+    assert json.loads(lines[0])["sessionId"] == "nid-utf8"
+    assert json.loads(lines[0])["cwd"] == dest_wd
+    assert lines[1] == f"raw fallback {non_ascii}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_id", _UNSAFE_IDS)
+async def test_claude_fork_copy_rejects_unsafe_parent_resume_id(tmp_path, monkeypatch, bad_id):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    parent_wd, dest_wd = "/proj/parent", "/proj/dest"
+    proj = cc._claude_project_dir(parent_wd)
+    proj.mkdir(parents=True, exist_ok=True)
+    # Place decoy file at parent level in case traversal escapes.
+    decoy = proj.parent / "escape.jsonl"
+    decoy.write_text('{"sessionId":"../escape"}\n', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Unsafe"):
+        await cc._fork_copy(
+            parent_working_dir=parent_wd, parent_resume_id=bad_id,
+            dest_working_dir=dest_wd, new_resume_id="safe-new",
+        )
+    assert not (cc._claude_project_dir(dest_wd) / "safe-new.jsonl").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_id", [*_UNSAFE_IDS, ""])
+async def test_claude_fork_copy_rejects_unsafe_new_resume_id(tmp_path, monkeypatch, bad_id):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    parent_wd, dest_wd = "/proj/parent", "/proj/dest"
+    _write_claude_transcript(tmp_path, parent_wd, "pid-1")
+    with pytest.raises(ValueError, match="Unsafe"):
+        await cc._fork_copy(
+            parent_working_dir=parent_wd, parent_resume_id="pid-1",
+            dest_working_dir=dest_wd, new_resume_id=bad_id,
+        )
+    assert not cc._claude_project_dir(dest_wd).exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_id", _UNSAFE_IDS)
+async def test_claude_fork_cleanup_rejects_unsafe_resume_id_hint(tmp_path, monkeypatch, bad_id):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    dest_wd = "/x/y"
+    d = cc._claude_project_dir(dest_wd)
+    d.mkdir(parents=True, exist_ok=True)
+    decoy = d.parent / "escape.jsonl"
+    decoy.write_text("{}\n", encoding="utf-8")
+    sibling = d / "safe.jsonl"
+    sibling.write_text("{}\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Unsafe"):
+        await cc._fork_cleanup(dest_wd, bad_id, "fork-unsafe")
+    assert decoy.exists()
+    assert sibling.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_id", ["*", "rid-*", "rid-?", "[r]id-1", *_UNSAFE_IDS])
+async def test_codex_legacy_fork_cleanup_rejects_unsafe_resume_id_hint(tmp_path, bad_id):
+    home = tmp_path / "codexhome"
+    original = _write_codex_rollout(home, "rid-1")
+    legacy = original.parent / "rollout-fork-rid-1.jsonl"
+    legacy.write_text('{"type":"session_meta","payload":{"id":"rid-1"}}\n', encoding="utf-8")
+    cred = HarnessCredential(backend="codex", auth_type="oauth", home_dir=str(home))
+
+    with pytest.raises(ValueError, match="Unsafe"):
+        await get_harness("codex").cleanup_incomplete_fork_artifacts("/y", bad_id, "fork-unsafe", credential=cred)
+    assert original.exists()
+    assert legacy.exists()
+
+
+@pytest.mark.asyncio
+async def test_codex_legacy_fork_cleanup_exact_match_preserves_other_rollouts(tmp_path):
+    home = tmp_path / "codexhome"
+    original = _write_codex_rollout(home, "rid-1")
+    copied = _write_codex_rollout(home, "rid-2")
+    legacy = original.parent / "rollout-fork-rid-2.jsonl"
+    legacy.write_text('{"type":"session_meta","payload":{"id":"rid-2"}}\n', encoding="utf-8")
+    other_suffix = original.parent / "rollout-2026-06-15T00-00-00-other-rid-2.jsonl"
+    other_suffix.write_text('{"type":"session_meta","payload":{"id":"other-rid-2"}}\n', encoding="utf-8")
+    cred = HarnessCredential(backend="codex", auth_type="oauth", home_dir=str(home))
+
+    await get_harness("codex").cleanup_incomplete_fork_artifacts("/y", "rid-2", "fork-ok", credential=cred)
+    assert not copied.exists()
+    assert not legacy.exists()
+    assert original.exists()
+    assert other_suffix.exists()

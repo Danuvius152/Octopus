@@ -1182,3 +1182,123 @@ async def test_scrape_watchdog_cannot_reclassify_an_operation_already_publishing
         await asyncio.shield(login._task)
         await asyncio.shield(login._watchdog)
     assert login.state == codex_login.CodexLoginState.success
+
+
+@pytest.mark.parametrize("noise_position", ["before", "after"])
+@pytest.mark.asyncio
+async def test_no_newline_output_over_64k_does_not_deadlock_or_miss_device_code(owned_manager, tmp_path, monkeypatch, noise_position):
+    script = tmp_path / f"long_line_{noise_position}.py"
+    noise = "x" * (90 * 1024)
+    banner = "https://auth.openai.com/codex/device TEST-CODE9 "
+    if noise_position == "before":
+        body = (
+            "import json, os, pathlib, sys\n"
+            f"sys.stdout.write({noise!r} + {banner!r})\n"
+            "sys.stdout.flush()\n"
+            "pathlib.Path(os.environ['CODEX_HOME'], 'auth.json').write_text("
+            "json.dumps({'auth_mode': 'chatgpt', 'tokens': {'access_token': 'ok'}}))\n"
+        )
+    else:
+        body = (
+            "import json, os, pathlib, sys\n"
+            f"sys.stdout.write({banner!r} + {noise!r})\n"
+            "sys.stdout.flush()\n"
+            "pathlib.Path(os.environ['CODEX_HOME'], 'auth.json').write_text("
+            "json.dumps({'auth_mode': 'chatgpt', 'tokens': {'access_token': 'ok'}}))\n"
+        )
+    script.write_text(body)
+    monkeypatch.setattr(codex_login, "build_codex_login_argv", lambda: [sys.executable, str(script)])
+    mgr, _, owner = owned_manager
+    session = await mgr.start("Long line login", user_id=owner)
+    await asyncio.wait_for(asyncio.shield(session._task), 5)
+    assert session.state == codex_login.CodexLoginState.success
+    assert session.verification_url == "https://auth.openai.com/codex/device"
+    assert session.user_code == "TEST-CODE9"
+
+
+@pytest.mark.asyncio
+async def test_scrape_handles_utf8_ansi_and_tokens_split_across_8k_chunks_and_bounds_buffer(owned_manager, tmp_path, monkeypatch):
+    # Place a multi-byte UTF-8 char, an ANSI escape sequence, the URL, and the
+    # device code so they straddle 8192-byte boundaries.
+    url_prefix = "https://auth.openai.com/co"
+    url_suffix = "dex/device"
+    code_prefix = "ABCD"
+    code_suffix = "-12345"
+    ansi_prefix = "\x1b[3"
+    ansi_suffix = "2m"
+    # Pad before URL so the UTF-8 char (3 bytes) straddles byte 8192, and place
+    # ANSI + URL/code right across subsequent boundaries.
+    chunk1 = "a" * 8190 + "中"  # '中' is 3 bytes: bytes 8190, 8191, 8192
+    # Continue to byte 16384 straddling ANSI split.
+    pad2 = "b" * (8192 - 1 - len(ansi_prefix))
+    # Continue to byte 24576 straddling URL split.
+    pad3 = "c" * (8192 - len(ansi_suffix) - len(url_prefix))
+    # Continue to byte 32768 straddling code split (space satisfies \b before code).
+    pad4 = "d" * (8192 - len(url_suffix) - 2 - len(code_prefix)) + " "
+    payload = (
+        chunk1 + pad2 + ansi_prefix + ansi_suffix
+        + pad3 + url_prefix + url_suffix + " "
+        + pad4 + code_prefix + code_suffix + "\n"
+        + ("z" * (128 * 1024))
+    ).encode("utf-8")
+    script = tmp_path / "split_chunks.py"
+    data_file = tmp_path / "stdout.bin"
+    data_file.write_bytes(payload)
+    script.write_text(
+        "import json, os, pathlib, sys\n"
+        f"sys.stdout.buffer.write(pathlib.Path({str(data_file)!r}).read_bytes())\n"
+        "sys.stdout.buffer.flush()\n"
+        "pathlib.Path(os.environ['CODEX_HOME'], 'auth.json').write_text("
+        "json.dumps({'auth_mode': 'chatgpt', 'tokens': {'access_token': 'ok'}}))\n"
+    )
+    monkeypatch.setattr(codex_login, "build_codex_login_argv", lambda: [sys.executable, str(script)])
+    mgr, _, owner = owned_manager
+    seen_lengths: list[int] = []
+    original_try_scrape = mgr._try_scrape
+
+    def spy_try_scrape(session, buf, **kwargs):
+        seen_lengths.append(len(buf))
+        return original_try_scrape(session, buf, **kwargs)
+
+    monkeypatch.setattr(mgr, "_try_scrape", spy_try_scrape)
+    session = await mgr.start("Split chunk login", user_id=owner)
+    await asyncio.wait_for(asyncio.shield(session._task), 5)
+    assert session.state == codex_login.CodexLoginState.success
+    assert session.verification_url == "https://auth.openai.com/codex/device"
+    assert session.user_code == "ABCD-12345"
+    assert seen_lengths and max(seen_lengths) <= 64 * 1024
+
+
+@pytest.mark.asyncio
+async def test_stdout_drained_to_eof_before_wait_even_after_scrape(owned_manager, tmp_path, monkeypatch):
+    # Write a complete banner followed by >128 KiB without newlines while delaying
+    # wait() assertion to verify proc.stdout hit EOF before proc.wait() ran.
+    script = tmp_path / "drain_eof.py"
+    script.write_text(
+        "import json, os, pathlib, sys\n"
+        "sys.stdout.write('https://auth.openai.com/codex/device DRAIN-OK1\\n' + ('q' * (128 * 1024)))\n"
+        "sys.stdout.flush()\n"
+        "pathlib.Path(os.environ['CODEX_HOME'], 'auth.json').write_text("
+        "json.dumps({'auth_mode': 'chatgpt', 'tokens': {'access_token': 'ok'}}))\n"
+    )
+    monkeypatch.setattr(codex_login, "build_codex_login_argv", lambda: [sys.executable, str(script)])
+    original_spawn = asyncio.create_subprocess_exec
+    stdout_eof_at_wait: list[bool] = []
+
+    async def spawn(*args, **kwargs):
+        proc = await original_spawn(*args, **kwargs)
+        orig_wait = proc.wait
+
+        async def checked_wait():
+            stdout_eof_at_wait.append(proc.stdout.at_eof())
+            return await orig_wait()
+
+        proc.wait = checked_wait
+        return proc
+
+    monkeypatch.setattr(codex_login.asyncio, "create_subprocess_exec", spawn)
+    mgr, _, owner = owned_manager
+    session = await mgr.start("Drain EOF login", user_id=owner)
+    await asyncio.wait_for(asyncio.shield(session._task), 5)
+    assert session.state == codex_login.CodexLoginState.success
+    assert stdout_eof_at_wait and stdout_eof_at_wait[0] is True

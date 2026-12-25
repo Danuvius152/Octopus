@@ -163,11 +163,20 @@ export function HarnessPage({
 
   const openChooser = () => {
     viewGeneration.current++;
+    setReauthId(null);
     setLabel("");
     setCode("");
     resetCopiedCode();
     setFlow({ kind: "choose" });
     setOpen(true);
+  };
+
+  const returnToChooser = () => {
+    if (reauthId !== null) setLabel("");
+    setReauthId(null);
+    setCode("");
+    resetCopiedCode();
+    setFlow({ kind: "choose" });
   };
 
   const closeAndReset = useCallback(() => {
@@ -913,7 +922,7 @@ export function HarnessPage({
               </Button>
             )}
             {flow.kind === "error" && (
-              <Button variant="outline" onClick={() => setFlow({ kind: "choose" })}>
+              <Button variant="outline" onClick={returnToChooser}>
                 Back
               </Button>
             )}

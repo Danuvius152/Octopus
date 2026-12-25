@@ -15,6 +15,7 @@ working-dir absolutization) happens upstream in `assembly.py`, so
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -45,7 +46,13 @@ from .events import (
     HarnessOneshotError,
     SubagentUpdate,
 )
-from .fork import ForkArtifact, ForkCheckpoint, ForkHooks
+from .fork import (
+    ForkArtifact,
+    ForkCheckpoint,
+    ForkHooks,
+    is_safe_native_session_id,
+    require_safe_native_session_id,
+)
 from .harness import Harness
 from .input_history import read_complete_records
 from .login import LoginMethod, OAuthCompletion, OAuthCredentialWriter
@@ -370,16 +377,18 @@ class ClaudeDriver(StreamJsonDriver):
         self._compact_binding_rejected = False
 
     async def begin_input(self, io: DriverHost, resume_id: str | None, *, operation: Literal["message", "compact"]) -> None:
+        if resume_id is not None:
+            resume_id = require_safe_native_session_id(resume_id, label="Claude resume_id")
         self._session_id = resume_id
 
     def installed_input_history(self, *, should_stop: Callable[[], bool] | None = None) -> str | None:
         session_id, opening = self._session_id, self._history_opening
-        if not session_id or opening is None:
+        if not is_safe_native_session_id(session_id) or opening is None:
             return None
         input_id, text, working_dir = opening
         path = _claude_project_dir(working_dir) / f"{session_id}.jsonl"
         try:
-            if any(row.get("type") == "user" and row.get("uuid") == input_id
+            if any(isinstance(row, dict) and row.get("type") == "user" and row.get("uuid") == input_id
                    and row.get("sessionId") == session_id and row.get("isSidechain") is False
                    and row.get("message") == {"role": "user", "content": text}
                    for row in read_complete_records(path, _INPUT_HISTORY_LINE_BYTES,
@@ -387,7 +396,7 @@ class ClaudeDriver(StreamJsonDriver):
                 if should_stop is not None and should_stop():
                     return None
                 return session_id
-        except (OSError, ValueError, TypeError, AttributeError):
+        except (OSError, ValueError, TypeError, AttributeError, RecursionError):
             pass
         return None
 
@@ -835,7 +844,7 @@ class ClaudeDriver(StreamJsonDriver):
             self._compact_reason = "Claude resumed a different native session; compaction effects are unconfirmed."
             return ParseOutput(events=[*self._finish_context(), HarnessEvent(type="result", is_error=True,
                 content=self._compact_reason, error_code="native_history_changed", raw=obj)], end_of_stream=True)
-        if self._session_id is None and isinstance(sid, str) and sid:
+        if self._session_id is None and is_safe_native_session_id(sid):
             self._session_id = sid
         commands = obj.get("slash_commands")
         if sid == self._session_id and isinstance(commands, list) and all(isinstance(x, str) for x in commands):
@@ -955,7 +964,7 @@ class ClaudeDriver(StreamJsonDriver):
         # Even unlabelled legacy frames must respect the connection's history.
         # Compaction reports contradictory history as an unconfirmed effect.
         if self._compact_command is None and sid is not None and sid != "":
-            if not isinstance(sid, str) or self._session_id is not None and sid != self._session_id:
+            if not is_safe_native_session_id(sid) or self._session_id is not None and sid != self._session_id:
                 return ParseOutput(activity=False)
         supplied = self._supplied_inputs(obj)
         if kind == "system" and obj.get("subtype") == "init":
@@ -1064,7 +1073,7 @@ class ClaudeDriver(StreamJsonDriver):
                 self._answer_result(obj, out, bound=bound_result)
                 # A legacy process may first identify itself at the terminal.
                 # Constrain reuse without certifying an unlabelled answer.
-                if self._session_id is None and isinstance(sid, str) and sid:
+                if self._session_id is None and is_safe_native_session_id(sid):
                     self._session_id = sid
             out.events[:0] = self._complete_sample(obj) + self._finish_context()
             self._opening_id = None
@@ -1138,7 +1147,7 @@ def build_turn_argv(ctx: TurnContext) -> tuple[list[str], dict[str, Any]]:
     if ctx.model:
         argv += ["--model", ctx.model]
     if ctx.resume_id:
-        argv += ["--resume", ctx.resume_id]
+        argv += ["--resume", require_safe_native_session_id(ctx.resume_id, label="Claude resume_id")]
     # The driver writes the first frame as soon as the process is ready.
     argv += ["--input-format", "stream-json"]
 
@@ -1240,7 +1249,8 @@ class ClaudeEventParser(EventParser):
             subtype = obj.get("subtype")
             if subtype == "init":
                 diagnostic = self._mcp_status(obj)
-                sid = obj.get("session_id")
+                raw_sid = obj.get("session_id")
+                sid = raw_sid if is_safe_native_session_id(raw_sid) else None
                 self._captured_session_id = sid
                 return ParseOutput(
                     events=[HarnessEvent(type="session_started", session_id=sid)] if sid else [],
@@ -1666,7 +1676,13 @@ class ClaudeEventParser(EventParser):
         return out
 
     def _result(self, obj: dict[str, Any]) -> HarnessEvent:
-        sid = obj.get("session_id") or self._captured_session_id
+        raw_sid = obj.get("session_id")
+        if raw_sid is None or raw_sid == "":
+            sid = self._captured_session_id
+        elif is_safe_native_session_id(raw_sid):
+            sid = raw_sid
+        else:
+            sid = None
         return HarnessEvent(
             type="result",
             session_id=sid,
@@ -1748,6 +1764,43 @@ def _claude_project_dir(working_dir: str) -> Path:
     return base / "projects" / slug
 
 
+def _copy_claude_transcript(
+    src: Path,
+    dest: Path,
+    parent_resume_id: str,
+    new_resume_id: str,
+    dest_working_dir: str,
+) -> bool:
+    if not src.is_file():
+        return False
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    # Write to a temp file then atomically rename, so a crash mid-copy can't
+    # leave a half-written transcript that later looks resumable (Vera review).
+    tmp = dest.with_suffix(".jsonl.tmp")
+    try:
+        with src.open("r", encoding="utf-8") as fin, tmp.open("w", encoding="utf-8") as fout:
+            for line in fin:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except json.JSONDecodeError:
+                    fout.write(line + "\n")
+                    continue
+                if isinstance(d, dict):
+                    if d.get("sessionId") == parent_resume_id:
+                        d["sessionId"] = new_resume_id
+                    if d.get("cwd"):
+                        d["cwd"] = dest_working_dir
+                fout.write(json.dumps(d) + "\n")
+        os.replace(tmp, dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)  # don't leave partial temp junk behind
+        raise
+    return True
+
+
 async def _fork_copy(
     *,
     parent_working_dir: str,
@@ -1764,38 +1817,17 @@ async def _fork_copy(
     CLI resumes such a copied (own-format) transcript reliably; the earlier
     'No conversation found' was specific to SYNTHESIZED transcripts. Falls back
     to replay when the parent has no transcript yet (never ran a turn)."""
+    new_resume_id = require_safe_native_session_id(new_resume_id, label="Claude new_resume_id")
     if not parent_resume_id:
         return ForkArtifact(resume_id=None, needs_replay=True)
+    parent_resume_id = require_safe_native_session_id(parent_resume_id, label="Claude parent_resume_id")
     src = _claude_project_dir(parent_working_dir) / f"{parent_resume_id}.jsonl"
-    if not src.is_file():
+    dest = _claude_project_dir(dest_working_dir) / f"{new_resume_id}.jsonl"
+    copied = await asyncio.to_thread(
+        _copy_claude_transcript, src, dest, parent_resume_id, new_resume_id, dest_working_dir
+    )
+    if not copied:
         return ForkArtifact(resume_id=None, needs_replay=True)
-
-    dest_dir = _claude_project_dir(dest_working_dir)
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / f"{new_resume_id}.jsonl"
-    # Write to a temp file then atomically rename, so a crash mid-copy can't
-    # leave a half-written transcript that later looks resumable (Vera review).
-    tmp = dest.with_suffix(".jsonl.tmp")
-    try:
-        with src.open() as fin, tmp.open("w") as fout:
-            for line in fin:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    d = json.loads(line)
-                except json.JSONDecodeError:
-                    fout.write(line + "\n")
-                    continue
-                if d.get("sessionId") == parent_resume_id:
-                    d["sessionId"] = new_resume_id
-                if d.get("cwd"):
-                    d["cwd"] = dest_working_dir
-                fout.write(json.dumps(d) + "\n")
-        os.replace(tmp, dest)
-    except Exception:
-        tmp.unlink(missing_ok=True)  # don't leave partial temp junk behind
-        raise
     return ForkArtifact(resume_id=new_resume_id, needs_replay=False)
 
 
@@ -1817,7 +1849,8 @@ async def _fork_cleanup(
         raise ValueError("Claude cannot clean a native fork checkpoint; retain recovery material")
     if not resume_id_hint:
         return
-    f = _claude_project_dir(working_dir) / f"{resume_id_hint}.jsonl"
+    safe_hint = require_safe_native_session_id(resume_id_hint, label="Claude resume_id_hint")
+    f = _claude_project_dir(working_dir) / f"{safe_hint}.jsonl"
     try:
         f.unlink()
     except FileNotFoundError:

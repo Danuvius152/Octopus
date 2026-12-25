@@ -11,6 +11,7 @@ beforeEach(() => {
 
 afterEach(() => {
   localStorage.removeItem("octopus_token");
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -166,3 +167,34 @@ it.each([
 
   expect(useSessionStore.getState()).toMatchObject({ token: "tok-1", identity: memberIdentity });
 });
+
+it.each(["headers", "body"] as const)(
+  "times out a hung identity %s read after 30s, clears inFlight, and allows a later 401 recheck",
+  async (phase) => {
+    vi.useFakeTimers();
+    useSessionStore.getState().setIdentity(memberIdentity);
+    let capturedSignal: AbortSignal | null | undefined;
+    const fetcher = vi.fn((_url: RequestInfo | URL, init?: RequestInit) => {
+      if (fetcher.mock.calls.length === 1) {
+        capturedSignal = init?.signal;
+        if (phase === "headers") return new Promise<Response>(() => {});
+        const response = new Response(null, { status: 200 });
+        vi.spyOn(response, "json").mockReturnValue(new Promise<Identity>(() => {}));
+        return Promise.resolve(response);
+      }
+      return Promise.resolve(new Response(null, { status: 401 }));
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    const first = loadIdentity();
+    await vi.advanceTimersByTimeAsync(30_000);
+    await first;
+
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(useSessionStore.getState()).toMatchObject({ token: "tok-1", identity: memberIdentity });
+
+    await loadIdentity();
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(useSessionStore.getState()).toMatchObject({ token: "", identity: null });
+  },
+);

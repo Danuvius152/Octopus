@@ -330,3 +330,55 @@ async def test_delete_never_removes_another_accounts_target(client):
     response = await c.delete("/api/notifiers/target", headers={"Authorization": f"Bearer {token}"})
     assert response.status_code == 404
     assert [row["id"] for row in (await c.get("/api/notifiers")).json()] == ["target"]
+
+
+@pytest.mark.parametrize("url", [
+    "file:///etc/passwd",
+    "javascript:alert(1)",
+    "http://user:pass@93.184.216.34/hook",
+    "http://127.0.0.1:8000/hook",
+    "http://169.254.169.254/latest/meta-data/",
+    "http://10.0.0.1/hook",
+    "http://[::1]/hook",
+    "http://0.0.0.0/hook",
+    "http://224.0.0.1/hook",
+    "http://localhost/hook",
+])
+async def test_create_and_patch_reject_unsafe_webhook_urls(client, url):
+    c, _db, _manager, _users, _owner = client
+    created = await c.post("/api/notifiers", json={
+        "type": "webhook", "label": "Bad", "config": {"url": url},
+    })
+    assert created.status_code == 400, created.text
+    patched = await c.patch("/api/notifiers/target", json={"config": {"url": url}})
+    assert patched.status_code == 400, patched.text
+    rows = (await c.get("/api/notifiers")).json()
+    assert len(rows) == 1 and rows[0]["config"] == {"url": TARGET_URL}
+
+
+async def test_create_rejects_hostname_resolving_to_private_ip_and_honors_opt_in(client, monkeypatch):
+    import socket
+
+    from server.config import settings
+
+    c, _db, _manager, _users, _owner = client
+    monkeypatch.setattr(
+        socket, "getaddrinfo",
+        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))],
+    )
+    assert (await c.post("/api/notifiers", json={
+        "type": "webhook", "label": "Rebind", "config": {"url": "https://private.example/hook"},
+    })).status_code == 400
+
+    monkeypatch.setattr(settings, "allow_private_webhooks", True)
+    allowed = await c.post("/api/notifiers", json={
+        "type": "webhook", "label": "Local", "config": {"url": "http://127.0.0.1:9999/hook"},
+    })
+    assert allowed.status_code == 201, allowed.text
+    # Bad schemes and embedded credentials stay rejected even with allow_private_webhooks=True.
+    assert (await c.post("/api/notifiers", json={
+        "type": "webhook", "label": "Creds", "config": {"url": "http://u:p@127.0.0.1:9999/hook"},
+    })).status_code == 400
+    assert (await c.post("/api/notifiers", json={
+        "type": "webhook", "label": "Scheme", "config": {"url": "ftp://127.0.0.1/hook"},
+    })).status_code == 400

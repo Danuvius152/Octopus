@@ -463,6 +463,24 @@ def test_zombie_leader_with_a_live_thread_is_not_a_retired_group(i): pass
     assert [gap["category"] for gap in row["coverage_gaps"]] == ["conflict", "conflict"]
 
 
+def test_linux_procfs_capability_covers_both_declared_tests_only():
+    from scripts.pytest_capabilities import classify, reason
+
+    skip_msg = reason("linux-procfs")
+    assert classify(
+        "tests/test_foundation_review_boundaries.py::test_zombie_leader_with_a_live_thread_is_not_a_retired_group",
+        "setup", skip_msg,
+    ) == ("platform", "linux-procfs")
+    assert classify(
+        "tests/test_harness_start_retirement.py::test_group_exit_accepts_only_exited_members_then_an_empty_group",
+        "setup", skip_msg,
+    ) == ("platform", "linux-procfs")
+    assert classify(
+        "tests/test_harness_start_retirement.py::test_unrelated_case",
+        "setup", skip_msg,
+    ) == ("conflict", "linux-procfs")
+
+
 def test_gap_does_not_close_an_earlier_assertion(pytest_checkout, tmp_path, monkeypatch):
     root, _ = pytest_checkout
     monkeypatch.setattr(runner, "__file__", str(root / "scripts/check_runner.py"))

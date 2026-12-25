@@ -1,12 +1,28 @@
 """Synchronous Wiki authority connections and narrowly scoped file effects."""
 
 import contextlib
+import io
+import os
 import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
 
 from ..service_health import ServiceHealth
 from ..service_health import file_effect as file_effect
+
+
+def open_lock_file(path: Path) -> io.BufferedRandom:
+    """Open a Wiki lock file without following symlinks."""
+    def _opener(file: str, flags: int) -> int:
+        return os.open(file, flags | os.O_NOFOLLOW, 0o666)
+
+    return open(path, "a+b", opener=_opener)
+
+
+def is_busy_error(error: sqlite3.Error) -> bool:
+    code = getattr(error, "sqlite_errorcode", None)
+    primary = code & 0xFF if isinstance(code, int) else None
+    return primary in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
 
 
 def check_error(error: sqlite3.Error, db: sqlite3.Connection, health: ServiceHealth) -> None:
@@ -18,7 +34,7 @@ def check_error(error: sqlite3.Error, db: sqlite3.Connection, health: ServiceHea
     if primary in {sqlite3.SQLITE_ERROR, sqlite3.SQLITE_SCHEMA, sqlite3.SQLITE_TOOBIG,
                    sqlite3.SQLITE_MISMATCH, sqlite3.SQLITE_RANGE}:
         return
-    if primary in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED} and not db.in_transaction:
+    if is_busy_error(error) and not db.in_transaction:
         return
     health.fail(error)
 
@@ -49,11 +65,9 @@ def connect(path: Path, health: ServiceHealth, *, write: bool = True,
                     raise RuntimeError("Wiki SQLite connection did not confirm synchronous=EXTRA")
             db.execute("PRAGMA recursive_triggers=ON")
         except BaseException as error:
-            code = getattr(error, "sqlite_errorcode", None)
-            primary = code & 0xFF if isinstance(code, int) else None
             # These connection-local PRAGMAs have no business effects. A
             # refused schema read may use the same confirmed end as body errors.
-            if not (isinstance(error, sqlite3.Error) and primary in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+            if not (isinstance(error, sqlite3.Error) and is_busy_error(error)
                     and not db.in_transaction):
                 health.fail(error)
             raise

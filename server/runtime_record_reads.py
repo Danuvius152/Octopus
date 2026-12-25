@@ -932,18 +932,48 @@ def _json_integer(raw: str) -> int | object:
         return _INVALID_JSON_VALUE
 
 
+_MAX_JSON_DEPTH = 1000
+
+
 def _validate_json_value(value: Any, *, containers_left: int | None = None) -> Any:
     if not isinstance(value, (_JsonObject, list)):
         if value is _INVALID_JSON_VALUE or isinstance(value, float) and not isfinite(value):
             raise RuntimeRecordError()
         return value
-    if containers_left == 0:
+    limit = _MAX_JSON_DEPTH if containers_left is None else containers_left
+    if limit == 0:
         raise RuntimeRecordError()
-    remaining = containers_left - 1 if containers_left is not None else None
-    if isinstance(value, _JsonObject):
-        return {key: _validate_json_value(child, containers_left=remaining)
-                for key, child in _unique_object(value.pairs).items()}
-    return [_validate_json_value(child, containers_left=remaining) for child in value]
+
+    def make_container(node: _JsonObject | list[Any], left: int) -> tuple[Any, int]:
+        if left == 0:
+            raise RuntimeRecordError()
+        return ({} if isinstance(node, _JsonObject) else [], left - 1)
+
+    root, root_left = make_container(value, limit)
+    stack: list[tuple[_JsonObject | list[Any], Any, int]] = [(value, root, root_left)]
+    while stack:
+        src, dst, remaining = stack.pop()
+        if isinstance(src, _JsonObject):
+            for key, child in _unique_object(src.pairs).items():
+                if isinstance(child, (_JsonObject, list)):
+                    converted, child_left = make_container(child, remaining)
+                    dst[key] = converted
+                    stack.append((child, converted, child_left))
+                elif child is _INVALID_JSON_VALUE or isinstance(child, float) and not isfinite(child):
+                    raise RuntimeRecordError()
+                else:
+                    dst[key] = child
+        else:
+            for child in src:
+                if isinstance(child, (_JsonObject, list)):
+                    converted, child_left = make_container(child, remaining)
+                    dst.append(converted)
+                    stack.append((child, converted, child_left))
+                elif child is _INVALID_JSON_VALUE or isinstance(child, float) and not isfinite(child):
+                    raise RuntimeRecordError()
+                else:
+                    dst.append(child)
+    return root
 
 
 def _declares_answer_connection(answer: object) -> bool:
@@ -965,7 +995,10 @@ def _terminal_json(raw: str | bytes | None, *, versioned: bool) -> tuple[bool, d
                     versioned = any(name == "version" for name, _ in _json_members(field))
                 pairs.append((key, _acp_group_json_claims(field, depth=2)))
             else:
-                pairs.append((key, json.loads(field, object_pairs_hook=_JsonObject, parse_int=_json_integer)))
+                try:
+                    pairs.append((key, json.loads(field, object_pairs_hook=_JsonObject, parse_int=_json_integer)))
+                except RecursionError:
+                    raise RuntimeRecordError() from None
         value = _JsonObject(pairs)
     if not isinstance(value, _JsonObject):
         raise RuntimeRecordError()
@@ -1000,8 +1033,18 @@ def _terminal_json(raw: str | bytes | None, *, versioned: bool) -> tuple[bool, d
 _UNSET = object()
 
 
+def _plain_loads(raw: str | bytes) -> Any:
+    try:
+        return json.loads(raw)
+    except RecursionError:
+        raise RuntimeRecordError() from None
+
+
 def _parse_json_tree(raw: str | bytes | None) -> Any:
-    return json.loads(raw, object_pairs_hook=_JsonObject) if raw is not None else None
+    try:
+        return json.loads(raw, object_pairs_hook=_JsonObject) if raw is not None else None
+    except RecursionError:
+        raise RuntimeRecordError() from None
 
 
 def _plain_json_value(value: Any) -> Any:
@@ -1095,7 +1138,7 @@ def decode_message_runtime_fields(
         fields = _runtime_json(inputs)
     else:
         if kind != "result" and content is not None:
-            body = json.loads(content)
+            body = _plain_loads(content)
         else:
             body = None if raw_body is _UNSET else _plain_json_value(raw_body)
         source = None if raw_source is _UNSET else _plain_json_value(raw_source)
@@ -1104,7 +1147,7 @@ def decode_message_runtime_fields(
         elif role == "user" and kind == "text" and inputs is not None:
             fields = decode_acp_group_user_input(inputs)
         else:
-            fields = json.loads(inputs) if inputs is not None else None
+            fields = _plain_loads(inputs) if inputs is not None else None
         if claims_acp_group_record(kind, terminal_request_id, fields):
             raise RuntimeRecordError()
         if kind == "result" and (has_native_response_evidence(fields) or claims_acp_resume_exit(kind, terminal_request_id, fields)
@@ -1117,7 +1160,7 @@ def decode_message_runtime_fields(
 def decode_terminal_input(raw: str | bytes | None, *, terminal_request_id: str | None = None) -> Any:
     if raw is None:
         return None
-    fields = json.loads(raw, object_pairs_hook=_JsonObject)
+    fields = _parse_json_tree(raw)
     if not isinstance(fields, _JsonObject):
         return _plain_json_value(fields) if isinstance(fields, list) else fields
     marked = any(
@@ -1547,7 +1590,7 @@ def _decode_acp_group_user_fields(raw: str, fields: Any) -> Any:
     if any(isinstance(value, _JsonObject) for key in ("native_steer_group", "copied_input")
            for value in _field_values(fields, key)) or _claims_acp_history_observation(fields):
         return _validate_json_value(fields)
-    return json.loads(raw)
+    return _plain_loads(raw)
 
 
 def decode_acp_group_user_input(raw: str) -> Any:
@@ -2304,7 +2347,7 @@ def inspect_runtime_relation(row: Any, backend: str) -> RuntimeFact:
             patch_mode, delta = proof
             return replace(fact, patch_mode=patch_mode, command_delta=delta)
         return replace(fact, command_delta=None)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         raise RuntimeRecordError() from None
 
 

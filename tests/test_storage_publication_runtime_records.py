@@ -960,3 +960,202 @@ def test_runtime_record_decoding_parses_each_json_column_once(monkeypatch):
     assert reads.is_versioned_runtime_fields("native_compaction", "{}", '{"request_id":"r1"}') is True
     with pytest.raises(RuntimeRecordError):
         reads.decode_message_runtime_fields("native_compaction", '{"a":1,"a":2}', None, None)
+
+
+def _deep_json_text(depth: int = 100_000) -> str:
+    return "[" * depth + "0" + "]" * depth
+
+
+def test_validate_json_value_handles_deep_trees_iteratively_and_enforces_constraints():
+    from server import runtime_record_reads as reads
+
+    depth = 2000
+    tree: object = 42
+    for index in range(depth):
+        if index % 2 == 0:
+            tree = [tree]
+        else:
+            tree = reads._JsonObject([("k", tree)])
+    result = reads._validate_json_value(tree, containers_left=depth + 1)
+    cursor: object = result
+    for index in range(depth - 1, -1, -1):
+        if index % 2 == 0:
+            assert isinstance(cursor, list) and len(cursor) == 1
+            cursor = cursor[0]
+        else:
+            assert isinstance(cursor, dict) and list(cursor.keys()) == ["k"]
+            cursor = cursor["k"]
+    assert cursor == 42
+
+    # Default nesting limit rejects overly deep JSON iteratively without RecursionError.
+    with pytest.raises(RuntimeRecordError):
+        reads._validate_json_value(tree)
+
+    # Duplicate key buried deep still raises RuntimeRecordError.
+    dup_tree: object = reads._JsonObject([("a", 1), ("a", 2)])
+    for _ in range(depth):
+        dup_tree = [dup_tree]
+    with pytest.raises(RuntimeRecordError):
+        reads._validate_json_value(dup_tree, containers_left=depth + 1)
+
+    # Non-finite float buried deep still raises RuntimeRecordError.
+    nan_tree: object = float("nan")
+    for _ in range(depth):
+        nan_tree = reads._JsonObject([("x", nan_tree)])
+    with pytest.raises(RuntimeRecordError):
+        reads._validate_json_value(nan_tree, containers_left=depth + 1)
+
+    # _INVALID_JSON_VALUE buried deep still raises RuntimeRecordError.
+    invalid_tree: object = reads._INVALID_JSON_VALUE
+    for _ in range(depth):
+        invalid_tree = [invalid_tree]
+    with pytest.raises(RuntimeRecordError):
+        reads._validate_json_value(invalid_tree, containers_left=depth + 1)
+
+    # containers_left limit is enforced iteratively.
+    with pytest.raises(RuntimeRecordError):
+        reads._validate_json_value(reads._JsonObject([("a", [1])]), containers_left=1)
+    assert reads._validate_json_value(reads._JsonObject([("a", [1])]), containers_left=2) == {"a": [1]}
+
+    # Preserves insertion order for dicts and lists.
+    ordered = reads._validate_json_value(
+        reads._JsonObject([("z", 1), ("a", [3, 1, 2]), ("m", reads._JsonObject([("y", 2), ("x", 1)]))])
+    )
+    assert list(ordered.keys()) == ["z", "a", "m"]
+    assert ordered["a"] == [3, 1, 2]
+    assert list(ordered["m"].keys()) == ["y", "x"]
+
+
+@pytest.mark.parametrize("versioned", [False, True])
+def test_terminal_json_converts_deep_non_answer_recursion_error(versioned):
+    from server import runtime_record_reads as reads
+
+    deep = _deep_json_text()
+    raw = '{"status":"success","extra":' + deep + "}"
+    with pytest.raises(RuntimeRecordError):
+        reads._terminal_json(raw, versioned=versioned)
+
+    raw_answer = '{"status":"success","final_answer":' + deep + "}"
+    _, fields = reads._terminal_json(raw_answer, versioned=versioned)
+    assert fields["final_answer"] is reads._INVALID_JSON_VALUE
+
+
+@pytest.mark.parametrize("payload_kind", ["unmarked", "native_response_evidence", "acp_resume_exit", "acp_input_group"])
+def test_decode_terminal_input_converts_deep_recursion_error(payload_kind):
+    from server import runtime_record_reads as reads
+
+    deep = _deep_json_text()
+    if payload_kind == "unmarked":
+        raw = '{"extra":' + deep + "}"
+        terminal_request_id = None
+    elif payload_kind == "native_response_evidence":
+        raw = '{"native_response_evidence":{"version":1},"extra":' + deep + "}"
+        terminal_request_id = None
+    elif payload_kind == "acp_resume_exit":
+        raw = '{"acp_resume_exit":{"version":1},"extra":' + deep + "}"
+        terminal_request_id = "req-1"
+    else:
+        raw = '{"acp_input_group":{"version":1},"extra":' + deep + "}"
+        terminal_request_id = "req-1"
+    with pytest.raises(RuntimeRecordError):
+        reads.decode_terminal_input(raw, terminal_request_id=terminal_request_id)
+
+
+@pytest.mark.parametrize("case", [
+    "result_content",
+    "text_content",
+    "metadata",
+    "result_inputs",
+    "user_text_inputs",
+    "tool_use_inputs",
+])
+def test_decode_message_runtime_fields_converts_deep_recursion_error(case):
+    from server import runtime_record_reads as reads
+
+    deep = _deep_json_text()
+    if case == "result_content":
+        args = ("result", '{"extra":' + deep + "}", None, None)
+        kwargs = {"terminal_request_id": "req-1"}
+    elif case == "text_content":
+        args = ("text", '{"extra":' + deep + "}", None, None)
+        kwargs = {}
+    elif case == "metadata":
+        args = ("text", '"ok"', '{"extra":' + deep + "}", None)
+        kwargs = {}
+    elif case == "result_inputs":
+        args = ("result", '{"status":"success"}', None, '{"extra":' + deep + "}")
+        kwargs = {"terminal_request_id": "req-1"}
+    elif case == "user_text_inputs":
+        args = ("text", '"hi"', None, '{"extra":' + deep + "}")
+        kwargs = {"role": "user"}
+    else:
+        args = ("tool_use", '{"tool":"x"}', None, '{"extra":' + deep + "}")
+        kwargs = {}
+    with pytest.raises(RuntimeRecordError):
+        reads.decode_message_runtime_fields(*args, **kwargs)
+
+
+@pytest.mark.parametrize("marker", ["plain", "native_steer_group", "copied_input", "acp_history_observation"])
+def test_decode_acp_group_user_input_converts_deep_recursion_error(marker):
+    from server import runtime_record_reads as reads
+
+    deep = _deep_json_text()
+    if marker == "plain":
+        raw = '{"extra":' + deep + "}"
+    elif marker == "native_steer_group":
+        raw = '{"native_steer_group":{},"extra":' + deep + "}"
+    elif marker == "copied_input":
+        raw = '{"copied_input":{},"extra":' + deep + "}"
+    else:
+        raw = '{"acp_history_observation":{"kind":"antigravity_history_installation"},"extra":' + deep + "}"
+    with pytest.raises(RuntimeRecordError):
+        reads.decode_acp_group_user_input(raw)
+
+
+@pytest.mark.parametrize("field", ["raw", "metadata", "inputs"])
+def test_read_saved_terminal_converts_deep_recursion_error(field):
+    from server import runtime_record_reads as reads
+
+    deep = _deep_json_text()
+    raw = '{"status":"success"}'
+    metadata = None
+    inputs = None
+    if field == "raw":
+        raw = '{"extra":' + deep + "}"
+    elif field == "metadata":
+        metadata = '{"extra":' + deep + "}"
+    else:
+        inputs = '{"extra":' + deep + "}"
+    row = (1, "system", "result", raw, metadata, inputs, "req-1", 0.0)
+    with pytest.raises(RuntimeRecordError):
+        reads.read_saved_terminal(row, "claude-code")
+
+
+async def test_deep_tool_input_surfaces_runtime_record_error_not_recursion_error(versioned_runtime):
+    installation, database, manager, owner = versioned_runtime
+    deep = '{"extra":' + _deep_json_text() + "}"
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        stored.execute(
+            "INSERT INTO messages(session_id,seq,role,type,content,tool_input,terminal_request_id) "
+            "VALUES('original',3,'system','result','{\"status\":\"success\"}',?,'req-deep')",
+            (deep,),
+        )
+    with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
+        verify_storage(installation)
+    with pytest.raises(RuntimeRecordError):
+        await get_session(manager, "original", user_id=owner, view="full")
+    with pytest.raises(RuntimeRecordError):
+        await database.load_messages("original")
+
+
+async def test_deep_user_text_tool_input_surfaces_runtime_record_error(versioned_runtime):
+    installation, database, _, _ = versioned_runtime
+    deep = '{"extra":' + _deep_json_text() + "}"
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        stored.execute(
+            "INSERT INTO messages(session_id,seq,role,type,content,tool_input) "
+            "VALUES('original',3,'user','text','\"hi\"',?)",
+            (deep,),
+        )
+    with pytest.raises(RuntimeRecordError):
+        await database.load_messages("original")

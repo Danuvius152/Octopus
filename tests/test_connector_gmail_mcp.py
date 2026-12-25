@@ -295,7 +295,7 @@ async def test_get_reads_only_the_selected_parts_of_nested_mime(provider_transpo
         "parts": [_external_part("unused-attached-text")],
     }
     forwarded = {"mimeType": "message/rfc822", "parts": [_external_part("unused-forwarded-text")]}
-    base = b"/gmail/v1/users/me/messages/m%2F1"
+    base = b"/gmail/v1/users/me/messages/m%2B1"
     requests = []
 
     def resource(request):
@@ -303,13 +303,13 @@ async def test_get_reads_only_the_selected_parts_of_nested_mime(provider_transpo
         requests.append(path)
         if path == base:
             return _full_message(
-                {"mimeType": "multipart/mixed", "parts": [attached, related, forwarded, alternative]}, message_id="m/1",
+                {"mimeType": "multipart/mixed", "parts": [attached, related, forwarded, alternative]}, message_id="m+1",
             )
         assert path == base + b"/attachments/body%2B%2F%3D%3F"
         return httpx.Response(200, json={"size": 4, "data": _b64url(b"caf\xe9")})
 
     provider_transport(resource)
-    assert json.loads(await gm.get("m/1"))["body"] == "<p>東京</p>\ncafé"
+    assert json.loads(await gm.get("m+1"))["body"] == "<p>東京</p>\ncafé"
     assert requests == [base, base + b"/attachments/body%2B%2F%3D%3F"]
 
 
@@ -993,3 +993,52 @@ async def test_token_unavailable(monkeypatch):
     monkeypatch.setattr(gm.ctx, "token_info", unavailable)
     output = await gm.list_labels()
     assert "unavailable" in output.lower()
+
+
+_BAD_GMAIL_IDS = ["", ".", "..", "m1/trash", "../drafts", "m1?x=1", "m1#frag", "m1\\x", "m1\n"]
+
+
+@pytest.mark.parametrize("message_id", _BAD_GMAIL_IDS)
+async def test_gmail_tools_reject_unsafe_message_ids_without_http(monkeypatch, authed, message_id):
+    called = []
+
+    def handler(method, url, **kw):
+        called.append((method, url))
+        return FakeResp(json_body={})
+
+    _patch(monkeypatch, handler)
+    assert (await gm.get(message_id)).startswith("Error: invalid Gmail message ID")
+    assert (await gm.label(message_id, ["STARRED"])).startswith("Error: invalid Gmail message ID")
+    assert (await gm.unlabel(message_id, ["STARRED"])).startswith("Error: invalid Gmail message ID")
+    if message_id.strip():
+        assert (await gm.create_draft(to="a@b.com", body="hi", in_reply_to_message_id=message_id)).startswith(
+            "Error: invalid reply Gmail message id"
+        )
+    else:
+        assert "must not be empty" in await gm.create_draft(to="a@b.com", body="hi", in_reply_to_message_id=message_id)
+    assert called == []
+
+
+async def test_gmail_search_records_invalid_message_id_failure_and_skips_fetch(monkeypatch, authed):
+    fetched = []
+
+    def handler(method, url, **kw):
+        if url.endswith("/users/me/messages"):
+            return FakeResp(json_body={"messages": [{"id": "../drafts"}, {"id": "m+1"}]})
+        fetched.append(url)
+        return FakeResp(json_body={"id": "m+1", "threadId": "t1", "snippet": "ok", "payload": {"headers": []}})
+
+    _patch(monkeypatch, handler)
+    result = json.loads(await gm.search(query="is:unread"))
+    assert result["complete"] is False
+    assert result["failures"] == [{"id": "../drafts", "error": "Error: invalid Gmail message ID."}]
+    assert [m["id"] for m in result["messages"]] == ["m+1"]
+    assert fetched == ["https://gmail.googleapis.com/gmail/v1/users/me/messages/m%2B1"]
+
+
+async def test_gmail_api_rejects_absolute_url_path(monkeypatch, authed):
+    called = []
+    _patch(monkeypatch, lambda m, u, **kw: called.append(u) or FakeResp(json_body={}))
+    with pytest.raises(ValueError, match="start with '/'"):
+        await gm._api("GET", "https://evil.example/steal", retry_safe=True, decode=lambda v: v)
+    assert called == []

@@ -643,3 +643,46 @@ async def test_owner_failure_keeps_a_committed_result_while_its_notification_is_
         manager.remove_broadcast("hold-committed-result")
         applications.shutdown()
         await database.close()
+
+
+async def test_finish_unconfirmed_ended_requests_settles_waiting_steers_when_execution_is_none(tmp_path):
+    from server.sessions.base import PendingInput
+
+    database = Database(str(tmp_path / "waiting-steers.db"))
+    await database.initialize()
+    owner_user, _ = await create_account(database, extra_roots=[tmp_path])
+    manager = SessionManager()
+    await manager.initialize(database)
+    try:
+        agent = await AgentManager(database).create_agent(
+            name="Steer waiter", backend="codex", mcp_servers=[], user_id=owner_user["id"],
+        )
+        session = await manager.create_session(agent["id"], "Waiting steer owner failure")
+        owner = manager._session_owner(session)
+        assert owner.runtime.current is None
+
+        pending = PendingInput(
+            request_id="waiting-steer-req-1", source="human", summary="queued steer",
+            work_id=None, priority=False, order=1,
+        )
+        session._steer_queue.append(pending)
+        completion_future = asyncio.get_running_loop().create_future()
+        session._request_completions[pending.request_id] = completion_future
+
+        ended = owner.runtime.end_completions()
+        assert ended.execution is None
+        assert ended.waiting_steers == (pending,)
+        assert not completion_future.done()
+
+        owner.runtime.finish_unconfirmed_ended_requests(ended)
+        assert completion_future.done()
+        completion = completion_future.result()
+        assert completion.input_request_id == pending.request_id
+        assert completion.request_id == pending.request_id
+        assert completion.state == "unavailable"
+        assert completion.notification_state == "unavailable"
+        assert completion.ended_owner_inputs == ended.request_ids
+    finally:
+        await asyncio.wait_for(manager.drain_turns(), 5)
+        await asyncio.wait_for(manager.close_session_owners(), 5)
+        await database.close()

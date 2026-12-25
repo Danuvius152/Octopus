@@ -946,12 +946,14 @@ describe("AgentFormPage", () => {
   it.each([true, false])("does not send a prepared write after Save takes the form (Save still pending=%s)", async (pending) => {
     const reserve = deferred<Response>(), save = deferred<Response>();
     const connectorWrites = vi.fn(() => new Response(null, { status: 204 }));
+    const settled = vi.fn(() => json({ disposition: "not_sent", enabled: false }));
     const intents: string[] = [];
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
       if (url.endsWith("/operations")) {
         intents.push(JSON.parse(init!.body as string).intent_id);
-        return intents.length === 1 ? reserve.promise : json({ operation_id: "staged", reserved: intents[0] === intents[1] });
+        return intents.length === 1 ? reserve.promise : json({ operation_id: "staged-retry", reserved: true });
       }
+      if (url.endsWith("/operations/staged/settle") && init?.method === "POST") return settled();
       if (init?.method === "PATCH") {
         if (url.includes("/connectors/")) return connectorWrites();
         return save.promise;
@@ -970,10 +972,13 @@ describe("AgentFormPage", () => {
       expect(checkbox).toBeDisabled();
       await act(async () => save.resolve(json({ detail: "Save refused" }, 409)));
     }
+    expect(settled).toHaveBeenCalledOnce();
     expect(checkbox).toBeEnabled();
     expect(checkbox).not.toBeChecked();
     expect(connectorWrites).not.toHaveBeenCalled();
     await act(async () => fireEvent.click(checkbox));
+    expect(intents).toHaveLength(2);
+    expect(intents[1]).not.toBe(intents[0]);
     expect(checkbox).toBeChecked();
     expect(connectorWrites).toHaveBeenCalledOnce();
   });

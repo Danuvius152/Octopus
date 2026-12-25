@@ -21,7 +21,7 @@
 # used as a linter only. Adopting the formatter is a separate decision, best
 # taken after the SessionManager extraction rather than before it.
 
-set -uo pipefail
+set -euo pipefail
 
 CDPATH="" cd -- "$(dirname "$0")/.."
 ROOT="$PWD"

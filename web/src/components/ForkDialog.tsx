@@ -1,7 +1,8 @@
 import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { IconGitFork, IconX } from "@tabler/icons-react";
+import { IconGitFork } from "@tabler/icons-react";
 import type { components } from "../api/contracts";
 import { accountFetch as fetch } from "../lib/accountFetch";
+import { isImeComposing } from "../lib/composerKeys";
 import { sessions as sessionList, type SessionObservation } from "../lib/sessionList";
 import { useSessionStore, type SessionInfo } from "../stores/sessionStore";
 // Which user-role messages the user never typed (bg-task results, delegation
@@ -10,6 +11,7 @@ import { useSessionStore, type SessionInfo } from "../stores/sessionStore";
 import { isAutoInjectedMessage } from "../lib/injectedTurns";
 import { TranscriptIntegrityNotice } from "./TranscriptIntegrityNotice";
 import { Button } from "./ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "./ui/dialog";
 import { Input } from "./ui/input";
 
 const API_URL = window.location.origin;
@@ -481,29 +483,25 @@ export function ForkDialog({
   const showConfirm = inConfirm && !blocked;
 
   return (
-    <div
-      className="fork-dialog-overlay fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
-      onClick={close}
-    >
-      <div
-        className="fork-dialog w-full max-w-md rounded-xl border-[0.7px] border-border bg-background p-5 shadow-xl"
-        onClick={(e) => e.stopPropagation()}
+    <Dialog open onOpenChange={(next) => { if (!next) close(); }}>
+      <DialogContent
+        aria-modal="true"
+        className="fork-dialog w-full max-w-md gap-0 bg-background p-5 shadow-xl"
         data-testid="fork-dialog"
+        onEscapeKeyDown={(event) => {
+          event.preventDefault();
+          if (!isImeComposing(event)) close();
+        }}
       >
-        <div className="mb-3 flex items-center gap-2">
-          <IconGitFork size={18} className="text-primary" />
-          <h3 className="flex-1 text-base font-semibold text-foreground">
-            {inConfirm ? "Rewind to this message" : "Rewind to a message"}
-          </h3>
-          <button
-            type="button"
-            onClick={close}
-            className="text-muted-foreground hover:text-foreground"
-            aria-label="Close"
-          >
-            <IconX size={16} />
-          </button>
-        </div>
+        <DialogHeader className="mb-3 space-y-0">
+          <DialogTitle className="flex items-center gap-2 pr-8 text-base font-semibold text-foreground">
+            <IconGitFork size={18} className="text-primary" />
+            <span>{inConfirm ? "Rewind to this message" : "Rewind to a message"}</span>
+          </DialogTitle>
+          <DialogDescription className="sr-only">
+            {inConfirm ? "Confirm rewinding this conversation to the selected message." : "Pick a user message to rewind this conversation to."}
+          </DialogDescription>
+        </DialogHeader>
 
         {blocked && <TranscriptIntegrityNotice sessionId={sessionId} />}
         {!inConfirm && !blocked && (
@@ -595,7 +593,7 @@ export function ForkDialog({
             </Button>
           )}
         </div>
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 }

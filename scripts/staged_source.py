@@ -19,7 +19,7 @@ def staged_tree(root: Path, index_copy: Path, *, env: dict[str, str] | None = No
     if index.exists():
         shutil.copyfile(index, index_copy)
     return subprocess.check_output(
-        ["git", "write-tree"], cwd=root, env={**env, "GIT_INDEX_FILE": str(index_copy)},
+        ["git", "-c", "core.splitIndex=false", "write-tree"], cwd=root, env={**env, "GIT_INDEX_FILE": str(index_copy)},
     ).decode().strip()
 
 

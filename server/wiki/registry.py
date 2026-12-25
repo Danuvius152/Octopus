@@ -100,9 +100,12 @@ class WikiRegistry:
         if not self._lock.acquire(blocking=False):
             raise WikiError("Wiki registry admission is busy", 409)
         try:
-            if self._constructing or self._sync_operations or self._starting is not None or self._stop_operations or self._closing:
-                raise WikiError("Wiki construction, scheduled synchronization or cleanup remains owned", 409)
+            if (self._constructing or self._sync_operations or self._starting is not None
+                    or self._stop_operations or self._closing or self._blocked):
+                raise WikiError("Wiki construction, transition, scheduled synchronization or cleanup remains owned", 409)
             with contextlib.ExitStack() as gates:
+                if self._recoveries is not None:
+                    gates.enter_context(self._recoveries.handoff_guard())
                 for store in dict.fromkeys((*self._stores.values(), *self._retired_stores)):
                     gates.enter_context(store.handoff_guard())
                 yield
@@ -174,8 +177,10 @@ class WikiRegistry:
         with self._lock:
             return self._account_locks.setdefault(key, threading.RLock())
 
-    def states(self):
+    def states(self, *, include_blocked: bool = False):
         states = [(path.parent.name, path) for path in Path(settings.users_root).expanduser().glob("*/wiki")]
+        if include_blocked:
+            return states
         return [(user_id, state) for user_id, state in states if user_id not in self._blocked]
 
     def block(self, user_id):

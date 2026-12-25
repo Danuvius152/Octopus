@@ -189,11 +189,14 @@ async def test_webhook_delivery_logs_are_safe_per_target(db, monkeypatch, caplog
         port = listener.sockets[0].getsockname()[1]
         targets = ("accepted", "rejected", "disconnected", "partial", "redirect")
         for target in targets:
-            url = f"http://synthetic-userinfo:synthetic-password@127.0.0.1:{port}/synthetic-path-{target}?key=synthetic-query"
+            url = f"http://127.0.0.1:{port}/synthetic-path-{target}?key=synthetic-query"
             await db.save_notifier(target, "webhook", target, {"url": url}, _now())
         manager = NotifierManager()
         manager.set_db(db)
 
+        from server.config import settings
+
+        monkeypatch.setattr(settings, "allow_private_webhooks", True)
         caplog.set_level(level)
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(manager.fire(NotifierEvent(type="session_idle", title="Idle", message="Done")))
@@ -221,6 +224,8 @@ async def test_webhook_delivery_logs_are_safe_per_target(db, monkeypatch, caplog
 @pytest.mark.asyncio
 async def test_webhook_posts_json(monkeypatch):
     """WebhookNotifier issues an httpx POST with the event payload as JSON."""
+    import socket
+
     posted: dict = {}
     real_client = httpx.AsyncClient
 
@@ -230,6 +235,10 @@ async def test_webhook_posts_json(monkeypatch):
         posted["json"] = json.loads(request.content)
         return httpx.Response(200)
 
+    monkeypatch.setattr(
+        socket, "getaddrinfo",
+        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
+    )
     monkeypatch.setattr(
         httpx, "AsyncClient", lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
     )
@@ -250,6 +259,74 @@ async def test_webhook_posts_json(monkeypatch):
     assert posted["url"] == "https://example.com/wh"
     assert posted["json"]["type"] == "session_idle"
     assert posted["json"]["session_id"] == "s-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", [
+    "file:///etc/passwd",
+    "ftp://93.184.216.34/hook",
+    "http://synthetic-userinfo:synthetic-password@93.184.216.34/hook",
+    "http://127.0.0.1/hook",
+    "http://169.254.169.254/latest/meta-data/",
+    "http://10.0.0.1/hook",
+    "http://[::1]/hook",
+    "http://[::ffff:127.0.0.1]/hook",
+    "http://0.0.0.0/hook",
+    "http://224.0.0.1/hook",
+    "http://localhost/hook",
+])
+async def test_webhook_blocks_disallowed_urls_before_http(monkeypatch, caplog, url):
+    called = []
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: called.append(kwargs))
+    caplog.set_level(logging.WARNING)
+    n = WebhookNotifier(id="w-blocked", label="Blocked", config={"url": url})
+    await n.send(NotifierEvent(type="session_idle", title="t", message="m"))
+    assert called == []
+    assert "error=invalid_url" in caplog.text
+    assert "synthetic-userinfo" not in caplog.text
+    assert "synthetic-password" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_webhook_blocks_hostname_resolving_to_private_ip(monkeypatch, caplog):
+    import socket
+
+    called = []
+    monkeypatch.setattr(
+        socket, "getaddrinfo",
+        lambda host, port, type=0: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", port)),
+        ],
+    )
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: called.append(kwargs))
+    caplog.set_level(logging.WARNING)
+    await WebhookNotifier(id="w-dns", label="DNS", config={"url": "https://rebind.example/wh"}).send(
+        NotifierEvent(type="session_idle", title="t", message="m")
+    )
+    assert called == []
+    assert "error=invalid_url" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_webhook_allows_private_target_only_when_opted_in(monkeypatch):
+    from server.config import settings
+
+    posted = []
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient",
+        lambda **kwargs: real_client(
+            transport=httpx.MockTransport(lambda req: posted.append(str(req.url)) or httpx.Response(204)),
+            **kwargs,
+        ),
+    )
+    notifier = WebhookNotifier(id="w-local", label="Local", config={"url": "http://127.0.0.1:9999/hook"})
+    await notifier.send(NotifierEvent(type="session_idle", title="t", message="m"))
+    assert posted == []
+    monkeypatch.setattr(settings, "allow_private_webhooks", True)
+    await notifier.send(NotifierEvent(type="session_idle", title="t", message="m"))
+    assert posted == ["http://127.0.0.1:9999/hook"]
 
 
 @pytest.mark.asyncio

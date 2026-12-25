@@ -14,6 +14,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -433,4 +434,70 @@ it("keeps the current bearer and sign out without installation rotation", () => 
   expect(screen.getByText("current-account-bearer")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
   expect(signOut).toHaveBeenCalledOnce();
+});
+
+it("shows Copied only when clipboard copy succeeds, resets after 1500ms, and clears timer on unmount", async () => {
+  vi.useFakeTimers();
+  const openAccountTab = () => {
+    const tab = screen.getByRole("tab", { name: /account/i });
+    fireEvent.pointerDown(tab);
+    fireEvent.mouseDown(tab);
+    fireEvent.click(tab);
+  };
+
+  // Failure case: rejected clipboard write must not report "Copied".
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: vi.fn().mockRejectedValue(new Error("denied")) },
+  });
+  const firstView = render(<SettingsDialog open onOpenChange={() => {}} onSignOut={vi.fn()} />);
+  openAccountTab();
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: /copy/i }));
+    await Promise.resolve();
+  });
+  expect(screen.queryByText("Copied")).toBeNull();
+  firstView.unmount();
+
+  // Missing clipboard API must not report "Copied".
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: undefined,
+  });
+  const secondView = render(<SettingsDialog open onOpenChange={() => {}} onSignOut={vi.fn()} />);
+  openAccountTab();
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: /copy/i }));
+    await Promise.resolve();
+  });
+  expect(screen.queryByText("Copied")).toBeNull();
+  secondView.unmount();
+
+  // Success case: shows "Copied", reverts after 1500ms, and cleans timer on unmount.
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+  });
+  const thirdView = render(<SettingsDialog open onOpenChange={() => {}} onSignOut={vi.fn()} />);
+  openAccountTab();
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: /copy/i }));
+    await Promise.resolve();
+  });
+  expect(writeText).toHaveBeenCalledWith("current-account-bearer");
+  expect(screen.getByText("Copied")).toBeVisible();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1500);
+  });
+  expect(screen.queryByText("Copied")).toBeNull();
+
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: /copy/i }));
+    await Promise.resolve();
+  });
+  expect(screen.getByText("Copied")).toBeVisible();
+  const clearTimeoutSpy = vi.spyOn(window, "clearTimeout");
+  thirdView.unmount();
+  expect(clearTimeoutSpy).toHaveBeenCalled();
 });

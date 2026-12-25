@@ -1578,3 +1578,40 @@ async def test_a_fork_inherits_the_model_and_the_copied_times(manager):
     copied = await manager.db.load_messages(fork_id)
     assert [m["content"] for m in copied] == ["q1"]
     assert copied[0]["created_at"] == original["created_at"]
+
+
+async def test_finish_full_copy_fork_rechecks_directory_after_sql_and_before_commit(manager, tmp_path):
+    agent = await manager.db.get_system_agent()
+    parent = await manager.create_session(agent["id"], "Full Copy Parent")
+    fork_id = "forkfullcopy01"
+    await manager.db.create_fork_session(
+        fork_id=fork_id,
+        name="Full Copy",
+        working_dir=str(tmp_path),
+        created_at="2026-01-01T00:00:00Z",
+        parent_id=parent.id,
+        backend=parent.backend,
+        model=parent.model,
+        agent_id=parent.agent_id,
+        user_id=parent.user_id,
+        credential_id=parent.credential_id,
+        resume_id=None,
+        fork_after_seq=0,
+    )
+    await manager.db.update_session_field(fork_id, fork_status="initializing")
+    calls = 0
+
+    def fail_on_second_check():
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            raise RuntimeError("directory vanished before commit")
+
+    with pytest.raises(RuntimeError, match="directory vanished before commit"):
+        await manager.db.finish_full_copy_fork(
+            fork_id, "native-resume-1", False, fail_on_second_check
+        )
+    assert calls >= 2
+    row = next(r for r in await manager.db.load_sessions() if r["id"] == fork_id)
+    assert row["fork_status"] == "initializing"
+    assert row["claude_session_id"] is None

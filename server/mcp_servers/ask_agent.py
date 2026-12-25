@@ -350,7 +350,7 @@ async def ask_agent(
         return _host.rejected("Error: `request` must be a non-empty description of the ask.")
 
     name = (name or "").strip() or None
-    delegation_id = (delegation_id or "").strip() or None
+    delegation_id = None if delegation_id is None else (delegation_id.strip(" ") or None)
     if (name is None) == (delegation_id is None):
         return _host.rejected(
             "Error: exactly one of `name` (fresh delegation) or "
@@ -379,7 +379,11 @@ async def ask_agent(
             body["files"] = files
         failure_prefix = "Cannot delegate"
     else:
-        url += f"/{delegation_id}/follow-up"
+        try:
+            encoded_delegation_id = _host.path_segment(delegation_id, "delegation_id")
+        except ValueError as err:
+            return _host.rejected(f"Error: {err}")
+        url += f"/{encoded_delegation_id}/follow-up"
         failure_prefix = f"Cannot continue `{delegation_id}`"
     # A parent request can issue more than one call with the same brief.
     call_id = uuid.uuid4().hex
@@ -441,8 +445,12 @@ def cancel_agent_task(
     hdrs = _headers()
     if not (api and sid and hdrs):
         return "Error: ask_agent server is misconfigured (env vars missing)."
+    try:
+        encoded_delegation_id = _host.path_segment(delegation_id.strip(" "), "delegation_id")
+    except ValueError as err:
+        return _host.rejected(f"Error: {err}")
     url = (
-        f"{api}/api/sessions/{sid}/delegations/{delegation_id}/cancel"
+        f"{api}/api/sessions/{sid}/delegations/{encoded_delegation_id}/cancel"
     )
     body = {"reason": reason} if reason else {}
     if work_id is not None:
@@ -510,10 +518,14 @@ def answer_agent_question(
         return "Error: `delegation_id` must be a non-empty string."
     if answers is None and not (choice or "").strip():
         return "Error: provide complete `answers` or a non-empty single-question `choice`."
+    try:
+        encoded_delegation_id = _host.path_segment(delegation_id.strip(" "), "delegation_id")
+    except ValueError as err:
+        return _host.rejected(f"Error: {err}")
 
     url = (
         f"{api}/api/sessions/{sid}/delegations/"
-        f"{delegation_id}/answer"
+        f"{encoded_delegation_id}/answer"
     )
     body: dict[str, Any] = {"choice": choice} if choice is not None else {}
     if answers is not None:

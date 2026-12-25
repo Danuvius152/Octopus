@@ -1578,7 +1578,7 @@ def prepare_vitest_projects(
                                           relevant, vitest_project.IGNORED_PATHS), selected_paths)
     if not selected:
         return {}
-    run_filtered: GitCommand = partial(run_filtered_git, caller) if index is not None else git_bytes
+    run_filtered: GitCommand = partial(run_filtered_git, caller) if caller is not None or index is not None else git_bytes
     current = read_git_index(root)
     if index is not None:
         verification.check_source(index.index_changes(current), not index.matches(current))
@@ -1609,7 +1609,7 @@ def confirm_vitest_inputs(
     report = verification.report
     check_git_caller(caller)
     stop_if_requested(targeted_directory())
-    run_filtered: GitCommand = partial(run_filtered_git, caller) if index is not None else git_bytes
+    run_filtered: GitCommand = partial(run_filtered_git, caller) if caller is not None or index is not None else git_bytes
     valid = True
 
     def unconfirmed(item: VitestCompletion, error: Exception) -> None:
@@ -2119,11 +2119,16 @@ def run_checks(
 
         target = output / "results.json"
         complete = final_state == "complete"
-        verified: set[str | None] = set(vitest_runs)
+        vitest_verified: set[str | None] = set(vitest_runs)
         if vitest_index is not None:
-            verified.update(row["id"] for row in report["gates"] if row.get("action") == "skip")
+            vitest_verified.update(row["id"] for row in report["gates"] if row.get("action") == "skip")
+        verified: set[str | None] = set(vitest_verified)
         if completion is not None and formal:
             verified.add(formal.id)
+        live_verified = live is not None and bool(live.get("live_sources"))
+        if live_verified:
+            assert live is not None
+            verified.add(live["id"])
 
         def inputs_confirmed() -> bool:
             return report["inputs_changed"] is False and not report["evidence_errors"]
@@ -2136,17 +2141,22 @@ def run_checks(
                     completion.confirm_inputs()
                 if projects and confirm_vitest_inputs(root, output, verification, list(vitest_runs.values()),
                                                       caller, index=vitest_index):
-                    verification.confirm(verified)
+                    verification.confirm(vitest_verified)
                 if publish_ledger:
                     capture_final_inputs()
-                if live is not None and live.get("live_sources"):
+                if live_verified:
+                    assert live is not None
                     from .codex_live import confirm_live_inputs
 
-                    home = os.environ.get("CODEX_HOME")
-                    if original_login is None or not home:
-                        raise ValueError("Could not verify selected Codex login")
-                    assert output is not None
-                    confirm_live_inputs(root, output, live, verification, home, original_login)
+                    try:
+                        home = os.environ.get("CODEX_HOME")
+                        if original_login is None or not home:
+                            raise ValueError("Could not verify selected Codex login")
+                        assert output is not None
+                        confirm_live_inputs(root, output, live, verification, home, original_login)
+                    except (OSError, ValueError, subprocess.SubprocessError) as error:
+                        report["evidence_errors"].append(str(error))
+                        block_gate(report, live, str(error))
                 check_git_caller(caller)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 report["evidence_errors"].append(str(error))
@@ -2168,7 +2178,15 @@ def run_checks(
                 return failure
             expected = verified | ({None} if publish_ledger else set())
             pending = verification.pending.copy()
-            proposed = results_summary({**report, "inputs_changed": verification.result_after(expected)})
+            proposed_report: dict[str, Any] = {**report, "inputs_changed": verification.result_after(expected)}
+            if live_verified:
+                assert live is not None
+                proposed_report["codex_login_unchanged"] = True
+                proposed_report["gates"] = [
+                    {**row, "live_scope_checked": True} if row is live else row
+                    for row in report["gates"]
+                ]
+            proposed = results_summary(proposed_report)
             while not committed:
                 atomic_json(target, proposed, before_replace=confirm, dispatch_directory=directory,
                             on_replace=mark_committed)
@@ -2375,14 +2393,14 @@ def run_checks(
     return exit_code
 
 
-def run_staged_checks(root: Path, gates: list[Gate], output: Path | None) -> int:
+def run_staged_checks(root: Path, gates: list[Gate], output: Path | None, *, fresh: bool = False) -> int:
     from .backend_staged import detach_hook_runner, git_caller
 
     caller = git_caller()
     try:
         if caller is not None and (status := detach_hook_runner()) is not None:
             return status
-        return run_checks(root, gates, output, staged=True, caller=caller)
+        return run_checks(root, gates, output, staged=True, fresh=fresh, caller=caller)
     finally:
         if caller is not None:
             os.close(caller)
@@ -2492,7 +2510,7 @@ def main() -> int:
                         help="run only named gates (repeat to select additional gates)")
     mode.add_argument("--staged-backend", action="store_true", help="verify the active Git index from pre-commit")
     mode.add_argument("--staged-vitest", action="store_true", help="verify staged inputs for the affected Vitest projects")
-    mode.add_argument("--fresh", action="store_true", help="run the selected full test gates and replace their local passes")
+    parser.add_argument("--fresh", action="store_true", help="run the selected full test gates and replace their local passes")
     mode.add_argument("--plan", action="store_true", help="preview --gate pytest as JSON without starting pytest")
     parser.add_argument("--pytest-target", action="append", metavar="FILE_OR_NODE_ID",
                         type=lambda target: pytest_target(root, target),
@@ -2515,8 +2533,8 @@ def main() -> int:
     parser.add_argument("--clean-tmp", nargs="?", const="", metavar="RUN",
                         help="list expired runs or remove a named run after confirming its processes are gone")
     args = parser.parse_args()
-    if args.plan and (args.gate != ["pytest"] or args.output or args.pytest_target):
-        parser.error("--plan requires --gate pytest without --output or focused targets")
+    if args.plan and (args.gate != ["pytest"] or args.output or args.pytest_target or args.fresh):
+        parser.error("--plan requires --gate pytest without --output, --fresh or focused targets")
     if args.gate and "vitest" in args.gate:
         args.gate = [name for name in args.gate if name != "vitest"] + [f"vitest-{project}" for project in vitest_project.PROJECTS]
     if args.clean_tmp is not None:
@@ -2536,6 +2554,8 @@ def main() -> int:
         parser.error("--release requires --output and supplies its own browser selection")
     if args.ci and (not args.output or args.e2e or args.pytest_target):
         parser.error("--ci requires --output and runs only full offline gates")
+    if args.fresh and (args.release or args.ci):
+        parser.error("--fresh cannot be combined with --release or --ci")
     if args.staged_backend and (args.e2e or args.gate or args.pytest_target or args.pytest_dist):
         parser.error("--staged-backend selects only the backend gate")
     if args.staged_vitest and (args.e2e or args.gate or args.pytest_target or args.pytest_dist):
@@ -2613,7 +2633,7 @@ def main() -> int:
             print(json.dumps(plan))
             return 0
         if args.staged_backend or args.staged_vitest:
-            return run_staged_checks(root, gates, args.output)
+            return run_staged_checks(root, gates, args.output, fresh=args.fresh)
         if args.release or args.ci or args.fresh:
             return run_checks(
                 root, gates, args.output, cold=args.release or args.ci, fresh=args.fresh,

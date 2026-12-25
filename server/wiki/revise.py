@@ -2,6 +2,7 @@
 
 import json
 import unicodedata
+from typing import Any
 
 from . import format, material_proof, operations, raw_blocks, source_confirmations
 from .formats import require_markdown_maintenance
@@ -25,7 +26,7 @@ def _require_local_corrections(text, parts, corrected_ranges):
             raise WikiError("Correct the actual words within their block; whole-block rewriting is not a targeted revision", 422)
 
 
-def revise(curation, body, actor, task, *, owner=False):
+def revise(curation: Any, body: Any, actor: str, task: Any, *, owner: bool = False) -> dict[str, Any]:
     from .tasks import tasks
 
     store = curation.store
@@ -44,7 +45,8 @@ def revise(curation, body, actor, task, *, owner=False):
             from .readback import response
 
             return response(store, {"id": document["id"], "path": path, "revision": document["revision"], "changed": False, "change_id": None, "receipt_id": receipt, "operation": "no_change", **store.index_state()})
-        changes, fields, tags, aliases, refs = [], None, None, None, None
+        refs: list[dict[str, Any]] | None = None
+        changes, fields, tags, aliases = [], None, None, None
         candidate = text
         trace = material_proof.Trace(text)
         if body.operation == "confirm_sources":

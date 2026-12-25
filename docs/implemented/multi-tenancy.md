@@ -68,20 +68,31 @@ For runs with an MCP input gate, the transport bearer and the host tool's
 REST callback bearer sign distinct purposes over the same scope. REST accepts
 only the callback signature. The gated MCP mount accepts only the transport
 signature and binds that purpose to transport ownership through cleanup.
+The MCP HTTP scope middleware parses request and response headers with
+Starlette `Headers` and rejects duplicate `mcp-session-id`, `authorization` or
+`x-octopus-agy-ask-relay` request headers with HTTP 400 before bearer lookup or
+transport ownership checks.
 Runs without an input gate and standalone diagnostics retain the original
 MCP transport format. Diagnostics alone cannot claim a Run.
 Malformed/revoked tokens and disabled accounts remain refused.
 
 Account authentication selects the bearer once, in header → query → App-cookie
-order, and binds the resolved account to that bearer's digest. A selected invalid
+order, and binds the resolved account to that bearer's digest. Shared token
+extraction percent-decodes `octopus_app_token` across account and `/apps/*`
+routes, and a per-request cache keyed by manager instance and token digest
+avoids duplicate `auth_tokens` lookups when a route combines `AccountId` and
+`Depends(verify_token)` while keeping overridden `get_user_manager` instances
+isolated. A selected invalid
 bearer fails authentication without trying a lower-priority source. `CurrentUser`
 projects the account from this same result; logout and self-service password
 change consume its credential digest instead of re-reading the header. Logout
 returns 204 only after revocation commits, leaving other device tokens valid.
 Password change preserves this actual current credential while revoking the
-account's other tokens. App and MCP capabilities cannot authenticate these
+account's other tokens and shares the login route's failure throttle when
+verifying `current_password`. App and MCP capabilities cannot authenticate these
 account-only operations. Server acceptance of an explicitly supplied App cookie
 does not change its browser Path or make a browser send an `/apps` cookie to `/api`.
+Private attachment downloads respond with `Cache-Control: no-store`.
 
 This request-dependency override does not replace `verify_token` /
 `resolve_principal` or runtime-owner authorization: those retain the account
@@ -181,6 +192,10 @@ The server-held master key wraps one random data-encryption key per account.
 Account DEKs encrypt credentials and connector tokens. Passwords do not encrypt
 those secrets: a scheduled request must be able to use its account's credentials
 while the person is offline, and a password change must not rewrite ciphertexts.
+New ciphertexts derive Fernet keys with HKDF-SHA256 under the `v2:` prefix
+without caching plaintext DEKs in process memory; unprefixed legacy PBKDF2
+ciphertexts remain readable, and async decryption offloads legacy PBKDF2
+derivation to a worker thread.
 The server/operator can decrypt secrets it must use; this is not a promise of
 cryptographic isolation from the host administrator.
 

@@ -459,7 +459,9 @@ class WikiCuration:
 
         return read(self, doc, **kwargs)
 
-    def restructure(self, path, expected_revision, order, additions, actor, reason, task=None, frontmatter_patch=None, tags=None, aliases=None, item_doc=None):
+    def restructure(self, path: str, expected_revision: str, order: list[str], additions: list[dict[str, Any]],
+                    actor: str, reason: str, task: Any = None, frontmatter_patch: dict[str, Any] | None = None,
+                    tags: list[str] | None = None, aliases: list[str] | None = None, item_doc: str | None = None) -> dict[str, Any]:
         from . import layout
 
         with self.history.locked():

@@ -1063,3 +1063,129 @@ async def _periodic_settlement_commit_loss_child(monkeypatch):
     monkeypatch.setattr(db.conn, "commit", lose_commit)
     await dispatch_schedule(ScheduleRunner(manager, db), "crash-periodic")
     raise AssertionError("An uncertain schedule settlement returned")
+
+
+async def test_settle_with_retry_returns_immediately_on_shutdown(setup, monkeypatch):
+    from server.db.base import DatabaseBusy
+    from server.db.schedules import ScheduleFire
+
+    manager, db, runner = setup
+    capture_model_runs(manager, monkeypatch)
+    await runner.initialize(paused=True)
+    agent = await db.get_system_agent()
+    session = await manager.create_session(agent["id"], name="Settle retry")
+    await save_schedule(
+        db, schedule_id="settle-shutdown", agent_id=agent["id"], name="Periodic",
+        prompt="Run", interval_seconds=3600, origin_session_id=session.id,
+        created_at="2026-01-01T00:00:00Z",
+    )
+    fire = ScheduleFire.periodic("settle-shutdown", "2026-01-01T00:00:00+00:00")
+    attempts = 0
+    retrying = asyncio.Event()
+
+    async def busy_settle(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        retrying.set()
+        raise DatabaseBusy("sqlite busy during settlement")
+
+    monkeypatch.setattr(scheduler, "settle_original_fire", busy_settle)
+    receipt = await manager.start_message(session.id, "trigger")
+    await asyncio.wait_for(receipt.wait(), 3)
+
+    task = asyncio.create_task(runner._settle_with_retry(fire, session.id, receipt))
+    await asyncio.wait_for(retrying.wait(), 2)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    await asyncio.wait_for(runner.shutdown(timeout=0.5), 1.0)
+    settled = await asyncio.wait_for(task, 1.0)
+    elapsed = loop.time() - started
+    assert settled is False
+    assert elapsed < 0.5
+    assert attempts == 1
+
+    # Already closing returns False without invoking settle_original_fire.
+    assert await runner._settle_with_retry(fire, session.id, receipt) is False
+    assert attempts == 1
+
+
+async def test_schedule_changes_broadcast_only_to_owner_account(setup):
+    manager, db, runner = setup
+    users = UserManager(db)
+    user_a = await users.create_user(username="sched-a", password="password-a")
+    user_b = await users.create_user(username="sched-b", password="password-b")
+    agent_a = await db.get_system_agent(user_a["id"])
+    assert agent_a is not None
+    await runner.initialize(paused=True)
+
+    seen_a: list[dict] = []
+    seen_b: list[dict] = []
+
+    async def on_a(event):
+        if event.get("type") == "schedules_changed":
+            seen_a.append(event)
+
+    async def on_b(event):
+        if event.get("type") == "schedules_changed":
+            seen_b.append(event)
+
+    manager.on_broadcast("sched-owner-a", on_a, user_id=user_a["id"])
+    manager.on_broadcast("sched-owner-b", on_b, user_id=user_b["id"])
+    try:
+        from server.knowledge import encode, for_account
+
+        ctx = for_account(
+            session_id="definition:sched-iso", request_id="req-iso",
+            user_id=user_a["id"], prompt="iso", selected=None,
+        )
+        await runner.create(
+            "sched-iso",
+            agent_id=agent_a["id"],
+            name="Iso",
+            prompt="Check",
+            created_at="2026-01-01T00:00:00Z",
+            interval_seconds=3600,
+            knowledge_context=encode(ctx),
+        )
+        assert len(seen_a) == 1 and seen_b == []
+
+        row = await db.get_schedule_definition("sched-iso")
+        assert row is not None
+        await runner.update(row, {"name": "Iso 2"})
+        assert len(seen_a) == 2 and seen_b == []
+
+        await runner.delete("sched-iso")
+        assert len(seen_a) == 3 and seen_b == []
+
+        # Deleting a nonexistent schedule without caller in multi-user mode must not broadcast.
+        await runner.delete("does-not-exist")
+        assert len(seen_a) == 3 and seen_b == []
+
+        # Deleting a nonexistent schedule with agent_id hint must not broadcast either.
+        await runner.delete("does-not-exist", agent_id=agent_a["id"])
+        assert len(seen_a) == 3 and seen_b == []
+
+        # A transient error while resolving the post-commit broadcast owner must not fail create().
+        orig_count = db.count_users
+
+        async def busy_count():
+            from server.db.base import DatabaseBusy
+            raise DatabaseBusy("transient busy on count_users")
+
+        db.count_users = busy_count
+        try:
+            await runner.create(
+                "sched-iso-busy",
+                agent_id=agent_a["id"],
+                name="Iso Busy",
+                prompt="Check",
+                created_at="2026-01-01T00:00:00Z",
+                interval_seconds=3600,
+            )
+            assert await db.get_schedule_definition("sched-iso-busy") is not None
+        finally:
+            db.count_users = orig_count
+        assert seen_b == []
+    finally:
+        manager.remove_broadcast("sched-owner-a")
+        manager.remove_broadcast("sched-owner-b")

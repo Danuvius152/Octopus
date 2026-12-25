@@ -300,3 +300,112 @@ marker.touch()
     assert (Path(config.wiki_dir) / "blobs" / change[1]).read_bytes() == b"# Original body\n"
     assert result.returncode == 70, result.stderr
     assert not marker.exists()
+
+
+def test_write_lock_contention_returns_retryable_wiki_error_without_exiting(tmp_path):
+    config, config_file = installation_settings(tmp_path / "installation")
+    marker = tmp_path / "contention-results.json"
+    result = registration_process(config_file, marker, """
+from server.wiki.jobs import WikiJobs
+from server.wiki.store import WikiError
+note = root / 'note.md'
+note.write_bytes(b'# Contended note\\n')
+registry.configure(None, root, 'curator')
+store = registry.store(None)
+store.refresh()
+jobs = WikiJobs(None, store=store)
+job = jobs.maintain('contention-job', '', 'check', ['note.md'], None, [], 'human')
+history = WikiHistory(store)
+original_connect = sqlite3.connect
+def short_timeout(*args, **kwargs):
+    kwargs['timeout'] = 0
+    return original_connect(*args, **kwargs)
+sqlite3.connect = short_timeout
+blocker = original_connect(store.db_path)
+blocker.execute('BEGIN IMMEDIATE')
+outcomes = {}
+try:
+    for name, action in (
+        ('jobs.update', lambda: jobs.update(job['id'], error='busy test')),
+        ('jobs.next_queued', lambda: jobs.next_queued()),
+        ('history.record', lambda: history.record('note.md', b'a', b'b', 'human', 'test', 'conflict')),
+        ('history.resolve_proposals', lambda: history.resolve_proposals(['missing'])),
+        ('store.refresh', lambda: store.refresh()),
+    ):
+        try:
+            action()
+        except WikiError as error:
+            outcomes[name] = error.status
+        else:
+            outcomes[name] = 'ok'
+finally:
+    blocker.rollback()
+    blocker.close()
+marker.write_text(json.dumps({'outcomes': outcomes, 'healthy': registry.health.cause is None}))
+""")
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(marker.read_text())
+    assert payload["healthy"] is True
+    assert payload["outcomes"] == {
+        "jobs.update": 503,
+        "jobs.next_queued": 503,
+        "history.record": 503,
+        "history.resolve_proposals": 503,
+        "store.refresh": 503,
+    }
+
+
+async def test_wiki_lock_files_refuse_symlinks(tmp_path, monkeypatch):
+    from server.service_health import ServiceHealth
+    from server.wiki import app_bridge
+    from server.wiki.events import VaultEvents
+    from server.wiki.history import WikiHistory
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    root = tmp_path / "vault"
+    root.mkdir()
+    state = tmp_path / "state"
+    state.mkdir()
+
+    # observer.lock symlink must be refused by VaultEvents.acquire
+    observer_target = outside / "observer-target"
+    observer_link = state / "observer.lock"
+    observer_link.symlink_to(observer_target)
+    with pytest.raises(OSError):
+        VaultEvents.acquire(root, state, health=ServiceHealth())
+    assert not observer_target.exists()
+    observer_link.unlink()
+
+    # vault.lock symlink must be refused by WikiHistory.locked and app_bridge.begin
+    monkeypatch.setattr(settings, "wiki_dir", str(state))
+    registry = WikiRegistry()
+    registry.configure(None, root, "curator", app_id="notes-app")
+    store = registry.store(None)
+    monkeypatch.setattr(app_bridge, "registry", registry)
+    vault_target = outside / "vault-target"
+    vault_link = state / "vault.lock"
+    vault_link.unlink(missing_ok=True)
+    vault_link.symlink_to(vault_target)
+    try:
+        with pytest.raises(WikiError) as history_err:
+            with WikiHistory(store).locked():
+                pytest.fail("WikiHistory followed vault.lock symlink")
+        assert history_err.value.status == 503
+        assert not vault_target.exists()
+
+        app_root = tmp_path / "notes-app.data" / "vaults" / "notes" / "repo"
+        app_root.mkdir(parents=True)
+        monkeypatch.setattr(registry, "config", lambda user_id: {
+            "root": str(app_root), "curator_agent_id": "curator", "app_id": "notes-app",
+            "vault_id": store.vault_id, "registration_protocol": 1,
+            "registration_generation": store.registration_generation,
+        })
+        app_row = {"id": "notes-app", "app_dir": str(tmp_path / "notes-app"), "user_id": None}
+        with pytest.raises(WikiError) as bridge_err:
+            await app_bridge.begin(app_row, "POST", "save", {"vault": "notes"}, b"{}")
+        assert bridge_err.value.status == 503
+        assert not vault_target.exists()
+    finally:
+        vault_link.unlink(missing_ok=True)
+        registry.close()

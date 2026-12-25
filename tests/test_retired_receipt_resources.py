@@ -259,3 +259,57 @@ async def test_owner_failure_waits_for_original_resource_retirement(native_runti
         assert (await receipt.wait()).outcome is None
     finally:
         release.set()
+
+
+async def test_delivery_receipts_evict_oldest_settled_and_keep_inflight_and_unsettled_schedule(native_runtime, monkeypatch):
+    from types import SimpleNamespace
+
+    from server.db.schedules import ScheduleFire
+
+    manager, _, session, mode, _, _ = native_runtime
+    monkeypatch.setattr(manager, "_MAX_DELIVERY_RECEIPTS", 3)
+
+    # Plant an unsettled schedule fire receipt that must survive pruning.
+    schedule_fire = ScheduleFire.periodic("sched-unsettled", "2026-01-01T00:00:00+00:00")
+    schedule_receipt = await manager.start_message(
+        session.id, "schedule fire", source="schedule", delivery_id=schedule_fire.delivery_id,
+    )
+    assert (await asyncio.wait_for(schedule_receipt.wait(), 5)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    unsettled_fires = {schedule_fire}
+    runner = SimpleNamespace(unsettled_delivery_ids=lambda: {fire.delivery_id for fire in unsettled_fires})
+    monkeypatch.setattr(manager, "_schedule_runner", runner)
+
+    # Submit 5 settled bg deliveries sequentially -> oldest evicted while unsettled schedule stays.
+    bg_ids = []
+    for index in range(5):
+        delivery_id = f"bg:prune:{index}"
+        receipt = await manager.start_message(session.id, f"bg {index}", source="bg", delivery_id=delivery_id)
+        assert (await asyncio.wait_for(receipt.wait(), 5)).outcome.status == "success"
+        await wait_dispatch_idle(manager, session.id)
+        await manager.stop_all_held_processes()
+        await receipt.execution.wait_resources()
+        bg_ids.append(delivery_id)
+
+    assert schedule_fire.delivery_id in session._delivery_receipts
+    assert all(did not in session._delivery_receipts for did in bg_ids[:2])
+    assert all(did in session._delivery_receipts for did in bg_ids[2:])
+    assert len(session._delivery_receipts) == 4  # 1 unsettled schedule + 3 newest settled
+
+    # An in-flight delivery must never be evicted while other deliveries settle.
+    unsettled_fires.clear()
+    mode[0] = "held"
+    inflight_id = "bg:inflight"
+    inflight = await manager.start_message(session.id, "hold me", source="bg", delivery_id=inflight_id)
+    try:
+        await until(lambda: session._run.backend is not None and session._run.backend.active_turn is not None)
+        manager._prune_delivery_receipts(session)
+        assert inflight_id in session._delivery_receipts
+    finally:
+        await manager.interrupt(session.id)
+        await asyncio.wait_for(inflight.wait(), 5)
+        await wait_dispatch_idle(manager, session.id)
+        await manager.stop_all_held_processes()
+        await inflight.execution.wait_resources()
+    assert len(session._delivery_receipts) <= 3
+    assert inflight_id in session._delivery_receipts

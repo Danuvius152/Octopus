@@ -19,6 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -35,7 +36,7 @@ from .connectors.grants import (
     grant_stamp,
 )
 from .connectors.registry import all_connectors, get_connector
-from .crypto import decrypt, encrypt, master_key
+from .crypto import decrypt_async, encrypt, master_key
 from .database import Database
 from .diagnostics import exception_diagnostic
 from .mcp_identity import ConnectorCallback
@@ -166,6 +167,29 @@ def _env_client_creds(kind: str) -> tuple[str, str] | None:
     return (cid, csec) if cid and csec else None
 
 
+def _validate_connector_url(value: str, label: str, *, allow_query: bool) -> str:
+    raw = value or ""
+    if any(ch in "\r\n\t" or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ConnectorError(f"{label} must be a valid HTTP(S) URL without control characters")
+    cleaned = raw.strip(" ")
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        raise ConnectorError(f"{label} must be a valid HTTP(S) URL without control characters")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        raise ConnectorError(f"{label} must be an absolute http or https URL with a host")
+    try:
+        _ = parsed.port
+    except ValueError as error:
+        raise ConnectorError(f"{label} has an invalid port") from error
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ConnectorError(f"{label} must not contain embedded credentials")
+    if parsed.fragment:
+        raise ConnectorError(f"{label} must not contain a fragment")
+    if not allow_query and parsed.query:
+        raise ConnectorError(f"{label} must not contain a query string")
+    return cleaned
+
+
 class ConnectorManager:
     def __init__(self, db: Database) -> None:
         self.db = db
@@ -232,6 +256,9 @@ class ConnectorManager:
             )
         if get_connector(kind) is not None:
             raise ConnectorError(f"{kind!r} is a built-in connector")
+        authorize_url = _validate_connector_url(authorize_url, "authorize_url", allow_query=True)
+        token_url = _validate_connector_url(token_url, "token_url", allow_query=True)
+        api_base = _validate_connector_url(api_base, "api_base", allow_query=False)
 
         async def create() -> dict[str, Any]:
             duplicate = f"a custom connector {kind!r} already exists"
@@ -239,8 +266,8 @@ class ConnectorManager:
                 raise ConnectorError(duplicate)
             row = await self.db.create_custom_connector(
                 kind=kind, display_name=display_name.strip() or kind,
-                authorize_url=authorize_url.strip(), token_url=token_url.strip(),
-                scopes=list(scopes), pkce=bool(pkce), api_base=api_base.strip(),
+                authorize_url=authorize_url, token_url=token_url,
+                scopes=list(scopes), pkce=bool(pkce), api_base=api_base,
                 client_id=client_id, client_secret_encrypted=encrypt(client_secret, master_key()),
                 now=datetime.now(UTC).isoformat(),
             )
@@ -274,7 +301,7 @@ class ConnectorManager:
         """
         row = await self.db.get_connector_oauth_client(kind)
         if row and row["client_id"] and row["client_secret_encrypted"]:
-            return row["client_id"], decrypt(
+            return row["client_id"], await decrypt_async(
                 row["client_secret_encrypted"], master_key()
             )
         return _env_client_creds(kind)
@@ -730,7 +757,7 @@ class ConnectorManager:
                 if blob is None:
                     raise ConnectorTokenError("connector secret missing", kind="unavailable", code="secret_missing")
                 secrets.append(blob)
-                ts = _deserialize_token_set(decrypt(blob, secret_key))
+                ts = _deserialize_token_set(await decrypt_async(blob, secret_key))
                 # Legacy exchanges could persist malformed refresh material.
                 # Treat it as missing before deciding on expiry or client lookup.
                 if github and not GitHubOAuthProvider.usable_refresh_token(ts.refresh_token):

@@ -308,8 +308,8 @@ class AgentManager:
         assert updated is not None
         return updated
 
-    async def archive_agent(self, agent_id: str) -> None:
-        agent = await self.db.get_agent_identity(agent_id)
+    async def archive_agent(self, agent_id: str, user_id: str | None = None) -> None:
+        agent = await self.db.get_agent_identity(agent_id, user_id=user_id)
         if agent is None:
             raise AgentError("Agent not found")
         if agent["is_system"]:
