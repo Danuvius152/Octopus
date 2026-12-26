@@ -72,7 +72,10 @@ retains those links. The form's read and retry rules are described in
 ## Public OAuth base
 
 The router uses a nonempty `OCTOPUS_PUBLIC_BASE_URL` before any request-derived
-address. Without it, forwarded proto precedes request scheme and forwarded host
+address. A blank setting counts as absent. For nonblank settings, validation
+rejects ASCII control characters before trimming surrounding whitespace,
+including nonbreaking spaces.
+Without an explicit base, forwarded proto precedes request scheme and forwarded host
 precedes `Host`.
 For forwarded headers, only the first comma-separated hop value is used:
 `X-Forwarded-Proto` must be `http` or `https` and `X-Forwarded-Host` must parse
@@ -138,7 +141,8 @@ Public delivery bypasses environment proxies and connects only to that
 attempt's approved IPs. HTTP Host retains the original host and any
 non-default port. TLS uses the original host for SNI and verification,
 with HTTPX's CA precedence (`SSL_CERT_FILE`, `SSL_CERT_DIR`, then certifi).
-DNS and TCP attempts share a five-second budget. Only a TCP connection
+DNS and TCP attempts share a five-second budget. Preparing the client and
+loading trusted certificates also consume that budget. Only a TCP connection
 failure can advance to another approved address. Once connected, a failed
 or uncertain POST is never replayed on another address.
 

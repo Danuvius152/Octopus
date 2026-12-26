@@ -187,6 +187,7 @@ def test_default_backend_rejects_an_unknown_harness():
     (" \t\n ", None),
     ("https://public.test/", "https://public.test"),
     ("  HTTPS://PUBLIC.test:443///  ", "https://public.test"),
+    ("\u00a0HTTPS://PUBLIC.test:443/octopus/\u00a0", "https://public.test/octopus"),
     ("http://public.test:80", "http://public.test"),
     ("https://public.test:8443/octopus///", "https://public.test:8443/octopus"),
     ("http://[::1]:9000/octopus/", "http://[::1]:9000/octopus"),
@@ -207,6 +208,8 @@ def test_public_base_configuration_is_normalized_independently_of_client_credent
     "https://public.test?next=elsewhere", "https://public.test?",
     "https://public.test/#part", "https://public.test/#", "https://public.test:99999",
     "https://a..b", "https://a.test:0", "https://a.test:", "https://a.test\t/b",
+    "\thttps://public.test", "https://public.test/path\n",
+    "\u00a0\thttps://public.test\u00a0",
 ])
 def test_public_base_refuses_nonempty_configuration_that_cannot_form_a_callback(configured):
     from pydantic import ValidationError

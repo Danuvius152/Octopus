@@ -93,7 +93,8 @@ _DEPRECATED_6TO4_ANYCAST = ipaddress.IPv4Network("192.88.99.0/24")
 class _PinnedAddressBackend(httpcore.AsyncNetworkBackend):
     """Dial only pre-validated IP addresses for the approved target origin."""
 
-    def __init__(self, target: _ResolvedWebhookTarget) -> None:
+    def __init__(self, target: _ResolvedWebhookTarget, deadline: float) -> None:
+        self._deadline = deadline
         self._expected_host = target.hostname.lower()
         self._expected_port = target.port
         self._addresses = target.pinned_addresses
@@ -109,11 +110,14 @@ class _PinnedAddressBackend(httpcore.AsyncNetworkBackend):
     ) -> httpcore.AsyncNetworkStream:
         if host.lower() != self._expected_host or port != self._expected_port or not self._addresses:
             raise httpcore.ConnectError("Webhook target does not match approved destination")
-        deadline = None if timeout is None else time.monotonic() + timeout
+        # Client and TLS context setup also consume the original DNS/TCP budget.
+        deadline = self._deadline
+        if timeout is not None:
+            deadline = min(deadline, time.monotonic() + timeout)
         last_error: Exception | None = None
         for address in self._addresses:
-            remaining = None if deadline is None else deadline - time.monotonic()
-            if remaining is not None and remaining <= 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 if isinstance(last_error, httpcore.ConnectTimeout):
                     raise last_error
                 raise httpcore.ConnectTimeout("Webhook connection timed out")
@@ -150,14 +154,14 @@ def _default_port(scheme: str, port: int | None) -> int:
 class _PinnedPublicHTTPTransport(httpx.AsyncBaseTransport):
     """HTTP transport pinned to one validated target and its approved IPs."""
 
-    def __init__(self, *, target: _ResolvedWebhookTarget, ssl_context: ssl.SSLContext) -> None:
+    def __init__(self, *, target: _ResolvedWebhookTarget, ssl_context: ssl.SSLContext, deadline: float) -> None:
         self._target = target
         self._pool = httpcore.AsyncConnectionPool(
             ssl_context=ssl_context,
             max_connections=1,
             max_keepalive_connections=0,
             retries=0,
-            network_backend=_PinnedAddressBackend(target),
+            network_backend=_PinnedAddressBackend(target, deadline),
         )
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -373,7 +377,9 @@ class WebhookNotifier(NotifierBase):
                     if remaining_connect <= 0:
                         raise httpx.ConnectTimeout("Webhook delivery timed out before connecting")
                     ssl_context = httpx.create_ssl_context(verify=True, trust_env=True)
-                    client_kwargs["transport"] = _PinnedPublicHTTPTransport(target=target, ssl_context=ssl_context)
+                    client_kwargs["transport"] = _PinnedPublicHTTPTransport(
+                        target=target, ssl_context=ssl_context, deadline=deadline,
+                    )
                     client_kwargs["trust_env"] = False
                     client_kwargs["timeout"] = httpx.Timeout(self.TIMEOUT_SECONDS, connect=remaining_connect)
                 async with httpx.AsyncClient(**client_kwargs) as client:

@@ -15,7 +15,7 @@ import sqlite3
 import stat
 import tempfile
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import AbstractContextManager, ExitStack, closing, nullcontext
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -258,8 +258,8 @@ def _direct_access_links(stored: Path) -> set[Path]:
     """Record symlinks directly encountered while resolving stored's physical path.
 
     _copy_tree flattens each exported symlink to its resolved target, so
-    collection includes only these direct entries; full resource.links from
-    application_resources still governs runtime exclusion and deletion.
+    collection includes only these direct entries. Ownership and runtime
+    exclusions are checked against the complete source chain separately.
     """
     links: set[Path] = set()
     current = Path("/") if stored.is_absolute() else Path.cwd()
@@ -285,11 +285,53 @@ def _direct_access_links(stored: Path) -> set[Path]:
     return links
 
 
-def _application_resources(applications: list[dict], home: Path) -> _ApplicationFiles:
-    from .application_resources import application_resources
+def _require_account_scope(path: Path, account: Path, *, tree: bool, resource: str) -> None:
+    """A shared ancestor may be traversed, but cannot be claimed as a whole tree."""
+    users = account.parent
+    if (tree and users.is_relative_to(path)) or (
+        path != users and path.is_relative_to(users) and not path.is_relative_to(account)
+    ):
+        raise ValueError(f"{resource} is outside the selected account: {path}")
+
+
+def _verify_application_scope(
+    account: Path, *, required_trees: Collection[tuple[str, Path]], required_links: Collection[tuple[str, Path]],
+    required_directories: Collection[tuple[str, Path]], runtimes: Collection[tuple[str, Path]],
+) -> None:
+    """Apply the same exclusions to physical source paths and archive-relative paths."""
+    for app_id, path in required_trees:
+        _require_account_scope(path, account, tree=True, resource=f"Application {app_id}")
+    for app_id, path in (*required_links, *required_directories):
+        _require_account_scope(path, account, tree=False, resource=f"Application {app_id} access path")
+    for app_id, runtime in runtimes:
+        for owner_id, required in required_trees:
+            if runtime.is_relative_to(required) or required.is_relative_to(runtime):
+                raise ValueError(f"Application {app_id} runtime exclusion {runtime} overlaps "
+                                 f"application {owner_id} required resource {required}")
+        for owner_id, link in required_links:
+            if link.is_relative_to(runtime):
+                raise ValueError(f"Application {app_id} runtime exclusion {runtime} contains "
+                                 f"application {owner_id} required link {link}")
+        for owner_id, directory in required_directories:
+            if directory.is_relative_to(runtime):
+                raise ValueError(f"Application {app_id} runtime exclusion {runtime} contains "
+                                 f"application {owner_id} traversal directory {directory}")
+
+
+def _directories_before_parent_steps(address: Path) -> set[Path]:
+    return {
+        Path(*address.parts[:index]).resolve(strict=True)
+        for index, part in enumerate(address.parts) if part == ".."
+    }
+
+
+def _application_resources(applications: list[dict], home: Path, account: Path) -> _ApplicationFiles:
+    from .application_resources import application_access_links, application_resources
 
     required_trees: list[tuple[str, Path]] = []
-    required_links: list[tuple[str, Path]] = []
+    exported_links: set[Path] = set()
+    access_links: set[tuple[str, Path]] = set()
+    alias_directories: set[tuple[str, Path]] = set()
     required_directories: set[tuple[str, Path]] = set()
     runtimes: list[tuple[str, Path]] = []
     excluded: set[Path] = set()
@@ -316,7 +358,7 @@ def _application_resources(applications: list[dict], home: Path) -> _Application
             if resource.present:
                 targets[resource.role] = _relative(resource.content, home)
                 required_trees.append((app_id, resource.content))
-                address, links = resource.stored, _direct_access_links(resource.stored)
+                address, access = resource.stored, resource.links
             else:
                 if removed_code_allowed:
                     # A failed final unlink can leave links to removed content.
@@ -324,32 +366,28 @@ def _application_resources(applications: list[dict], home: Path) -> _Application
                 # Keep access through the deepest reachable directory even if
                 # no resource remains at the end of the address.
                 address = next(parent for parent in resource.stored.parents if parent.is_dir())
-                links = _direct_access_links(address)
-            required_links.extend((app_id, link) for link in links)
+                access = application_access_links(address)
+            # Flattening hides intermediate aliases and any '..' inside their
+            # targets. Verify them without adding them to the published roots.
+            for link in access:
+                access_links.add((app_id, link))
+                for directory in _directories_before_parent_steps(link.parent / link.readlink()):
+                    alias_directories.add((app_id, directory))
+            links = _direct_access_links(address)
+            exported_links.update(links)
             # A link target or a directory traversed before '..' can be
             # required without contributing a subtree to the archive.
             required_directories.update((app_id, link.resolve(strict=True)) for link in links if link.is_dir())
-            for index, part in enumerate(address.parts):
-                if part == "..":
-                    directory = Path(*address.parts[:index]).resolve(strict=True)
-                    _relative(directory, home)
-                    required_directories.add((app_id, directory))
-    for app_id, runtime in runtimes:
-        for owner_id, required in required_trees:
-            if runtime.is_relative_to(required) or required.is_relative_to(runtime):
-                raise ValueError(f"Application {app_id} runtime exclusion {runtime} overlaps "
-                                 f"application {owner_id} required resource {required}")
-        for owner_id, link in required_links:
-            if link.is_relative_to(runtime):
-                raise ValueError(f"Application {app_id} runtime exclusion {runtime} contains "
-                                 f"application {owner_id} required link {link}")
-        for owner_id, directory in required_directories:
-            if directory.is_relative_to(runtime):
-                raise ValueError(f"Application {app_id} runtime exclusion {runtime} contains "
-                                 f"application {owner_id} traversal directory {directory}")
-        excluded.add(runtime)
+            for directory in _directories_before_parent_steps(address):
+                _relative(directory, home)
+                required_directories.add((app_id, directory))
+    _verify_application_scope(
+        account, required_trees=required_trees, required_links=access_links,
+        required_directories=required_directories | alias_directories, runtimes=runtimes,
+    )
+    excluded.update(runtime for _, runtime in runtimes)
     return _ApplicationFiles(
-        roots=[path for _app_id, path in (*required_trees, *required_links)],
+        roots=[*(path for _app_id, path in required_trees), *sorted(exported_links)],
         directories={path for _app_id, path in required_directories},
         excluded=excluded,
         targets=app_targets,
@@ -411,7 +449,7 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path, refe
     for app in applications:
         if app["status"] == "building" and app.get("deletion") is None:
             raise ValueError("Application build must settle on the source before exporting")
-    app_files = _application_resources(applications, home)
+    app_files = _application_resources(applications, home, account)
     roots.extend(app_files.roots)
     excluded.update(app_files.excluded)
     wiki = None
@@ -424,7 +462,9 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path, refe
         wiki = inspect_wiki(state, application_data={
             app_id: home / data for app_id, targets in app_files.targets.items() if (data := targets.get("data"))
         })
-        roots.append(Path(wiki["root"]))
+        vault = Path(wiki["root"])
+        _require_account_scope(vault, account, tree=True, resource="Declared Wiki vault")
+        roots.append(vault)
         excluded.update(state / name for name in _WIKI_EXCLUDED_FILES)
     else:
         for name in _WIKI_LEDGER_FILES:
@@ -531,11 +571,12 @@ def _preflight_source(owner: InstallationOwner, user_id: str, home: Path, archiv
     key = config.master_key or paths["master_key_file"].read_text().strip()
     with _reader(paths["db_path"]) as source:
         rows = read_account(source, user_id, key=key)
-    roots = [paths["users_root"] / user_id]
+    account = paths["users_root"] / user_id
+    roots = [account]
     for value in json.loads(rows["users"][0]["extra_roots"] or "[]"):
         _relative(Path(value), home)
-    state = roots[0] / "wiki"
-    app_files = _application_resources(rows["applications"], home)
+    state = account / "wiki"
+    app_files = _application_resources(rows["applications"], home, account)
     roots.extend(app_files.roots)
     for directory in app_files.directories:
         _relative(directory, home)
@@ -790,7 +831,6 @@ def _verify_archive_ownership(
     source_home = Path(manifest["source_home"])
     config = manifest["config"]
     entries = manifest["entries"]
-    users_root_rel = Path(_relative(Path(config["users_root"]), source_home))
     account_rel = Path(_relative(Path(config["users_root"]) / manifest["user_id"], source_home))
     db_rel = Path(_relative(Path(config["db_path"]), source_home))
     key_rel = Path(_relative(Path(config["master_key_file"]), source_home))
@@ -814,10 +854,12 @@ def _verify_archive_ownership(
             raise ValueError("Wiki registration differs from the archive's declared binding")
         if entries.get(wiki_vault_rel.as_posix(), {}).get("kind") != "directory":
             raise ValueError("Archive is missing the declared Wiki vault directory")
-        if wiki_vault_rel == users_root_rel or (
-            wiki_vault_rel.is_relative_to(users_root_rel) and not wiki_vault_rel.is_relative_to(account_rel)
-        ):
-            raise ValueError("Declared Wiki vault is outside the selected account")
+        _require_account_scope(wiki_vault_rel, account_rel, tree=True, resource="Declared Wiki vault")
+
+    _verify_application_scope(
+        account_rel, required_trees=app_info.trees, required_links=app_info.links,
+        required_directories=app_info.traversal_dirs, runtimes=app_info.runtimes,
+    )
 
     allowed_trees = {
         account_rel,
@@ -836,24 +878,6 @@ def _verify_archive_ownership(
     }
 
     for app_id, runtime in app_info.runtimes:
-        for owner_id, required in app_info.trees:
-            if runtime.is_relative_to(required) or required.is_relative_to(runtime):
-                raise ValueError(
-                    f"Application {app_id} runtime exclusion {runtime} overlaps "
-                    f"application {owner_id} required resource {required}"
-                )
-        for owner_id, link in app_info.links:
-            if link.is_relative_to(runtime):
-                raise ValueError(
-                    f"Application {app_id} runtime exclusion {runtime} contains "
-                    f"application {owner_id} required link {link}"
-                )
-        for owner_id, directory in app_info.traversal_dirs:
-            if directory.is_relative_to(runtime):
-                raise ValueError(
-                    f"Application {app_id} runtime exclusion {runtime} contains "
-                    f"application {owner_id} traversal directory {directory}"
-                )
         for core in core_required:
             if core.is_relative_to(runtime):
                 raise ValueError(

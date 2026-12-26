@@ -151,23 +151,35 @@ one ticket at a time. Octo owns the tracker, integration and final delivery.
    supersede the automatic batch. To resume after closing, Stop or an
    unconfirmed handoff, reconcile any outstanding receipt and register under
    new human authorization.
-6. **Deliver and close the batch.** From confirmed final acceptance, Octo
-   checks whether the focused results and Vera's verdict cover the fixed
-   integrated candidate. Run any missing focused checks. If existing review
-   does not cover that candidate, open an ordinary named delegation to Vera
-   in parallel, since formal reviews belong to an active ticket. Use the
-   ordinary delegation's ID for any replacement review during final acceptance.
-   When both tracks pass for the candidate, run the [full gate](../testing.md#full-checks-before-code-commits)
-   once. When [release checks](../testing.md#release-and-documentation-checks)
-   apply, a single `--release` run covers both gates. Reuse passing evidence
-   when it still applies. Complete the applicable checks before the authorized
-   commit, push and deployment. Settle pending human
-   input and verify the delivery still matches the authorization. Adopt a
-   separate input that supplements the same batch with
-   `mcp__ask_agent__adopt_ticket_batch_update`, using its exact text before
-   acting on it. Record the final checks and the outcome of authorized
-   delivery, call `mcp__ask_agent__finish_ticket_batch`, then report the
-   outcome after confirming the close receipt.
+6. **Deliver and close the batch.** After confirmed handoff to final acceptance,
+   Octo settles pending human input and checks the scope of authorized delivery.
+   Adopt any supplement with `mcp__ask_agent__adopt_ticket_batch_update` using
+   its exact text before acting on it. Immediately before each commit, push
+   and deployment, resolve any new human input and verify that the current
+   authorization still covers that action. If instructions changed during
+   review, checks or hooks, apply them before proceeding and revisit any
+   affected acceptance criteria.
+
+   - **Review before the full gate.** For Octopus, run the `code-review` step
+     of `implement` on the fixed integrated diff before committing. This
+     overrides the skill's post-commit order. Cover Standards and Spec from
+     the batch baseline through the candidate. Reuse applicable review and
+     focused checks. If Vera's review does not yet cover the candidate, open
+     an ordinary delegation to Vera alongside missing checks. Formal reviews belong to
+     active tickets. Reuse the ordinary delegation ID for replacement reviews.
+     Resolve findings and verify fixes with [follow-up review](#review-stages).
+   - **Verify and commit.** Once review and focused checks pass, run the
+     [full gate](../testing.md#full-checks-before-code-commits) once. When
+     [release checks](../testing.md#release-and-documentation-checks) apply,
+     one `--release` run covers both gates. Commit the accepted tree with
+     the required hooks enabled so they can reuse the verification evidence.
+   - **Check identity and deliver.** Compare the commit's parent and tree
+     with the expected parent and accepted tree. A match preserves the
+     pre-commit verdict. On a mismatch, pause delivery, reconcile the
+     difference and repeat review and checks for affected changes.
+     Complete the authorized push and deployment. Record the final checks and
+     delivery outcome, call `mcp__ask_agent__finish_ticket_batch` and confirm
+     the close receipt before reporting completion.
 
 ### Ticket review
 

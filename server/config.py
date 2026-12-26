@@ -12,7 +12,7 @@ from pydantic import AnyHttpUrl, Field, PrivateAttr, field_validator, model_vali
 from pydantic_settings import BaseSettings
 from pydantic_settings.sources import ENV_FILE_SENTINEL, DotenvType
 
-from .url_validation import parse_http_url
+from .url_validation import has_control_char, parse_http_url
 
 
 def startup_env_file() -> str:
@@ -248,11 +248,13 @@ class Settings(BaseSettings):
     @field_validator("public_base_url")
     @classmethod
     def normalize_public_base_url(cls, value: str | None) -> str | None:
-        if value is None or not (value := value.strip()):
+        if value is None or not (trimmed := value.strip()):
             return None
-        # Validate before normalizing, while empty ports and controls are visible.
-        parse_http_url(value, label="public_base_url", allow_query=False, allow_fragment=False)
-        base = AnyHttpUrl(value)
+        # Keep the setting's whitespace normalization without swallowing controls.
+        if has_control_char(value):
+            raise ValueError("public_base_url must not contain control characters")
+        parsed = parse_http_url(trimmed, label="public_base_url", allow_query=False, allow_fragment=False)
+        base = AnyHttpUrl(parsed.url)
         return str(base).rstrip("/")
 
     model_config = {"env_prefix": "OCTOPUS_", "env_file": startup_env_file()}

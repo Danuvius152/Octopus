@@ -1017,6 +1017,47 @@ async def test_public_webhook_blocks_redirects_and_redacts_logs(monkeypatch, cap
 
 
 @pytest.mark.asyncio
+async def test_public_webhook_preparation_consumes_connect_budget(monkeypatch, caplog):
+    import socket
+    from types import SimpleNamespace
+
+    import httpcore
+
+    from server.notifiers import webhook
+
+    _clear_proxy_and_ca_env(monkeypatch)
+    monkeypatch.setattr(webhook.settings, "allow_private_webhooks", False)
+    now = 100.0
+    monkeypatch.setattr(webhook, "time", SimpleNamespace(monotonic=lambda: now))
+    dialed = []
+
+    def resolve(host, port, type=0):
+        nonlocal now
+        now += 4.9
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    create_context = httpx.create_ssl_context
+
+    def prepare(**kwargs):
+        nonlocal now
+        now += 0.2
+        return create_context(**kwargs)
+
+    async def connect(self, host, **kwargs):
+        dialed.append(host)
+        raise httpcore.ConnectError("unexpected dial")
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(httpx, "create_ssl_context", prepare)
+    monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", connect)
+    notifier = WebhookNotifier(id="w-budget", label="Budget", config={"url": "https://slow.example/hook"})
+    await notifier.send(NotifierEvent(type="session_idle", title="t", message="m"))
+    assert now > 105
+    assert dialed == []
+    assert "error=timeout" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_public_webhook_dns_and_connect_timeouts(monkeypatch, caplog):
     import socket
     import time

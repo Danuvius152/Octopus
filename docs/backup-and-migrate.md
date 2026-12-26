@@ -322,7 +322,13 @@ ownership rules that import applies to incoming archives. Allowed publication
 roots and entries come from the verified account, primary database, master
 key, application code and data, required access links and traversal directories,
 and any declared Wiki vault. The checks reject over-broad roots and unrelated
-files in traversal-only parents. Archive entries and symlink targets must
+files in traversal-only parents. Application code, data and Wiki vaults
+may use custom locations outside the users directory. They cannot claim
+that directory, an ancestor of it or another account's subtree. Application
+access paths may traverse shared ancestors but must stay out of other
+accounts. Export checks intermediate links and directories crossed by
+`..` before flattening aliases, even if the final target is external.
+Archive entries and symlink targets must
 exclude installation markers (`.octopus-installation`), per-account `codex`,
 primary database control files (`<db_path>.service.env`, `<db_path>.import.env`,
 `<db_path>.importing`, `<db_path>.owner`), and application runtimes and their

@@ -1145,6 +1145,43 @@ def _inject_app_symlink(manifest, relative_path: str, target: str, *, add_root: 
         manifest["roots"].append(relative_path)
 
 
+@pytest.mark.parametrize("destination", ["users/other/workspace", "users"])
+async def test_application_data_cannot_claim_other_accounts(tmp_path, monkeypatch, destination):
+    archive, _ = await _export_parent_link_account(tmp_path, monkeypatch, include_data=False)
+    with zipfile.ZipFile(archive) as package:
+        manifest = json.loads(package.read("manifest.json"))
+    home = Path(manifest["source_home"])
+    original = home / "users/other/workspace/other.txt"
+    original.parent.mkdir(parents=True)
+    original.write_text("other account")
+    (home / "project files/demo.data").symlink_to(home / destination, target_is_directory=True)
+    rejected = tmp_path / "rejected.zip"
+    with pytest.raises(ValueError, match="outside the selected account"):
+        export_account(settings, manifest["user_id"], rejected, home=home)
+    assert original.read_text() == "other account"
+    assert not rejected.exists()
+
+
+@pytest.mark.parametrize("destination", ["users/other/workspace", "users"])
+async def test_account_import_rejects_cross_account_app_data(tmp_path, monkeypatch, destination):
+    archive, _ = await _export_parent_link_account(tmp_path, monkeypatch, include_data=False)
+    with zipfile.ZipFile(archive) as package:
+        members = {name: package.read(name) for name in package.namelist()}
+    manifest = json.loads(members["manifest.json"])
+    _inject_app_file(manifest, members, "users/other/workspace/other.txt")
+    _inject_app_symlink(manifest, "project files/demo.data", destination, add_root=True)
+    manifest["applications"]["demo"]["data"] = destination
+    if destination == "users":
+        manifest["roots"].remove("users/" + manifest["user_id"])
+    manifest["roots"].append(destination)
+    modified = tmp_path / "cross-account.zip"
+    _write_modified_archive(modified, manifest, members)
+    target = tmp_path / "target"
+    with pytest.raises(ValueError, match="outside the selected account"):
+        import_account(modified, home=target)
+    assert not target.exists()
+
+
 @pytest.mark.parametrize("case", [
     "users-parent-root",
     "project-files-root",
@@ -1269,7 +1306,8 @@ async def test_account_import_rejects_smuggled_runtime_and_marker(tmp_path, monk
     assert not target.exists()
 
 
-async def test_account_transfer_round_trips_multi_hop_external_app_links(tmp_path, monkeypatch):
+@pytest.mark.parametrize("route", ["external", "foreign-link", "foreign-traversal"])
+async def test_account_transfer_checks_multi_hop_external_app_links(tmp_path, monkeypatch, route):
     home = tmp_path / "source"
     home.mkdir()
     config, _ = installation_settings(home)
@@ -1287,8 +1325,16 @@ async def test_account_transfer_round_trips_multi_hop_external_app_links(tmp_pat
         (data / "state.txt").write_text("multi-hop data")
         inner = home / "links" / "inner"
         outer = home / "links" / "outer"
-        inner.parent.mkdir(parents=True)
-        inner.symlink_to(actual.parent, target_is_directory=True)
+        outer.parent.mkdir(parents=True)
+        other = Path(config.users_root) / "other"
+        if route == "foreign-link":
+            inner = other / "inner"
+            inner.parent.mkdir(parents=True)
+        destination = actual.parent
+        if route == "foreign-traversal":
+            other.mkdir(parents=True)
+            destination = other / ".." / ".." / actual.parent.name
+        inner.symlink_to(destination, target_is_directory=True)
         outer.symlink_to(inner, target_is_directory=True)
         stored = outer / "demo"
         await database.save_application(
@@ -1298,6 +1344,14 @@ async def test_account_transfer_round_trips_multi_hop_external_app_links(tmp_pat
     finally:
         await database.close()
     archive = tmp_path / "multi-hop.zip"
+    if route != "external":
+        assert stored.resolve(strict=True) == actual
+        with pytest.raises(ValueError, match="outside the selected account"):
+            export_account(config, owner["id"], archive, home=home)
+        assert not archive.exists()
+        assert outer.is_symlink() and inner.is_symlink()
+        assert (data / "state.txt").read_text() == "multi-hop data"
+        return
     export_account(config, owner["id"], archive, home=home)
     target = tmp_path / "target"
     restored = import_account(archive, home=target)
