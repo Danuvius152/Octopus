@@ -38,6 +38,19 @@ def require_safe_native_session_id(value: object, *, label: str = "native sessio
         raise ValueError(f"Unsafe {label}: {value!r}")
     return value
 
+
+def is_executable_native_session_id(value: object) -> TypeGuard[str]:
+    """Check that a native session/resume ID is safe as both a path segment
+    and a CLI argument (rejecting leading '-' option prefixes)."""
+    return is_safe_native_session_id(value) and not value.startswith("-")
+
+
+def require_executable_native_session_id(value: object, *, label: str = "native session id") -> str:
+    """Validate and return a native session/resume ID safe for path and CLI use."""
+    if not is_executable_native_session_id(value):
+        raise ValueError(f"Unsafe {label}: {value!r}")
+    return value
+
 # Strategy tokens — used only inside the harness layer for clarity.
 NATIVE_TRANSCRIPT = "native_transcript"
 HISTORY_REPLAY = "history_replay"

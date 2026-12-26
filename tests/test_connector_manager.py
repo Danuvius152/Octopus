@@ -953,3 +953,80 @@ async def test_enabled_installations_for_agent_views(mgr, db, owner):
     assert views[0].id == inst["id"]
     assert views[0].kind == "fakekind"
     assert views[0].label == "me@x.com"
+
+
+@pytest.mark.parametrize("loss", ["deleted", "null_dek", "empty_dek"])
+async def test_post_precheck_account_or_key_loss_maps_to_account_unavailable(
+    mgr, db, owner, provider, monkeypatch, caplog, loss,
+):
+    from server.connectors.errors import ConnectorTokenError
+
+    inst = await mgr.complete_install(kind="fakekind", token_set=_token_set(1), user_id=owner["id"])
+    iid = inst["id"]
+    owner_username = owner["username"]
+    real_data_key_for = UserManager.data_key_for
+
+    async def lose_account_then_read(self, user_id):
+        if loss == "deleted":
+            async with self.db.transaction(write=True) as tx:
+                await tx.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        else:
+            value = None if loss == "null_dek" else ""
+            async with self.db.transaction(write=True) as tx:
+                await tx.execute("UPDATE users SET dek_wrapped = ? WHERE id = ?", (value, user_id))
+        return await real_data_key_for(self, user_id)
+
+    monkeypatch.setattr(UserManager, "data_key_for", lose_account_then_read)
+    with pytest.raises(ConnectorTokenError) as exc:
+        await mgr.get_access_token(iid, owner["id"])
+    assert exc.value.kind == "unavailable"
+    assert exc.value.code == "account_unavailable"
+    assert str(exc.value) == "Account is unavailable"
+    assert exc.value.__cause__ is None
+    assert provider.refresh_calls == 0
+    assert owner_username not in str(exc.value)
+    assert "has no data key" not in str(exc.value)
+    assert "no such account" not in str(exc.value)
+    assert owner_username not in caplog.text
+    if loss != "deleted":
+        current = await db.get_connector_installation(iid)
+        assert current["needs_reconnect"] is False
+
+
+async def test_storage_error_during_data_key_read_is_not_mapped_to_account_unavailable(
+    mgr, owner, provider, monkeypatch,
+):
+    import sqlite3
+
+    from server.connectors.errors import ConnectorTokenError
+
+    inst = await mgr.complete_install(kind="fakekind", token_set=_token_set(1), user_id=owner["id"])
+
+    async def fail_storage(self, user_id):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(UserManager, "data_key_for", fail_storage)
+    with pytest.raises(ConnectorTokenError) as exc:
+        await mgr.get_access_token(inst["id"], owner["id"])
+    assert exc.value.kind == "unknown"
+    assert exc.value.code == "token_failed"
+    assert provider.refresh_calls == 0
+
+
+async def test_auth_401_user_error_during_data_key_read_is_not_mapped_to_account_unavailable(
+    mgr, owner, provider, monkeypatch,
+):
+    from server.connectors.errors import ConnectorTokenError
+    from server.users import UserError
+
+    inst = await mgr.complete_install(kind="fakekind", token_set=_token_set(1), user_id=owner["id"])
+
+    async def fail_auth(self, user_id):
+        raise UserError("A current account is required for stored secrets", status_code=401)
+
+    monkeypatch.setattr(UserManager, "data_key_for", fail_auth)
+    with pytest.raises(ConnectorTokenError) as exc:
+        await mgr.get_access_token(inst["id"], owner["id"])
+    assert exc.value.code != "account_unavailable"
+    assert exc.value.kind == "unknown"
+    assert provider.refresh_calls == 0

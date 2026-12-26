@@ -253,6 +253,26 @@ async def test_failed_native_schedule_consumes_only_its_original_fire(native_run
         await asyncio.gather(firing, return_exceptions=True)
 
 
+def hold_answer_until_cancelled(monkeypatch, session_id):
+    """Observe the real poll response before the runner can finish the SDK call."""
+    observed = asyncio.get_running_loop().create_future()
+    get = httpx.AsyncClient.get
+
+    async def hold(self, url, **kwargs):
+        response = await get(self, url, **kwargs)
+        path = response.request.url.path
+        if path.startswith(f"/api/sessions/{session_id}/questions/") and path.endswith("/answer"):
+            # A wrong lease gets an immediate 404. Letting the runner consume it
+            # would race the cancellation with an already completed tool result.
+            observed.set_result((path, response.status_code))
+            async with asyncio.timeout(10):
+                await asyncio.Event().wait()
+        return response
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", hold)
+    return observed
+
+
 @pytest.mark.parametrize("variant", ["exact", "new-version", "prerelease-version", "unknown-version", "missing-version",
                                     "unknown-meta", "wrong-call", "wrong-thread", "wrong-turn",
                                     "connector", "dynamic", "root-write", "child-write", "reader-cutoff", "wrong-scope",
@@ -283,16 +303,7 @@ async def test_cancelled_original_input_gap_keeps_raw_records_without_failing_sa
                                    readiness_token=mint("callback-api-readiness", user_id=session.user_id))
     monkeypatch.setattr(settings, "port", api.port)
     owner = manager._session_owners[id(session)]
-    answer_observed = asyncio.Event()
-    if variant == "answered":
-        get = httpx.AsyncClient.get
-        async def hold_answer_response(self, url, **kwargs):
-            response = await get(self, url, **kwargs)
-            if str(url).endswith("/answer") and response.status_code == 200:
-                answer_observed.set()
-                await asyncio.Event().wait()
-            return response
-        monkeypatch.setattr(httpx.AsyncClient, "get", hold_answer_response)
+    answer_observed = hold_answer_until_cancelled(monkeypatch, session.id) if variant in {"answered", "wrong-scope"} else None
     try:
         async with httpx.AsyncClient(headers={"Authorization": f"Bearer {token}"}, timeout=10) as transport:
             async with streamable_http_client(f"http://127.0.0.1:{api.port}/mcp/ask/mcp", http_client=transport) as (read, write, _):
@@ -335,8 +346,11 @@ async def test_cancelled_original_input_gap_keeps_raw_records_without_failing_sa
                         await until(lambda: any(event.get("type") == "tool_use" for event in events))
                         if variant in {"answered", "normal-answer"}:
                             assert await manager.answer_question(session.id, pending.question_id, [{"text": "Accepted original answer"}])
-                            if variant == "answered":
-                                await asyncio.wait_for(answer_observed.wait(), 2)
+                        if answer_observed is not None:
+                            assert await asyncio.wait_for(answer_observed, 2) == (
+                                f"/api/sessions/{session.id}/questions/{pending.question_id}/answer",
+                                200 if variant == "answered" else 404,
+                            )
                         if variant == "normal-answer":
                             await calling
                         else:
@@ -346,6 +360,8 @@ async def test_cancelled_original_input_gap_keeps_raw_records_without_failing_sa
                                 await calling
                         await asyncio.gather(call.task, return_exceptions=True)
                         await until(lambda: call.id not in owner.questions.mcp_calls)
+                        if answer_observed is not None:
+                            assert call.task.cancelled() and call.close_reason == "cancelled"
                         if variant in {"root-write", "child-write"}:
                             if variant == "child-write":
                                 inject(tmp_path, child_start())
@@ -409,6 +425,7 @@ async def test_stop_keeps_original_app_capacity_until_mcp_waiter_cleanup_is_cons
         register_run(extra_lease, sid, session.user_id, original_scope.work_id,
                      input_routes=frozenset({("/mcp/ask/mcp", None)}))
         token = mint(sid, user_id=session.user_id, run_lease_id=extra_lease, work_id=original_scope.work_id)
+    answer_observed = hold_answer_until_cancelled(monkeypatch, sid) if unknown_scope else None
     api = await start_callback_api(router, overrides={get_session_manager: lambda: manager},
                                    readiness_token=mint("callback-api-readiness", user_id=session.user_id))
     monkeypatch.setattr(settings, "port", api.port)
@@ -431,6 +448,10 @@ async def test_stop_keeps_original_app_capacity_until_mcp_waiter_cleanup_is_cons
                         await released()
                     monkeypatch.setattr(pending.waiters_released, "wait", hold_release)
                     try:
+                        if answer_observed is not None:
+                            assert await asyncio.wait_for(answer_observed, 2) == (
+                                f"/api/sessions/{sid}/questions/{pending.question_id}/answer", 404,
+                            )
                         await mcp.send_notification(mcp_types.ClientNotification(mcp_types.CancelledNotification(
                             method="notifications/cancelled", params=mcp_types.CancelledNotificationParams(requestId=rpc_id))))
                         with pytest.raises(McpError, match="Request cancelled"):
@@ -446,6 +467,8 @@ async def test_stop_keeps_original_app_capacity_until_mcp_waiter_cleanup_is_cons
                         assert call.id in owner.questions.mcp_calls and not call.task.done()
                         release.set()
                         await asyncio.wait_for(call.consumed.wait(), 2)
+                        if answer_observed is not None:
+                            assert call.task.cancelled() and call.close_reason == "cancelled"
                         await manager.await_session_execution(sid, timeout=5)
                         await until(lambda: not agent.list_conversations("recover")[0]["running"])
                         result = await database.read_session_result(sid, execution.request.request_id)

@@ -12,6 +12,8 @@ from pydantic import AnyHttpUrl, Field, PrivateAttr, field_validator, model_vali
 from pydantic_settings import BaseSettings
 from pydantic_settings.sources import ENV_FILE_SENTINEL, DotenvType
 
+from .url_validation import parse_http_url
+
 
 def startup_env_file() -> str:
     """The dotenv source selected when Settings loads in a new process."""
@@ -248,10 +250,9 @@ class Settings(BaseSettings):
     def normalize_public_base_url(cls, value: str | None) -> str | None:
         if value is None or not (value := value.strip()):
             return None
+        # Validate before normalizing, while empty ports and controls are visible.
+        parse_http_url(value, label="public_base_url", allow_query=False, allow_fragment=False)
         base = AnyHttpUrl(value)
-        if (base.username is not None or base.password is not None
-                or base.query is not None or base.fragment is not None):
-            raise ValueError("public_base_url must not contain credentials, a query or a fragment")
         return str(base).rstrip("/")
 
     model_config = {"env_prefix": "OCTOPUS_", "env_file": startup_env_file()}

@@ -8,7 +8,7 @@ import { useSessionStore } from "../stores/sessionStore";
 export type ConnectorOAuthFlow =
   | { kind: "idle" }
   | { kind: "starting" }
-  | { kind: "waiting"; authorizeUrl: string; popupBlocked: boolean }
+  | { kind: "waiting"; authorizeUrl: string }
   | { kind: "cancelling" }
   | { kind: "confirming" }
   | { kind: "error"; message: string };
@@ -128,8 +128,9 @@ export class ConnectorOAuthOperation {
             );
             return;
           }
-          const popup = window.open(safeUrl, "_blank", "noopener,noreferrer");
-          this.update({ kind: "waiting", authorizeUrl: safeUrl, popupBlocked: !popup });
+          // With noopener a successful open can also return null.
+          window.open(safeUrl, "_blank", "noopener,noreferrer");
+          this.update({ kind: "waiting", authorizeUrl: safeUrl });
         }
       }
       const deadline = Date.now() + 5 * 60 * 1000;

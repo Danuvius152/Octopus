@@ -55,7 +55,9 @@ def connect(path: Path, health: ServiceHealth, *, write: bool = True,
         db = sqlite3.connect(path.resolve().as_uri() + "?mode=" + mode,
                              uri=True, timeout=timeout)
     except BaseException as error:
-        health.fail(error)
+        if not (isinstance(error, sqlite3.Error) and is_busy_error(error)):
+            health.fail(error)
+        raise
     try:
         try:
             db.row_factory = sqlite3.Row

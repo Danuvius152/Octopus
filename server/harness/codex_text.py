@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import anyio
 import httpx
 
 if TYPE_CHECKING or __package__:
@@ -75,6 +76,45 @@ async def initialize_control(proc: asyncio.subprocess.Process) -> None:
     await proc.stdin.drain()
 
 
+async def _reap_control_process(proc: asyncio.subprocess.Process) -> None:
+    # An unread full pipe pauses the transport, so an already registered
+    # Process.wait() may not wake even after the child has been reaped.
+    async def discard_output() -> None:
+        if proc.stdout is not None:
+            while await proc.stdout.read(65536):
+                pass
+
+    drain = asyncio.create_task(discard_output())
+    try:
+        await _stop_control_process(proc)
+    finally:
+        drain.cancel()
+        await asyncio.gather(drain, return_exceptions=True)
+
+
+async def _stop_control_process(proc: asyncio.subprocess.Process) -> None:
+    if proc.stdin is not None and not proc.stdin.is_closing():
+        with contextlib.suppress(OSError):
+            proc.stdin.close()
+    if proc.returncode is None:
+        try:
+            await asyncio.wait_for(proc.wait(), 0.5)
+        except TimeoutError:
+            pass
+    if proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), 2)
+        except TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            # A descendant can keep stdout open after the direct child exits.
+            while proc.returncode is None:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(proc.wait(), 0.5)
+
+
 @contextlib.asynccontextmanager
 async def control_session(binary: str, home: Path) -> AsyncIterator[ControlRequest]:
     """Own one `codex app-server` control connection across sequential reads.
@@ -103,28 +143,20 @@ async def control_session(binary: str, home: Path) -> AsyncIterator[ControlReque
 
             yield request
         finally:
-            pending_cancel: BaseException | None = None
-            if proc.stdin is not None and not proc.stdin.is_closing():
-                with contextlib.suppress(OSError):
-                    proc.stdin.close()
-            if proc.returncode is None:
-                try:
-                    await asyncio.wait_for(proc.wait(), 0.5)
-                except TimeoutError:
-                    pass
-                except BaseException as exc:
-                    pending_cancel = exc
-            if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    proc.terminate()
-                try:
-                    await asyncio.wait_for(proc.wait(), 2)
-                except TimeoutError:
-                    with contextlib.suppress(ProcessLookupError):
-                        proc.kill()
-                    await proc.wait()
-            if pending_cancel is not None:
-                raise pending_cancel
+            # Mirror server.aio.complete_cleanup; keep inline so -I standalone
+            # execution avoids loading parent package modules.
+            reap = asyncio.create_task(_reap_control_process(proc))
+            cancelled: asyncio.CancelledError | None = None
+            with anyio.CancelScope(shield=True):
+                while not reap.done():
+                    try:
+                        await asyncio.shield(reap)
+                    except asyncio.CancelledError as error:
+                        if cancelled is None:
+                            cancelled = error
+            reap.result()
+            if cancelled is not None:
+                raise cancelled
 
 
 async def _native_default(binary: str, home: Path, method: str, params: dict[str, Any]) -> dict[str, Any]:

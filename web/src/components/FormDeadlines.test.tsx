@@ -444,7 +444,7 @@ describe("AgentFormPage connector reservation interruption", () => {
           if (target.endsWith("/settle") && init?.method === "POST") {
             const match = target.match(/\/operations\/([^/]+)\/settle$/);
             settledOps.push(match?.[1] ?? "");
-            return Response.json({ disposition: "not_sent", enabled: false });
+            return Response.json({ disposition: "retired", enabled: false });
           }
           if (init?.method === "PATCH") {
             patches++;

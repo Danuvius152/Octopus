@@ -11,13 +11,6 @@ from typing import Any
 _START = '<octopus_controller sha256="'
 _END = "\n</octopus_controller>"
 _HEADER = re.compile(r'<octopus_controller sha256="([0-9a-f]{64})" characters="([0-9]+)">')
-# Match "octopus_controller" without "<" so \u003c-escaped JSON is not skipped.
-_CHECKPOINT_MARKERS = (
-    b'"compacted"',
-    b'"thread_rolled_back"',
-    b"octopus_controller",
-    b"Current Octopus controller snapshot for this turn.",
-)
 
 
 def controller_message(instructions: str) -> str:
@@ -87,7 +80,7 @@ def _latest_checkpoint(path: str | None, thread_id: str) -> str | None:
             return None
         try:
             first = json.loads(first_raw)
-        except (ValueError, UnicodeError):
+        except (ValueError, RecursionError):
             if not any(rest.strip() for rest in handle):
                 return None
             raise
@@ -99,17 +92,9 @@ def _latest_checkpoint(path: str | None, thread_id: str) -> str | None:
             stripped = raw.strip()
             if not stripped:
                 continue
-            if not any(marker in stripped for marker in _CHECKPOINT_MARKERS):
-                if raw.endswith(b"\n"):
-                    continue
-                try:
-                    json.loads(stripped)
-                except (ValueError, UnicodeError):
-                    return None
-                continue
             try:
                 record = json.loads(stripped)
-            except (ValueError, UnicodeError):
+            except (ValueError, RecursionError):
                 if not any(rest.strip() for rest in handle):
                     return None
                 raise

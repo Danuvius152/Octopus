@@ -2,6 +2,7 @@
 
 import base64
 import json
+import sys
 
 import httpx
 import pytest
@@ -364,3 +365,202 @@ def test_control_session_cancellation_still_terminates_and_waits_for_child(tmp_p
         pass
     else:
         pytest.fail(f"Control child {pid} survived cancellation")
+
+
+def _write_ignoring_control(tmp_path, name, *, started, pid_file, cwd_file, sigterm_seen=None, flood=False):
+    control = tmp_path / name
+    sigterm_setup = (
+        f"def on_term(signum, frame):\n"
+        f"    pathlib.Path({str(sigterm_seen)!r}).write_text('term')\n"
+        f"signal.signal(signal.SIGTERM, on_term)\n"
+        if sigterm_seen is not None
+        else "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    )
+    control.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, signal, sys, time\n"
+        f"{sigterm_setup}"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        f"pathlib.Path({str(cwd_file)!r}).write_text(os.getcwd())\n"
+        "req = json.loads(sys.stdin.readline())\n"
+        "sys.stdout.write(json.dumps({'id': req['id'], 'result': {}}) + '\\n')\n"
+        "sys.stdout.flush()\n"
+        "sys.stdin.readline()\n"
+        f"pathlib.Path({str(started)!r}).write_text('ready')\n"
+        f"if {flood}: os.write(1, b'x' * 1048576)\n"
+        "while True:\n"
+        "    time.sleep(0.5)\n"
+    )
+    control.chmod(0o700)
+    return control
+
+
+def _assert_pid_reaped(pid: int) -> None:
+    import os
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return
+    pytest.fail(f"Control child {pid} survived cancellation and reap")
+
+
+@pytest.mark.parametrize("flood", [False, True], ids=["quiet", "stdout-pressure"])
+def test_control_session_sigterm_ignoring_child_repeated_cancel_reaps_before_rmdir(tmp_path, monkeypatch, flood):
+    import asyncio
+    import pathlib
+
+    started = tmp_path / "started.txt"
+    sigterm_seen = tmp_path / "sigterm.txt"
+    monkeypatch.setattr(codex_text, "FRAME_LIMIT_BYTES", 4096)
+    pid_file = tmp_path / "pid.txt"
+    cwd_file = tmp_path / "cwd.txt"
+    control = _write_ignoring_control(
+        tmp_path,
+        "fake-codex-ignore-term",
+        started=started,
+        pid_file=pid_file,
+        cwd_file=cwd_file,
+        sigterm_seen=sigterm_seen,
+        flood=flood,
+    )
+
+    async def scenario():
+        processes = []
+        create = asyncio.create_subprocess_exec
+
+        async def capture(*args, **kwargs):
+            proc = await create(*args, **kwargs)
+            processes.append(proc)
+            return proc
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", capture)
+
+        async def run():
+            async with codex_text.control_session(str(control), tmp_path):
+                while not started.exists():
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(30)
+
+        task = asyncio.create_task(run())
+        while not started.exists():
+            await asyncio.sleep(0.01)
+        cwd_path = pathlib.Path(cwd_file.read_text())
+        pid = int(pid_file.read_text())
+
+        # Enter cleanup and wait until SIGTERM is observed (inside 2s grace period).
+        task.cancel()
+        deadline = asyncio.get_running_loop().time() + 3
+        while not sigterm_seen.exists():
+            if asyncio.get_running_loop().time() > deadline:
+                raise AssertionError("child never received SIGTERM")
+            await asyncio.sleep(0.01)
+
+        # Repeatedly cancel while child is alive and ignoring SIGTERM.
+        task.cancel()
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert not task.done(), "control_session exited before reaping SIGTERM-ignoring child"
+        assert cwd_path.exists(), "temp directory removed while child was still running"
+
+        done, _ = await asyncio.wait({task}, timeout=5)
+        if not done:
+            # Release the pipe on failure so loop shutdown can finish.
+            await processes[0].stdout.read()
+        assert done, "control cleanup still waiting for unread stdout"
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        _assert_pid_reaped(pid)
+        assert not cwd_path.exists()
+
+    asyncio.run(scenario())
+
+
+def test_control_session_repeated_cancel_during_final_wait_reaps_before_rmdir(tmp_path, monkeypatch):
+    import asyncio
+    import pathlib
+    import tempfile
+
+    started = tmp_path / "started.txt"
+    pid_file = tmp_path / "pid.txt"
+    cwd_file = tmp_path / "cwd.txt"
+    control = _write_ignoring_control(
+        tmp_path,
+        "fake-codex-final-wait",
+        started=started,
+        pid_file=pid_file,
+        cwd_file=cwd_file,
+    )
+
+    cleanup_observations: list[tuple[int | None, bool]] = []
+    real_tempdir = tempfile.TemporaryDirectory
+    created_procs: list[asyncio.subprocess.Process] = []
+    final_wait_entered = asyncio.Event()
+    allow_final_wait = asyncio.Event()
+    real_create = asyncio.create_subprocess_exec
+
+    class ObservingTempDir(real_tempdir):
+        def __exit__(self, exc_type, exc, tb):
+            proc = created_procs[0] if created_procs else None
+            cleanup_observations.append((proc.returncode if proc else None, pathlib.Path(self.name).exists()))
+            return super().__exit__(exc_type, exc, tb)
+
+    async def observing_spawn(*args, **kwargs):
+        proc = await real_create(*args, **kwargs)
+        created_procs.append(proc)
+        real_wait = proc.wait
+        real_kill = proc.kill
+        killed = False
+
+        def mark_kill():
+            nonlocal killed
+            killed = True
+            return real_kill()
+
+        async def gated_wait():
+            if killed:
+                final_wait_entered.set()
+                await allow_final_wait.wait()
+            return await real_wait()
+
+        proc.kill = mark_kill
+        proc.wait = gated_wait
+        return proc
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", ObservingTempDir)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", observing_spawn)
+
+    async def scenario():
+        async def run():
+            async with codex_text.control_session(str(control), tmp_path):
+                while not started.exists():
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(30)
+
+        task = asyncio.create_task(run())
+        while not started.exists():
+            await asyncio.sleep(0.01)
+        cwd_path = pathlib.Path(cwd_file.read_text())
+        pid = int(pid_file.read_text())
+
+        task.cancel()
+        await asyncio.wait_for(final_wait_entered.wait(), 5)
+        # Repeatedly cancel while blocked inside the final post-SIGKILL proc.wait().
+        task.cancel()
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert not task.done(), "control_session exited before final proc.wait() completed"
+        assert cwd_path.exists(), "temp directory removed before final proc.wait() completed"
+
+        allow_final_wait.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+
+        assert cleanup_observations and cleanup_observations[0][0] is not None
+        assert not cwd_path.exists()
+        _assert_pid_reaped(pid)
+
+    asyncio.run(scenario())

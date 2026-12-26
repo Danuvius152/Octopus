@@ -53,7 +53,7 @@ it.each(["first", "second", "new"])("sends the exact %s connection target from t
     const card = screen.getByText(`${selected} connection`).closest(".connector-item")!;
     fireEvent.click(within(card as HTMLElement).getByRole("button", { name: "Reconnect →" }));
   }
-  await screen.findByText("Waiting for sign-in in the opened tab…");
+  await screen.findByText("Waiting for sign-in…");
   expect(requests).toEqual([{
     kind: "fake", label: null, ...(selected === "new" ? {} : { installation_id: selected }),
   }]);
@@ -159,7 +159,7 @@ it("a lost cancel receipt reports unknown and checks for actual installation cha
   render(<ConnectorsPage onToggleSidebar={() => {}} />);
   fireEvent.click(screen.getByRole("button", { name: "+ New Connector" }));
   fireEvent.click(await screen.findByRole("button", { name: "Connect" }));
-  await screen.findByText("Waiting for sign-in in the opened tab…");
+  await screen.findByText("Waiting for sign-in…");
   fireEvent.click(screen.getByRole("button", { name: "Close" }));
   expect(await screen.findByText(/Connection outcome is unknown/)).toHaveTextContent("Connection lost");
   await waitFor(() => expect(screen.getByText("Saved account")).toBeInTheDocument());
@@ -208,7 +208,7 @@ it.each(["success", "error"])("a retired %s receipt checks installations without
   saved = true;
   await act(async () => oldCancel.resolve(Response.json({ status, message: "Local connection saving is unconfirmed" })));
   await waitFor(() => expect(screen.getByText("Saved account")).toBeInTheDocument());
-  expect(screen.getByRole("dialog")).toHaveTextContent("Waiting for sign-in in the opened tab…");
+  expect(screen.getByRole("dialog")).toHaveTextContent("Waiting for sign-in…");
   expect(screen.queryByText("Local connection saving is unconfirmed")).toBeNull();
 });
 
@@ -253,7 +253,7 @@ it.each([401, 404])("HTTP %s from cancel is an unknown outcome rather than cance
   render(<ConnectorsPage onToggleSidebar={() => {}} />);
   fireEvent.click(screen.getByRole("button", { name: "+ New Connector" }));
   fireEvent.click(await screen.findByRole("button", { name: "Connect" }));
-  await screen.findByText("Waiting for sign-in in the opened tab…");
+  await screen.findByText("Waiting for sign-in…");
   fireEvent.click(screen.getByRole("button", { name: "Close" }));
   expect(await screen.findByText(/Connection outcome is unknown/)).toHaveTextContent(`HTTP ${status}`);
   expect(screen.getByRole("dialog")).toBeVisible();

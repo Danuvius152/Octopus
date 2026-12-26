@@ -1,14 +1,27 @@
 """Rebuildable exact original-material hashes; current files decide reuse."""
 
 import json
+import os
+import sqlite3
+from typing import Any
 
-from . import material_proof, origins
+from . import (
+    extract as extraction_rules,
+)
+from . import (
+    material_proof,
+    origins,
+    portable_metadata,
+    search_index,
+)
+from .extract import SUPPORTED
 from .formats import is_markdown_maintenance
 from .sections import original_text
 from .store import (
     WikiError,
     asset_reason,
-    read_document_bytes,
+    observation_stamp,
+    read_regular_document,
     require_document_bytes,
     revision,
 )
@@ -98,6 +111,63 @@ def find(store, raw, *, markdown_only=False):
     return _find_current(store, raw, markdown_only=markdown_only)
 
 
+def _matches_raw(db: sqlite3.Connection, row: sqlite3.Row, live: bytes, raw: bytes) -> bool:
+    owned = db.execute(
+        "SELECT regions FROM managed_notes WHERE path=?", (row["path"],)
+    ).fetchone()
+    return current_material(
+        db, row, live, owned[0] if owned else None, verify_history=True,
+    ) == raw
+
+
+def _verified_snapshot(
+    db: sqlite3.Connection,
+    store: Any,
+    candidate: sqlite3.Row,
+    stat: os.stat_result,
+    live_digest: str,
+) -> sqlite3.Row | None:
+    path = candidate["path"]
+    row = db.execute("SELECT * FROM documents WHERE path=?", (path,)).fetchone()
+    identity = db.execute(
+        "SELECT id,file_key FROM document_identities WHERE path=?", (path,)
+    ).fetchone()
+    if (
+        row is None
+        or identity is None
+        or row["id"] != candidate["doc_id"]
+        or identity["id"] != candidate["doc_id"]
+        or identity["file_key"] != store.file_key(stat)
+        or row["revision"] != live_digest
+        or row["signature"] != f"{stat.st_mtime_ns}:{stat.st_size}:v3"
+    ):
+        return None
+    metadata = json.loads(row["metadata"])
+    if (
+        metadata.get("resource_error")
+        or not extraction_rules.current(path, metadata)
+        or metadata.get("metadata_validation_version") != portable_metadata.VERSION
+    ):
+        return None
+    origin_state = origins.get(db, row["id"])
+    if origin_state is not None and origin_state.get("revision") != live_digest:
+        return None
+    if not search_index.current(db, row):
+        return None
+    cat = db.execute("SELECT pending FROM catalog_state WHERE singleton=1").fetchone()
+    if (
+        (cat and cat[0])
+        or db.execute("SELECT 1 FROM catalog_dirty LIMIT 1").fetchone() is not None
+        or db.execute("SELECT 1 FROM wiki_uid_dirty LIMIT 1").fetchone() is not None
+    ):
+        return None
+    return row
+
+
+class _CandidateChanged(Exception):
+    """Roll back the entire derived projection before checking another file."""
+
+
 def _find_current(store, raw, *, markdown_only):
     with store.connect() as db:
         candidates = db.execute(
@@ -109,19 +179,32 @@ def _find_current(store, raw, *, markdown_only):
         if markdown_only and not is_markdown_maintenance(path):
             continue
         try:
+            file_path = store.path(path)
+            if not file_path.is_file() or file_path.suffix.lower() not in SUPPORTED:
+                continue
+            live, stat = read_regular_document(file_path, label=path)
+            stamp = observation_stamp(stat)
+            live_digest = revision(live)
             with store.connect() as db:
-                row = store._index(db, path)
-                live = read_document_bytes(store.path(path), label=path)
-                if row["id"] != candidate["doc_id"] or revision(live) != row["revision"]:
+                row = _verified_snapshot(db, store, candidate, stat, live_digest)
+                if row is not None and not _matches_raw(db, row, live, raw):
                     continue
-                owned = db.execute(
-                    "SELECT regions FROM managed_notes WHERE path=?", (path,)
-                ).fetchone()
-                matches = current_material(db, row, live, owned[0] if owned else None, verify_history=True) == raw
-        except (FileNotFoundError, WikiError) as exc:
+            if row is None:
+                with store.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if observation_stamp(file_path.lstat()) != stamp:
+                        continue
+                    row = store._index(db, path, raw=live)
+                    matched = (row["id"] == candidate["doc_id"] and live_digest == row["revision"]
+                               and _matches_raw(db, row, live, raw))
+                    if observation_stamp(file_path.lstat()) != stamp:
+                        raise _CandidateChanged
+                if not matched:
+                    continue
+            if observation_stamp(file_path.lstat()) == stamp:
+                return store.public(row, raw=live)
+        except (_CandidateChanged, FileNotFoundError, WikiError) as exc:
             if isinstance(exc, WikiError) and exc.status not in {404, 413}:
                 raise
             continue
-        if matches:
-            return store.public(row)
     return None

@@ -35,7 +35,7 @@ it.each([
   render(<ConnectorsPage onToggleSidebar={() => {}} />);
   fireEvent.click(screen.getByRole("button", { name: "+ New Connector" }));
   fireEvent.click(await screen.findByRole("button", { name: "Connect" }));
-  await screen.findByText("Waiting for sign-in in the opened tab…");
+  await screen.findByText("Waiting for sign-in…");
   vi.mocked(api.fetchInstallations).mockReturnValueOnce(read.promise);
   fireEvent.click(screen.getByRole("button", { name: "Close" }));
   await waitFor(() => expect(api.fetchInstallations).toHaveBeenCalledTimes(2));
@@ -58,7 +58,7 @@ it.each(["success", "cancelled"] as const)("waits for authoritative %s when clos
   const view = render(<ConnectorsPage onToggleSidebar={() => {}} />);
   fireEvent.click(view.container.querySelector(".btn-connector-add")!);
   fireEvent.click(await screen.findByRole("button", { name: "Connect" }));
-  await screen.findByText("Waiting for sign-in in the opened tab…");
+  await screen.findByText("Waiting for sign-in…");
   fireEvent.click(screen.getByRole("button", { name: "Close" }));
   await screen.findByText("Confirming connection cancellation…");
   expect(api.cancelConnectorOAuth).toHaveBeenCalledWith("oauth-account", "original-login");
@@ -81,7 +81,7 @@ it.each(["waiting", "cancelling"] as const)("disables mutation buttons while OAu
   fireEvent.click(view.container.querySelector(".btn-connector-add")!);
   const connectButtons = await screen.findAllByRole("button", { name: "Connect" });
   fireEvent.click(connectButtons[0]);
-  await screen.findByText("Waiting for sign-in in the opened tab…");
+  await screen.findByText("Waiting for sign-in…");
   if (phase === "cancelling") {
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     await screen.findByText("Confirming connection cancellation…");
@@ -101,7 +101,7 @@ it.each(["waiting", "cancelling"] as const)("disables mutation buttons while OAu
   expect(screen.queryByLabelText("Client ID")).toBeNull();
   expect(screen.queryByLabelText("Slug")).toBeNull();
   expect(
-    screen.getByText(phase === "waiting" ? "Waiting for sign-in in the opened tab…" : "Confirming connection cancellation…"),
+    screen.getByText(phase === "waiting" ? "Waiting for sign-in…" : "Confirming connection cancellation…"),
   ).toBeVisible();
 
   if (phase === "cancelling") {
@@ -160,12 +160,12 @@ it("adopts the first server dispatch generation during cold start and still reti
   render(<ConnectorsPage onToggleSidebar={() => {}} />);
   fireEvent.click(screen.getByRole("button", { name: "+ New Connector" }));
   fireEvent.click(await screen.findByRole("button", { name: "Connect" }));
-  await screen.findByText("Waiting for sign-in in the opened tab…");
+  await screen.findByText("Waiting for sign-in…");
 
   act(() => {
     useSessionStore.setState({ dispatchGeneration: "service-1", retiredDispatchGenerations: [] });
   });
-  expect(screen.getByText("Waiting for sign-in in the opened tab…")).toBeVisible();
+  expect(screen.getByText("Waiting for sign-in…")).toBeVisible();
   expect(api.cancelConnectorOAuth).not.toHaveBeenCalled();
 
   act(() => {
@@ -187,7 +187,7 @@ it("retires cold-start OAuth when retiredDispatchGenerations becomes non-empty",
   render(<ConnectorsPage onToggleSidebar={() => {}} />);
   fireEvent.click(screen.getByRole("button", { name: "+ New Connector" }));
   fireEvent.click(await screen.findByRole("button", { name: "Connect" }));
-  await screen.findByText("Waiting for sign-in in the opened tab…");
+  await screen.findByText("Waiting for sign-in…");
 
   act(() => {
     useSessionStore.setState({ dispatchGeneration: null, retiredDispatchGenerations: ["service-old"] });
@@ -196,17 +196,16 @@ it("retires cold-start OAuth when retiredDispatchGenerations becomes non-empty",
   expect(screen.queryByRole("dialog")).toBeNull();
 });
 
-it.each([
-  { blocked: true, guidance: "Pop-up was blocked by your browser." },
-  { blocked: false, guidance: "Tab didn't open?" },
-])("renders a clickable manual sign-in link in waiting state (popupBlocked=$blocked)", async ({ blocked, guidance }) => {
-  vi.spyOn(window, "open").mockReturnValue(blocked ? null : ({} as Window));
+it.each([true, false])("offers manual sign-in without inferring whether a tab opened (null handle: %s)", async (noHandle) => {
+  vi.spyOn(window, "open").mockReturnValue(noHandle ? null : ({} as Window));
   render(<ConnectorsPage onToggleSidebar={() => {}} />);
   fireEvent.click(screen.getByRole("button", { name: "+ New Connector" }));
   fireEvent.click(await screen.findByRole("button", { name: "Connect" }));
-  await screen.findByText("Waiting for sign-in in the opened tab…");
+  await screen.findByText("Waiting for sign-in…");
 
-  expect(screen.getByText(new RegExp(guidance))).toBeVisible();
+  expect(window.open).toHaveBeenCalledExactlyOnceWith("https://fake.test/auth", "_blank", "noopener,noreferrer");
+  expect(screen.getByText("If the tab didn’t open, use this link.")).toBeVisible();
+  expect(screen.queryByText(/blocked/i)).toBeNull();
   const link = screen.getByRole("link", { name: "Open sign-in page" });
   expect(link).toHaveAttribute("href", "https://fake.test/auth");
   expect(link).toHaveAttribute("target", "_blank");

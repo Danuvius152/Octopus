@@ -17,9 +17,14 @@ POLICY = {
 }
 
 
+def _utc(value: datetime | None) -> datetime:
+    if value is None:
+        return datetime.now(UTC)
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
 def timestamp(value):
-    parsed = datetime.fromisoformat(value)
-    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed
+    return _utc(datetime.fromisoformat(value))
 
 
 def snapshot_id(value):
@@ -73,7 +78,7 @@ def retire(history, identifier, reason):
 
 
 def collect(history, now=None):
-    now = now or datetime.now(UTC)
+    now = _utc(now)
     ordinary_cutoff = now - timedelta(days=POLICY["history_days"])
     conflict_cutoff = now - timedelta(days=POLICY["unresolved_conflict_days"])
     with history.locked():

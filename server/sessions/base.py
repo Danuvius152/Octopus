@@ -880,8 +880,6 @@ class SessionManagerBase:
     _MAX_RECOVERY_ATTEMPTS = 1
     _MAX_TRANSIENT_RETRIES = 2
     _TRANSIENT_RETRY_BASE_DELAY = 1.0  # seconds; doubles each attempt
-    _MAX_BROWSER_RESTORATIONS = 1024
-    _MAX_DELIVERY_RECEIPTS = 256
     _OAUTH_REFRESH_LEEWAY_SEC = 300
     _BACKEND_DISPLAY = {"claude-code": "Claude Code", "codex": "Codex", "antigravity-cli": "Antigravity"}
     AUTO_ANSWER_TEXT = (
@@ -1155,49 +1153,6 @@ class SessionManagerBase:
 
     def remove_request_complete(self, key: str) -> None:
         self._completion_callbacks.pop(key, None)
-
-    def _unsettled_schedule_deliveries(self) -> set[str]:
-        runner = self._schedule_runner
-        if runner is None:
-            return set()
-        return runner.unsettled_delivery_ids()
-
-    def _prune_delivery_receipts(self, session: Session) -> None:
-        limit = self._MAX_DELIVERY_RECEIPTS
-        if len(session._delivery_receipts) <= limit:
-            return
-        unsettled_schedules = self._unsettled_schedule_deliveries()
-        settled = [
-            delivery_id
-            for delivery_id, receipt in session._delivery_receipts.items()
-            if delivery_id not in unsettled_schedules
-            and receipt._completion.done()
-            and (receipt.execution is None or receipt.execution.driver_state != "pending")
-        ]
-        excess = len(settled) - limit
-        for delivery_id in settled[:max(0, excess)]:
-            session._delivery_receipts.pop(delivery_id, None)
-
-    def _watch_delivery_receipt_retention(
-        self, session: Session, delivery_id: str, receipt: SubmissionReceipt,
-    ) -> None:
-        def on_settled(_done: asyncio.Future[Any]) -> None:
-            if session._delivery_receipts.get(delivery_id) is receipt:
-                session._delivery_receipts.pop(delivery_id, None)
-                session._delivery_receipts[delivery_id] = receipt
-            self._prune_delivery_receipts(session)
-
-        def on_completed(_done: asyncio.Future[RequestCompletion]) -> None:
-            if receipt.execution is not None and receipt.execution.driver_state == "pending":
-                receipt.execution._driver.add_done_callback(on_settled)
-            else:
-                on_settled(_done)
-
-        self._prune_delivery_receipts(session)
-        if receipt._completion.done():
-            on_completed(receipt._completion)
-        else:
-            receipt._completion.add_done_callback(on_completed)
 
     def _audience(self, message: dict, user_id: str | None) -> str | None:
         """Whose frame this is, or None for one that belongs to the install.

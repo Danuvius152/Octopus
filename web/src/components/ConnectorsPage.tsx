@@ -422,9 +422,9 @@ export function ConnectorsPage({
 
               {flow.kind === "waiting" && (
                 <div className="space-y-1 text-sm text-muted-foreground">
-                  <p>Waiting for sign-in in the opened tab…</p>
+                  <p>Waiting for sign-in…</p>
                   <p>
-                    {flow.popupBlocked ? "Pop-up was blocked by your browser. " : "Tab didn't open? "}
+                    If the tab didn’t open, use this link.{" "}
                     <a
                       href={flow.authorizeUrl}
                       target="_blank"

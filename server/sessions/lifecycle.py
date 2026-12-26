@@ -870,6 +870,7 @@ class LifecycleMixin(SessionManagerBase):
                 agent_id, name, working_dir, credential_id, origin, backend,
                 persist=False, session_id=sid,
             )
+            get_harness(session.backend).validate_resume_id(claude_session_id)
             session.claude_session_id = claude_session_id
             detail = SessionDetail(
                 **session_info(session, message_count).model_dump(),
@@ -1281,29 +1282,26 @@ class LifecycleMixin(SessionManagerBase):
         if tasks:
             await asyncio.gather(*(asyncio.shield(task) for task in tasks), return_exceptions=True)
 
-    async def _browser_restore_target(self, session_id: str, user_id: str | None) -> dict[str, Any]:
+    async def _browser_restore_target(
+        self, session_id: str, user_id: str | None, request: SessionRestoreRequest | None,
+    ) -> RestoreOperation | dict[str, Any]:
+        """Prefer original proof, even if the target disappeared during the binding read."""
+        def original() -> RestoreOperation | None:
+            if request is None or request.service_generation != self._dispatch_generation:
+                return None
+            record = self._browser_restorations.get(request.operation_id)
+            if record is not None and (record.actor, record.session_id) != (user_id, session_id):
+                raise RestoreRefused("Restore identity not found", 404)
+            return record
+
+        if (record := original()) is not None:
+            return record
         binding = await self.db.get_session_binding(session_id) if self.db else None
+        if (record := original()) is not None:
+            return record
         if binding is None or user_id is not None and binding["user_id"] != user_id:
             raise RestoreRefused("Session not found", 404)
         return binding
-
-    def _prune_browser_restorations(self) -> None:
-        limit = self._MAX_BROWSER_RESTORATIONS
-        if len(self._browser_restorations) <= limit:
-            return
-        terminal_ids = [
-            op_id for op_id, rec in self._browser_restorations.items()
-            if rec.state != "running" and rec.task is None
-        ]
-        excess = len(terminal_ids) - limit
-        for op_id in terminal_ids[:max(0, excess)]:
-            self._browser_restorations.pop(op_id, None)
-
-    def _browser_restore_record(self, session_id: str, user_id: str | None, operation_id: str) -> RestoreOperation | None:
-        record = self._browser_restorations.get(operation_id)
-        if record is not None and (record.actor, record.session_id) != (user_id, session_id):
-            raise RestoreRefused("Restore identity not found", 404)
-        return record
 
     def _browser_restore_status(self, operation_id: str | None, record: RestoreOperation | None,
                                 state: str = "not_registered") -> SessionRestoreStatus:
@@ -1315,11 +1313,7 @@ class LifecycleMixin(SessionManagerBase):
 
     async def browser_restore_status(self, session_id: str, user_id: str | None,
                                      request: SessionRestoreRequest | None = None, *, seal: bool = False) -> SessionRestoreStatus:
-        if request is not None and request.service_generation == self._dispatch_generation:
-            record = self._browser_restore_record(session_id, user_id, request.operation_id)
-            if record is not None:
-                return self._browser_restore_status(request.operation_id, record)
-        await self._browser_restore_target(session_id, user_id)
+        target = await self._browser_restore_target(session_id, user_id, request)
         if request is None:
             operation_id = self._active_browser_restorations.get((user_id, session_id))
             record = self._browser_restorations.get(operation_id) if operation_id else None
@@ -1328,67 +1322,59 @@ class LifecycleMixin(SessionManagerBase):
             return self._browser_restore_status(request.operation_id, None,
                 "generation_retired" if self._restore_previous_writers_retired else "generation_unknown")
         # Registration and sealing linearize here, after the last storage await.
-        record = self._browser_restore_record(session_id, user_id, request.operation_id)
+        record = target if isinstance(target, RestoreOperation) else None
         if record is None and seal:
             record = RestoreOperation(user_id, session_id, request.service_generation, "sealed")
             self._browser_restorations[request.operation_id] = record
-            self._prune_browser_restorations()
         return self._browser_restore_status(request.operation_id, record)
 
     async def browser_restore(self, session_id: str, user_id: str | None,
                                request: SessionRestoreRequest) -> SessionRestoreStatus:
-        if request.service_generation != self._dispatch_generation:
-            await self._browser_restore_target(session_id, user_id)
+        same_generation_at_entry = request.service_generation == self._dispatch_generation
+        target = await self._browser_restore_target(session_id, user_id, request)
+        if not same_generation_at_entry:
             raise RestoreRefused("Restore service generation changed; confirm the original identity", 409)
-        record = self._browser_restore_record(session_id, user_id, request.operation_id)
-        if record is None:
-            binding = await self._browser_restore_target(session_id, user_id)
-            # No await separates readiness, shutdown/generation checks and
-            # registration. Internal task returns keep their distinct admission.
+        if isinstance(target, RestoreOperation):
+            record = target
+        else:
+            # Only new registrations require open admission. No await before task ownership.
             if (self._input_state != "ready" or self._admission_closed
                     or request.service_generation != self._dispatch_generation):
                 raise RestoreRefused("Browser restoration admission is closed", 503)
-            record = self._browser_restore_record(session_id, user_id, request.operation_id)
-            if record is None:
-                record = RestoreOperation(user_id, session_id, request.service_generation, "running")
-                self._browser_restorations[request.operation_id] = record
-                self._prune_browser_restorations()
-                if (user_id, session_id) in self._active_browser_restorations:
-                    record.state, record.status_code, record.message = "finished", 409, "Another restoration is still running"
-                    self._prune_browser_restorations()
-                else:
-                    self._active_browser_restorations[user_id, session_id] = request.operation_id
+            agent_id = target["agent_id"]
+            record = RestoreOperation(user_id, session_id, request.service_generation, "running")
+            self._browser_restorations[request.operation_id] = record
+            if (user_id, session_id) in self._active_browser_restorations:
+                record.state, record.status_code, record.message = "finished", 409, "Another restoration is still running"
+            else:
+                self._active_browser_restorations[user_id, session_id] = request.operation_id
 
-                    async def run() -> tuple[int, str] | None:
-                        try:
-                            async with self.agent_operation(binding["agent_id"], creates_session=False):
-                                await self._unarchive_session(session_id, user_id)
-                            return None
-                        except ValueError as error:
-                            return 404, str(error)
-                        except ForkError as error:
-                            return error.status_code, str(error)
-                        except Exception:
-                            return 500, "Restoration could not finish. Confirm the current session state."
+                async def run() -> tuple[int, str] | None:
+                    try:
+                        async with self.agent_operation(agent_id, creates_session=False):
+                            await self._unarchive_session(session_id, user_id)
+                        return None
+                    except ValueError as error:
+                        return 404, str(error)
+                    except ForkError as error:
+                        return error.status_code, str(error)
+                    except Exception:
+                        return 500, "Restoration could not finish. Confirm the current session state."
 
-                    task = asyncio.create_task(run(), name=f"browser-restore-{session_id}")
-                    record.task = task
-                    original = record
+                task = asyncio.create_task(run(), name=f"browser-restore-{session_id}")
+                record.task = task
+                original = record
 
-                    def ended(done: asyncio.Task[tuple[int, str] | None]) -> None:
-                        result = (500, "Restoration ended without a confirmed result") if done.cancelled() else done.result()
-                        original.state, original.task = "finished", None
-                        if result is not None:
-                            original.status_code, original.message = result
-                        if self._active_browser_restorations.get((user_id, session_id)) == request.operation_id:
-                            self._active_browser_restorations.pop((user_id, session_id))
-                        if self._browser_restorations.get(request.operation_id) is original:
-                            self._browser_restorations.pop(request.operation_id, None)
-                            self._browser_restorations[request.operation_id] = original
-                        self._prune_browser_restorations()
+                def ended(done: asyncio.Task[tuple[int, str] | None]) -> None:
+                    result = (500, "Restoration ended without a confirmed result") if done.cancelled() else done.result()
+                    original.state, original.task = "finished", None
+                    if result is not None:
+                        original.status_code, original.message = result
+                    if self._active_browser_restorations.get((user_id, session_id)) == request.operation_id:
+                        self._active_browser_restorations.pop((user_id, session_id))
 
-                    task.add_done_callback(ended)
-                    self._own_task(task)
+                task.add_done_callback(ended)
+                self._own_task(task)
         if record.task is not None:
             await asyncio.shield(record.task)
         return self._browser_restore_status(request.operation_id, record)

@@ -34,6 +34,11 @@ request's saved terminal. One SQLite write clears the matching
 later request in the same conversation can continue independently. A healthy
 writer refusal retries settlement under the same identity.
 
+After settlement, the live Session releases the matching delivery receipt.
+If its original driver is still pending, including during preparation, release
+waits for that driver to finish and checks that the same receipt still owns
+the delivery. A later request cannot stand in for that driver.
+
 The v17 periodic writer could leave a trigger time and a conversation link
 from different fires. Their legacy records display the saved time and an
 unverified conversation link separately with the outcome unknown. Later
@@ -126,6 +131,9 @@ replacement instead of disabling it. Unknown add-job or storage errors remain
 registration failures, not timing refusals. The list-change notification is attempted only after successful
 reconciliation, so that failure can leave browsers unaware of the saved change.
 
+The retry delays for one-shot admission recovery, recurring admission recovery
+and settlement all wake on the same shutdown signal. Waking ends the delay
+without starting a fresh retry budget or changing the original fire identity.
 Shutdown closes new control and fire admission and pauses launches, while already
 owned controls may still register their committed definitions. It joins these
 controls before destroying APScheduler, then joins the original captured callback

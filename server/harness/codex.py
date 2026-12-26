@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
 import os
 import re
+import stat
 import sys
 import tomllib
 from pathlib import Path
@@ -428,11 +430,24 @@ async def _cleanup_legacy_fork(
     # The caller minted this id for the incomplete fork, so exact id suffixes
     # identify its artifacts without reading a possibly unreadable transcript.
     # Include the old filename format for copies made by earlier versions.
-    if not sessions.is_dir():
-        return
+    try:
+        st = os.stat(sessions)
+    except FileNotFoundError:
+        try:
+            os.lstat(sessions)
+        except FileNotFoundError:
+            return
+        raise
+    if not stat.S_ISDIR(st.st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(sessions))
     exact_legacy = f"rollout-fork-{safe_hint}.jsonl"
     suffix = f"-{safe_hint}.jsonl"
-    for root, _, files in os.walk(sessions, followlinks=False):
+
+    def _raise_walk_error(error: OSError) -> None:
+        logger.error("fork %s: failed to scan Codex rollout store %s", fork_id, sessions, exc_info=error)
+        raise error
+
+    for root, _, files in os.walk(sessions, onerror=_raise_walk_error, followlinks=False):
         for name in files:
             if name != exact_legacy and not (
                 name.endswith(suffix) and _LEGACY_ROLLOUT_TIMESTAMP.fullmatch(name[:-len(suffix)]) is not None

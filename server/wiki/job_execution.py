@@ -344,6 +344,7 @@ def reconcile_cancelled_effects(jobs, captured, *, manager):
                 if output["path"] != receipt["path"]:
                     raise WikiError("Original output path or identity changed", 409)
                 with jobs.store.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
                     jobs.settle_index(db, job["id"], output)
                 checked[output["id"]] = output["revision"]
                 if receipt["operation"] == "ingest":

@@ -1355,6 +1355,7 @@ class WikiJobs:
                 if operation in {"save", "organize"} and output["stale"]:
                     raise WikiError("Published output or its cited sources changed; review the existing publication", 409)
                 with self.store.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
                     self.settle_index(db, job_id, output)
             except WikiError as exc:
                 item.update(status="attention", index_complete=False,
@@ -1432,6 +1433,7 @@ class WikiJobs:
                     exact = " AND json_extract(r.details,'$.execution.request_id')=? AND json_extract(r.details,'$.execution.session_id')=? AND json_extract(r.details,'$.execution.attempt')=?"
                     parameters = (reference["request_id"], reference.get("session_id"), reference.get("attempt"))
                 with self.store.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
                     # Only B's original creation or a later primary review of B
                     # can settle it. Auxiliary navigation receipts prove neither.
                     receipt = db.execute("""SELECT r.*,c.status AS change_status,p.indexed FROM operation_receipts r

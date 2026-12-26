@@ -1043,6 +1043,7 @@ class TurnsMixin(SessionManagerBase):
 
     async def _remember_resume_id(self, session: Session, resume_id: str | None) -> None:
         """Persist the engine-side conversation id this session resumes from."""
+        get_harness(session.backend).validate_resume_id(resume_id)
         if resume_id is not None and session._run.request and session._run.request.source == "handoff":
             # An opening handoff records its native binding with input evidence.
             return

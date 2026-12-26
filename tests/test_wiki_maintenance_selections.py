@@ -324,3 +324,80 @@ async def test_retention_collect_cleans_expired_unaccepted_selections_only(clien
     assert expired_items == 0
     assert accepted_sel["id"] in remaining
     assert unexpired_sel["id"] in remaining
+
+
+async def test_cleanup_and_retention_compare_timestamps_in_utc(client, tmp_path):
+    from datetime import UTC, timezone
+
+    from server.wiki import maintenance_selections
+    from server.wiki.history import WikiHistory
+
+    _, _, jobs = await prepare(client, tmp_path, FILES)
+    sel_accepted = await select(client, limit=1)
+    queued = await client.post("/api/wiki/maintain", headers=client.headers,
+                               json=submission(sel_accepted, sel_accepted["items"][0]))
+    assert queued.status_code == 200, queued.text
+    sel_target = await select(client, limit=1)
+    with jobs.store.connect() as db:
+        expires_raw = db.execute("SELECT expires_at FROM maintenance_selections WHERE id=?",
+                                 (sel_target["id"],)).fetchone()[0]
+    expires_utc = datetime.fromisoformat(expires_raw).astimezone(UTC)
+
+    # Also verify operation_receipts 30-day protection under positive/negative offsets and naive UTC.
+    from server.wiki import retention
+
+    receipt_time = expires_utc - timedelta(days=retention.POLICY["history_days"])
+    with jobs.store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(
+            "INSERT INTO operation_receipts(id, job_id, item_doc, doc_id, path, input_revision, output_revision, operation, reason, change_id, created_at, details) "
+            "VALUES('r-utc','j-utc',NULL,'d-utc','Library/a.md',NULL,'hash-protected-utc','no_change','test',NULL,?, '{}')",
+            (receipt_time.isoformat(),),
+        )
+    history = WikiHistory(jobs.store)
+    (history.blobs / "hash-protected-utc").parent.mkdir(parents=True, exist_ok=True)
+    blob_name = "a" * 64
+    with jobs.store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("UPDATE operation_receipts SET output_revision=? WHERE id='r-utc'", (blob_name,))
+    (history.blobs / blob_name).write_bytes(b"protected-receipt-blob")
+
+    def variants(instant: datetime) -> list[datetime]:
+        return [
+            instant.astimezone(UTC),
+            instant.astimezone(timezone(timedelta(hours=8))),
+            instant.astimezone(timezone(timedelta(hours=-5))),
+            instant.astimezone(UTC).replace(tzinfo=None),
+        ]
+
+    # 1s before expiry: nothing is deleted by either direct cleanup or retention.collect.
+    for variant in variants(expires_utc - timedelta(seconds=1)):
+        with jobs.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            assert maintenance_selections.cleanup(db, now=variant) == 0
+        res = history.cleanup(now=variant)
+        assert res["expired_selections"] == 0
+        assert (history.blobs / blob_name).is_file()
+
+    # Exact expiry boundary: target selection IS cleaned; accepted selection and receipt blob stay protected.
+    for variant in variants(expires_utc):
+        with jobs.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            removed = maintenance_selections.cleanup(db, now=variant)
+            db.rollback()
+        assert removed == 1, f"expected exact expiry removal for {variant!r}"
+
+    res_at = history.cleanup(now=expires_utc.astimezone(timezone(timedelta(hours=8))))
+    assert res_at["expired_selections"] == 1
+    assert (history.blobs / blob_name).is_file()
+    with jobs.store.connect() as db:
+        remaining = {row[0] for row in db.execute("SELECT id FROM maintenance_selections")}
+    assert sel_target["id"] not in remaining
+    assert sel_accepted["id"] in remaining
+
+    # 1s after 30-day boundary (with -05:00 offset): receipt blob is no longer protected.
+    after_receipt = (receipt_time + timedelta(days=retention.POLICY["history_days"], seconds=1)).astimezone(
+        timezone(timedelta(hours=-5))
+    )
+    history.cleanup(now=after_receipt)
+    assert not (history.blobs / blob_name).exists()

@@ -14,7 +14,7 @@ from fastapi import FastAPI
 from server import codex_login, main
 from server import monitor as monitor_pkg
 from server.agent_manager import AgentManager
-from server.app_agent import AppAgentManager
+from server.app_agent import AppAgentError, AppAgentManager
 from server.app_backends import BackendSupervisor
 from server.applications import ApplicationManager
 from server.bg_tasks import BgTaskManager
@@ -290,6 +290,14 @@ async def test_scheduler_startup_failure_cleans_all_acquired_resources(service, 
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_partial_startup_failure_or_cancel_releases_started_owners(service, monkeypatch, stage, cancel):
     from server.monitor.store import MetricsStore
+    agent_stops = []
+    begin_shutdown = main.app_agent_manager.begin_shutdown
+
+    def record_stop():
+        agent_stops.append(service._admission_closed)
+        begin_shutdown()
+
+    monkeypatch.setattr(main.app_agent_manager, "begin_shutdown", record_stop)
     store = None
     error = asyncio.CancelledError(f"injected {stage}") if cancel else RuntimeError(f"injected {stage}")
     worker_task = None
@@ -328,6 +336,10 @@ async def test_partial_startup_failure_or_cancel_releases_started_owners(service
         async with main.app.router.lifespan_context(main.app):
             pytest.fail("injected startup must not serve")
     assert f"injected {stage}" in repr(failed.value)
+    if stage == "background":
+        assert not agent_stops
+    else:
+        assert agent_stops and not agent_stops[0]
     if stage != "background":
         assert store is not None and store._conn is None
     assert monitor_pkg.monitor is None
@@ -398,6 +410,64 @@ def synthetic_cli(monkeypatch, starts, code=None):
     monkeypatch.setattr(harness, "profile", process_profile(
         harness.profile, build_turn_argv=session_turn_argv(harness.profile, argv), new_driver=ClaudeDriver, can_steer=True, reusable=True,
     ))
+
+
+async def test_lifespan_seals_app_admission_before_draining_existing_turns(service, tmp_path, monkeypatch):
+    starts = []
+    synthetic_cli(monkeypatch, starts)
+    agents = main.app_agent_manager
+    busy, running = asyncio.Event(), asyncio.Event()
+    async with main.app.router.lifespan_context(main.app):
+        db = service.db
+        await create_account(db, extra_roots=[tmp_path])
+        agent = await db.get_system_agent()
+        now = datetime.now(UTC).isoformat()
+        await db.save_application(app_id="chat", name="Chat", app_dir=str(tmp_path / "chat"), created_at=now,
+                                  updated_at=now, user_id=agent["user_id"], agent_id=agent["id"])
+        row = await db.get_application("chat")
+        active, occupied = [
+            await service.create_session(agent["id"], name, str(tmp_path), origin="app", app_id="chat", backend="codex")
+            for name in ("active", "occupied")
+        ]
+
+        async def observe(event):
+            if event.get("type") == "assistant_text" and event.get("session_id") == active.id:
+                running.set()
+
+        service.on_broadcast("running", observe)
+        turn = await agents.begin_turn(row, conversation_id=active.id, message="keep running")
+        await asyncio.wait_for(running.wait(), 5)
+        executing = service.session_is_executing
+
+        def is_busy(session):
+            if session is occupied:
+                busy.set()
+                return True
+            return executing(session)
+
+        monkeypatch.setattr(service, "session_is_executing", is_busy)
+        waiting = asyncio.create_task(agents.begin_turn(row, conversation_id=occupied.id, message="waiting"))
+        await asyncio.wait_for(busy.wait(), 2)
+        assert not waiting.done()
+        drain = service.drain_turns
+        observed = []
+
+        async def drain_after_observation():
+            try:
+                done, _ = await asyncio.wait({waiting, new}, timeout=1)
+                observed.append((len(done), turn.done.is_set(), len(agents.list_conversations("chat"))))
+            finally:
+                await drain()
+
+        monkeypatch.setattr(service, "drain_turns", drain_after_observation)
+        # Already runnable when lifespan yields to its first asynchronous cleanup.
+        new = asyncio.create_task(agents.begin_turn(row, message="new"))
+
+    results = await asyncio.gather(waiting, new, return_exceptions=True)
+    assert observed[0] == (2, False, 2)
+    assert all(isinstance(result, AppAgentError) and result.status_code == 503 for result in results)
+    assert turn.done.is_set() and len(starts) == 1
+    assert not agents.drain_blockers() and db._conn is None
 
 
 @pytest.mark.asyncio

@@ -258,3 +258,79 @@ async def test_slow_response_has_one_total_deadline_and_closes_after_waiter_canc
     assert not finished
     assert row["status"] == "active" and not row["needs_reconnect"]
     assert json.loads(decrypt(row["secret_encrypted"], key))["access_token"] == "expired"
+
+
+@pytest.mark.parametrize("loss", ["deleted", "null_dek", "empty_dek"])
+@pytest.mark.parametrize("entry", ["validation", "resolve"])
+async def test_post_precheck_account_or_key_loss_raises_binding_error(
+    refreshing, monkeypatch, caplog, loss, entry,
+):
+    from server.credential_bindings import CredentialBindingError
+
+    db, manager, owner, _key, resolve, _entered, _release, calls = refreshing
+    owner_username = owner["username"]
+    real_data_key_for = UserManager.data_key_for
+
+    async def lose_account_then_read(self, user_id):
+        if loss == "deleted":
+            async with self.db.transaction(write=True) as tx:
+                await tx.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        else:
+            value = None if loss == "null_dek" else ""
+            async with self.db.transaction(write=True) as tx:
+                await tx.execute("UPDATE users SET dek_wrapped = ? WHERE id = ?", (value, user_id))
+        return await real_data_key_for(self, user_id)
+
+    monkeypatch.setattr(UserManager, "data_key_for", lose_account_then_read)
+    with pytest.raises(CredentialBindingError) as exc:
+        if entry == "validation":
+            await manager.read_credential_for_validation("first", backend="claude-code", user_id=owner["id"])
+        else:
+            await resolve()
+    assert str(exc.value) == "Account is unavailable"
+    assert exc.value.__cause__ is None
+    assert calls == []
+    assert owner_username not in str(exc.value)
+    assert "has no data key" not in str(exc.value)
+    assert "no such account" not in str(exc.value)
+    assert owner_username not in caplog.text
+    if loss != "deleted":
+        row = await db.get_credential("first")
+        assert row is not None and not row["needs_reconnect"]
+
+
+@pytest.mark.parametrize("entry", ["validation", "resolve"])
+async def test_storage_error_during_data_key_read_propagates(refreshing, monkeypatch, entry):
+    import sqlite3
+
+    _db, manager, owner, _key, resolve, _entered, _release, calls = refreshing
+
+    async def fail_storage(self, user_id):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(UserManager, "data_key_for", fail_storage)
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        if entry == "validation":
+            await manager.read_credential_for_validation("first", backend="claude-code", user_id=owner["id"])
+        else:
+            await resolve()
+    assert calls == []
+
+
+@pytest.mark.parametrize("entry", ["validation", "resolve"])
+async def test_auth_401_user_error_during_data_key_read_is_preserved(refreshing, monkeypatch, entry):
+    from server.users import UserError
+
+    _db, manager, owner, _key, resolve, _entered, _release, calls = refreshing
+
+    async def fail_auth(self, user_id):
+        raise UserError("A current account is required for stored secrets", status_code=401)
+
+    monkeypatch.setattr(UserManager, "data_key_for", fail_auth)
+    with pytest.raises(UserError) as exc:
+        if entry == "validation":
+            await manager.read_credential_for_validation("first", backend="claude-code", user_id=owner["id"])
+        else:
+            await resolve()
+    assert exc.value.status_code == 401
+    assert calls == []

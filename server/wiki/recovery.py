@@ -249,7 +249,10 @@ class Permit:
 class Handle:
     def __init__(self, manager: RecoveryManager, metadata: Metadata) -> None:
         self.manager, self.metadata = manager, metadata
-        self.observer = VaultEvents.acquire(metadata.root, metadata.state, health=metadata.health)
+        try:
+            self.observer = VaultEvents.acquire(metadata.root, metadata.state, health=metadata.health)
+        except OSError as exc:
+            raise WikiError(f"Filesystem recovery observer unavailable: {exc}", 503) from exc
         self.recovery_id = ""
         self.permit: Permit | None = None
         self.handoff_permit: Permit | None = None
@@ -312,7 +315,10 @@ class Handle:
         if self.thread is not None:
             self.thread.join(10)
             if self.thread.is_alive():
-                raise WikiError("Filesystem recovery intake retirement remains unconfirmed", 503)
+                error = WikiError("Filesystem recovery intake retirement remains unconfirmed", 503)
+                # The thread can observe stop and exit after the caller returns.
+                self.error = error
+                raise error
             self.thread = None
 
     def close(self):
@@ -453,60 +459,82 @@ class RecoveryManager:
         with metadata.with_inbox() as (db, state, _):
             if ledger.active(db) is None and not (state["uncertain"] or state["armed_epoch"]):
                 raise WikiError("No uncertain filesystem history requires recovery", 409)
+        created = False
+        committed = False
         with self._lock:
             handle = self._handles.get(key)
             if handle is None:
                 handle = Handle(self, metadata)
                 self._handles[key] = handle
+                created = True
         h = handle
-        h.stop_pump()  # Keep the FD/watches; rotate the durable generation serially.
-        if h.store is not None:
-            h.store.close()
-            h.store = None
-        h.metadata = metadata
-        if h.observer.mode != "inotify" or h.observer._closed:
-            raise WikiError("Filesystem recovery requires a live continuous observer; ordinary access stays closed", 503)
-        with h.observer._lock, self.registry.registration_lock(metadata.user_id), metadata.with_inbox(write=True) as (db, state, pending):
-            metadata.check_binding()
-            previous = ledger.active(db)
-            if previous is None and not (state["uncertain"] or state["armed_epoch"]):
-                raise WikiError("No uncertain filesystem history requires recovery", 409)
-            if previous is not None and (previous["root"], previous["vault_id"]) != (str(metadata.root), metadata.config["vault_id"]):
-                raise WikiError("Filesystem recovery root or vault changed", 409)
-            evidence = {"filesystem": dict(state), "observer_epoch": h.observer.epoch,
-                        "root_generation": h.observer.root_generation,
-                        "previous_recovery": {key: previous[key] for key in ("id", "generation", "phase", "plan_hash", "mapping_receipt", "completion_receipt")} if previous else None,
-                        "pending_receipts": [{key: row[key] for key in ("seq", "batch_id", "payload_hash", "observer_epoch", "root_generation")}
-                                             for row, _ in pending]}
-            # Earlier plans/receipts remain in the immutable audit on replan.
-            # The same recovery ID advances a generation, never repeats an old mapping.
-            identifier = previous["id"] if previous else uuid.uuid4().hex
-            generation = previous["generation"] + 1 if previous else 1
-            fields = {"generation": generation, "registration": metadata.config["registration_generation"],
-                      "observer_epoch": h.observer.epoch, "root_generation": h.observer.root_generation,
-                      "phase": "prepared", "uncertainty_generation": 0, "cutoff": state["received_seq"],
-                      "plan_hash": None, "plan": None, "approved_hash": None, "evidence": ledger.encoded(evidence),
-                      "ledger_hash": None, "rebuild_cursor": 0, "mapping_receipt": None, "completion_receipt": None}
-            if previous:
-                ledger.audit(db, identifier, previous["generation"], "replan", {"previous": dict(previous)})
-                ledger.update(db, previous, **fields)
-            else:
-                fields = {"id": identifier, "vault_id": metadata.config["vault_id"], "root": str(metadata.root),
-                          "registration": metadata.config["registration_generation"], **fields, "updated_at": ledger.now()}
-                db.execute("INSERT INTO filesystem_recoveries(" + ",".join(fields) + ") VALUES(" + ",".join("?" for _ in fields) + ")", tuple(fields.values()))
-            ledger.audit(db, identifier, generation, "intake_start", evidence)
-            db.execute("UPDATE filesystem_state SET armed_epoch=NULL,uncertain=? WHERE singleton=1",
-                       (state["uncertain"] or "Interrupted reception retained for owner recovery",))
-        with h.observer._lock:
-            if h.permit:
-                h.permit.active = False
-            if h.handoff_permit:
-                h.handoff_permit.active = False
-            h.recovery_id, h.permit, h.handoff_permit = identifier, Permit(h, generation), None
-            h.error = None
-            h.observer.journal = EventInbox(metadata.db_path, metadata.root, metadata.config["vault_id"],
-                                            recovery=h.permit, health=self.health)
-            h.observer._uncertain_reason = None
+        try:
+            h.stop_pump()  # Keep the FD/watches; rotate the durable generation serially.
+            if h.store is not None:
+                h.store.close()
+                h.store = None
+            if h.observer.mode != "inotify" or h.observer._closed:
+                raise WikiError("Filesystem recovery requires a live continuous observer; ordinary access stays closed", 503)
+            with h.observer._lock, self.registry.registration_lock(metadata.user_id), metadata.with_inbox(write=True) as (db, state, pending):
+                metadata.check_binding()
+                previous = ledger.active(db)
+                if previous is None and not (state["uncertain"] or state["armed_epoch"]):
+                    raise WikiError("No uncertain filesystem history requires recovery", 409)
+                if previous is not None and (previous["root"], previous["vault_id"]) != (str(metadata.root), metadata.config["vault_id"]):
+                    raise WikiError("Filesystem recovery root or vault changed", 409)
+                evidence = {"filesystem": dict(state), "observer_epoch": h.observer.epoch,
+                            "root_generation": h.observer.root_generation,
+                            "previous_recovery": {key: previous[key] for key in ("id", "generation", "phase", "plan_hash", "mapping_receipt", "completion_receipt")} if previous else None,
+                            "pending_receipts": [{key: row[key] for key in ("seq", "batch_id", "payload_hash", "observer_epoch", "root_generation")}
+                                                 for row, _ in pending]}
+                # Earlier plans/receipts remain in the immutable audit on replan.
+                # The same recovery ID advances a generation, never repeats an old mapping.
+                identifier = previous["id"] if previous else uuid.uuid4().hex
+                generation = previous["generation"] + 1 if previous else 1
+                fields = {"generation": generation, "registration": metadata.config["registration_generation"],
+                          "observer_epoch": h.observer.epoch, "root_generation": h.observer.root_generation,
+                          "phase": "prepared", "uncertainty_generation": 0, "cutoff": state["received_seq"],
+                          "plan_hash": None, "plan": None, "approved_hash": None, "evidence": ledger.encoded(evidence),
+                          "ledger_hash": None, "rebuild_cursor": 0, "mapping_receipt": None, "completion_receipt": None}
+                if previous:
+                    ledger.audit(db, identifier, previous["generation"], "replan", {"previous": dict(previous)})
+                    ledger.update(db, previous, **fields)
+                else:
+                    fields = {"id": identifier, "vault_id": metadata.config["vault_id"], "root": str(metadata.root),
+                              "registration": metadata.config["registration_generation"], **fields, "updated_at": ledger.now()}
+                    db.execute("INSERT INTO filesystem_recoveries(" + ",".join(fields) + ") VALUES(" + ",".join("?" for _ in fields) + ")", tuple(fields.values()))
+                ledger.audit(db, identifier, generation, "intake_start", evidence)
+                db.execute("UPDATE filesystem_state SET armed_epoch=NULL,uncertain=? WHERE singleton=1",
+                           (state["uncertain"] or "Interrupted reception retained for owner recovery",))
+                # Mark before exit so an ambiguous commit error keeps the handle registered.
+                committed = True
+            h.metadata = metadata
+            with h.observer._lock:
+                if h.permit:
+                    h.permit.active = False
+                if h.handoff_permit:
+                    h.handoff_permit.active = False
+                h.recovery_id, h.permit, h.handoff_permit = identifier, Permit(h, generation), None
+                h.error = None
+                h.observer.journal = EventInbox(metadata.db_path, metadata.root, metadata.config["vault_id"],
+                                                recovery=h.permit, health=self.health)
+                h.observer._uncertain_reason = None
+        except BaseException as exc:
+            if created and not committed:
+                h.close()
+                with self._lock:
+                    if self._handles.get(key) is h:
+                        self._handles.pop(key, None)
+            elif not created and not committed:
+                if h.permit is not None and h.permit.active and h.observer.mode == "inotify" and not h.observer._closed:
+                    try:
+                        h.start()
+                    except BaseException:
+                        if h.error is None:
+                            h.error = exc
+                elif h.error is None:
+                    h.error = exc
+            raise
         h.start()  # Reception precedes any blocking/closing of normal Stores.
         self.registry.block(metadata.user_id)
         stat = metadata.root.stat()

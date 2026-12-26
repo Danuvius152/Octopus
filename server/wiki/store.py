@@ -53,6 +53,10 @@ class WikiError(Exception):
         self.response = response or {}
 
 
+class WikiDatabaseBusy(WikiError):
+    """Confirmed SQLite contention with the authority still healthy."""
+
+
 class RestorePublicationPending(WikiError):
     def __init__(self, change_id: str, receipt_id: str) -> None:
         super().__init__("History restore effect awaits verification", 409,
@@ -271,11 +275,13 @@ def vault_read(function):
             except (OSError, WikiError, sqlite3.DatabaseError) as error:
                 if function.__name__ != "refresh":
                     raise
+                self.events.needs_reconciliation = True
+                if isinstance(error, WikiDatabaseBusy):
+                    raise
                 with contextlib.suppress(WikiError):
                     with self.connect() as db:
                         db.execute("BEGIN IMMEDIATE")
                         db.execute("UPDATE index_state SET error=? WHERE singleton=1", (str(error),))
-                self.events.needs_reconciliation = True
                 raise WikiError("Wiki reconciliation unavailable; existing index retained: " + str(error), 503) from error
 
     return locked
@@ -664,6 +670,8 @@ class WikiStore:
                 raise
             except (OSError, WikiError, sqlite3.DatabaseError) as error:
                 self.events.needs_reconciliation = True
+                if isinstance(error, WikiDatabaseBusy):
+                    raise
                 with contextlib.suppress(WikiError):
                     with self.connect() as db:
                         db.execute("BEGIN IMMEDIATE")
@@ -686,7 +694,7 @@ class WikiStore:
                     yield db
             except sqlite3.OperationalError as error:
                 if storage.is_busy_error(error) and self.health.cause is None:
-                    raise WikiError(f"Wiki database is busy; retry: {error}", 503) from error
+                    raise WikiDatabaseBusy(f"Wiki database is busy; retry: {error}", 503) from error
                 raise
 
     def path(self, relative: str) -> Path:

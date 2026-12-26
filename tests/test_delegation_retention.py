@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shlex
 
 import pytest
 
 from server.agent_manager import AgentManager
-from server.delegations import DelegationError
+from server.delegations import DelegationError, DelegationManager
 from server.mcp_identity import work_is_open
 from tests.test_delegation_restart import runtime as runtime
 from tests.test_delegation_restart import wait_finished
@@ -164,73 +165,254 @@ async def test_background_return_after_human_follow_up_keeps_original_work_and_d
     assert work_is_open(rec.work_id)
 
 
-async def test_terminal_and_deleted_delegation_rounds_are_bounded_without_dropping_running(runtime, monkeypatch):
+async def restore_other_parent(delegations, db, monkeypatch, parent_id, count=1025):
+    # Model a different parent's settled workload through the startup boundary.
+    async def rows():
+        return [
+            dict(id=f"other-{idx}", parent_session_id=parent_id, agent_id="worker", delegation_state=json.dumps({
+                "work_id": f"work-{idx}", "parent_work_id": f"caller-{idx % 2}", "target_agent_name": "Worker",
+                "request": "finished", "created_at": "2026-01-01T00:00:00Z", "state": "completed",
+                "finished_at": "2026-01-01T00:00:01Z", "error": None, "child_work_ids": [],
+                "candidate_request_id": None, "terminal_disposition": "accepted", "terminal_delivery_error": None,
+            }, sort_keys=True, separators=(",", ":")))
+            for idx in range(count)
+        ]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "load_delegation_states", rows)
+        await delegations.restore()
+
+
+async def test_other_parent_history_cannot_displace_running_completed_or_deleted_rounds(runtime, monkeypatch):
     boot, starts = runtime
     current = await boot()
     delegations = current.delegations
-    monkeypatch.setattr(delegations, "_MAX_TERMINAL_ROUNDS", 2)
-
-    # Start 1 delegation that stays running while others complete.
-    running_rec = await delegations.start_delegation(
-        parent_session_id=current.parent_id, agent_name="Worker", request="held stay running",
+    running = await delegations.start_delegation(
+        parent_session_id=current.parent_id, agent_name="Worker", request="held running",
     )
     try:
         await asyncio.wait_for(starts.get(), 5)
-        assert running_rec.state == "running"
-
-        completed = []
-        for idx in range(4):
-            rec = await delegations.start_delegation(
-                parent_session_id=current.parent_id, agent_name="Worker", request=f"done-{idx}",
-            )
-            await asyncio.wait_for(starts.get(), 5)
-            await wait_finished(current.manager, rec)
-            await delegations.confirm_recording()
-            completed.append(rec)
-
-        assert running_rec.work_id in delegations._rounds
-        assert delegations._records.get(running_rec.delegation_id) is running_rec
-        terminal_rounds = [r for r in delegations._rounds.values() if r.state != "running"]
-        assert len(terminal_rounds) == 2
-        assert all(r.work_id not in delegations._rounds for r in completed[:2])
-        assert all(r.work_id in delegations._rounds for r in completed[2:])
-
-        # Hard-deleting sessions should evict deleted rounds before live terminal rounds.
-        deleted_ids = []
-        for rec in completed[2:]:
-            assert await current.manager.delete_session(rec.delegation_id)
-            deleted_ids.append(rec.work_id)
+        first = await delegations.start_delegation(
+            parent_session_id=current.parent_id, agent_name="Worker", request="first",
+        )
+        await asyncio.wait_for(starts.get(), 5)
+        await wait_finished(current.manager, first)
         await delegations.confirm_recording()
-        fresh_live = []
-        for idx in range(2):
-            rec = await delegations.start_delegation(
-                parent_session_id=current.parent_id, agent_name="Worker", request=f"live-{idx}",
-            )
-            await asyncio.wait_for(starts.get(), 5)
-            await wait_finished(current.manager, rec)
-            await delegations.confirm_recording()
-            fresh_live.append(rec)
-
-        assert running_rec.work_id in delegations._rounds
-        assert all(wid not in delegations._rounds for wid in deleted_ids)
-        assert all(r.work_id in delegations._rounds for r in fresh_live)
-        assert len([r for r in delegations._rounds.values() if r.state != "running"]) == 2
-
-        # Follow-up on an evicted live delegation reloads its persisted round instead of 404.
-        evicted_live = completed[0]
-        assert evicted_live.work_id not in delegations._rounds
-        assert delegations.get_delegation(evicted_live.delegation_id) is None
+        await restore_other_parent(delegations, current.database, monkeypatch, "another-parent")
+        assert delegations.list_delegations(current.parent_id) == [first, running]
+        assert running.state == "running"
         resumed = await delegations.follow_up_delegation(
-            parent_session_id=current.parent_id,
-            delegation_id=evicted_live.delegation_id,
-            request="follow up after eviction",
+            parent_session_id=current.parent_id, delegation_id=first.delegation_id, request="again",
         )
         await asyncio.wait_for(starts.get(), 5)
         await wait_finished(current.manager, resumed)
         await delegations.confirm_recording()
-        assert resumed.work_id != evicted_live.work_id
-        assert resumed.state == "completed"
+        assert resumed.state == "completed" and resumed.work_id != first.work_id
+        assert await current.manager.delete_session(first.delegation_id)
+        assert delegations.get_delegation(first.delegation_id, work_id=first.work_id) is first
+        assert delegations.get_delegation(first.delegation_id) is resumed
+        with pytest.raises(DelegationError):
+            await delegations.follow_up_delegation(
+                parent_session_id=current.parent_id, delegation_id=first.delegation_id, request="deleted",
+            )
     finally:
-        await delegations.cancel_delegation(running_rec.delegation_id, work_id=running_rec.work_id)
-        await current.manager.await_session_execution(running_rec.delegation_id, timeout=5)
+        await delegations.cancel_delegation(running.delegation_id, work_id=running.work_id)
+        await current.manager.await_session_execution(running.delegation_id, timeout=5)
         await delegations.confirm_recording()
+
+
+@pytest.mark.parametrize("phase", ["spawn", "running", "settlement"])
+@pytest.mark.parametrize("delete_parent", [False, True])
+async def test_old_round_retirement_joins_its_bg_after_unrelated_history(
+    work_runtime, monkeypatch, tmp_path, phase, delete_parent,
+):
+    manager, delegations, parent, starts = work_runtime
+    monkeypatch.setattr("server.delegations.delegation_manager", delegations)
+    client = manager.work_test_client
+    first = await delegations.start_delegation(
+        parent_session_id=parent.id, agent_name="Worker", request="controlled round",
+    )
+    context = await asyncio.wait_for(starts.get(), 3)
+    await wait_live_scope(context)
+    token = next(entry.credential for entry in context.mcp_servers if entry.key == "bg")
+    spawned, handoff = asyncio.Event(), asyncio.Event()
+    writing, commit = asyncio.Event(), asyncio.Event()
+    spawn, update = asyncio.create_subprocess_exec, manager.db.update_bg_task
+    processes = []
+
+    async def intercept_spawn(*args, **kwargs):
+        process = await spawn(*args, **kwargs)
+        if args[0] == "/bin/sh":
+            processes.append(process)
+            spawned.set()
+            if phase == "spawn":
+                await handoff.wait()
+        return process
+
+    async def pause_settlement(task_id, **fields):
+        if "completed_at" in fields:
+            writing.set()
+            await commit.wait()
+        await update(task_id, **fields)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", intercept_spawn)
+    monkeypatch.setattr(manager.db, "update_bg_task", pause_settlement)
+    creating = asyncio.create_task(client.post(
+        f"/api/sessions/{first.delegation_id}/bg-tasks", headers={"Authorization": f"Bearer {token}"},
+        json={"command": "exit 0" if phase == "settlement" else "exec sleep 30", "idle_timeout_seconds": 0},
+    ))
+    waiting = []
+    try:
+        await asyncio.wait_for(spawned.wait(), 3)
+        if phase != "spawn":
+            assert (await asyncio.wait_for(asyncio.shield(creating), 3)).status_code == 201
+        if phase == "settlement":
+            await asyncio.wait_for(writing.wait(), 3)
+        assert (processes[0].returncode is not None) == (phase == "settlement")
+        (tmp_path / "release").touch()
+        await wait_state(delegations, first.delegation_id, "completed")
+        await delegations.confirm_recording()
+        answer = manager.dispatch_snapshot(parent.id)["items"]
+        assert len(answer) == 1
+        second = await delegations.follow_up_delegation(
+            parent_session_id=parent.id, delegation_id=first.delegation_id, request="held new round",
+        )
+        await wait_live_scope(await asyncio.wait_for(starts.get(), 3))
+        await restore_other_parent(delegations, manager.db, monkeypatch, "other")
+        other = delegations.list_delegations("other")
+        assert [r.work_id for r in other] == [f"work-{i}" for i in range(25)]
+        url = f"/api/sessions/{parent.id}/delegations/{first.delegation_id}"
+        if delete_parent:
+            waiting.append(asyncio.create_task(manager.delete_session(parent.id)))
+        else:
+            for _ in range(2):
+                waiting.append(asyncio.create_task(client.post(url + "/cancel", json={"work_id": first.work_id})))
+        async with asyncio.timeout(5):
+            while work_is_open(first.work_id):
+                await asyncio.sleep(.01)
+        assert not any(task.done() for task in waiting)
+        handoff.set()
+        await asyncio.wait_for(writing.wait(), 5)
+        assert processes[0].returncode is not None and not any(task.done() for task in waiting)
+        commit.set()
+        results = await asyncio.wait_for(asyncio.gather(*waiting), 6)
+        task = await manager.work_test_bg.get_task((await creating).json()["id"])
+        assert task.status == ("completed" if phase == "settlement" else "cancelled")
+        assert first.state == "completed" and delegations.list_delegations("other") == other
+        if delete_parent:
+            assert results == [True] and second.state == "cancelled"
+            assert not manager.has_pending_or_active_work(second.delegation_id, second.work_id)
+        else:
+            for result in results:
+                assert result.status_code == 200 and result.json()["state"] == "completed"
+                assert result.json()["work_id"] == first.work_id
+            assert second.state == "running" and work_is_open(second.work_id)
+            assert manager.dispatch_snapshot(parent.id)["items"] == answer
+    finally:
+        handoff.set()
+        commit.set()
+        await asyncio.gather(creating, *waiting, return_exceptions=True)
+
+
+async def test_list_window_does_not_change_exact_access_across_follow_ups(work_runtime, monkeypatch):
+    from server.mcp_identity import McpScope
+    from tests.accounts import create_account
+
+    manager, delegations, parent, starts = work_runtime
+    client = manager.work_test_client
+    early = await delegations.start_delegation(
+        parent_session_id=parent.id, agent_name="Worker", request="held early",
+    )
+    await asyncio.wait_for(starts.get(), 5)
+    rec = await delegations.start_delegation(
+        parent_session_id=parent.id, agent_name="Worker", request="first",
+    )
+    url = f"/api/sessions/{parent.id}/delegations"
+    child = f"{url}/{rec.delegation_id}"
+    completed = []
+    for index in range(27):
+        await asyncio.wait_for(starts.get(), 5)
+        await wait_finished(manager, rec)
+        await delegations.confirm_recording()
+        assert rec.state == "completed"
+        completed.append(rec.work_id)
+        if index == 12:
+            await restore_other_parent(delegations, manager.db, monkeypatch, "other")
+        rec = await delegations.follow_up_delegation(
+            parent_session_id=parent.id, delegation_id=rec.delegation_id,
+            request="held latest" if index == 26 else f"next {index}",
+        )
+    await asyncio.wait_for(starts.get(), 5)
+    expected = [rec.work_id, *reversed(completed[-25:]), early.work_id]
+    assert [r["work_id"] for r in (await client.get(url)).json()] == expected
+    detail = f"{child}/rounds/{completed[0]}"
+    original = (await client.get(detail)).json()
+    assert original["request"] == "first" and original["state"] == "completed"
+    for _ in range(2):
+        assert (await client.post(child + "/cancel", json={"work_id": completed[0]})).json() == original
+    assert [r["work_id"] for r in (await client.get(url)).json()] == expected
+    for i in range(2):
+        scope = McpScope(session_id="other", work_id=f"caller-{i}")
+        assert [r.work_id for r in delegations.list_delegations("other", scope=scope)] == [
+            f"work-{j}" for j in range(i, 50, 2)
+        ]
+    await manager.archive_session(parent.id, replace=False)
+    assert (await client.get(detail)).json() == original
+    assert [r["work_id"] for r in (await client.get(url)).json()] == expected
+    _, token = await create_account(manager.db, username="another-owner")
+    foreign = {"Authorization": f"Bearer {token}"}
+    assert (await client.get(url, headers=foreign)).status_code == 404
+    assert (await client.get(detail, headers=foreign)).status_code == 404
+    assert (await client.post(child + "/cancel", json={"work_id": completed[0]}, headers=foreign)).status_code == 404
+
+
+async def test_legacy_snapshot_is_validated_before_registration_and_replaced_by_exact_follow_up(runtime, monkeypatch):
+    boot, starts = runtime
+    current = await boot()
+    first = await current.delegations.start_delegation(
+        parent_session_id=current.parent_id, agent_name="Worker", request="legacy",
+    )
+    await asyncio.wait_for(starts.get(), 5)
+    await wait_finished(current.manager, first)
+    await current.delegations.confirm_recording()
+    row, = await current.database.load_delegation_states()
+    data = json.loads(row["delegation_state"])
+    data.pop("candidate_request_id")
+    data.update(awaiting_sub_relay=True, deferred_request_id="obsolete", terminal_disposition=None)
+    raw = json.dumps(data, indent=2)
+    assert await current.database.compare_and_set_delegation_state(
+        first.delegation_id, row["delegation_state"], raw, target_agent_id=first.target_agent_id,
+        parent_session_id=current.parent_id, user_id=row["user_id"],
+    )
+    load = current.database.load_delegation_states
+
+    async def corrupt_last():
+        valid, = await load()
+        return [valid, dict(valid, id="broken", delegation_state="{}")]
+
+    checking = DelegationManager()
+    checking.bind(current.manager, current.database)
+    with monkeypatch.context() as patch:
+        patch.setattr(current.database, "load_delegation_states", corrupt_last)
+        with pytest.raises(RuntimeError, match="Invalid persisted delegation state"):
+            await checking.restore()
+    assert checking.list_delegations(current.parent_id) == []
+    checking.shutdown()
+    await current.close()
+    restored = await boot()
+    old = restored.delegations.get_delegation(first.delegation_id)
+    assert old.to_public_dict()["terminal_disposition"] == "not_replayed"
+    assert not work_is_open(old.work_id) and starts.empty()
+    assert (await restored.database.load_delegation_states())[0]["delegation_state"] == raw
+    second = await restored.delegations.follow_up_delegation(
+        parent_session_id=current.parent_id, delegation_id=first.delegation_id, request="next",
+    )
+    await asyncio.wait_for(starts.get(), 5)
+    await wait_finished(restored.manager, second)
+    await restored.delegations.confirm_recording()
+    assert second.state == "completed"
+    await restored.close()
+    latest = await boot()
+    assert latest.delegations.get_delegation(first.delegation_id, work_id=first.work_id) is None
+    assert latest.delegations.get_delegation(first.delegation_id).work_id == second.work_id
+    assert starts.empty() and latest.manager.dispatch_snapshot(current.parent_id)["items"] == []

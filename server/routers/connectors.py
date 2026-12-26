@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from html import escape
-from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -55,6 +54,7 @@ from ..models import (
     ToggleAgentConnectorRequest,
     UpdateConnectorRequest,
 )
+from ..url_validation import parse_authority
 
 logger = logging.getLogger(__name__)
 
@@ -100,32 +100,7 @@ def _to_info(row: dict) -> ConnectorInstallationInfo:
 def _first_forwarded(value: str | None) -> str:
     if not value:
         return ""
-    return value.split(",", 1)[0].strip()
-
-
-def _valid_authority(value: str) -> str | None:
-    if (
-        not value
-        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in "@/\\?#" for ch in value)
-    ):
-        return None
-    parsed = urlsplit(f"http://{value}")
-    try:
-        _ = parsed.port
-    except ValueError:
-        return None
-    if (
-        parsed.scheme != "http"
-        or parsed.netloc != value
-        or not parsed.hostname
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.path
-        or parsed.query
-        or parsed.fragment
-    ):
-        return None
-    return value
+    return value.split(",", 1)[0].strip(" ")
 
 
 def _public_base(request: Request) -> str:
@@ -133,16 +108,37 @@ def _public_base(request: Request) -> str:
 
     Preserve the existing forwarding-header behavior for remote/tunnel users
     who have no server configuration access, taking only the first validated
-    hop value and falling back to the request origin when invalid.
+    hop value and falling back independently for scheme and host without ever
+    re-incorporating a rejected Host header.
     """
     if settings.public_base_url:
         return settings.public_base_url
     forwarded_proto = _first_forwarded(request.headers.get("x-forwarded-proto")).lower()
-    proto = forwarded_proto if forwarded_proto in {"http", "https"} else request.url.scheme
-    forwarded_host = _valid_authority(_first_forwarded(request.headers.get("x-forwarded-host")))
-    request_host = _valid_authority((request.headers.get("host") or "").strip())
-    host = forwarded_host or request_host
-    return f"{proto}://{host}" if host else str(request.base_url).rstrip("/")
+    request_proto = request.scope.get("scheme", "http").lower()
+    proto = forwarded_proto if forwarded_proto in {"http", "https"} else request_proto
+    if proto not in {"http", "https"}:
+        raise ConnectorError("Could not determine a valid public origin")
+    forwarded_host = parse_authority(_first_forwarded(request.headers.get("x-forwarded-host")))
+    raw_host = request.headers.get("host")
+    request_host = parse_authority(raw_host.strip(" ")) if raw_host is not None else None
+    host = forwarded_host.authority if forwarded_host is not None else (
+        request_host.authority if request_host is not None else None
+    )
+    if host is None and raw_host is None:
+        server = request.scope.get("server")
+        if isinstance(server, (tuple, list)) and len(server) == 2 and isinstance(server[0], str):
+            server_host, server_port = server
+            bracketed = f"[{server_host}]" if ":" in server_host else server_host
+            default_port = 80 if proto == "http" else 443
+            if isinstance(server_port, int) and server_port != default_port:
+                candidate = f"{bracketed}:{server_port}"
+            else:
+                candidate = bracketed
+            parsed_server = parse_authority(candidate)
+            host = parsed_server.authority if parsed_server is not None else None
+    if host is None:
+        raise ConnectorError("Could not determine a valid public origin")
+    return f"{proto}://{host}"
 
 
 def _callback_page(title: str, body: str) -> HTMLResponse:
@@ -196,9 +192,10 @@ async def set_oauth_client(
     An admin once accounts exist; the token-holder before then."""
     mgr = _require_manager()
     try:
+        public_base = _public_base(request)
         await mgr.set_client_creds(kind, req.client_id, req.client_secret)
         return ConnectorOAuthClientInfo(
-            **await mgr.client_config(kind, _public_base(request))
+            **await mgr.client_config(kind, public_base)
         )
     except ConnectorError as e:
         raise _http_error(e)
@@ -270,17 +267,17 @@ async def oauth_start(
         if req.installation_id is not None:
             await mgr.require_reconnect_target(connector, req.installation_id, user_id)
         creds = await mgr.resolve_authorization_creds(connector)
+        if creds is None:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{req.kind} is not configured — add its OAuth client id and "
+                    "secret first (Set up)"
+                ),
+            )
+        redirect_uri = f"{_public_base(request)}/api/connectors/oauth/callback"
     except ConnectorError as error:
         raise _http_error(error)
-    if creds is None:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"{req.kind} is not configured — add its OAuth client id and "
-                "secret first (Set up)"
-            ),
-        )
-    redirect_uri = f"{_public_base(request)}/api/connectors/oauth/callback"
     # The account is remembered on the pending login here, where the request is
     # authenticated — the provider's redirect below carries no bearer of ours.
     pl = _login_mgr.start(

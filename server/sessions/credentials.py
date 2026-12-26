@@ -23,7 +23,7 @@ from ..harness.model_settings import effective_settings
 from ..models import CredentialStatus
 from ..oauth_errors import OAuthRefreshError, RefreshErrorCode
 from ..oauth_providers import OAuthTokenSet, get_provider
-from ..users import UserManager
+from ..users import UserError, UserManager
 from .base import (
     Session,
     SessionManagerBase,
@@ -32,6 +32,17 @@ from .base import (
 
 
 class CredentialsMixin(SessionManagerBase):
+
+    async def _account_data_key(self, user_id: str | None) -> str:
+        assert self.db is not None
+        try:
+            return await UserManager(self.db).data_key_for(user_id)
+        except UserError as error:
+            if error.status_code not in {404, 500}:
+                raise
+            raise CredentialBindingError("Account is unavailable") from None
+        except ValueError:
+            raise CredentialBindingError("Account is unavailable") from None
 
     async def read_credential_for_validation(self, cred_id: str | None, *, backend: str,
                                              user_id: str | None) -> HarnessCredential | None:
@@ -48,7 +59,7 @@ class CredentialsMixin(SessionManagerBase):
         await validate_credential_binding(self.db, cred_id, backend, user_id)
         if get_harness(backend).profile.credential_style == "home_dir":
             return await self.resolve_credential_by_id(cred_id, backend=backend, user_id=user_id, require_auth=False)
-        key = await UserManager(self.db).data_key_for(user_id)
+        key = await self._account_data_key(user_id)
         row = await self.db.get_credential(cred_id, user_id)
         if row is None or row["user_id"] != user_id or row["backend"] != backend:
             raise CredentialBindingError("Credential not found")
@@ -154,7 +165,7 @@ class CredentialsMixin(SessionManagerBase):
             await asyncio.shield(asyncio.gather(*tuple(self._credential_refreshes.values()), return_exceptions=True))
 
     async def _resolve_owned_secret(self, cred_id, backend, user_id):
-        secret_key = await UserManager(self.db).data_key_for(user_id)
+        secret_key = await self._account_data_key(user_id)
         await self.db.require_run_authority(user_id, cred_id, backend)
         row = await self.db.get_credential(cred_id, user_id)
         if row is None or row["user_id"] != user_id or row["backend"] != backend:

@@ -72,27 +72,36 @@ export function ChatComposer({ sessionId, editor, contextMeter, running, childre
   const slashCommands = useMemo(() => filterSlashCommands(input), [input]);
   const showSlashMenu = slashCommands.length > 0 && !slashDismissed;
 
-  // Hover leaves focus elsewhere. Handle Escape on document before the window listener can stop the turn.
-  // Always dismiss the send-action tooltip before the slash menu regardless of open order.
+  const dismissOverlay = useCallback((returnFocusTo?: HTMLTextAreaElement | null) => {
+    if (showHint) {
+      setShowHint(false);
+    } else {
+      setSlashDismissed(true);
+      returnFocusTo?.focus();
+    }
+  }, [showHint]);
+  // Consume Escape from the editor and menu before other document listeners.
+  const onOverlayKeyDown = (event: KeyboardEvent) => {
+    if ((!showHint && !showSlashMenu) || event.key !== "Escape" || event.defaultPrevented || isImeComposing(event.nativeEvent)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat) dismissOverlay(editor?.textarea.current);
+  };
+  // Hover can leave focus elsewhere. Handle unclaimed Escape before the window listener can stop the turn.
   useEffect(() => {
     if (!showHint && !showSlashMenu) return;
     const dismiss = (event: globalThis.KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || isImeComposing(event)) return;
-      if (showHint) {
-        event.preventDefault();
-        setShowHint(false);
-        return;
-      }
       if (event.repeat) return;
       const state = useSessionStore.getState();
       if (state.mainView !== "chat" || state.viewer !== null) return;
       if (event.target instanceof HTMLElement && event.target.closest("[role=dialog]")) return;
       event.preventDefault();
-      setSlashDismissed(true);
+      dismissOverlay();
     };
     document.addEventListener("keydown", dismiss);
     return () => document.removeEventListener("keydown", dismiss);
-  }, [showHint, showSlashMenu]);
+  }, [showHint, showSlashMenu, dismissOverlay]);
 
   const edit = (text: string) => {
     editor?.edit(text);
@@ -108,12 +117,7 @@ export function ChatComposer({ sessionId, editor, contextMeter, running, childre
   };
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (!editor || isImeComposing(event.nativeEvent)) return;
-    if (showHint && event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      setShowHint(false);
-      return;
-    }
+    if (event.key === "Escape") return onOverlayKeyDown(event);
     if (showSlashMenu) {
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         const step = event.key === "ArrowDown" ? 1 : -1;
@@ -124,12 +128,6 @@ export function ChatComposer({ sessionId, editor, contextMeter, running, childre
       if (event.key === "Enter" || event.key === "Tab") {
         event.preventDefault();
         completeSlash(slashCommands[Math.min(slashIndex, slashCommands.length - 1)]);
-        return;
-      }
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        setSlashDismissed(true);
         return;
       }
     }
@@ -185,6 +183,7 @@ export function ChatComposer({ sessionId, editor, contextMeter, running, childre
       </p>}
       <div className="relative">
         {(showHint || showSlashMenu) && <div
+          onKeyDown={onOverlayKeyDown}
           className="pointer-events-none absolute inset-x-0 bottom-full z-30 mb-2 flex flex-col gap-2"
           // Reserve the editor height (100%), bottom padding and safe areas.
           style={{ maxHeight: "calc(var(--app-h, 100dvh) - 100% - max(var(--bottom-bar-pad), env(safe-area-inset-bottom)) - env(safe-area-inset-top) - 1rem)" }}>
@@ -194,7 +193,6 @@ export function ChatComposer({ sessionId, editor, contextMeter, running, childre
           </div>}
           {showSlashMenu && <SlashCommandMenu commands={slashCommands} activeIndex={slashIndex}
             onSelect={completeSlash} onHoverIndex={setSlashIndex}
-            onDismiss={() => { setSlashDismissed(true); editor?.textarea.current?.focus(); }}
             className="pointer-events-auto overflow-y-auto" />}
         </div>}
         <div className="zero-composer overflow-hidden rounded-[14px] border border-gray-400 bg-card transition-colors focus-within:border-primary focus-within:ring-[3px] focus-within:ring-primary/10">

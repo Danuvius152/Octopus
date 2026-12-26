@@ -94,6 +94,51 @@ async def installation(tmp_path, monkeypatch):
             await db.close()
 
 
+async def test_handoff_waits_for_browser_restore_after_http_waiter_leaves(installation):
+    from server.routers.sessions import router
+
+    manager, client = installation.manager, installation.client
+    sid, user_id = installation.session.id, installation.session.user_id
+    installation.app.include_router(router)
+    installation.app.dependency_overrides[deps.get_session_manager] = lambda: manager
+    del installation.app.dependency_overrides[deps.current_user]
+    token = await deps.get_user_manager().issue_token(user_id)
+    client.headers["Authorization"] = f"Bearer {token}"
+    await manager.archive_session(sid, replace=False)
+    path = f"/api/sessions/{sid}"
+    generation = (await client.get(path + "/restoration")).json()["service_generation"]
+    identity = {"operation_id": uuid4().hex, "service_generation": generation}
+    request = {"request_id": str(uuid4())}
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_publication(event):
+        if event["type"] == "session_unarchived":
+            entered.set()
+            await release.wait()
+
+    manager.on_broadcast("hold-restore", hold_publication)
+    waiter = asyncio.create_task(client.post(path + "/unarchive", json=identity))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        refused = await client.post("/api/installation/quiesce", json=request)
+        assert refused.status_code == 409
+        assert "sessions: owned operation" in refused.json()["blockers"]
+        assert installation.app.state.installation_owner.offline_request is None
+    finally:
+        release.set()
+        await asyncio.gather(waiter, return_exceptions=True)
+        manager.remove_broadcast("hold-restore")
+    proof = await client.post(path + "/unarchive", json=identity)
+    assert proof.json()["state"] == "finished"
+    accepted = await client.post("/api/installation/quiesce", json=request)
+    assert accepted.status_code == 200
+    assert accepted.json() == {"status": "stopping", **request}
+    assert installation.app.state.installation_owner.offline_request == request["request_id"]
+
+
 async def test_handoff_waits_for_an_admitted_lifecycle_operation_outside_its_short_lock(installation):
     running = installation
     request_id = str(uuid4())

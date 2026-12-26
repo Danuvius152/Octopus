@@ -121,7 +121,7 @@ it.each(["poll", "cancel"])("a %s success confirmation superseded by disconnect 
   const view = page();
   fireEvent.click(view.container.querySelector(".btn-connector-add")!);
   fireEvent.click(await screen.findByRole("button", { name: "Connect" }));
-  await screen.findByText("Waiting for sign-in in the opened tab…");
+  await screen.findByText("Waiting for sign-in…");
   if (completion === "cancel") fireEvent.click(screen.getByRole("button", { name: "Close" }));
   await waitFor(() => expect(reads).toBe(2), { timeout: 2500 });
   // A disconnect can finish from another view while the dialog waits for GET.
@@ -221,7 +221,7 @@ it("a completed connection remains successful when list synchronization fails, a
   const view = page();
   fireEvent.click(view.container.querySelector(".btn-connector-add")!);
   fireEvent.click(await screen.findByRole("button", { name: "Connect" }));
-  await screen.findByText("Waiting for sign-in in the opened tab…");
+  await screen.findByText("Waiting for sign-in…");
   fireEvent.click(screen.getByRole("button", { name: "Close" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(screen.getByRole("alert")).toHaveTextContent("Connections not synchronized: HTTP 503");

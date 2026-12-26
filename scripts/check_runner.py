@@ -2398,8 +2398,16 @@ def run_staged_checks(root: Path, gates: list[Gate], output: Path | None, *, fre
 
     caller = git_caller()
     try:
-        if caller is not None and (status := detach_hook_runner()) is not None:
-            return status
+        if caller is not None:
+            try:
+                check_git_caller(caller)
+            except Interrupted as error:
+                print("Git caller exited before staged checks started", file=sys.stderr)
+                return 128 + error.signum
+            except (OSError, ValueError) as error:
+                raise OSError(f"Cannot monitor Git caller with select: {error}") from error
+            if (status := detach_hook_runner()) is not None:
+                return status
         return run_checks(root, gates, output, staged=True, fresh=fresh, caller=caller)
     finally:
         if caller is not None:

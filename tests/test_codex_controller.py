@@ -65,7 +65,7 @@ def test_native_history_identity_is_verified_before_reading_a_checkpoint(tmp_pat
         _latest_checkpoint(path, "original")
 
 
-def test_blank_lines_and_unrelated_records_are_skipped_without_json_loads(tmp_path, monkeypatch):
+def test_blank_lines_are_skipped_and_all_valid_records_are_parsed(tmp_path, monkeypatch):
     from server.harness import codex_control
 
     desired = controller_message("active")
@@ -75,7 +75,6 @@ def test_blank_lines_and_unrelated_records_are_skipped_without_json_loads(tmp_pa
         + json.dumps({"type": "session_meta", "payload": {"id": "original"}}) + "\n"
         + "\n\t\n"
         + json.dumps({"type": "response_item", "payload": {"type": "function_call_output", "output": "x" * 2048}}) + "\n"
-        + "not-even-json-without-marker\n"
         + json.dumps({"type": "response_item", "payload": developer(desired)}) + "\n"
         + "\n  \n"
     )
@@ -89,8 +88,111 @@ def test_blank_lines_and_unrelated_records_are_skipped_without_json_loads(tmp_pa
 
     monkeypatch.setattr(codex_control.json, "loads", counting_loads)
     assert _latest_checkpoint(str(path), "original") == desired
-    # Only session_meta + the marker-bearing controller line should be parsed.
-    assert calls == 2
+    # All non-blank lines (session_meta, unrelated record, checkpoint) are parsed.
+    assert calls == 3
+
+
+def test_latest_checkpoint_streams_large_file_with_bounded_memory(tmp_path):
+    import tracemalloc
+
+    desired = controller_message("active")
+    large = tmp_path / "large-active.jsonl"
+    filler = "y" * 3500
+    rows = [
+        {"type": "session_meta", "payload": {"id": "original"}},
+        {"type": "response_item", "payload": developer(desired)},
+        *[
+            {"type": "response_item", "payload": {"type": "function_call_output", "output": filler}}
+            for _ in range(1500)
+        ],
+    ]
+    data = ("\n".join(json.dumps(r) for r in rows) + "\n").encode("utf-8")
+    large.write_bytes(data)
+    assert len(data) > 5 * 1024 * 1024
+    tracemalloc.start()
+    try:
+        assert _latest_checkpoint(str(large), "original") == desired
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < len(data) // 4
+
+
+@pytest.mark.parametrize("escaped_reset", [
+    r'{"type":"\u0063ompacted","payload":{"replacement_history":[]}}',
+    r'{"type":"event_msg","payload":{"type":"\u0074hread_rolled_back"}}',
+])
+def test_unicode_escaped_reset_and_post_reset_checkpoint(tmp_path, escaped_reset):
+    old = controller_message("old")
+    new = controller_message("new")
+    path = tmp_path / "escaped-reset.jsonl"
+    path.write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": "original"}}) + "\n"
+        + json.dumps({"type": "response_item", "payload": developer(old)}) + "\n"
+        + escaped_reset + "\n"
+    )
+    assert _latest_checkpoint(str(path), "original") is None
+
+    escaped_new_text = json.dumps(new).replace("octopus_controller", r"\u006fctopus_controller").replace("<", r"\u003c")
+    escaped_new_line = (
+        '{"type":"response_item","payload":{"type":"message","role":"developer",'
+        f'"content":[{{"type":"input_text","text":{escaped_new_text}}}]}}}}'
+    )
+    after = tmp_path / "escaped-after.jsonl"
+    after.write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": "original"}}) + "\n"
+        + json.dumps({"type": "response_item", "payload": developer(old)}) + "\n"
+        + escaped_reset + "\n"
+        + escaped_new_line + "\n"
+    )
+    assert _latest_checkpoint(str(after), "original") == new
+
+
+def test_unicode_escaped_legacy_and_compacted_replacement_checkpoint(tmp_path):
+    replacement = controller_message("replaced")
+    escaped_legacy = (
+        '{"type":"response_item","payload":{"type":"message","role":"developer",'
+        r'"content":[{"type":"input_text","text":"\u0043urrent Octopus controller snapshot for this turn."}]}}'
+    )
+    legacy_path = tmp_path / "escaped-legacy.jsonl"
+    legacy_path.write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": "original"}}) + "\n"
+        + escaped_legacy + "\n"
+    )
+    assert _latest_checkpoint(str(legacy_path), "original") == "legacy"
+
+    escaped_replacement = (
+        json.dumps({"type": "compacted", "payload": {"replacement_history": [developer(replacement)]}})
+        .replace('"compacted"', r'"\u0063ompacted"')
+        .replace("octopus_controller", r"\u006fctopus_controller")
+    )
+    compacted_path = tmp_path / "escaped-compacted.jsonl"
+    compacted_path.write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": "original"}}) + "\n"
+        + json.dumps({"type": "response_item", "payload": developer(controller_message("old"))}) + "\n"
+        + escaped_replacement + "\n"
+    )
+    assert _latest_checkpoint(str(compacted_path), "original") == replacement
+
+
+def test_complete_last_line_without_trailing_newline_is_parsed(tmp_path):
+    old = controller_message("old")
+    new = controller_message("new")
+    path = tmp_path / "no-eol-checkpoint.jsonl"
+    path.write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": "original"}}) + "\n"
+        + json.dumps({"type": "response_item", "payload": developer(old)}) + "\n"
+        + json.dumps({"type": "response_item", "payload": developer(new)})
+    )
+    assert _latest_checkpoint(str(path), "original") == new
+
+    reset_path = tmp_path / "no-eol-reset.jsonl"
+    reset_path.write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": "original"}}) + "\n"
+        + json.dumps({"type": "response_item", "payload": developer(old)}) + "\n"
+        + json.dumps({"type": "event_msg", "payload": {"type": "thread_rolled_back"}})
+    )
+    assert _latest_checkpoint(str(reset_path), "original") is None
 
 
 @pytest.mark.parametrize("record", [
@@ -118,6 +220,10 @@ def test_malformed_checkpoint_shapes_do_not_crash(tmp_path, record):
     b'{"type":"compacted","payload":{"replacement_history":[',
     b'{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"<octopus_controller',
     b'{"type":"response_item","payload":"\xe4\xb8',  # truncated multi-byte UTF-8
+    b"not-json-no-marker",  # markerless corrupt tail without newline
+    b"not-json-no-marker\n",  # markerless corrupt tail with newline
+    b"not-json-no-marker\n\n   \n",  # markerless corrupt tail followed only by blank lines
+    b"\xff\xfe\n",  # invalid UTF-8 with newline
 ])
 def test_truncated_eof_line_returns_none_for_checkpoint_reinject(tmp_path, tail):
     path = tmp_path / "active.jsonl"
@@ -129,15 +235,39 @@ def test_truncated_eof_line_returns_none_for_checkpoint_reinject(tmp_path, tail)
     assert _latest_checkpoint(str(path), "original") is None
 
 
-def test_mid_file_corrupt_marker_line_still_raises(tmp_path):
+@pytest.mark.parametrize("corrupt_line", [
+    b'{"type":"compacted","broken\n',
+    b"not-even-json-without-marker\n",
+    b"\xff\xfe\n",
+])
+def test_mid_file_corrupt_line_raises(tmp_path, corrupt_line):
     path = tmp_path / "active.jsonl"
-    path.write_text(
-        json.dumps({"type": "session_meta", "payload": {"id": "original"}}) + "\n"
-        + '{"type":"compacted","broken\n'
-        + json.dumps({"type": "response_item", "payload": developer(controller_message("after"))}) + "\n"
-    )
-    with pytest.raises(ValueError):
+    prefix = (json.dumps({"type": "session_meta", "payload": {"id": "original"}}) + "\n").encode("utf-8")
+    suffix = (json.dumps({"type": "response_item", "payload": developer(controller_message("after"))}) + "\n").encode("utf-8")
+    path.write_bytes(prefix + corrupt_line + suffix)
+    with pytest.raises((ValueError, UnicodeError)):
         _latest_checkpoint(str(path), "original")
+
+
+def test_compacted_line_exceeding_native_line_bytes_is_parsed(tmp_path):
+    from server.harness.codex_items import NATIVE_LINE_BYTES
+
+    current = controller_message("large-replacement")
+    # Construct a single valid compacted line strictly larger than NATIVE_LINE_BYTES
+    # (~46.67 MiB) with multiple messages plus a valid controller checkpoint.
+    chunk = "a" * 10_000_000
+    replacement = [
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": chunk}]}
+        for _ in range(5)
+    ] + [developer(current)]
+    compacted_line = json.dumps({"type": "compacted", "payload": {"replacement_history": replacement}})
+    assert len(compacted_line.encode("utf-8")) > NATIVE_LINE_BYTES
+    path = tmp_path / "huge-compacted.jsonl"
+    with path.open("w", encoding="utf-8") as handle:
+        handle.write(json.dumps({"type": "session_meta", "payload": {"id": "original"}}) + "\n")
+        handle.write(json.dumps({"type": "response_item", "payload": developer(controller_message("old"))}) + "\n")
+        handle.write(compacted_line + "\n")
+    assert _latest_checkpoint(str(path), "original") == current
 
 
 def test_missing_or_empty_checkpoint_path_returns_none(tmp_path):

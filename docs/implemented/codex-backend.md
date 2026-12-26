@@ -171,11 +171,24 @@ external-cell recovery registry. Controlled model traces can verify the next
 action under seeded history and cell results; they cannot prove the external
 cell's lifetime, actual closure cause or the original question's stored outcome.
 
-`_latest_checkpoint` scans the active history segment line by line in
-`asyncio.to_thread`; it does not synchronously read the whole file on the event
-loop. Compacted replacement history can still contain a large JSON line.
-Controller, rollback and thread checks remain authoritative on every resume;
-there is no persistent sidecar or mtime/size cache.
+On ordinary message resume, the driver calls `_latest_checkpoint` only
+when the thread supplies a nonempty active history path. The driver injects
+the current controller unless it finds a matching checkpoint, including
+when the path or file is missing. Manual compaction skips both the scan
+and controller injection.
+
+The scanner reads the active segment line by line in `asyncio.to_thread`,
+without a sidecar, mtime/size cache or the input-proof line limit. It
+decodes nonblank JSON records, including escaped fields and large compacted
+replacement histories. The first decoded record must identify the expected
+thread in `session_meta`. A mismatch stops preparation before `turn/start`.
+
+Failure to decode the last nonblank JSON record, including from excessive
+nesting, triggers fresh injection. A decode failure followed by another
+nonblank record stops preparation. A decodable `response_item` with an
+unrecognized payload leaves an earlier checkpoint intact, even at the end
+of the file. Compaction clears the checkpoint before scanning any replacement
+history. Rollback also clears it.
 
 The 20-second timeout is per RPC, not an overall preparation SLA. Large
 history and compacted lines remain subject to actual memory and protocol limits.
@@ -728,6 +741,14 @@ environment variables remain inherited. Native control starts no model thread.
 Both it and the HTTP request belong to the common one-shot process group:
 spawn authorization precedes execution; cancellation/timeout must confirm group
 retirement, including native descendants, before reporting a clean stop.
+
+Within the worker, `control_session` closes stdin and drains remaining stdout
+concurrently with shutdown so pipe backpressure cannot prevent exit. It
+allows 0.5 seconds for normal exit, then two seconds after termination before
+escalating to kill. Repeated cancellation cannot bypass reaping the direct
+child before removing its temporary directory and propagating cancellation.
+A descendant holding stdout open cannot force an unbounded wait for EOF.
+The outer process group still owns descendant retirement.
 
 The reason for this separate worker is executable capability control: disabling
 public CLI features did not establish a complete tool-free native-agent request.

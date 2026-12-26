@@ -163,6 +163,19 @@ async def test_inflight_http_request_keeps_old_credentials_and_cannot_bind_repla
     ("api_base", "https://user:pass@provider.test/api"),
     ("api_base", "https:///no-host"),
     ("api_base", "https://provider.test/api\n"),
+    ("authorize_url", "https://[::1/auth"),
+    ("authorize_url", "https://[::1]x/auth"),
+    ("authorize_url", "https://[not-ipv6]/auth"),
+    ("authorize_url", "https://provider.test:/auth"),
+    ("authorize_url", "https://provider.test:0/auth"),
+    ("authorize_url", "https://a..b/auth"),
+    ("authorize_url", "https://.provider.test/auth"),
+    ("authorize_url", "https://bad!host/auth"),
+    ("authorize_url", "https://provider.test/auth\t"),
+    ("token_url", "https://[::1/token"),
+    ("token_url", "https://provider.test:0/token"),
+    ("api_base", "https://provider.test:/api"),
+    ("api_base", "https://a..b/api"),
 ])
 async def test_create_custom_connector_rejects_invalid_urls(http_definitions, field, bad_url):
     client, manager, _, _, _ = http_definitions
@@ -177,3 +190,22 @@ async def test_create_custom_connector_rejects_invalid_urls(http_definitions, fi
     response = await client.post("/api/connectors/custom", json=payload)
     assert response.status_code == 400, response.text
     assert await manager.db.get_custom_connector("bad-url") is None
+
+
+@pytest.mark.parametrize(("kind", "base"), [
+    ("ipv4-kind", "http://192.0.2.10:8080"),
+    ("ipv6-kind", "https://[2001:db8::1]:8443"),
+    ("single-label", "http://intranet:9000"),
+    ("idna-kind", "https://bücher.test:8443"),
+])
+async def test_create_custom_connector_accepts_valid_host_forms(http_definitions, kind, base):
+    client, manager, _, _, _ = http_definitions
+    response = await client.post("/api/connectors/custom", json={
+        "kind": kind, "display_name": kind,
+        "authorize_url": f"{base}/authorize",
+        "token_url": f"{base}/token",
+        "api_base": f"{base}/api",
+        "scopes": [], "pkce": False, "client_id": "cid", "client_secret": "csec",
+    })
+    assert response.status_code == 201, response.text
+    assert await manager.db.get_custom_connector(kind) is not None

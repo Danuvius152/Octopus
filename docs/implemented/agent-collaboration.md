@@ -188,8 +188,9 @@ A delegation child session keeps the ordinary session retention policy:
   the retired instance.
 
   Follow-up setup keeps its own admission phase. Typed SessionOwner refusals
-  prove no input was accepted and permit restoring the previous round. A plain
-  exception or lost receipt remains unknown even if the session is later removed.
+  prove no input was accepted. Setup can restore the previous round if it
+  wins rollback before cancellation commits. A plain exception or lost
+  receipt remains unknown even if the session is later removed.
   If the original parent/child deletion is confirmed and this setup never
   submitted input (or received an explicit refusal) and owns no resources, it
   closes only its captured in-memory round/work without writing a nonexistent
@@ -205,10 +206,16 @@ A delegation child session keeps the ordinary session retention policy:
   and relationship replacement. Existing refusal/question-writer tests retain
   previous-round ownership when continuation is refused.
 
-  When a child receipt explicitly refuses an initial or follow-up input and the
-  cancellation has committed, the original work round settles its terminal return.
-  Once required setup cleanup finishes, parent deletion can resume a failed receipt
-  write on that round without submitting a second return.
+  When a child refuses a follow-up, setup joins any selected cancellation
+  before attempting rollback. A committed cancellation keeps its reason,
+  timestamp and work ID. The child conversation stays open. The original
+  round settles its terminal return, joining a concurrent observer if needed.
+  A confirmed disposition permits withdrawing that child work from the
+  original parent's outstanding responsibilities and rechecking its
+  successful candidate. An unknown handoff keeps the responsibility.
+  Writer contention retries the outstanding step under the same identity.
+  Explicit cancellation and parent deletion can resume a failed receipt
+  write without submitting a second return.
 
   Once every owned reply and related input is processed, the last successful
   carrier can be the final candidate without an extra synthesis call. The seal
@@ -451,7 +458,7 @@ interruption/receipt path. No cross-Owner join or second cleanup task is added.
 <a id="56-mcp__ask_agent__cancel-and-mcp__ask_agent__list"></a>
 ### `mcp__ask_agent__cancel` and `mcp__ask_agent__list`
 
-`mcp__ask_agent__cancel(delegation_id, reason?)` →
+`mcp__ask_agent__cancel(delegation_id, reason?, work_id?)` →
 `POST /api/sessions/{parent_sid}/delegations/{child_sid}/cancel`.
 The owned cancel command captures the selected round and its original work
 branch and synchronously closes every captured work and run lease before the
@@ -505,7 +512,23 @@ first. Reading an older round individually does not extend the window.
 The browser and MCP list apply no second limit. Use the same
 parent and `GET …/delegations/{delegation_id}/rounds/{work_id}` to resolve
 a missing round. An omitted row carries no terminal evidence. Cancellation
-from the card targets that exact work. A retained receipt can outlive the
+from the card targets that exact work.
+
+The list limit only controls presentation. The manager keeps registered
+rounds by work ID across follow-ups for the life of the process. Memory
+grows with those rounds. Registering a round does not serialize or evict
+older rounds to maintain the display window. An omitted round remains
+queryable and cancellable under the original account, parent session
+and applicable parent work. A mismatched identity
+returns 404. Cancellation without a work ID captures the selected round
+before waiting for permission checks.
+
+Restart validates saved snapshots before registering them. Each child
+stores its latest snapshot, so this cannot reconstruct every earlier round.
+Restored work is closed. Only a saved running round becomes interrupted.
+Terminal outcomes and recorded delivery dispositions survive without
+replaying replies or resuming work. A missing disposition defaults to
+`not_replayed`, which does not prove delivery. A retained receipt can outlive the
 in-memory round. Show only its known facts when live details are unavailable.
 Progress requires a matching child request and dispatch observation. Other
 work in the same child session cannot supply the phase or answer.

@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, cast
 
+from ..aio import complete_cleanup
 from ..backend_metadata import BACKEND_CREDENTIAL_STYLES
 from ..context_models import (
     ContextObservation,
@@ -50,7 +51,8 @@ from .fork import (
     ForkArtifact,
     ForkCheckpoint,
     ForkHooks,
-    is_safe_native_session_id,
+    is_executable_native_session_id,
+    require_executable_native_session_id,
     require_safe_native_session_id,
 )
 from .harness import Harness
@@ -378,12 +380,12 @@ class ClaudeDriver(StreamJsonDriver):
 
     async def begin_input(self, io: DriverHost, resume_id: str | None, *, operation: Literal["message", "compact"]) -> None:
         if resume_id is not None:
-            resume_id = require_safe_native_session_id(resume_id, label="Claude resume_id")
+            resume_id = require_executable_native_session_id(resume_id, label="Claude resume_id")
         self._session_id = resume_id
 
     def installed_input_history(self, *, should_stop: Callable[[], bool] | None = None) -> str | None:
         session_id, opening = self._session_id, self._history_opening
-        if not is_safe_native_session_id(session_id) or opening is None:
+        if not is_executable_native_session_id(session_id) or opening is None:
             return None
         input_id, text, working_dir = opening
         path = _claude_project_dir(working_dir) / f"{session_id}.jsonl"
@@ -844,7 +846,7 @@ class ClaudeDriver(StreamJsonDriver):
             self._compact_reason = "Claude resumed a different native session; compaction effects are unconfirmed."
             return ParseOutput(events=[*self._finish_context(), HarnessEvent(type="result", is_error=True,
                 content=self._compact_reason, error_code="native_history_changed", raw=obj)], end_of_stream=True)
-        if self._session_id is None and is_safe_native_session_id(sid):
+        if self._session_id is None and is_executable_native_session_id(sid):
             self._session_id = sid
         commands = obj.get("slash_commands")
         if sid == self._session_id and isinstance(commands, list) and all(isinstance(x, str) for x in commands):
@@ -964,7 +966,7 @@ class ClaudeDriver(StreamJsonDriver):
         # Even unlabelled legacy frames must respect the connection's history.
         # Compaction reports contradictory history as an unconfirmed effect.
         if self._compact_command is None and sid is not None and sid != "":
-            if not is_safe_native_session_id(sid) or self._session_id is not None and sid != self._session_id:
+            if not is_executable_native_session_id(sid) or self._session_id is not None and sid != self._session_id:
                 return ParseOutput(activity=False)
         supplied = self._supplied_inputs(obj)
         if kind == "system" and obj.get("subtype") == "init":
@@ -1073,7 +1075,7 @@ class ClaudeDriver(StreamJsonDriver):
                 self._answer_result(obj, out, bound=bound_result)
                 # A legacy process may first identify itself at the terminal.
                 # Constrain reuse without certifying an unlabelled answer.
-                if self._session_id is None and is_safe_native_session_id(sid):
+                if self._session_id is None and is_executable_native_session_id(sid):
                     self._session_id = sid
             out.events[:0] = self._complete_sample(obj) + self._finish_context()
             self._opening_id = None
@@ -1147,7 +1149,7 @@ def build_turn_argv(ctx: TurnContext) -> tuple[list[str], dict[str, Any]]:
     if ctx.model:
         argv += ["--model", ctx.model]
     if ctx.resume_id:
-        argv += ["--resume", require_safe_native_session_id(ctx.resume_id, label="Claude resume_id")]
+        argv += ["--resume", require_executable_native_session_id(ctx.resume_id, label="Claude resume_id")]
     # The driver writes the first frame as soon as the process is ready.
     argv += ["--input-format", "stream-json"]
 
@@ -1250,7 +1252,7 @@ class ClaudeEventParser(EventParser):
             if subtype == "init":
                 diagnostic = self._mcp_status(obj)
                 raw_sid = obj.get("session_id")
-                sid = raw_sid if is_safe_native_session_id(raw_sid) else None
+                sid = raw_sid if is_executable_native_session_id(raw_sid) else None
                 self._captured_session_id = sid
                 return ParseOutput(
                     events=[HarnessEvent(type="session_started", session_id=sid)] if sid else [],
@@ -1679,7 +1681,7 @@ class ClaudeEventParser(EventParser):
         raw_sid = obj.get("session_id")
         if raw_sid is None or raw_sid == "":
             sid = self._captured_session_id
-        elif is_safe_native_session_id(raw_sid):
+        elif is_executable_native_session_id(raw_sid):
             sid = raw_sid
         else:
             sid = None
@@ -1817,14 +1819,16 @@ async def _fork_copy(
     CLI resumes such a copied (own-format) transcript reliably; the earlier
     'No conversation found' was specific to SYNTHESIZED transcripts. Falls back
     to replay when the parent has no transcript yet (never ran a turn)."""
-    new_resume_id = require_safe_native_session_id(new_resume_id, label="Claude new_resume_id")
+    new_resume_id = require_executable_native_session_id(new_resume_id, label="Claude new_resume_id")
     if not parent_resume_id:
         return ForkArtifact(resume_id=None, needs_replay=True)
-    parent_resume_id = require_safe_native_session_id(parent_resume_id, label="Claude parent_resume_id")
+    parent_resume_id = require_executable_native_session_id(parent_resume_id, label="Claude parent_resume_id")
     src = _claude_project_dir(parent_working_dir) / f"{parent_resume_id}.jsonl"
     dest = _claude_project_dir(dest_working_dir) / f"{new_resume_id}.jsonl"
-    copied = await asyncio.to_thread(
-        _copy_claude_transcript, src, dest, parent_resume_id, new_resume_id, dest_working_dir
+    copied = await complete_cleanup(
+        asyncio.to_thread(
+            _copy_claude_transcript, src, dest, parent_resume_id, new_resume_id, dest_working_dir
+        )
     )
     if not copied:
         return ForkArtifact(resume_id=None, needs_replay=True)
@@ -1978,7 +1982,12 @@ _CLAUDE_TRANSIENT_ERROR_PATTERNS = (
 )
 
 
+def _validate_resume_id(value: str) -> None:
+    require_executable_native_session_id(value, label="Claude session_id")
+
+
 CLAUDE_CODE = RuntimeProfile(
+    validate_resume_id=_validate_resume_id,
     model_settings=model_settings,
     tool_policy=ToolPolicySupport(deny=True),
     # The aliases `claude --model` documents. Aliases rather than pinned ids on

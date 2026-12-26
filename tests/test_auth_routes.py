@@ -1371,3 +1371,89 @@ async def test_request_token_cache_keeps_overridden_user_manager_isolated(client
     finally:
         app.dependency_overrides.pop(deps.get_user_manager, None)
     assert res.status_code == 401
+
+
+@pytest.mark.parametrize("auth_header", [
+    "Bearer",
+    "Bearer ",
+    "Bearer    ",
+    "Bearer\t",
+    "Bearer invalid-token",
+])
+@pytest.mark.asyncio
+async def test_blank_or_invalid_bearer_rejects_framework_and_direct_routes_without_fallback(client, auth_header):
+    from fastapi import HTTPException
+    from starlette.datastructures import Headers
+    from starlette.requests import Request
+
+    from server import deps
+
+    c, users, _db = client
+    owner = await users.create_user(username="bearer-owner", password="password1")
+    valid = await users.issue_token(owner["id"])
+    headers = {"Authorization": auth_header, "Cookie": f"octopus_app_token={valid}"}
+    params = {"token": valid}
+
+    # Direct dependency call.
+    request = Request({
+        "type": "http",
+        "headers": Headers(headers).raw,
+        "query_string": f"token={valid}".encode("latin-1"),
+    })
+    creds = await HTTPBearer(auto_error=False)(request)
+    with pytest.raises(HTTPException) as exc:
+        await deps.authenticated_account(request, users, creds, valid)
+    assert (exc.value.status_code, exc.value.detail) == (401, "Invalid token")
+
+    # Account route and real Wiki route (ScopeUser + verify_token).
+    for path in ("/api/auth/identity", "/api/wiki/config"):
+        response = await c.get(path, headers=headers, params=params)
+        assert response.status_code in (401, 403), (path, auth_header, response.status_code, response.text)
+
+    # Direct extraction for /apps/{app_id}/* and /apps/{app_id}/wiki/*.
+    from urllib.parse import quote
+
+    from server.applications import app_scope_token
+    from server.routers import applications as apps_mod
+
+    app_id = "app-bearer-test"
+    row = {"id": app_id, "user_id": owner["id"], "deletion": None}
+
+    class FakeAppMgr:
+        def _require_db(self):
+            return _db
+
+        async def get_application(self, aid, uid):
+            if aid != app_id or (uid is not None and uid != owner["id"]):
+                raise apps_mod.ApplicationError("Application not found")
+            return row
+
+    orig_mgr = apps_mod._manager
+    apps_mod._manager = FakeAppMgr()
+    try:
+        app_req = Request({
+            "type": "http",
+            "headers": Headers({"Authorization": auth_header, "Cookie": f"octopus_app_token={quote(valid, safe='')}"}).raw,
+            "query_string": f"token={valid}".encode("latin-1"),
+        })
+        with pytest.raises(HTTPException) as app_exc:
+            await apps_mod._application_for_request(app_req, app_id)
+        assert app_exc.value.status_code == 401
+
+        # App-scoped header credential still works when Authorization has no valid bearer.
+        scoped_req = Request({
+            "type": "http",
+            "headers": Headers({"X-Octopus-App-Token": app_scope_token(app_id)}).raw,
+            "query_string": b"",
+        })
+        assert await apps_mod._application_for_request(scoped_req, app_id) == row
+
+        # No-Bearer percent-encoded cookie still works on /apps/*.
+        cookie_req = Request({
+            "type": "http",
+            "headers": Headers({"Cookie": f"octopus_app_token={quote(valid, safe='')}"}).raw,
+            "query_string": b"",
+        })
+        assert await apps_mod._application_for_request(cookie_req, app_id) == row
+    finally:
+        apps_mod._manager = orig_mgr

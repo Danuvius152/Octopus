@@ -95,6 +95,12 @@ def utcnow():
     return datetime.now(UTC)
 
 
+def _utc(value: datetime | None) -> datetime:
+    if value is None:
+        return utcnow()
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
 class SelectionError(WikiError):
     def __init__(self, code: str, message: str, status: int = 422):
         super().__init__(message, status)
@@ -333,6 +339,6 @@ def cleanup(db: sqlite3.Connection, *, now: datetime | None = None) -> int:
     require(db)
     condition = """SELECT id FROM maintenance_selections s WHERE expires_at<=?
                    AND NOT EXISTS(SELECT 1 FROM job_selection_evidence e WHERE e.selection_id=s.id)"""
-    cutoff = (now or utcnow()).isoformat()
+    cutoff = _utc(now).isoformat()
     db.execute("DELETE FROM maintenance_selection_items WHERE selection_id IN (" + condition + ")", (cutoff,))
     return db.execute("DELETE FROM maintenance_selections WHERE id IN (" + condition + ")", (cutoff,)).rowcount

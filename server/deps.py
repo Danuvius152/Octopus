@@ -112,6 +112,25 @@ APP_TOKEN_COOKIE = "octopus_app_token"
 _UNSET: Any = object()
 
 
+def _explicit_bearer_token(
+    request: Request,
+    creds: HTTPAuthorizationCredentials | None,
+) -> str | None:
+    """Return the Bearer credential when explicitly presented, or None if absent.
+
+    Returns ``""`` for empty, whitespace-only, or malformed (for example
+    tab-delimited) Bearer headers so callers reject them without falling back.
+    """
+    if creds is not None and creds.scheme.lower() == "bearer":
+        return creds.credentials.strip()
+    auth = (request.headers.get("authorization") or "").strip()
+    if not auth:
+        return None
+    if auth[:6].lower() == "bearer" and (len(auth) == 6 or auth[6].isspace()):
+        return auth[7:].strip() if auth[6:7] == " " else ""
+    return None
+
+
 def presented_token(
     request: Request,
     creds: HTTPAuthorizationCredentials | None = None,
@@ -119,15 +138,14 @@ def presented_token(
 ) -> str:
     """The bearer this request carries, from any of the three places one can
     travel: the header, `?token=` (a WebSocket or iframe cannot set headers)
-    and the percent-encoded application cookie."""
-    if creds is not None and creds.credentials:
-        return creds.credentials
-    if creds is None:
-        auth = request.headers.get("authorization") or ""
-        if auth.lower().startswith("bearer "):
-            presented = auth[7:].strip()
-            if presented:
-                return presented
+    and the percent-encoded application cookie.
+
+    An explicit Bearer header always wins: an empty, whitespace-only, malformed
+    or invalid Bearer value is returned directly without falling back to
+    lower-priority sources."""
+    bearer_token = _explicit_bearer_token(request, creds)
+    if bearer_token is not None:
+        return bearer_token
     if query_token is _UNSET:
         from_query = request.query_params.get("token")
         if from_query:

@@ -282,6 +282,8 @@ class RuntimeProfile:
     # Interpret the saved proof before telling the user a refused input can be retried.
     proves_unsent_input: Callable[[dict[str, Any], str], bool] | None = None
     requires_native_answer_source: bool = False
+    # A backend may restrict which native identities can be saved for later execution.
+    validate_resume_id: Callable[[str], None] | None = None
     resume_input_proof: ResumeInputProof | None = None
     # A submitted opening and a verified installed history have different receipt timing.
     handoff_opening: Literal["installed_history", "submitted_input"] | None = None

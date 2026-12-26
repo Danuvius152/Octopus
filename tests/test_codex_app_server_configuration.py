@@ -7,6 +7,7 @@ import pytest
 from server.agent_manager import AgentError, AgentManager
 from server.sessions.client_submissions import submission_status, submit_client_message
 from tests.native_app_server import codex_catalog_peer as codex_catalog_peer
+from tests.native_app_server import fail_deep_history_decode
 from tests.native_app_server import native_runtime as native_runtime
 from tests.session_runtime import wait_dispatch_idle
 
@@ -351,3 +352,141 @@ async def test_resume_without_thread_path_reinjects_controller_checkpoint(native
     assert (await submission_status(manager, session.id, "second"))["outcome"]["status"] == "success"
     frames = [json.loads(line) for line in (tmp_path / "native-frames.jsonl").read_text().splitlines()]
     assert any(frame.get("method") == "thread/inject_items" for frame in frames)
+
+
+def _injected_texts(frames: list[dict], *, start_index: int = 0) -> tuple[list[str], list[str]]:
+    controllers: list[str] = []
+    turn_contexts: list[str] = []
+    for frame in frames[start_index:]:
+        if frame.get("method") != "thread/inject_items":
+            continue
+        for item in frame.get("params", {}).get("items", []):
+            for part in item.get("content", []):
+                text = part.get("text", "")
+                if text.startswith('<octopus_controller sha256="'):
+                    controllers.append(text)
+                elif text.startswith("Current Octopus turn context;"):
+                    turn_contexts.append(text)
+    return controllers, turn_contexts
+
+
+@pytest.mark.parametrize("suffix", [
+    r'{"type":"\u0063ompacted","payload":{"replacement_history":[]}}' + "\n",
+    r'{"type":"event_msg","payload":{"type":"\u0074hread_rolled_back"}}' + "\n",
+    "not-json-no-marker\n",
+    pytest.param('["deep-history"]\n', id="deep-history"),
+])
+async def test_resume_reinjects_controller_after_escaped_reset_or_corrupt_tail(native_runtime, tmp_path, monkeypatch, suffix):
+    from server.harness.codex_app_server import AppServerDriver
+
+    manager, _, session, _, _, _ = native_runtime
+    await submit_client_message(manager, session.id, "Establish history", [], "first", wiki_mode=None)
+    await wait_dispatch_idle(manager, session.id)
+    assert (await submission_status(manager, session.id, "first"))["outcome"]["status"] == "success"
+    history_path = tmp_path / "native-history.jsonl"
+    original_bytes = history_path.read_bytes()
+    fail_deep_history_decode(monkeypatch)
+    history_path.write_bytes(original_bytes + suffix.encode("utf-8"))
+    frames_path = tmp_path / "native-frames.jsonl"
+    frames_before = len(frames_path.read_text().splitlines())
+    original_request = AppServerDriver._request
+
+    async def restore_after_scan(self, method, params, **kwargs):
+        if method == "thread/inject_items":
+            history_path.write_bytes(original_bytes)
+        return await original_request(self, method, params, **kwargs)
+
+    monkeypatch.setattr(AppServerDriver, "_request", restore_after_scan)
+    await submit_client_message(manager, session.id, "Resume after escaped reset", [], "second", wiki_mode=None)
+    await wait_dispatch_idle(manager, session.id)
+    assert (await submission_status(manager, session.id, "second"))["outcome"]["status"] == "success"
+    frames = [json.loads(line) for line in frames_path.read_text().splitlines()]
+    controllers, _ = _injected_texts(frames, start_index=frames_before)
+    assert len(controllers) == 1
+    assert any(frame.get("method") == "turn/start" for frame in frames[frames_before:])
+
+
+@pytest.mark.parametrize("bad_record", [
+    "not-json-no-marker\n",
+    pytest.param('["deep-history"]\n', id="deep-history"),
+])
+async def test_resume_fails_preparation_on_mid_file_markerless_corrupt_line(native_runtime, tmp_path, bad_record, monkeypatch):
+    fail_deep_history_decode(monkeypatch)
+    manager, _, session, _, _, _ = native_runtime
+    await submit_client_message(manager, session.id, "Establish history", [], "first", wiki_mode=None)
+    await wait_dispatch_idle(manager, session.id)
+    history_path = tmp_path / "native-history.jsonl"
+    with history_path.open("a", encoding="utf-8") as handle:
+        handle.write(bad_record)
+        handle.write(json.dumps({"type": "response_item", "payload": {"type": "noop"}}) + "\n")
+    frames_path = tmp_path / "native-frames.jsonl"
+    frames_before = len(frames_path.read_text().splitlines())
+    await submit_client_message(manager, session.id, "Should fail before turn start", [], "second", wiki_mode=None)
+    await wait_dispatch_idle(manager, session.id)
+    status = await submission_status(manager, session.id, "second")
+    assert status["outcome"]["status"] == "failed"
+    frames = [json.loads(line) for line in frames_path.read_text().splitlines()]
+    assert not any(frame.get("method") == "turn/start" for frame in frames[frames_before:])
+
+
+@pytest.mark.parametrize("matching_checkpoint", [True, False])
+async def test_resume_with_compacted_line_exceeding_native_line_bytes(native_runtime, tmp_path, monkeypatch, matching_checkpoint):
+    from server.harness.codex_control import controller_message
+    from server.harness.codex_items import NATIVE_LINE_BYTES
+
+    monkeypatch.setattr("server.harness.codex_rpc.RPC_TIMEOUT", 10.0)
+    manager, database, session, _, starts, _ = native_runtime
+    await submit_client_message(manager, session.id, "Establish history", [], "first", wiki_mode=None)
+    await wait_dispatch_idle(manager, session.id)
+    first = await submission_status(manager, session.id, "first")
+    assert first["outcome"]["status"] == "success"
+    frames_path = tmp_path / "native-frames.jsonl"
+    initial_frames = [json.loads(line) for line in frames_path.read_text().splitlines()]
+    start_frame = next(frame for frame in initial_frames if frame.get("method") == "thread/start")
+    current_controller = start_frame["params"]["developerInstructions"]
+    checkpoint_text = current_controller if matching_checkpoint else controller_message("stale-controller-instructions")
+
+    chunk = "z" * 10_000_000
+    replacement = [
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": chunk}]}
+        for _ in range(5)
+    ] + [
+        {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": checkpoint_text}]}
+    ]
+    compacted_line = json.dumps({"type": "compacted", "payload": {"replacement_history": replacement}})
+    assert len(compacted_line.encode("utf-8")) > NATIVE_LINE_BYTES
+
+    history_path = tmp_path / "native-history.jsonl"
+    with history_path.open("a", encoding="utf-8") as handle:
+        handle.write(compacted_line + "\n")
+
+    frames_before = len(initial_frames)
+    await submit_client_message(manager, session.id, "Continue after large compaction", [], "second", wiki_mode=None)
+    await wait_dispatch_idle(manager, session.id)
+    second = await submission_status(manager, session.id, "second")
+    assert second["outcome"]["status"] == "success"
+    frames = [json.loads(line) for line in frames_path.read_text().splitlines()]
+    controllers, turn_contexts = _injected_texts(frames, start_index=frames_before)
+    assert any(frame.get("method") == "turn/start" for frame in frames[frames_before:])
+    if matching_checkpoint:
+        assert controllers == []
+    else:
+        assert len(controllers) == 1
+        assert controllers[0] == current_controller
+    expected_turn_contexts = 1 if starts[-1].turn_instructions else 0
+    assert len(turn_contexts) == expected_turn_contexts
+
+    # Also verify a turn carrying turn_instructions injects only turn context
+    # and never confuses it with controller checkpoint injection.
+    if matching_checkpoint:
+        turn_note_frames_before = len(frames)
+        unattended = await manager.start_message(session.id, "Run unattended check", source="schedule")
+        assert (await unattended.wait()).outcome.status == "success"
+        await wait_dispatch_idle(manager, session.id)
+        assert starts[-1].turn_instructions
+        later_frames = [json.loads(line) for line in frames_path.read_text().splitlines()]
+        later_controllers, later_turn_contexts = _injected_texts(later_frames, start_index=turn_note_frames_before)
+        assert later_controllers == []
+        assert len(later_turn_contexts) == 1
+        assert "Current Octopus turn context;" in later_turn_contexts[0]
+        assert any(frame.get("method") == "turn/start" for frame in later_frames[turn_note_frames_before:])

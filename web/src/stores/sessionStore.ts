@@ -2030,10 +2030,11 @@ export async function commitBrowserLogin(token: string, canCommit?: () => boolea
   const expected = useSessionStore.getState();
   const expectedShared = sharedAtSubmission ?? (token ? readBrowserToken() : expected.token);
   return withBrowserLoginWrite(() => {
+    // Synchronous storage access can outlast the caller's remaining deadline.
+    const shared = readBrowserToken();
     const current = useSessionStore.getState();
     if (current.accountGeneration !== expected.accountGeneration || current.token !== expected.token
         || canCommit?.() === false) return false;
-    const shared = readBrowserToken();
     if (shared !== expectedShared) {
       // A new login may have committed while its storage event is still pending.
       applyBrowserToken(shared);

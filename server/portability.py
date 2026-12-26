@@ -67,8 +67,10 @@ _PORTABLE_SETTINGS = {
 }
 _SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 _WIKI_SIDECARS = tuple(f"index.sqlite3{suffix}" for suffix in _SQLITE_SIDECARS)
-_WIKI_MARKER_NAMES = ("config.json", "index.sqlite3", *_WIKI_SIDECARS)
-_WIKI_EXCLUDED_FILES = ("index.sqlite3", *_WIKI_SIDECARS, "observer.lock", "vault.lock", "config.lock")
+_WIKI_LEDGER_FILES = ("index.sqlite3", *_WIKI_SIDECARS)
+_WIKI_LOCK_FILES = ("observer.lock", "vault.lock", "config.lock")
+_WIKI_EXCLUDED_FILES = (*_WIKI_LEDGER_FILES, *_WIKI_LOCK_FILES)
+_INSTALLATION_MARKER_NAME = ".octopus-installation"
 
 
 class _ArchiveSettings(Settings):
@@ -144,20 +146,29 @@ def _ensure_directory(path: Path, home: Path) -> None:
             _sync_directory(parent.parent)
 
 
+def _entry_exists(path: Path) -> bool:
+    """Include dangling links and propagate failures to inspect the directory."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def _empty_targets(home: Path, roots: list[str]) -> None:
     for name in roots:
         path = home / _safe_relative(name)
         for parent in (home, *path.parents):
             if parent.is_relative_to(home) and parent.is_symlink():
                 raise ValueError(f"Target path traverses a symlink: {parent}")
-        if path.exists() or path.is_symlink():
+        if _entry_exists(path):
             raise ValueError(f"Migration target is not empty: {path}")
 
 
 def _require_no_database_sidecars(path: Path) -> None:
     for suffix in _SQLITE_SIDECARS:
         sidecar = path.with_name(path.name + suffix)
-        if sidecar.exists() or sidecar.is_symlink():
+        if _entry_exists(sidecar):
             raise ValueError(f"Account import cannot include a SQLite sidecar: {sidecar}")
 
 
@@ -175,7 +186,7 @@ def _copy_tree(
     links: dict[str, str] = {}
 
     def copy(path: Path) -> None:
-        if path.name == ".octopus-installation":
+        if path.name == _INSTALLATION_MARKER_NAME:
             return
         metadata = path.lstat()
         if not include(path, metadata):
@@ -243,8 +254,39 @@ class _ApplicationFiles:
     targets: dict[str, dict[str, str | None]]
 
 
+def _direct_access_links(stored: Path) -> set[Path]:
+    """Record symlinks directly encountered while resolving stored's physical path.
+
+    _copy_tree flattens each exported symlink to its resolved target, so
+    collection includes only these direct entries; full resource.links from
+    application_resources still governs runtime exclusion and deletion.
+    """
+    links: set[Path] = set()
+    current = Path("/") if stored.is_absolute() else Path.cwd()
+    for part in stored.parts:
+        if part in ("", ".") or (part == "/" and current == Path("/")):
+            continue
+        if part == "..":
+            current = current.parent
+            continue
+        candidate = current / part
+        try:
+            mode = candidate.lstat().st_mode
+        except FileNotFoundError:
+            break
+        if stat.S_ISLNK(mode):
+            links.add(candidate.parent.resolve() / candidate.name)
+            try:
+                current = candidate.resolve(strict=True)
+            except FileNotFoundError:
+                break
+        else:
+            current = candidate
+    return links
+
+
 def _application_resources(applications: list[dict], home: Path) -> _ApplicationFiles:
-    from .application_resources import application_access_links, application_resources
+    from .application_resources import application_resources
 
     required_trees: list[tuple[str, Path]] = []
     required_links: list[tuple[str, Path]] = []
@@ -274,7 +316,7 @@ def _application_resources(applications: list[dict], home: Path) -> _Application
             if resource.present:
                 targets[resource.role] = _relative(resource.content, home)
                 required_trees.append((app_id, resource.content))
-                address, links = resource.stored, resource.links
+                address, links = resource.stored, _direct_access_links(resource.stored)
             else:
                 if removed_code_allowed:
                     # A failed final unlink can leave links to removed content.
@@ -282,7 +324,7 @@ def _application_resources(applications: list[dict], home: Path) -> _Application
                 # Keep access through the deepest reachable directory even if
                 # no resource remains at the end of the address.
                 address = next(parent for parent in resource.stored.parents if parent.is_dir())
-                links = application_access_links(address)
+                links = _direct_access_links(address)
             required_links.extend((app_id, link) for link in links)
             # A link target or a directory traversed before '..' can be
             # required without contributing a subtree to the archive.
@@ -374,7 +416,9 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path, refe
     excluded.update(app_files.excluded)
     wiki = None
     state = account / "wiki"
-    if (state / "config.json").exists() or (state / "config.json").is_symlink():
+    for directory in (state, paths["wiki_dir"]):
+        excluded.update(directory / name for name in _WIKI_LOCK_FILES)
+    if _entry_exists(state / "config.json"):
         from .wiki.portability import inspect_wiki
 
         wiki = inspect_wiki(state, application_data={
@@ -382,6 +426,14 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path, refe
         })
         roots.append(Path(wiki["root"]))
         excluded.update(state / name for name in _WIKI_EXCLUDED_FILES)
+    else:
+        for name in _WIKI_LEDGER_FILES:
+            candidate = state / name
+            if _entry_exists(candidate):
+                raise ValueError(
+                    f"Unregistered Wiki ledger or SQLite sidecar exists at {candidate}; "
+                    "verify or complete Wiki registration before exporting"
+                )
     fork_root = account_fork_root(account)
     managed_forks = managed_fork_entries(fork_root)
     business_roots = roots[1:]  # The account traversal root is not a business registration.
@@ -406,6 +458,11 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path, refe
             return True
         return path in retained_fork_parents or any(path.is_relative_to(tree) for tree in business_roots)
 
+    # A selected root may start below an excluded directory. In particular,
+    # a runtime link and its resolved target are both absent from the archive.
+    for required in roots:
+        if any(required.is_relative_to(directory) for directory in excluded):
+            raise ValueError(f"Required export resource is excluded: {required}")
     links = {}
     for root in _minimal_roots(roots):
         if not root.is_dir():
@@ -420,7 +477,7 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path, refe
     key.write_text(source_key)
     key.chmod(0o600)
     for directory in sorted(app_files.directories, key=lambda path: (-len(path.parts), path)):
-        if ".octopus-installation" in directory.parts or any(
+        if _INSTALLATION_MARKER_NAME in directory.parts or any(
             directory.is_relative_to(path) for path in excluded | native_home.roots
         ):
             raise ValueError(f"Application traversal directory is excluded: {directory}")
@@ -446,9 +503,15 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path, refe
     root_names = [_relative(path, home) for path in published_roots]
     if pending_agents:
         _verify_agent_deletion_paths(Path(_relative(account, home)), pending_agents, entries, root_names)
-    _verify_application_archive(applications, app_files.targets, entries, root_names, home)
-    return {"format": FORMAT, "software": software_version(), "source_home": str(home), "user_id": user_id,
-            "config": values, "entries": entries, "roots": root_names, "wiki": wiki, "applications": app_files.targets}
+    app_info = _verify_application_archive(applications, app_files.targets, entries, root_names, home)
+    _verify_archive_wiki_ownership(
+        entries, paths["users_root"].relative_to(home), user_id, state.relative_to(home),
+        paths["wiki_dir"].relative_to(home), has_wiki=wiki is not None,
+    )
+    manifest = {"format": FORMAT, "software": software_version(), "source_home": str(home), "user_id": user_id,
+                "config": values, "entries": entries, "roots": root_names, "wiki": wiki, "applications": app_files.targets}
+    _verify_archive_ownership(manifest, app_info, lambda name: (staging / name).read_bytes())
+    return manifest
 
 
 def _preflight_source(owner: InstallationOwner, user_id: str, home: Path, archive: Path) -> None:
@@ -476,7 +539,7 @@ def _preflight_source(owner: InstallationOwner, user_id: str, home: Path, archiv
     roots.extend(app_files.roots)
     for directory in app_files.directories:
         _relative(directory, home)
-    if (state / "config.json").exists():
+    if _entry_exists(state / "config.json"):
         from .wiki.protocols import read_registration
 
         roots.append(Path(read_registration(state)["root"]))
@@ -493,7 +556,7 @@ def export_account(config: Settings, user_id: str, archive: Path, *, home: Path 
     """Export current selected account data; compression follows source resumption."""
     home = (home or Path.home()).resolve()
     archive = Path(archive).absolute()
-    if archive.exists() or archive.is_symlink():
+    if _entry_exists(archive):
         raise ValueError("Archive destination already exists")
     archive = archive.parent.resolve() / archive.name
     owner = InstallationOwner(config)
@@ -542,19 +605,43 @@ def _existing_application_directory(address: Path, roots: tuple[Path, ...]) -> b
     return found
 
 
-def _resolve_application_address(address: Path, entries: dict, *,
-                                 existing_roots: tuple[Path, ...] = ()) -> tuple[Path, bool]:
-    """Walk declared links in filesystem order, optionally observing ordinary directories."""
+@dataclass(frozen=True)
+class _ResolvedAddress:
+    target: Path
+    present: bool
+    links: frozenset[Path]
+    traversal_dirs: frozenset[Path]
+
+
+@dataclass(frozen=True)
+class _ApplicationArchiveInfo:
+    addresses: dict[str, Path]
+    absent_paths: set[Path]
+    trees: list[tuple[str, Path]]
+    links: list[tuple[str, Path]]
+    traversal_dirs: list[tuple[str, Path]]
+    runtimes: list[tuple[str, Path]]
+
+
+def _trace_application_address(address: Path, entries: dict, *,
+                               existing_roots: tuple[Path, ...] = ()) -> _ResolvedAddress:
+    """Walk declared links in filesystem order, recording traversed links and directories."""
     current = Path()
     present = True
     directory = True
+    links: set[Path] = set()
+    traversal_dirs: set[Path] = set()
     for part in address.parts:
         if not directory:
             raise ValueError(f"Application address traverses a non-directory: {address}")
         if part == "..":
             if not current.parts:
                 raise ValueError(f"Application address steps outside the selected home: {address}")
+            if present and current.as_posix() in entries:
+                traversal_dirs.add(current)
             current = current.parent
+            if present and current.parts and current.as_posix() in entries:
+                traversal_dirs.add(current)
             continue
         current /= part
         if not present:
@@ -564,21 +651,35 @@ def _resolve_application_address(address: Path, entries: dict, *,
             present = _existing_application_directory(current, existing_roots)
             continue
         if entry["kind"] == "symlink":
+            links.add(current)
             current = Path(entry["target"])
             entry = entries[current.as_posix()]
+            if entry["kind"] == "directory":
+                traversal_dirs.add(current)
         directory = entry["kind"] == "directory"
-    return current, present
+    return _ResolvedAddress(current, present, frozenset(links), frozenset(traversal_dirs))
+
+
+def _resolve_application_address(address: Path, entries: dict, *,
+                                 existing_roots: tuple[Path, ...] = ()) -> tuple[Path, bool]:
+    """Walk declared links in filesystem order, optionally observing ordinary directories."""
+    traced = _trace_application_address(address, entries, existing_roots=existing_roots)
+    return traced.target, traced.present
 
 
 def _verify_application_archive(applications: list[dict], targets: object, entries: dict,
-                                roots: list[str], source_home: Path) -> tuple[dict[str, Path], set[Path]]:
+                                roots: list[str], source_home: Path) -> _ApplicationArchiveInfo:
     from .application_resources import application_addresses
 
     if not isinstance(targets, dict) or targets.keys() != {app["id"] for app in applications}:
         raise ValueError("Archive application declarations do not match the account")
     published = tuple(Path(root) for root in roots)
-    addresses = {}
-    absent_paths = set()
+    addresses: dict[str, Path] = {}
+    absent_paths: set[Path] = set()
+    trees: list[tuple[str, Path]] = []
+    links: list[tuple[str, Path]] = []
+    traversal_dirs: list[tuple[str, Path]] = []
+    runtimes: list[tuple[str, Path]] = []
     for app in applications:
         app_id, stored = app["id"], app["app_dir"]
         declaration = targets[app_id]
@@ -591,7 +692,19 @@ def _verify_application_archive(applications: list[dict], targets: object, entri
         # Derive siblings from the same spelling that will be written to SQLite.
         for role, value in application_addresses(relative.as_posix()):
             address = Path(value)
-            content, present = _resolve_application_address(address, entries)
+            traced = _trace_application_address(address, entries)
+            content, present = traced.target, traced.present
+            if role == "runtime":
+                runtimes.append((app_id, content))
+                if address.parent.parts:
+                    parent_traced = _trace_application_address(address.parent, entries)
+                    if parent_traced.present:
+                        runtimes.append((app_id, parent_traced.target / address.name))
+                elif ".." not in address.parts:
+                    runtimes.append((app_id, address))
+                continue
+            links.extend((app_id, link) for link in traced.links)
+            traversal_dirs.extend((app_id, directory) for directory in traced.traversal_dirs)
             expected = declaration.get(role)
             if expected is None:
                 if present:
@@ -601,7 +714,266 @@ def _verify_application_archive(applications: list[dict], targets: object, entri
                   or not any(content.is_relative_to(root) for root in published)
                   or (role == "code" and entries[content.as_posix()]["kind"] != "directory")):
                 raise ValueError(f"Archive is missing declared {role} or its access path for application {app_id}")
-    return addresses, absent_paths
+            else:
+                trees.append((app_id, content))
+    return _ApplicationArchiveInfo(addresses, absent_paths, trees, links, traversal_dirs, runtimes)
+
+
+def _resolve_archive_path(path: Path, entries: dict) -> Path | None:
+    """Resolve an archive-relative path through declared symlinks, returning None if absent."""
+    current = Path()
+    for part in path.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not current.parts:
+                return None
+            current = current.parent
+            continue
+        current /= part
+        entry = entries.get(current.as_posix())
+        if entry is None:
+            return None
+        if entry["kind"] == "symlink":
+            current = Path(entry["target"])
+    return current
+
+
+def _archive_entry_exists(path: Path, entries: dict) -> bool:
+    if path.as_posix() in entries:
+        return True
+    resolved = _resolve_archive_path(path, entries)
+    return resolved is not None and resolved.as_posix() in entries
+
+
+def _verify_archive_wiki_ownership(
+    entries: dict,
+    users_root_rel: Path,
+    user_id: str,
+    account_wiki_rel: Path,
+    default_wiki_rel: Path,
+    *,
+    has_wiki: bool,
+) -> None:
+    state_dirs: list[Path] = list(dict.fromkeys((account_wiki_rel, default_wiki_rel)))
+    other_users: set[str] = set()
+    for name in entries:
+        path = Path(name)
+        if path.is_relative_to(users_root_rel) and path != users_root_rel:
+            other = path.relative_to(users_root_rel).parts[0]
+            if other != user_id:
+                other_users.add(other)
+    for other in sorted(other_users):
+        candidate = users_root_rel / other / "wiki"
+        if candidate not in state_dirs:
+            state_dirs.append(candidate)
+
+    for state_dir in state_dirs:
+        for sidecar in _WIKI_SIDECARS:
+            if _archive_entry_exists(state_dir / sidecar, entries):
+                raise ValueError("Account archive contains a Wiki SQLite sidecar")
+        for lock_name in _WIKI_LOCK_FILES:
+            if _archive_entry_exists(state_dir / lock_name, entries):
+                raise ValueError("Account archive contains excluded Wiki lock files")
+        if not (has_wiki and state_dir == account_wiki_rel):
+            for name in ("config.json", "index.sqlite3"):
+                if _archive_entry_exists(state_dir / name, entries):
+                    raise ValueError("Archive contains undeclared Wiki files")
+
+
+def _verify_archive_ownership(
+    manifest: dict,
+    app_info: _ApplicationArchiveInfo,
+    read_entry: Callable[[str], bytes],
+) -> Path | None:
+    """Check the same source-relative inventory before export and before import."""
+    source_home = Path(manifest["source_home"])
+    config = manifest["config"]
+    entries = manifest["entries"]
+    users_root_rel = Path(_relative(Path(config["users_root"]), source_home))
+    account_rel = Path(_relative(Path(config["users_root"]) / manifest["user_id"], source_home))
+    db_rel = Path(_relative(Path(config["db_path"]), source_home))
+    key_rel = Path(_relative(Path(config["master_key_file"]), source_home))
+    account_wiki_rel = account_rel / "wiki"
+    wiki_decl = manifest.get("wiki")
+    wiki_vault_rel: Path | None = None
+    if wiki_decl is not None:
+        root_value = wiki_decl.get("root")
+        if not isinstance(root_value, str):
+            raise ValueError("Malformed account migration Wiki declaration")
+        wiki_vault_rel = Path(_relative(Path(root_value), source_home))
+        if entries.get(account_wiki_rel.as_posix(), {}).get("kind") != "directory":
+            raise ValueError("Archive is missing the declared Wiki state directory")
+        config_entry_name = (account_wiki_rel / "config.json").as_posix()
+        ledger_entry_name = (account_wiki_rel / "index.sqlite3").as_posix()
+        if (entries.get(config_entry_name, {}).get("kind") != "file"
+                or entries.get(ledger_entry_name, {}).get("kind") != "file"):
+            raise ValueError("Archive is missing the declared Wiki registration or ledger")
+        stored_registration = json.loads(read_entry(config_entry_name))
+        if stored_registration != wiki_decl:
+            raise ValueError("Wiki registration differs from the archive's declared binding")
+        if entries.get(wiki_vault_rel.as_posix(), {}).get("kind") != "directory":
+            raise ValueError("Archive is missing the declared Wiki vault directory")
+        if wiki_vault_rel == users_root_rel or (
+            wiki_vault_rel.is_relative_to(users_root_rel) and not wiki_vault_rel.is_relative_to(account_rel)
+        ):
+            raise ValueError("Declared Wiki vault is outside the selected account")
+
+    allowed_trees = {
+        account_rel,
+        *(path for _app_id, path in app_info.trees),
+        *((wiki_vault_rel,) if wiki_vault_rel is not None else ()),
+    }
+    allowed_files = {db_rel, key_rel}
+    allowed_links = {path for _app_id, path in app_info.links}
+    app_only_traversal_dirs = {path for _app_id, path in app_info.traversal_dirs}
+    core_required = (account_rel, db_rel, key_rel, *((wiki_vault_rel,) if wiki_vault_rel is not None else ()))
+    allowed_traversal_dirs = app_only_traversal_dirs | {
+        parent
+        for item in (allowed_trees | allowed_files | allowed_links | app_only_traversal_dirs)
+        for parent in item.parents
+        if parent != Path(".")
+    }
+
+    for app_id, runtime in app_info.runtimes:
+        for owner_id, required in app_info.trees:
+            if runtime.is_relative_to(required) or required.is_relative_to(runtime):
+                raise ValueError(
+                    f"Application {app_id} runtime exclusion {runtime} overlaps "
+                    f"application {owner_id} required resource {required}"
+                )
+        for owner_id, link in app_info.links:
+            if link.is_relative_to(runtime):
+                raise ValueError(
+                    f"Application {app_id} runtime exclusion {runtime} contains "
+                    f"application {owner_id} required link {link}"
+                )
+        for owner_id, directory in app_info.traversal_dirs:
+            if directory.is_relative_to(runtime):
+                raise ValueError(
+                    f"Application {app_id} runtime exclusion {runtime} contains "
+                    f"application {owner_id} traversal directory {directory}"
+                )
+        for core in core_required:
+            if core.is_relative_to(runtime):
+                raise ValueError(
+                    f"Application {app_id} runtime exclusion {runtime} overlaps required resource {core}"
+                )
+
+    excluded_prefixes = {
+        account_rel / "codex",
+        *(Path(db_rel.as_posix() + suffix) for suffix in (*_SQLITE_SIDECARS, ".service.env", ".import.env", ".importing", ".owner")),
+        *(runtime for _app_id, runtime in app_info.runtimes),
+    }
+    for required in allowed_trees | allowed_files | allowed_links | app_only_traversal_dirs:
+        if _INSTALLATION_MARKER_NAME in required.parts or any(
+            required.is_relative_to(excluded) for excluded in excluded_prefixes
+        ):
+            raise ValueError(f"Required archive resource conflicts with an exclusion: {required.as_posix()}")
+
+    for name, entry in entries.items():
+        path = Path(name)
+        if _INSTALLATION_MARKER_NAME in path.parts or any(
+            path == excluded or path.is_relative_to(excluded) for excluded in excluded_prefixes
+        ):
+            raise ValueError(f"Archive contains an excluded path: {name}")
+        if entry["kind"] == "symlink":
+            target = Path(entry["target"])
+            if _INSTALLATION_MARKER_NAME in target.parts or any(
+                target == excluded or target.is_relative_to(excluded) for excluded in excluded_prefixes
+            ):
+                raise ValueError(f"Archive symlink targets an excluded path: {name}")
+
+    root_paths = [Path(str(_safe_relative(root))) for root in manifest["roots"]]
+    if len(set(root_paths)) != len(root_paths):
+        raise ValueError("Archive contains duplicate publication roots")
+    if entries.get(account_rel.as_posix(), {}).get("kind") != "directory":
+        raise ValueError("Archive is missing the selected account directory")
+    for core in core_required:
+        if not any(core == root or core.is_relative_to(root) for root in root_paths):
+            raise ValueError(f"Archive publication roots omit required resource: {core.as_posix()}")
+
+    leaf_app_traversal_dirs = {
+        directory for directory in app_only_traversal_dirs
+        if directory not in allowed_trees
+        and not any(Path(name) != directory and Path(name).is_relative_to(directory) for name in entries)
+    }
+    for root in root_paths:
+        kind = entries.get(root.as_posix(), {}).get("kind")
+        if ((root in allowed_trees and kind == "directory")
+                or (root in allowed_files and kind == "file")
+                or (root in allowed_links and kind == "symlink")
+                or (root in leaf_app_traversal_dirs and kind == "directory")):
+            continue
+        raise ValueError(f"Archive publication root is outside allowed account resources: {root.as_posix()}")
+
+    for name, entry in entries.items():
+        path = Path(name)
+        kind = entry["kind"]
+        if any(path == tree or path.is_relative_to(tree) for tree in allowed_trees):
+            continue
+        if (path in allowed_files and kind == "file") or (path in allowed_links and kind == "symlink") or (
+            path in allowed_traversal_dirs and kind == "directory"
+        ):
+            continue
+        raise ValueError(f"Archive entry is outside allowed account resources: {name}")
+
+    return wiki_vault_rel
+
+
+def _verify_staged_wiki_ownership(
+    staging: Path,
+    users_root_rel: Path,
+    user_id: str,
+    account_wiki_rel: Path,
+    default_wiki_rel: Path,
+    *,
+    has_wiki: bool,
+    expected_rebound_root: Path | None = None,
+    expected_registration: dict | None = None,
+) -> None:
+    state_dirs: list[Path] = list(dict.fromkeys((account_wiki_rel, default_wiki_rel)))
+    staged_users = staging / users_root_rel
+    if staged_users.is_dir() and not staged_users.is_symlink():
+        for child in sorted(staged_users.iterdir()):
+            if child.name != user_id:
+                candidate = users_root_rel / child.name / "wiki"
+                if candidate not in state_dirs:
+                    state_dirs.append(candidate)
+
+    for state_dir in state_dirs:
+        staged_state = staging / state_dir
+        _require_no_database_sidecars(staged_state / "index.sqlite3")
+        for lock_name in _WIKI_LOCK_FILES:
+            lock_path = staged_state / lock_name
+            if _entry_exists(lock_path):
+                raise ValueError(f"Account import cannot include excluded Wiki lock file: {lock_path}")
+        if not (has_wiki and state_dir == account_wiki_rel):
+            for name in ("config.json", "index.sqlite3"):
+                marker = staged_state / name
+                if _entry_exists(marker):
+                    raise ValueError("Archive contains undeclared Wiki files")
+
+    if has_wiki:
+        staged_state = staging / account_wiki_rel
+        if not staged_state.is_dir() or staged_state.is_symlink():
+            raise ValueError("Staged Wiki state directory is missing or invalid")
+        for name in ("config.json", "index.sqlite3"):
+            item = staged_state / name
+            if not item.is_file() or item.is_symlink():
+                raise ValueError("Staged Wiki registration or ledger is missing or invalid")
+        if expected_rebound_root is not None:
+            rebound = json.loads((staged_state / "config.json").read_text(encoding="utf-8"))
+            if rebound.get("root") != str(expected_rebound_root):
+                raise ValueError("Rebound Wiki registration points outside its declared vault")
+            generation = rebound.get("registration_generation")
+            if not isinstance(generation, str) or not generation:
+                raise ValueError("Rebound Wiki registration has an invalid generation")
+            if expected_registration is not None:
+                preserved_keys = {"root", "registration_generation"}
+                if ({k: v for k, v in rebound.items() if k not in preserved_keys}
+                        != {k: v for k, v in expected_registration.items() if k not in preserved_keys}):
+                    raise ValueError("Rebound Wiki registration altered preserved binding fields")
 
 
 def _read_manifest(package: zipfile.ZipFile) -> dict:
@@ -614,7 +986,7 @@ def _read_manifest(package: zipfile.ZipFile) -> dict:
     if config.keys() - _PORTABLE_SETTINGS:
         raise ValueError("Archive contains configuration outside the account migration allowlist")
     wiki = manifest.get("wiki")
-    if wiki is not None and not isinstance(wiki, dict):
+    if wiki is not None and (not isinstance(wiki, dict) or not wiki):
         raise ValueError("Malformed account migration Wiki declaration")
     expected = {"manifest.json"}
     roots = [PurePosixPath(str(_safe_relative(root))) for root in manifest["roots"]]
@@ -685,18 +1057,21 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
         db_relative = _relative(Path(config.db_path), home)
         if any(db_relative + suffix in manifest["entries"] for suffix in _SQLITE_SIDECARS):
             raise ValueError("Account archive contains a SQLite sidecar")
+        users_root_rel = Path(_relative(Path(config.users_root), home))
         account_wiki_dir = Path(config.users_root) / manifest["user_id"] / "wiki"
         default_wiki_dir = Path(config.wiki_dir)
-        wiki_dirs = (_relative(account_wiki_dir, home), _relative(default_wiki_dir, home))
+        account_wiki_rel = Path(_relative(account_wiki_dir, home))
+        default_wiki_rel = Path(_relative(default_wiki_dir, home))
+        wiki_dirs = tuple(dict.fromkeys((account_wiki_rel.as_posix(), default_wiki_rel.as_posix())))
         wiki_db_relatives = tuple(f"{wiki_rel}/index.sqlite3" for wiki_rel in wiki_dirs)
-        for wiki_rel in wiki_dirs:
-            if any(f"{wiki_rel}/{sidecar}" in manifest["entries"] for sidecar in _WIKI_SIDECARS):
-                raise ValueError("Account archive contains a Wiki SQLite sidecar")
-        if not manifest.get("wiki"):
-            for wiki_rel in wiki_dirs:
-                if any(f"{wiki_rel}/{name}" in manifest["entries"] for name in _WIKI_MARKER_NAMES):
-                    raise ValueError("Archive contains undeclared Wiki files")
+        _verify_archive_wiki_ownership(
+            manifest["entries"], users_root_rel, manifest["user_id"], account_wiki_rel, default_wiki_rel,
+            has_wiki=manifest.get("wiki") is not None,
+        )
         key_relative = _relative(Path(config.master_key_file), home)
+        if (manifest["entries"].get(db_relative, {}).get("kind") != "file"
+                or manifest["entries"].get(key_relative, {}).get("kind") != "file"):
+            raise ValueError("Archive is missing the primary database or master key file")
         user_id = manifest["user_id"]
         key = package.read("files/" + key_relative).decode().strip()
         with closing(sqlite3.connect(":memory:")) as reader:
@@ -712,6 +1087,10 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
             if pending_agents:
                 account = Path(config.users_root) / user_id
                 _verify_agent_deletion_paths(Path(_relative(account, home)), pending_agents, manifest["entries"], manifest["roots"])
+        app_info = _verify_application_archive(
+            applications, manifest.get("applications"), manifest["entries"], manifest["roots"], source_home,
+        )
+        wiki_vault_rel = _verify_archive_ownership(manifest, app_info, lambda name: package.read("files/" + name))
         roots = manifest["roots"]
         env_relative = db_relative + ".import.env"
         marker = home / (db_relative + ".importing")
@@ -721,11 +1100,10 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
         for destination in (marker, lock_path, home / env_relative):
             if native_home.file_conflicts(destination):
                 raise ValueError("Account import control files overlap the host Antigravity home")
-        _empty_targets(home, [*roots, env_relative])
         _require_no_database_sidecars(home / db_relative)
-        if manifest.get("wiki"):
-            for wiki_db_rel in wiki_db_relatives:
-                _require_no_database_sidecars(home / wiki_db_rel)
+        for wiki_db_rel in wiki_db_relatives:
+            _require_no_database_sidecars(home / wiki_db_rel)
+        _empty_targets(home, [*roots, env_relative])
         existing = home
         while not existing.exists():
             existing = existing.parent
@@ -761,27 +1139,25 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
                     path.symlink_to(os.path.relpath(home / entry["target"], (home / name).parent))
             if pending_agents:
                 verify_pending_agent_paths(staging / _relative(Path(config.users_root), home), user_id, pending_agents)
-            app_addresses, absent_app_paths = _verify_application_archive(
-                applications, manifest.get("applications"), entries, roots, source_home,
-            )
+            app_addresses, absent_app_paths = app_info.addresses, app_info.absent_paths
             staged_database = staging / db_relative
             rebind_account(staged_database, user_id, map_path, {app_id: str(home / path) for app_id, path in app_addresses.items()})
-            if manifest.get("wiki"):
+            has_wiki = manifest.get("wiki") is not None
+            _verify_staged_wiki_ownership(
+                staging, users_root_rel, user_id, account_wiki_rel, default_wiki_rel, has_wiki=has_wiki,
+            )
+            if has_wiki:
                 from .wiki.portability import rebind_wiki
 
-                for wiki_db_rel in wiki_db_relatives:
-                    _require_no_database_sidecars(staging / wiki_db_rel)
+                assert wiki_vault_rel is not None
                 rebind_wiki(staging, home, source_home, manifest["wiki"], account_wiki_dir,
                             application_data={app_id: staging / data for app_id, targets in manifest["applications"].items()
                                               if (data := targets.get("data"))})
-                for wiki_db_rel in wiki_db_relatives:
-                    _require_no_database_sidecars(staging / wiki_db_rel)
-            else:
-                for wiki_rel in wiki_dirs:
-                    for name in _WIKI_MARKER_NAMES:
-                        candidate = staging / wiki_rel / name
-                        if candidate.exists() or candidate.is_symlink():
-                            raise ValueError("Archive contains undeclared Wiki files")
+                _verify_staged_wiki_ownership(
+                    staging, users_root_rel, user_id, account_wiki_rel, default_wiki_rel,
+                    has_wiki=True, expected_rebound_root=home / wiki_vault_rel,
+                    expected_registration=manifest["wiki"],
+                )
             staged_env = staging / env_relative
             staged_env.parent.mkdir(parents=True, exist_ok=True)
             staged_env.write_text(_service_environment(config, include=set(values)))
@@ -804,11 +1180,10 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
             published: list[Path] = []
             complete = False
             try:
-                _empty_targets(home, [*roots, env_relative])
                 _require_no_database_sidecars(home / db_relative)
-                if manifest.get("wiki"):
-                    for wiki_db_rel in wiki_db_relatives:
-                        _require_no_database_sidecars(home / wiki_db_rel)
+                for wiki_db_rel in wiki_db_relatives:
+                    _require_no_database_sidecars(home / wiki_db_rel)
+                _empty_targets(home, [*roots, env_relative])
                 # Check the completed staging tree and the ordinary target
                 # directories it will join. Required content was verified
                 # solely against the archive declarations above.

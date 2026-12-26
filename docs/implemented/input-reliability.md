@@ -568,6 +568,11 @@ lookup. They create no client submission or live native-input proof.
 当前执行解释旧回执。重建回执没有进程内资源证明时保持 `execution=None`，不因
 会话 idle、删除或对象缺失推导成功。
 
+普通来源投递的原回执随 live Session 保留，不按完成顺序或数量淘汰。SQLite
+按投递身份确认重复后，仍可取到同一个完成结果、驱动和资源观察。长期活跃的
+Session 会随投递数增长。归档后若只能从数据库重建，仍可读取已提交结果，但
+不能还原原进程的资源证明。定时投递的释放由[调度结算](scheduled-runs.md#fire-snapshots)负责。
+
 `driver_state` / `wait_driver()` 只观察原输入的驱动收束。Stop 将未启动输入保留
 队列时，该输入仍 pending；未知 steer 即使先返回 unavailable，其观察仍跟随原
 承载 driver。`attempts` 中每个资源引用都持有原 Run 的退出观察。
@@ -1240,6 +1245,12 @@ steer 另保留 `kind`、连接 generation 与预期 target turn；接受证明�
 该 target 相同。连接代次与原生身份共同隔离编号复用，原输入不能迁往下一轮。
 写前 marker 与最终 target/lease 校验分别拥有持久不确定性和实际写入资格；原事务
 仅在没有 marker 或证据均为 `not_sent/rejected` 时允许当前 steer 回队。
+
+检查原生历史中的输入落盘证据时，先核对首条 `session_meta` 的 thread，再对
+每条限长、换行完整的 JSONL 记录解码，按解码后的 turn、user 角色与完整
+`input_text` 比对，允许等价的 JSON 转义。压缩或回滚清除先前命中。中途停止、
+截断、超长或解码失败（含嵌套过深）都不能证明落盘，仍按原资源退役流程收尾。
+该行长限制不适用于[控制器检查点](codex-backend.md#controller-history-cost)。
 
 terminal 事务与查询保留未澄清的 unknown；成功根 terminal 不能替输入确认。
 Stop 后仅允许细化原来已可能发送的输入的接受/拒绝证明，不能登记新 attempt、

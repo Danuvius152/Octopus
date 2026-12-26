@@ -1748,7 +1748,6 @@ class OwnerRuntime:
                 raise RuntimeError("Could not settle prior work after accepting input") from error
         if request.delivery_id:
             session._delivery_receipts[request.delivery_id] = receipt
-            manager._watch_delivery_receipt_retention(session, request.delivery_id, receipt)
         self.changed()
         if queued and queue_entry in session._pending_queue:
             assert self.dispatch_notice is not None

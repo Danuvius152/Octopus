@@ -1065,6 +1065,62 @@ async def _periodic_settlement_commit_loss_child(monkeypatch):
     raise AssertionError("An uncertain schedule settlement returned")
 
 
+@pytest.mark.parametrize("periodic", [False, True], ids=["date", "periodic"])
+@pytest.mark.parametrize("shutdown", [True, False], ids=["shutdown", "retry"])
+async def test_admission_backoff_wakes_on_shutdown_or_rechecks_original(setup, monkeypatch, periodic, shutdown):
+    manager, db, runner = setup
+    agent = await db.get_system_agent()
+    origin = await manager.create_session(agent["id"])
+    runs = capture_model_runs(manager, monkeypatch)
+    timing = {"interval_seconds": 3600} if periodic else {"run_at": _DUE}
+    await save_schedule(db, schedule_id="backoff", agent_id=agent["id"], name="Backoff", prompt="Once",
+                        origin_session_id=origin.id, created_at="2019-01-01T00:00:00Z", **timing)
+    await runner.initialize(paused=True)
+    if not shutdown:
+        monkeypatch.setattr(scheduler, "_RETRY_DELAY", timedelta(seconds=0.1))
+    start, lookup = manager.start_schedule_fire, manager.source_receipt
+    busy = asyncio.Event()
+    attempts, reads = [], []
+    loop = asyncio.get_running_loop()
+
+    async def lose_answer(fire, *args, **kwargs):
+        _, receipt = await start(fire, *args, **kwargs)
+        attempts.append((fire, receipt))
+        raise TimeoutError("lost admission answer")
+
+    async def read_original(source, delivery_id, **kwargs):
+        if attempts:
+            reads.append((source, delivery_id, loop.time()))
+            if not busy.is_set():
+                busy.set()
+                raise ConnectionError("receipt temporarily unavailable")
+        return await lookup(source, delivery_id, **kwargs)
+
+    monkeypatch.setattr(manager, "start_schedule_fire", lose_answer)
+    monkeypatch.setattr(manager, "source_receipt", read_original)
+    task = asyncio.create_task(dispatch_schedule(runner, "backoff"))
+    try:
+        await asyncio.wait_for(busy.wait(), 3)
+        assert not task.done()
+        if shutdown:
+            runner.begin_shutdown()
+        done, _ = await asyncio.wait({task}, timeout=1)
+        assert task in done
+        await task
+        (fire, receipt), = attempts
+        assert [(source, key) for source, key, _ in reads] == [("schedule", fire.delivery_id)] * (1 if shutdown else 2)
+        if not shutdown:
+            assert reads[1][2] - reads[0][2] >= 0.099
+        assert receipt.request_id == fire.request_id
+        assert (await asyncio.wait_for(receipt.wait(), 3)).outcome.status == "success"
+        assert len(runs) == 1
+        if not periodic:
+            assert runner.next_run_at("backoff") is None
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_settle_with_retry_returns_immediately_on_shutdown(setup, monkeypatch):
     from server.db.base import DatabaseBusy
     from server.db.schedules import ScheduleFire

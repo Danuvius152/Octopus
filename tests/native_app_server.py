@@ -24,6 +24,18 @@ PEER = Path(__file__).parent / "_fixtures" / "fake_app_server.py"
 ROOT = "exact-native-thread"
 
 
+def fail_deep_history_decode(monkeypatch):
+    """Exercise decoder stack exhaustion independently of the reader thread's stack size."""
+    loads = json.loads
+
+    def decode(value, *args, **kwargs):
+        if isinstance(value, bytes) and value.strip() == b'["deep-history"]':
+            raise RecursionError("history nesting exceeds decoder limit")
+        return loads(value, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", decode)
+
+
 class NativeRuntime(NamedTuple):
     manager: SessionManager
     database: Database

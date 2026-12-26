@@ -5,6 +5,7 @@ build_args), event normalization, and the one-shot call.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 
@@ -472,3 +473,111 @@ def test_claude_driver_installed_input_history_ignores_unsafe_session_id(tmp_pat
     monkeypatch.setattr(Path, "open", guard_open)
     assert driver.installed_input_history() is None
     assert opened is False
+
+
+_LEADING_HYPHEN_IDS = ["-p", "--resume", "--dangerously-skip-permissions", "-abc", "-"]
+
+
+@pytest.mark.parametrize("bad_id", _LEADING_HYPHEN_IDS)
+def test_build_turn_argv_rejects_leading_hyphen_resume_id(tmp_path, bad_id):
+    ctx = _assemble_ctx(prompt="hello", wd=tmp_path, resume=bad_id, credential=None)
+    with pytest.raises(ValueError, match="Unsafe"):
+        build_turn_argv(ctx)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_id", _LEADING_HYPHEN_IDS)
+async def test_claude_driver_begin_input_rejects_leading_hyphen_resume_id(bad_id):
+    from server.harness.claude_code import ClaudeDriver
+
+    driver = ClaudeDriver(get_harness("claude-code").profile)
+    with pytest.raises(ValueError, match="Unsafe"):
+        await driver.begin_input(None, bad_id, operation="message")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_id", _LEADING_HYPHEN_IDS)
+def test_claude_driver_and_parser_reject_leading_hyphen_session_id(bad_id):
+    from server.harness.claude_code import ClaudeDriver
+
+    driver = ClaudeDriver(get_harness("claude-code").profile)
+    init_frame = {"type": "system", "subtype": "init", "session_id": bad_id}
+    assert driver.receive(init_frame).events == []
+    assert driver._session_id is None
+
+    result_frame = {"type": "result", "subtype": "success", "session_id": bad_id, "result": "ok"}
+    assert driver.receive(result_frame).events == []
+    assert driver._session_id is None
+
+    parser = ClaudeEventParser()
+    assert parser.parse(init_frame).events == []
+    assert parser._captured_session_id is None
+    p_res = parser.parse(result_frame)
+    assert len(p_res.events) == 1 and p_res.events[0].session_id is None
+
+
+@pytest.mark.parametrize("bad_id", _LEADING_HYPHEN_IDS)
+def test_claude_driver_installed_input_history_ignores_leading_hyphen_id(tmp_path, monkeypatch, bad_id):
+    from server.harness import claude_code as cc
+    from server.harness.claude_code import ClaudeDriver
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    working_dir = "/proj/wd-hyphen"
+    proj = cc._claude_project_dir(working_dir)
+    proj.mkdir(parents=True, exist_ok=True)
+    driver = ClaudeDriver(get_harness("claude-code").profile)
+    driver._session_id = bad_id
+    driver._history_opening = ("in-1", "hello", working_dir)
+
+    opened = False
+    real_open = Path.open
+
+    def guard_open(self, *args, **kwargs):
+        nonlocal opened
+        opened = True
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guard_open)
+    assert driver.installed_input_history() is None
+    assert opened is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_id", _LEADING_HYPHEN_IDS)
+async def test_claude_harness_run_start_refuses_leading_hyphen_without_spawn(tmp_path, monkeypatch, bad_id):
+    spawned = []
+
+    async def forbid_spawn(*args, **kwargs):
+        spawned.append((args, kwargs))
+        raise AssertionError("subprocess must not be spawned for unsafe resume_id")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", forbid_spawn)
+    harness = get_harness("claude-code")
+    run = harness.create_run()
+    with pytest.raises(ValueError, match="Unsafe"):
+        await run.start("hello", str(tmp_path), resume_id=bad_id)
+    assert spawned == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("good_id", ["_valid_id", "valid_id_123"])
+async def test_claude_accepts_underscore_session_ids(tmp_path, good_id):
+    from server.harness.claude_code import ClaudeDriver
+
+    ctx = _assemble_ctx(prompt="hello", wd=tmp_path, resume=good_id, credential=None)
+    argv, _ = build_turn_argv(ctx)
+    idx = argv.index("--resume")
+    assert argv[idx + 1] == good_id
+
+    driver = ClaudeDriver(get_harness("claude-code").profile)
+    await driver.begin_input(None, good_id, operation="message")  # type: ignore[arg-type]
+    assert driver._session_id == good_id
+
+    parser = ClaudeEventParser()
+    out = parser.parse({"type": "system", "subtype": "init", "session_id": good_id})
+    assert out.events[0].session_id == good_id
+    assert parser._captured_session_id == good_id
+
+    driver2 = ClaudeDriver(get_harness("claude-code").profile)
+    driver2.receive({"type": "system", "subtype": "init", "session_id": good_id})
+    assert driver2._session_id == good_id

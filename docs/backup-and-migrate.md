@@ -302,12 +302,41 @@ writing. It restores privately, rebinds defined account paths and current Wiki
 registration/file identities (including validating and rebinding
 `wiki_path_reservations.path_key` to the target vault root while preserving Wiki
 format 17 and its immutability trigger), and verifies the entire staged primary
-database before publishing under the installation lock. Manifest `wiki` may
-only be `null` or an object; when empty, import rejects archives containing
-`config.json`, `index.sqlite3` or SQLite sidecars in either the account Wiki
-directory or the default `wiki_dir`. Export excludes Wiki `index.sqlite3-journal`
-and `config.lock`, and import rejects Wiki SQLite sidecars in the archive,
-staging directory or target. Completed historical `filesystem_recoveries`
+database before publishing under the installation lock. On export, held under
+the offline lock, temporary Wiki locks (`observer.lock`, `vault.lock`,
+`config.lock`) are always excluded; an unregistered account Wiki directory that
+contains only lock files may be exported cleanly, while an unregistered ledger
+(`index.sqlite3`) or SQLite sidecar (`-wal`, `-shm`, `-journal`) blocks export
+without modifying source files so registration can be verified or completed
+first. Manifest `wiki` may only be `null` or a non-empty object matching the
+packaged `config.json`.
+
+When walking the source, export skips application `.runtime` directories
+and their resolved targets. They can stay in place. If a required resource
+such as a declared Wiki vault lies inside an excluded directory, export
+fails instead of omitting that resource. A vault under another account also
+fails ownership checks. Both failures preserve the source and publish no archive.
+
+Before compression, export checks the proposed archive against the same
+ownership rules that import applies to incoming archives. Allowed publication
+roots and entries come from the verified account, primary database, master
+key, application code and data, required access links and traversal directories,
+and any declared Wiki vault. The checks reject over-broad roots and unrelated
+files in traversal-only parents. Archive entries and symlink targets must
+exclude installation markers (`.octopus-installation`), per-account `codex`,
+primary database control files (`<db_path>.service.env`, `<db_path>.import.env`,
+`<db_path>.importing`, `<db_path>.owner`), and application runtimes and their
+resolved targets. Allowed shared ancestor links remain valid.
+
+Wiki registration and ledger files are only allowed in the account's
+declared state directory. Ordinary content files remain valid in overlapping
+directories such as a vault at the default `wiki_dir`. Even without a Wiki
+declaration, the archive cannot contain Wiki lock files or Wiki SQLite
+sidecars (`-wal`, `-shm`, `-journal`). Import checks for sidecars in staging
+before and after rebinding, and in both the account and default Wiki target
+directories during preflight and again under the installation lock without
+scanning unrelated target directories. Only a missing path counts as absent.
+Inspection errors stop publication. Completed historical `filesystem_recoveries`
 records retain their source `root` provenance and remain readable and
 exportable by matching `vault_id`; unfinished recoveries still require an exact
 current `root` match. The database must contain only

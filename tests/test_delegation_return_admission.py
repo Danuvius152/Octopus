@@ -6,9 +6,11 @@ import json
 import pytest
 
 from server.agent_manager import AgentManager
+from server.db.base import DatabaseBusy
+from server.delegations import DelegationError
 from server.mcp_identity import close_work, work_is_open
 from server.sessions.runtime_types import SessionOwnerUnavailable
-from server.sessions.submission import ReturnRefused, SubmissionReceipt
+from server.sessions.submission import SubmissionReceipt
 from tests.session_runtime import fail_destination_owner
 from tests.test_delegation_restart_security import wait_live_scope
 from tests.test_delegation_work import work_runtime as work_runtime
@@ -250,53 +252,381 @@ async def test_unconfirmed_return_recovers_original_input_after_source_loss_and_
         await manager.archive_session(parent.id, replace=False)
 
 
-async def test_nested_follow_up_rejection_closes_work_and_withdraws_parent_child_responsibility(
-    work_runtime, monkeypatch, tmp_path,
+@pytest.mark.parametrize("busy", [
+    "cancel", "accepted", "closed", "unknown", "race", "delete", "receipt", "overlap", "notice", "conflict",
+])
+async def test_rejected_nested_follow_up_settles_only_its_original_work(
+    work_runtime, monkeypatch, tmp_path, busy,
 ):
     manager, delegations, parent, starts = work_runtime
     await AgentManager(manager.db).create_agent(name="Leaf", backend="codex", user_id=parent.user_id)
     caller = await delegations.start_delegation(
-        parent_session_id=parent.id, agent_name="Worker", request="held nested caller",
+        parent_session_id=parent.id, agent_name="Worker", request="controlled nested caller",
     )
-    scope = await wait_live_scope(await asyncio.wait_for(starts.get(), 3))
+    context = await asyncio.wait_for(starts.get(), 3)
+    scope = await wait_live_scope(context)
+    token = next(entry.credential for entry in context.mcp_servers if entry.key == "ask_agent")
     leaf = await delegations.start_delegation(
         parent_session_id=caller.delegation_id, agent_name="Leaf", request="round one leaf", scope=scope,
     )
     await asyncio.wait_for(starts.get(), 3)
-    # Complete round 1 so follow_up_delegation is eligible.
-    (tmp_path / "release").touch()
     async with asyncio.timeout(3):
         while leaf.state == "running":
             await asyncio.sleep(0.01)
-    await asyncio.wait_for(delegations.confirm_recording(), 3)
-    assert leaf.state == "completed"
+    await delegations.confirm_recording()
+    await manager.archive_session(leaf.delegation_id, replace=False)
+    submit, lookup, compare = manager.start_message, manager.source_receipt, manager.db.compare_and_set_delegation_state
+    refused, returns, withdrawals = [], [], []
+    blocked, release = asyncio.Event(), asyncio.Event()
+    receipt_writes = []
+    cancellation = None
+    candidate_ready = busy in {"closed", "overlap", "notice", "conflict"}
+    closed_return = candidate_ready or busy in {"race", "delete"}
+    monkeypatch.setattr("server.delegations.delegation_manager", delegations)
+    readable = False
 
-    async def refuse_child(*args, **kwargs):
-        return SubmissionReceipt.closed("follow-up-refused-req", "withdrawn")
+    async def refuse_input(sid, *args, **kwargs):
+        if sid == leaf.delegation_id and not refused:
+            refused.append(kwargs["work_id"])
+            close_work(kwargs["work_id"])
+        if sid == caller.delegation_id:
+            returns.append(kwargs["delivery_id"])
+            if closed_return:
+                return SubmissionReceipt.closed("closed-parent", "withdrawn")
+        receipt = await submit(sid, *args, **kwargs)
+        if sid == leaf.delegation_id and busy == "race":
+            # Explicit cancellation commits while the original refusal is in flight.
+            assert not receipt.accepted
+            await delegations.cancel_delegation(sid, work_id=refused[0])
+        if sid == leaf.delegation_id and candidate_ready:
+            # The previous reply has been consumed. Only this refusal now blocks sealing.
+            (tmp_path / "release").touch()
+            async with asyncio.timeout(4):
+                while caller._candidate_request_id is None or caller._child_work_ids != {refused[0]}:
+                    await asyncio.sleep(.01)
+            assert caller.state == "running"
+        if sid == caller.delegation_id and busy == "unknown" and not readable:
+            raise TimeoutError("Lost original return acknowledgment")
+        return receipt
 
-    async def refuse_parent_return(target, *, prepare, wait_for_lifecycle=True):
-        if target.delivery_id.startswith("agent-terminal:") and target.session_id == caller.delegation_id:
-            return ReturnRefused("admission_closed", RuntimeError("parent return refused"))
-        return await original_admit_return(target, prepare=prepare, wait_for_lifecycle=wait_for_lifecycle)
+    async def lookup_original(source, delivery_id, **kwargs):
+        if busy == "unknown" and returns and delivery_id == returns[0] and not readable:
+            raise SessionOwnerUnavailable("Original receipt temporarily unreadable")
+        return await lookup(source, delivery_id, **kwargs)
 
-    original_admit_return = manager.admit_return
-    monkeypatch.setattr(delegations, "_submit_child", refuse_child)
-    monkeypatch.setattr(manager, "admit_return", refuse_parent_return)
+    async def contend_once(sid, expected, snapshot, **kwargs):
+        nonlocal cancellation
+        data = json.loads(snapshot)
+        if busy == "overlap" and sid == leaf.delegation_id and data["state"] == "cancelled" and cancellation is None:
+            # Queue explicit cancellation on the same lock before setup can roll back.
+            current = delegations.get_delegation(sid)
+            cancellation = asyncio.create_task(delegations.cancel_delegation(sid, work_id=refused[0]))
+            async with asyncio.timeout(3):
+                while current._selected_cancellation is None:
+                    await asyncio.sleep(.01)
+            raise DatabaseBusy("Setup lost the first cancellation write")
+        if busy == "cancel" and sid == leaf.delegation_id and data["state"] == "cancelled":
+            raise DatabaseBusy("Before cancellation")
+        if busy == "receipt" and sid == leaf.delegation_id and data["terminal_disposition"] == "accepted":
+            receipt_writes.append(snapshot)
+            if len(receipt_writes) == 1:
+                raise DatabaseBusy("Original receipt recording")
+        if (busy != "cancel" and sid == caller.delegation_id and refused
+                and refused[0] in json.loads(expected)["child_work_ids"] and refused[0] not in data["child_work_ids"]):
+            withdrawals.append(refused[0])
+            if len(withdrawals) == 1:
+                if busy == "conflict":
+                    return False
+                raise DatabaseBusy("After cancellation")
+            if busy == "delete":
+                blocked.set()
+                await release.wait()
+        return await compare(sid, expected, snapshot, **kwargs)
 
-    round2 = await delegations.follow_up_delegation(
-        parent_session_id=caller.delegation_id, delegation_id=leaf.delegation_id,
-        request="round two rejected", scope=scope,
-    )
-    assert round2.state == "cancelled"
-    assert not work_is_open(round2.work_id)
-    assert round2._terminal_disposition == "closed"
-    assert round2.work_id not in caller._child_work_ids
+    async def fail_notice(event):
+        if event["type"] == "delegation_delivery" and event["session_id"] == caller.delegation_id:
+            assert event["delegation"]["work_id"] == refused[0]
+            raise DelegationError("Required closed return notification failed")
 
-    persisted = await manager.db.load_delegation_state(
+    if busy == "notice":
+        manager.on_broadcast("refused return", fail_notice, user_id=parent.user_id, required=True)
+    monkeypatch.setattr(manager, "start_message", refuse_input)
+    monkeypatch.setattr(manager, "source_receipt", lookup_original)
+    monkeypatch.setattr(manager.db, "compare_and_set_delegation_state", contend_once)
+    url = f"/api/sessions/{caller.delegation_id}/delegations/{leaf.delegation_id}"
+    request = asyncio.create_task(manager.work_test_client.post(
+        url + "/follow-up", headers={"Authorization": f"Bearer {token}"}, json={"request": "refused follow-up"},
+    ))
+    if busy == "delete":
+        try:
+            await asyncio.wait_for(blocked.wait(), 4)
+            deletion = asyncio.create_task(manager.delete_session(caller.delegation_id))
+            drain = asyncio.create_task(delegations.confirm_recording(return_session_id=caller.delegation_id))
+            async with asyncio.timeout(3):
+                while not manager.session_deleting(caller.delegation_id):
+                    await asyncio.sleep(.01)
+            assert not any(task.done() for task in (request, deletion, drain))
+        finally:
+            release.set()
+        assert await asyncio.wait_for(deletion, 5)
+        await drain
+    response = await asyncio.wait_for(request, 6)
+    if busy == "overlap":
+        assert cancellation is not None
+        assert (await asyncio.wait_for(cancellation, 3)).state == "cancelled"
+    assert len(refused) == 1 and not work_is_open(refused[0])
+    assert "X-Octopus-Delegation-Admission" not in response.headers
+    current = delegations.get_delegation(leaf.delegation_id)
+    if busy == "cancel":
+        assert response.status_code == 503 and current is leaf
+        assert manager.get_session(leaf.delegation_id) is None and not returns
+    else:
+        if busy == "notice":
+            assert response.status_code == 503 and response.json()["detail"] == "Required closed return notification failed"
+            manager.remove_broadcast("refused return")
+        elif busy == "conflict":
+            assert response.status_code == 409
+            assert current.work_id in caller._child_work_ids and caller.state == "running"
+            with pytest.raises(RuntimeError, match="Delegation command cleanup failed"):
+                await delegations.confirm_recording(return_session_id=caller.delegation_id)
+            await delegations.cancel_delegation(leaf.delegation_id, work_id=current.work_id)
+        else:
+            assert response.status_code == 200, response.text
+        assert current.state == "cancelled" and current.work_id == refused[0]
+        assert manager.get_session(leaf.delegation_id) is not None
+        expected = "closed" if closed_return else ("accepted" if busy == "receipt" else busy)
+        assert current._terminal_disposition == expected
+        if busy == "receipt":
+            assert len(receipt_writes) == 2 and receipt_writes[0] == receipt_writes[1]
+        if busy == "unknown":
+            assert refused[0] in caller._child_work_ids and not withdrawals
+            next_round = await delegations.follow_up_delegation(
+                parent_session_id=caller.delegation_id, delegation_id=leaf.delegation_id,
+                request="controlled later round", scope=scope,
+            )
+            await asyncio.wait_for(starts.get(), 3)
+            readable = True
+            await delegations.cancel_delegation(leaf.delegation_id, work_id=refused[0])
+            assert current._terminal_disposition == "duplicate"
+            assert next_round.state == "running" and next_round.work_id in caller._child_work_ids
+        assert returns == [f"agent-terminal:{refused[0]}"]
+        assert withdrawals == refused * 2
+    assert refused[0] not in caller._child_work_ids
+    if busy == "delete":
+        assert await manager.db.get_session_binding(caller.delegation_id) is None
+        await delegations.confirm_recording()
+        assert not delegations.drain_blockers()
+        return
+    if candidate_ready:
+        assert caller.state == "completed"
+    else:
+        assert caller.state == "running"
+    saved = await manager.db.load_delegation_state(
         caller.delegation_id, parent_session_id=parent.id, user_id=parent.user_id,
     )
-    assert persisted is not None
-    assert round2.work_id not in json.loads(persisted).get("child_work_ids", [])
+    assert refused[0] not in json.loads(saved)["child_work_ids"]
+    (tmp_path / "release").touch()
+    async with asyncio.timeout(5):
+        while caller.state == "running":
+            await asyncio.sleep(.01)
+    await delegations.confirm_recording()
+    assert caller.state == "completed" and not caller._child_work_ids
+    assert len(manager.dispatch_snapshot(parent.id)["items"]) == 1
+    assert not delegations.drain_blockers()
+
+
+async def _nested_follow_up_ready(work_runtime, monkeypatch):
+    manager, delegations, parent, starts = work_runtime
+    monkeypatch.setattr("server.delegations.delegation_manager", delegations)
+    await AgentManager(manager.db).create_agent(name="Leaf", backend="codex", user_id=parent.user_id)
+    caller = await delegations.start_delegation(
+        parent_session_id=parent.id, agent_name="Worker", request="controlled caller",
+    )
+    scope = await wait_live_scope(await asyncio.wait_for(starts.get(), 3))
+    leaf = await delegations.start_delegation(
+        parent_session_id=caller.delegation_id, agent_name="Leaf", request="first leaf", scope=scope,
+    )
+    await asyncio.wait_for(starts.get(), 3)
+    async with asyncio.timeout(4):
+        while leaf.state == "running":
+            await asyncio.sleep(.01)
+    await delegations.confirm_recording()
+    return caller, scope, leaf
+
+
+@pytest.mark.parametrize("timing", ["committed", "pending", "busy", "busy_before_lookup_returns", "busy_lookup"])
+async def test_cancel_during_follow_up_parent_lookup_settles_unsubmitted_work(
+    work_runtime, monkeypatch, tmp_path, timing,
+):
+    manager, delegations, _, _ = work_runtime
+    caller, scope, leaf = await _nested_follow_up_ready(work_runtime, monkeypatch)
+    identity, submit = manager.db.get_agent_identity, manager.start_message
+    compare = manager.db.compare_and_set_delegation_state
+    reading, resume, returning = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    saving, commit = asyncio.Event(), asyncio.Event()
+    inputs, returns, attempts, retired = [], [], [], []
+    close = manager.close_work
+
+    async def record_retirement(work_id):
+        retired.append(work_id)
+        return await close(work_id)
+
+    async def pause_lookup(agent_id, user_id=None):
+        result = await identity(agent_id, user_id)
+        if agent_id == caller.target_agent_id and not reading.is_set():
+            reading.set()
+            await resume.wait()
+            returning.set()
+            if timing == "busy_lookup":
+                raise DatabaseBusy("Parent lookup busy")
+        return result
+
+    async def pause_cancellation(sid, expected, snapshot, **kwargs):
+        data = json.loads(snapshot)
+        if sid == leaf.delegation_id and data["state"] == "cancelled" and data["terminal_disposition"] is None:
+            attempts.append((expected, snapshot))
+            saving.set()
+            await commit.wait()
+            if timing.startswith("busy") and len(attempts) == 1:
+                raise DatabaseBusy("Explicit cancellation write busy")
+        return await compare(sid, expected, snapshot, **kwargs)
+
+    async def closed_return(sid, *args, **kwargs):
+        if sid == leaf.delegation_id:
+            inputs.append(kwargs["work_id"])
+        if sid == caller.delegation_id:
+            returns.append(kwargs["delivery_id"])
+            return SubmissionReceipt.closed("closed-parent", "withdrawn")
+        return await submit(sid, *args, **kwargs)
+
+    monkeypatch.setattr(manager.db, "get_agent_identity", pause_lookup)
+    monkeypatch.setattr(manager.db, "compare_and_set_delegation_state", pause_cancellation)
+    monkeypatch.setattr(manager, "close_work", record_retirement)
+    monkeypatch.setattr(manager, "start_message", closed_return)
+    following = asyncio.create_task(delegations.follow_up_delegation(
+        parent_session_id=caller.delegation_id, delegation_id=leaf.delegation_id,
+        request="cancel before submission", scope=scope,
+    ))
+    try:
+        await asyncio.wait_for(reading.wait(), 3)
+        current = delegations.get_delegation(leaf.delegation_id)
+        assert current is not leaf and current.work_id in caller._child_work_ids
+        cancelling = asyncio.create_task(delegations.cancel_delegation(
+            leaf.delegation_id, work_id=current.work_id, reason="explicit cancellation",
+        ))
+        await asyncio.wait_for(saving.wait(), 3)
+        if timing in {"committed", "busy_before_lookup_returns"}:
+            commit.set()
+            await asyncio.wait_for(asyncio.wait({cancelling}), 3)
+        resume.set()
+        # Setup checks permission synchronously when the lookup returns.
+        await asyncio.wait_for(returning.wait(), 3)
+    finally:
+        resume.set()
+        commit.set()
+    if timing.startswith("busy"):
+        with pytest.raises(DatabaseBusy, match="Explicit cancellation write busy"):
+            await asyncio.wait_for(cancelling, 3)
+    else:
+        assert await asyncio.wait_for(cancelling, 3) is current
+    assert await asyncio.wait_for(following, 4) is current
+    if timing.startswith("busy"):
+        assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert retired.count(current.work_id) == 1
+    assert current.state == "cancelled" and current.error == "explicit cancellation"
+    assert not inputs and returns == [f"agent-terminal:{current.work_id}"]
+    assert current._terminal_disposition == "closed"
+    assert current.work_id not in caller._child_work_ids
+    await delegations.confirm_recording(return_session_id=caller.delegation_id)
+    (tmp_path / "release").touch()
+    async with asyncio.timeout(4):
+        while caller.state == "running":
+            await asyncio.sleep(.01)
+    await delegations.confirm_recording()
+    assert caller.state == "completed" and not caller._child_work_ids
+    assert not delegations.drain_blockers()
+
+
+@pytest.mark.parametrize(("delete_parent", "busy_rollback"), [(False, False), (True, False), (False, True)])
+async def test_deletion_recovers_refused_follow_up_before_retrying_its_parent_withdrawal(
+    work_runtime, monkeypatch, tmp_path, delete_parent, busy_rollback,
+):
+    manager, delegations, _, _ = work_runtime
+    caller, scope, leaf = await _nested_follow_up_ready(work_runtime, monkeypatch)
+    submit, read = manager.start_message, manager.db.get_submission_for_request
+    compare = manager.db.compare_and_set_delegation_state
+    inputs, observations, returns, withdrawals = [], [], [], []
+
+    async def unavailable(sid, *args, **kwargs):
+        if sid == leaf.delegation_id:
+            inputs.append(kwargs["request_id"])
+            raise SessionOwnerUnavailable("Child submission unavailable")
+        if sid == caller.delegation_id:
+            returns.append(kwargs["delivery_id"])
+            return SubmissionReceipt.closed("closed-parent", "withdrawn")
+        return await submit(sid, *args, **kwargs)
+
+    async def read_original(sid, request_id):
+        if sid == leaf.delegation_id and request_id in inputs:
+            observations.append(request_id)
+            if not busy_rollback and len(observations) == 1:
+                raise OSError("First read unavailable")
+        return await read(sid, request_id)
+
+    async def refuse_rollback(sid, expected, snapshot, **kwargs):
+        if sid == leaf.delegation_id and json.loads(snapshot)["work_id"] == leaf.work_id:
+            raise DatabaseBusy("Rollback unavailable")
+        return await compare(sid, expected, snapshot, **kwargs)
+
+    monkeypatch.setattr(manager, "start_message", unavailable)
+    monkeypatch.setattr(manager.db, "get_submission_for_request", read_original)
+    if busy_rollback:
+        monkeypatch.setattr(manager.db, "compare_and_set_delegation_state", refuse_rollback)
+    failure = "Rollback unavailable" if busy_rollback else "First read unavailable"
+    with pytest.raises(DatabaseBusy if busy_rollback else OSError, match=failure):
+        await delegations.follow_up_delegation(
+            parent_session_id=caller.delegation_id, delegation_id=leaf.delegation_id,
+            request="unconfirmed follow-up", scope=scope,
+        )
+    work = delegations.get_delegation(leaf.delegation_id).work_id
+    cancelled = await delegations.cancel_delegation(leaf.delegation_id, work_id=work)
+    assert cancelled.state == "cancelled" and cancelled._terminal_disposition == "closed"
+    (tmp_path / "release").touch()
+    async with asyncio.timeout(4):
+        while caller._candidate_request_id is None or caller._child_work_ids != {work}:
+            await asyncio.sleep(.01)
+
+    async def first_withdrawal_misses(sid, expected, snapshot, **kwargs):
+        if sid == caller.delegation_id and work not in json.loads(snapshot)["child_work_ids"]:
+            withdrawals.append(work)
+            if len(withdrawals) == 1:
+                return False
+        return await compare(sid, expected, snapshot, **kwargs)
+
+    monkeypatch.setattr(manager.db, "compare_and_set_delegation_state", first_withdrawal_misses)
+    target = caller.delegation_id if delete_parent else leaf.delegation_id
+    with pytest.raises(DelegationError, match="state changed concurrently"):
+        await manager.delete_session(target)
+    assert len(inputs) == 1 and observations == inputs * (1 if busy_rollback else 2)
+    assert caller._child_work_ids == {work}
+    with pytest.raises(RuntimeError, match="Delegation command cleanup failed"):
+        await delegations.confirm_recording(return_session_id=caller.delegation_id)
+    if delete_parent:
+        assert await manager.delete_session(caller.delegation_id)
+    else:
+        await delegations.cancel_delegation(leaf.delegation_id, work_id=work)
+        # Deleting the child hands its remaining return to a separate command.
+        async with asyncio.timeout(4):
+            while caller.state == "running":
+                await asyncio.sleep(.01)
+    assert withdrawals == [work, work] and caller.state == "completed" and not caller._child_work_ids
+    await delegations.confirm_recording(return_session_id=caller.delegation_id)
+    await delegations.confirm_recording()
+    if not delete_parent:
+        assert await manager.delete_session(leaf.delegation_id)
+        assert await manager.delete_session(caller.delegation_id)
+    await delegations.confirm_recording()
+    assert returns == [f"agent-terminal:{work}"] and not delegations.drain_blockers()
 
 
 @pytest.mark.parametrize("disposition", ["closed", "unknown"])

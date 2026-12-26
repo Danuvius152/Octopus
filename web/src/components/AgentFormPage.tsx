@@ -61,6 +61,7 @@ const blankEngine: EngineDraft = { credentialId: "", model: "", reasoningEffort:
 type ConnectorBindingEdit =
   | { status: "preparing" | "writing"; enabled: boolean }
   | { status: "unknown" | "checking"; operationId: string; checkFailed?: boolean }
+  | { status: "settling" | "unsettled"; operationId: string }
   | { status: "not_sent"; intentId?: string }
   | { status: "rejected" | "applied" | "retired" | "unavailable" };
 
@@ -69,6 +70,8 @@ const bindingStatusText: Record<ConnectorBindingEdit["status"], string> = {
   writing: "Saving update…",
   unknown: "Update unconfirmed.",
   checking: "Checking update…",
+  settling: "Closing unused reservation…",
+  unsettled: "Update not sent. Could not confirm that the reservation closed.",
   not_sent: "Update was not sent. Try again.",
   rejected: "Update was rejected.",
   applied: "Previous update confirmed.",
@@ -78,7 +81,8 @@ const bindingStatusText: Record<ConnectorBindingEdit["status"], string> = {
 
 function bindingEditBlocked(edit?: ConnectorBindingEdit): boolean {
   return edit?.status === "preparing" || edit?.status === "writing"
-    || edit?.status === "unknown" || edit?.status === "checking";
+    || edit?.status === "unknown" || edit?.status === "checking"
+    || edit?.status === "settling" || edit?.status === "unsettled";
 }
 
 function agentFields(draft: AgentDraft) {
@@ -526,6 +530,20 @@ function AgentFormInstance({
     setConnectorEdits((current) => ({ ...current, [id]: edit }));
   };
 
+  // The caller already owns this installation. Leaving the form only retires
+  // publication, not settlement of a reservation we know about.
+  const settleBinding = async (agentId: string, installationId: string, operationId: string, kind: "reservation" | "update") => {
+    publishBinding(installationId, { status: kind === "reservation" ? "settling" : "checking", operationId });
+    try {
+      const result = await settleAgentConnector(token, agentId, installationId, operationId);
+      publishBinding(installationId, { status: result.disposition }, result.enabled);
+    } catch {
+      publishBinding(installationId, kind === "reservation"
+        ? { status: "unsettled", operationId }
+        : { status: "unknown", operationId, checkFailed: true });
+    }
+  };
+
   const toggleConnector = async (installationId: string, enabled: boolean) => {
     if (!editing || connectorBindings.status !== "ready" || !canEditBinding()
       || pendingConnectors.current.has(installationId) || bindingEditBlocked(connectorEdits[installationId])) return;
@@ -559,14 +577,8 @@ function AgentFormInstance({
         publishBinding(installationId, { status: "unknown", operationId });
         return;
       }
-      if (!isCurrent()) {
-        // Only this invocation could send the reserved PATCH. Close the unused reservation.
-        void settleAgentConnector(token, agentId, installationId, operationId).catch(() => {});
-        return;
-      }
       if (!canEditBinding() || startedBeforeSave !== saveVersion.current) {
-        void settleAgentConnector(token, agentId, installationId, operationId).catch(() => {});
-        publishBinding(installationId, { status: "not_sent" });
+        await settleBinding(agentId, installationId, operationId, "reservation");
         return;
       }
       publishBinding(installationId, { status: "writing", enabled });
@@ -581,16 +593,11 @@ function AgentFormInstance({
 
   const checkConnectorUpdate = async (installationId: string) => {
     const edit = connectorEdits[installationId];
-    if (!editing || !canEditBinding() || edit?.status !== "unknown"
+    if (!editing || !canEditBinding() || (edit?.status !== "unknown" && edit?.status !== "unsettled")
       || pendingConnectors.current.has(installationId)) return;
-    const { operationId } = edit;
     pendingConnectors.current.add(installationId);
-    publishBinding(installationId, { status: "checking", operationId });
     try {
-      const result = await settleAgentConnector(token, editing.id, installationId, operationId);
-      publishBinding(installationId, { status: result.disposition }, result.enabled);
-    } catch {
-      publishBinding(installationId, { status: "unknown", operationId, checkFailed: true });
+      await settleBinding(editing.id, installationId, edit.operationId, edit.status === "unsettled" ? "reservation" : "update");
     } finally {
       pendingConnectors.current.delete(installationId);
     }
@@ -894,6 +901,7 @@ function AgentFormInstance({
                   <div className="agent-connectors card divide-y divide-gray-300">
                     {installations.map((inst) => {
                       const edit = connectorEdits[inst.id];
+                      const checkLabel = edit?.status === "unsettled" ? "Check reservation" : "Check update";
                       const on = edit?.status === "preparing" || edit?.status === "writing"
                         ? edit.enabled
                         : connectorBindings.status === "ready" && connectorBindings.ids.includes(inst.id);
@@ -918,12 +926,13 @@ function AgentFormInstance({
                                   ? "Could not check update. Try again."
                                   : bindingStatusText[edit.status]}
                               </p>
-                              {edit.status === "unknown" && (
+                              {(edit.status === "unknown" || edit.status === "unsettled") && (
                                 <Button type="button" variant="outline" size="sm"
-                                  aria-label={`Check update for ${inst.label}`}
-                                  title="Confirm whether the update applied and prevent a delayed write"
+                                  aria-label={`${checkLabel} for ${inst.label}`}
+                                  title={edit.status === "unsettled" ? "Close the unused reservation"
+                                    : "Confirm whether the update applied and prevent a delayed write"}
                                   onClick={() => void checkConnectorUpdate(inst.id)}>
-                                  Check update
+                                  {checkLabel}
                                 </Button>
                               )}
                             </div>

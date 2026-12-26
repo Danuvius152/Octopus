@@ -67,14 +67,15 @@ export async function loadIdentity(): Promise<void> {
         headers: { Authorization: `Bearer ${token}` },
         signal: deadline.signal,
       }));
-      if (!res || !canCommit(read)) return;
+      if (!res || !deadline.active || !canCommit(read)) return;
       if (res.status === 401) {
-        await commitBrowserLogin("", () => canCommit(read));
+        // Timing out the wait cannot cancel a queued cross-tab transaction.
+        await deadline.wait(commitBrowserLogin("", () => deadline.active && canCommit(read)));
         return;
       }
       if (res.ok) {
         const identity = (await deadline.wait(res.json())) as Identity | null;
-        if (identity && canCommit(read)) setIdentity(identity);
+        if (identity && deadline.active && canCommit(read)) setIdentity(identity);
       }
     } catch {
       // Unreachable server (offline / mid-restart): keep the token, stay put.

@@ -17,7 +17,14 @@ from tests.claude_runtime import claude_runtime as claude_runtime
 from tests.claude_runtime import inject as inject_claude
 from tests.claude_runtime import inputs
 from tests.native_app_server import codex_catalog_peer as codex_catalog_peer
-from tests.native_app_server import inject, item, terminal, until, wire_frames
+from tests.native_app_server import (
+    fail_deep_history_decode,
+    inject,
+    item,
+    terminal,
+    until,
+    wire_frames,
+)
 from tests.native_app_server import native_runtime as native_runtime
 from tests.session_runtime import wait_dispatch_idle
 
@@ -97,6 +104,38 @@ async def test_stop_commits_installed_replay_without_a_native_result(native_runt
     saved = next(row for row in await db.load_sessions() if row["id"] == child.id)
     assert saved["fork_needs_replay"] == 0, original["native_inputs"]
     assert await db.get_session_resume_id(child.id) == "exact-native-thread"
+
+
+@pytest.mark.parametrize("suffix", [
+    r'{"type":"\u0063ompacted","payload":{"replacement_history":[]}}' + "\n",
+    r'{"type":"\u0063ompacted","payload":{"replacement_history":[]}}' + "\n"
+    + json.dumps({"type": "response_item", "payload": {"type": "noop"}}) + "\n",
+    r'{"type":"event_msg","payload":{"type":"\u0074hread_rolled_back"}}' + "\n",
+    r'{"type":"event_msg","payload":{"type":"\u0074hread_rolled_back"}}' + "\n"
+    + json.dumps({"type": "response_item", "payload": {"type": "noop"}}) + "\n",
+    "not-json-no-marker\n",
+    "not-json-no-marker\n" + json.dumps({"type": "response_item", "payload": {"type": "noop"}}) + "\n",
+    pytest.param('["deep-history"]\n', id="deep-history"),
+])
+async def test_stop_keeps_replay_when_escaped_reset_or_corrupt_line_follows(native_runtime, tmp_path, suffix, monkeypatch):
+    fail_deep_history_decode(monkeypatch)
+    manager, db, parent, mode, _, _ = native_runtime
+    child = await branch(manager, parent)
+    mode[0] = "replay_installed_hold"
+    await submit_client_message(manager, child.id, "Stopped after reset or corruption", [], "first", wiki_mode=None)
+    history_path = tmp_path / "native-history.jsonl"
+    await until(lambda: history_path.exists()
+                and "internal_chat_message_metadata_passthrough" in history_path.read_text())
+    with history_path.open("a", encoding="utf-8") as handle:
+        handle.write(suffix)
+    run = child._run.backend
+    await manager.interrupt(child.id)
+    await wait_dispatch_idle(manager, child.id)
+    await manager.await_session_execution(child.id, timeout=5)
+    assert run.retirement_state == "proven"
+    saved = next(row for row in await db.load_sessions() if row["id"] == child.id)
+    assert saved["fork_needs_replay"] == 1
+    assert child.fork_needs_replay is True
 
 
 async def test_claude_stop_commits_installed_opening_without_a_result(claude_runtime, tmp_path, monkeypatch):

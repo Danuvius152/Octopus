@@ -19,7 +19,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
-from urllib.parse import urlsplit
 
 import httpx
 
@@ -43,7 +42,8 @@ from .mcp_identity import ConnectorCallback
 from .monitor import Event as _MonEvent
 from .monitor import record as _mon_record
 from .oauth_providers import OAuthTokenSet
-from .users import UserManager, owner_is_available
+from .url_validation import URLValidationError, parse_http_url
+from .users import UserError, UserManager, owner_is_available
 
 # Slugs reserved by routes / built-ins; a custom kind can't take these.
 _KIND_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
@@ -168,26 +168,11 @@ def _env_client_creds(kind: str) -> tuple[str, str] | None:
 
 
 def _validate_connector_url(value: str, label: str, *, allow_query: bool) -> str:
-    raw = value or ""
-    if any(ch in "\r\n\t" or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
-        raise ConnectorError(f"{label} must be a valid HTTP(S) URL without control characters")
-    cleaned = raw.strip(" ")
-    if not cleaned or any(ch.isspace() for ch in cleaned):
-        raise ConnectorError(f"{label} must be a valid HTTP(S) URL without control characters")
-    parsed = urlsplit(cleaned)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
-        raise ConnectorError(f"{label} must be an absolute http or https URL with a host")
     try:
-        _ = parsed.port
-    except ValueError as error:
-        raise ConnectorError(f"{label} has an invalid port") from error
-    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
-        raise ConnectorError(f"{label} must not contain embedded credentials")
-    if parsed.fragment:
-        raise ConnectorError(f"{label} must not contain a fragment")
-    if not allow_query and parsed.query:
-        raise ConnectorError(f"{label} must not contain a query string")
-    return cleaned
+        parsed = parse_http_url(value, label=label, allow_query=allow_query, allow_fragment=False)
+    except URLValidationError as error:
+        raise ConnectorError(str(error)) from error
+    return parsed.url
 
 
 class ConnectorManager:
@@ -736,8 +721,12 @@ class ConnectorManager:
         """
         try:
             secret_key = await UserManager(self.db).data_key_for(user_id)
-        except ValueError as error:
-            raise ConnectorTokenError("Account is unavailable", kind="unavailable", code="account_unavailable") from error
+        except UserError as error:
+            if error.status_code not in {404, 500}:
+                raise
+            raise ConnectorTokenError("Account is unavailable", kind="unavailable", code="account_unavailable") from None
+        except ValueError:
+            raise ConnectorTokenError("Account is unavailable", kind="unavailable", code="account_unavailable") from None
         async with self._lock(installation_id):
             # Kind deletion bypasses individual installation locks. Capture the
             # installation, endpoint and client together before remote I/O, so

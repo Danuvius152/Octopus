@@ -134,9 +134,6 @@ class ScheduleRunner:
     def fire_reconciliation_pending(self, row: dict) -> bool:
         return row.get("active_fire_id") is not None and ScheduleFire.from_active(row) in self._unsettled_fires
 
-    def unsettled_delivery_ids(self) -> set[str]:
-        return {fire.delivery_id for fire in self._unsettled_fires}
-
     async def initialize(self, *, paused: bool = False) -> None:
         if self._closing:
             raise RuntimeError("ScheduleRunner is shutting down")
@@ -310,6 +307,12 @@ class ScheduleRunner:
         # COMMIT can land after the first read and before joining the Owner.
         return await self._session_mgr.source_receipt("schedule", delivery_id)
 
+    async def _wait_for_retry_or_shutdown(self) -> None:
+        try:
+            await asyncio.wait_for(self._closing_event.wait(), timeout=_RETRY_DELAY.total_seconds())
+        except TimeoutError:
+            pass
+
     async def _recover_date(self, registration: _ScheduleRegistration, delivery_id: str, *, unconfirmed: bool = False,
                             user_id: str | None = None) -> None:
         """Keep the original date responsibility until it is settled or rearmed."""
@@ -343,7 +346,7 @@ class ScheduleRunner:
             except ServiceUnavailable:
                 return
             except (TimeoutError, ConnectionError, DatabaseBusy):
-                await asyncio.sleep(_RETRY_DELAY.total_seconds())
+                await self._wait_for_retry_or_shutdown()
         self._forget_date(registration)
 
     async def _fire_periodic(self, registration: _ScheduleRegistration, fire: ScheduleFire, row: dict) -> None:
@@ -372,7 +375,7 @@ class ScheduleRunner:
                 except ServiceUnavailable:
                     return
                 except (TimeoutError, ConnectionError, DatabaseBusy):
-                    await asyncio.sleep(_RETRY_DELAY.total_seconds())
+                    await self._wait_for_retry_or_shutdown()
                     continue
                 if original is None or original[1].request_id != fire.request_id:
                     return
@@ -425,13 +428,7 @@ class ScheduleRunner:
             try:
                 return await settle_original_fire(self._session_mgr, fire, session_id, receipt=receipt)
             except DatabaseBusy:
-                if self._closing:
-                    return False
-                try:
-                    await asyncio.wait_for(self._closing_event.wait(), timeout=_RETRY_DELAY.total_seconds())
-                    return False
-                except TimeoutError:
-                    pass
+                await self._wait_for_retry_or_shutdown()
         return False
 
     async def _recheck_active_fires(self) -> None:

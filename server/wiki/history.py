@@ -694,6 +694,7 @@ class WikiHistory:
         # The old reader now sees either the primary journal or a completed
         # withdrawal. Never lower its admission requirement before this point.
         with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             protocols.set_withdrawal(db, False)
             self.retire_legacy_placeholders(db)
         if external.exists() or external.is_symlink():
@@ -801,6 +802,7 @@ class WikiHistory:
             )
         if before is None and raw is not None:
             with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
                 self.store.detach_path(db, relative)
         if raw is None and management is _UNCHANGED:
             management = None
@@ -1411,6 +1413,7 @@ class WikiHistory:
             if not journal.samefile(guard):
                 raise WikiError("Application intent changed during withdrawal", 409)
             with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
                 protocols.set_withdrawal(db, True)
             journal.unlink()
             sync_directory(self.state)
@@ -1421,6 +1424,7 @@ class WikiHistory:
             guard.unlink()
             sync_directory(self.state)
             with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
                 protocols.set_withdrawal(db, False)
         return unchanged
 

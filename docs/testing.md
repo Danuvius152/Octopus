@@ -226,6 +226,12 @@ Install hooks via `./scripts/setup-hooks.sh` (`--check` verifies without modifyi
 
 `backend-evidence` checks the active Git index using the same ledger as `--gate pytest`. Stage backend inputs before committing: full coverage runs 0 pytest; gaps run automatically. It validates renames, partial staging, untracked/ignored fixtures, merge conflicts, symlinks, Git checkout filters and index changes through finalization (`web/dist` remains a fingerprinted worktree input; unrelated unstaged edits are allowed).
 
+Both staged evidence hooks look for Git in the caller chain. Once identified,
+the hook opens a pidfd, rechecks the original process through its open proc
+file and verifies the watch before detaching. Exit, PID reuse or inability
+to monitor that Git process stops dispatch. A standalone invocation without
+an identified Git caller needs no watch.
+
 Set `OCTOPUS_PYTEST_OUTPUT` to retain evidence at a chosen path. The native gate caps xdist at 8 workers, defaults to `loadfile`, disables worker restarts, and retires processes/temp dirs on Git cancellation. [Hook regression tests](../tests/test_check_hooks.py)
 
 ## Release and documentation checks

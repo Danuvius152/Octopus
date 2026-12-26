@@ -343,6 +343,17 @@ async def test_delete_never_removes_another_accounts_target(client):
     "http://0.0.0.0/hook",
     "http://224.0.0.1/hook",
     "http://localhost/hook",
+    "http://100.64.0.1/hook",
+    "http://[::ffff:100.64.0.1]/hook",
+    "http://[fec0::1]/hook",
+    "https://[::1/hook",
+    "https://[not-ipv6]/hook",
+    "https://93.184.216.34:/hook",
+    "https://93.184.216.34:0/hook",
+    "https://93.184.216.34:99999/hook",
+    "https://a..b/hook",
+    "https://bad!host/hook",
+    "\r\n",
 ])
 async def test_create_and_patch_reject_unsafe_webhook_urls(client, url):
     c, _db, _manager, _users, _owner = client

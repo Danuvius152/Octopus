@@ -776,7 +776,11 @@ describe("AgentFormPage", () => {
     expect(checkbox).toBeEnabled();
   });
 
-  it("keeps an unconfirmed write locked until its own settlement confirms the current value", async () => {
+  it.each([
+    { disposition: "applied", enabled: false },
+    { disposition: "retired", enabled: true },
+    { disposition: "unavailable", enabled: false },
+  ])("keeps an unconfirmed write locked until settlement returns $disposition and the current value", async ({ disposition, enabled }) => {
     const connector = deferred<Response>();
     const settlement = deferred<Response>();
     let checks = 0;
@@ -792,6 +796,8 @@ describe("AgentFormPage", () => {
     const second = screen.getByRole("checkbox", { name: /second/ });
     await waitFor(() => expect(first).toBeEnabled());
     await act(async () => fireEvent.click(first));
+    expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining("/ag1/connectors/first"),
+      expect.objectContaining({ method: "PATCH", body: expect.stringContaining('"operation_id":"first-write"') }));
     await act(async () => connector.resolve(new Response(null, { status: 503 })));
     const check = screen.getByRole("button", { name: "Check update for first" });
     expect(first).toBeDisabled();
@@ -802,9 +808,66 @@ describe("AgentFormPage", () => {
     expect(first).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Check update for first" }));
     expect(first).toBeDisabled();
-    await act(async () => settlement.resolve(json({ disposition: "applied", enabled: true })));
+    await act(async () => settlement.resolve(json({ disposition, enabled })));
+    expect(first).toHaveProperty("checked", enabled);
+    expect(first).toBeEnabled();
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(1);
+  });
+
+  it.each(["applied", "retired", "unavailable"])("checks a pending operation from the first read without a PATCH: %s", async disposition => {
+    const settle = vi.fn(() => json({ disposition, enabled: true }));
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/ag1/connectors")) return json({ installation_ids: [], pending_operations: { first: "existing" } });
+      if (url.endsWith("/first/operations/existing/settle") && init?.method === "POST") return settle();
+      return emptyRead(url);
+    });
+    mount("ag1");
+    showConnectorInstallations("first");
+    const check = await screen.findByRole("button", { name: "Check update for first" });
+    const first = screen.getByRole("checkbox", { name: /first/ });
+    expect(first).toBeDisabled();
+    await act(async () => fireEvent.click(check));
     expect(first).toBeChecked();
     expect(first).toBeEnabled();
+    expect(settle).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === "PATCH")).toBe(false);
+  });
+
+  it("settles a reservation after leaving without publishing into a reopened form checking the same ID", async () => {
+    const reserve = deferred<Response>();
+    const stale = deferred<Response>();
+    let checks = 0;
+    let reopened = false;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/first/operations")) return reserve.promise;
+      if (url.endsWith("/first/operations/original/settle") && init?.method === "POST") {
+        return ++checks === 1 ? stale.promise : json({ disposition: "retired", enabled: true });
+      }
+      if (reopened && url.endsWith("/ag1/connectors")) {
+        return json({ installation_ids: [], pending_operations: { first: "original" } });
+      }
+      return emptyRead(url);
+    });
+    mount("ag1");
+    showConnectorInstallations("first");
+    const first = screen.getByRole("checkbox", { name: /first/ });
+    await waitFor(() => expect(first).toBeEnabled());
+    fireEvent.click(first);
+    act(() => useSessionStore.getState().showChat());
+    await act(async () => reserve.resolve(json({ operation_id: "original", reserved: true })));
+    expect(checks).toBe(1);
+    reopened = true;
+    act(() => useSessionStore.getState().openAgentForm("ag1"));
+    const check = await screen.findByRole("button", { name: "Check update for first" });
+    const current = screen.getByRole("checkbox", { name: /first/ });
+    expect(current).toBeDisabled();
+    await act(async () => fireEvent.click(check));
+    expect(checks).toBe(2);
+    expect(current).toBeChecked();
+    await act(async () => stale.resolve(json({ disposition: "retired", enabled: false })));
+    expect(current).toBeChecked();
+    expect(current).toBeEnabled();
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === "PATCH")).toBe(false);
   });
 
   it.each(["A→B→A", "new account", "reopen"] as const)("ignores a late settlement after %s", async (transition) => {
@@ -943,10 +1006,14 @@ describe("AgentFormPage", () => {
     expect(connectorWrites).not.toHaveBeenCalled();
   });
 
-  it.each([true, false])("does not send a prepared write after Save takes the form (Save still pending=%s)", async (pending) => {
+  it.each([
+    { pending: true, disposition: "retired", enabled: false },
+    { pending: false, disposition: "unavailable", enabled: true },
+  ])("holds an unused reservation across Save until $disposition", async ({ pending, disposition, enabled }) => {
     const reserve = deferred<Response>(), save = deferred<Response>();
     const connectorWrites = vi.fn(() => new Response(null, { status: 204 }));
-    const settled = vi.fn(() => json({ disposition: "not_sent", enabled: false }));
+    const settlement = deferred<Response>();
+    const settled = vi.fn(() => settlement.promise);
     const intents: string[] = [];
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
       if (url.endsWith("/operations")) {
@@ -961,8 +1028,9 @@ describe("AgentFormPage", () => {
       return emptyRead(url);
     });
     mount("ag1");
-    showConnectorInstallations("first");
+    showConnectorInstallations("first", "second");
     const checkbox = screen.getByRole("checkbox", { name: /first/ });
+    const other = screen.getByRole("checkbox", { name: /second/ });
     await waitFor(() => expect(checkbox).toBeEnabled());
     fireEvent.click(checkbox);
     fireEvent.click(screen.getByRole("button", { name: "Save Agent" }));
@@ -970,17 +1038,65 @@ describe("AgentFormPage", () => {
     await act(async () => reserve.resolve(json({ operation_id: "staged", reserved: true })));
     if (pending) {
       expect(checkbox).toBeDisabled();
+      expect(other).toBeDisabled();
       await act(async () => save.resolve(json({ detail: "Save refused" }, 409)));
     }
     expect(settled).toHaveBeenCalledOnce();
+    expect(checkbox).toBeDisabled();
+    expect(other).toBeEnabled();
+    fireEvent.click(checkbox);
+    expect(intents).toHaveLength(1);
+    await act(async () => settlement.resolve(json({ disposition, enabled })));
     expect(checkbox).toBeEnabled();
-    expect(checkbox).not.toBeChecked();
+    expect(checkbox).toHaveProperty("checked", enabled);
     expect(connectorWrites).not.toHaveBeenCalled();
     await act(async () => fireEvent.click(checkbox));
     expect(intents).toHaveLength(2);
     expect(intents[1]).not.toBe(intents[0]);
-    expect(checkbox).toBeChecked();
+    expect(checkbox).toHaveProperty("checked", !enabled);
     expect(connectorWrites).toHaveBeenCalledOnce();
+  });
+
+  it("rechecks an unsent reservation by its original ID after repeated settlement failures", async () => {
+    const reserve = deferred<Response>();
+    const intents: string[] = [];
+    const checks: string[] = [];
+    const patches = vi.fn(() => new Response(null, { status: 204 }));
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/operations")) {
+        intents.push(JSON.parse(String(init?.body)).intent_id);
+        return intents.length === 1 ? reserve.promise : json({ operation_id: "retry", reserved: true });
+      }
+      if (url.endsWith("/settle") && init?.method === "POST") {
+        checks.push(new URL(url).pathname);
+        return checks.length < 3 ? json({}, 503) : json({ disposition: "retired", enabled: true });
+      }
+      if (init?.method === "PATCH") return url.includes("/connectors/") ? patches() : json({ detail: "Save refused" }, 409);
+      return emptyRead(url);
+    });
+    mount("ag1");
+    showConnectorInstallations("first", "second");
+    const first = screen.getByRole("checkbox", { name: /first/ });
+    await waitFor(() => expect(first).toBeEnabled());
+    fireEvent.click(first);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save Agent" })));
+    await act(async () => reserve.resolve(json({ operation_id: "original", reserved: true })));
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(screen.getByText("Update not sent. Could not confirm that the reservation closed.")).toBeVisible();
+      expect(first).toBeDisabled();
+      expect(screen.getByRole("checkbox", { name: /second/ })).toBeEnabled();
+      fireEvent.click(first);
+      expect(intents).toHaveLength(1);
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Check reservation for first" })));
+    }
+    expect(checks).toEqual(Array(3).fill("/api/agents/ag1/connectors/first/operations/original/settle"));
+    expect(first).toBeEnabled();
+    expect(first).toBeChecked();
+    expect(patches).not.toHaveBeenCalled();
+    await act(async () => fireEvent.click(first));
+    expect(intents).toHaveLength(2);
+    expect(intents[1]).not.toBe(intents[0]);
+    expect(patches).toHaveBeenCalledOnce();
   });
 
   it("keeps a newer successful save and the next form's feedback when an old success arrives", async () => {

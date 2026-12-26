@@ -538,6 +538,10 @@ async def test_active_fire_is_rechecked_by_the_original_owner(setup, monkeypatch
                 await asyncio.wait_for(stopping.wait(), 3)
                 assert (await schedule_read(client, schedule_id))["active_fire_id"] == first["active_fire_id"]
                 assert not click.done() and not fires[0].done()
+                fire = ScheduleFire.from_active(first)
+                _, receipt = await manager.source_receipt("schedule", fire.delivery_id)
+                assert receipt.execution.driver_state == "pending"
+                assert origin._delivery_receipts[fire.delivery_id].execution is receipt.execution
                 finish_stop.set()
             response = await asyncio.wait_for(asyncio.shield(click), 3)
             assert response.status_code == (204 if race == "started" else 409), response.text
@@ -546,6 +550,8 @@ async def test_active_fire_is_rechecked_by_the_original_owner(setup, monkeypatch
                 completed = await schedule_read(client, schedule_id)
                 assert completed["last_completed_fire_id"] == first["active_fire_id"]
                 assert completed["last_run_outcome"] == "interrupted"
+                assert receipt.execution.driver_state == "proven"
+                assert fire.delivery_id not in origin._delivery_receipts
             elif replacement is not None:
                 assert not replacement.release.is_set()
                 assert (await schedule_read(client, schedule_id))["active_fire_id"] == current["active_fire_id"]
@@ -688,7 +694,10 @@ async def test_schedule_cancellation_settles_before_the_original_preparation_dra
             assert fire is not None
             _, receipt = await manager.source_receipt("schedule", fire.delivery_id)
             assert receipt.execution is not None and receipt.execution.driver_state == "pending"
+            assert fire.delivery_id in origin._delivery_receipts
             release.set()
+            await asyncio.wait_for(receipt.execution.wait_driver(), 3)
+            assert fire.delivery_id not in origin._delivery_receipts
     finally:
         release.set()
         if control is not None:

@@ -72,20 +72,31 @@ retains those links. The form's read and retry rules are described in
 ## Public OAuth base
 
 The router uses a nonempty `OCTOPUS_PUBLIC_BASE_URL` before any request-derived
-address. Without it, the existing request rule remains: forwarded proto before
-request scheme, and forwarded host before Host, otherwise the request base URL.
+address. Without it, forwarded proto precedes request scheme and forwarded host
+precedes `Host`.
 For forwarded headers, only the first comma-separated hop value is used:
 `X-Forwarded-Proto` must be `http` or `https` and `X-Forwarded-Host` must parse
-as a valid `host[:port]` authority without userinfo, path, query, fragment or
-control characters; otherwise the resolver falls back to the request scheme or
-host.
+as a strict `host[:port]` authority (DNS name, single-label host, IPv4 literal
+or bracketed IPv6 literal, with optional ASCII port 1–65535, and no empty DNS
+labels, malformed brackets, empty/zero/out-of-range ports, userinfo, path,
+query, fragment, whitespace or control characters). Scheme and host fall back
+independently to the request scheme and validated `Host` header (or server
+address when `Host` is absent). A rejected `Host` header is never
+re-incorporated from `request.base_url`; when no valid origin can be formed,
+OAuth setup reads/writes and start fail with HTTP 400 before writing client
+credentials or creating a pending login.
 This preserves remote and tunneled access without substituting localhost or
 changing which forwarding headers the deployment trusts.
 
 Custom connector creation validates `authorize_url`, `token_url` and `api_base`
-before persistence: each must be an absolute HTTP(S) URL with a valid host and
-port, no whitespace/control characters, no embedded credentials and no fragment;
-`api_base` also rejects query strings.
+before persistence through the same strict authority and HTTP(S) URL parser:
+each must be an absolute HTTP(S) URL with a valid host and port, no
+whitespace/control characters, no embedded credentials and no fragment;
+`api_base` also rejects query strings. Webhook URL configuration shares the
+same host, port, credential and control-character boundary (allowing query
+strings and fragments) and rejects control characters even in otherwise blank
+values. The parser maps internationalized host names to HTTPX's ASCII IDNA
+form before checking DNS labels, so validation and delivery agree on the host.
 
 GitHub `repo` arguments require exactly two nonempty segments without dot
 segments, `/`, `\`, `?`, `#`, or control characters; `get_file` repository
@@ -93,10 +104,10 @@ paths additionally reject `\`, control characters, empty segments and dot
 segments while preserving raw characters such as `#`, `?` and `%` via
 percent-encoding.
 
-Settings alone normalizes the explicit URL: surrounding whitespace is removed,
-empty or whitespace-only values mean unconfigured, and every other value must
-parse as an absolute HTTP(S) URL without credentials, query or fragment. The
-parser's canonical string is used, with trailing slashes removed after parsing.
+Settings trims the explicit URL and treats a blank value as unconfigured.
+Before canonicalization, it checks the remaining input with the shared
+HTTP(S) parser, rejecting invalid authorities, credentials, queries and
+fragments. It removes trailing slashes from the canonical URL.
 Thus `/` or `///` is an invalid configuration, not an absent override. Legal
 ports, IPv6 hosts and base-path prefixes remain supported; accepting a prefix
 does not configure proxy routing. Client ID and secret contents retain their
@@ -113,6 +124,27 @@ login state is maintained. Operator instructions belong to
 
 The browser's [configuration draft lifetime](frontend-interaction-state.md#connector-配置表单实例)
 owns setup reads and save tails independently of OAuth login observation.
+
+## Webhook delivery
+
+Saving a public URL checks its syntax and any available addresses. A DNS
+failure can be temporary, so saving may proceed without an answer. Each
+delivery validates the stored URL again and requires a usable literal or a
+fresh, nonempty answer. All addresses must be globally routable unicast,
+including IPv4 addresses embedded as IPv4-mapped IPv6. One disallowed
+address prevents the entire connection attempt.
+
+Public delivery bypasses environment proxies and connects only to that
+attempt's approved IPs. HTTP Host retains the original host and any
+non-default port. TLS uses the original host for SNI and verification,
+with HTTPX's CA precedence (`SSL_CERT_FILE`, `SSL_CERT_DIR`, then certifi).
+DNS and TCP attempts share a five-second budget. Only a TCP connection
+failure can advance to another approved address. Once connected, a failed
+or uncertain POST is never replayed on another address.
+
+Allowing private Webhooks keeps URL validation but lets HTTPX resolve and
+connect with its environment proxy and TLS settings. Neither mode follows
+redirects.
 
 ## OAuth and lifecycle
 
@@ -221,6 +253,11 @@ Closing during start, unmounting, replacing the operation, or changing that
 identity permanently removes its view rights. Reopening, account ABA or service
 identity ABA cannot restore them. A retired operation cannot open a tab, resume
 the waiting UI or close a newer operation's dialog.
+
+The active operation opens the authorization URL with `noopener,noreferrer`.
+A null return from `window.open` is also possible on success. The waiting
+view offers the same login link if the tab did not open, without starting
+another login.
 
 The original operation still consumes a late start response. With a login ID,
 it cancels using its original token and consumes the actual server receipt.
@@ -378,7 +415,13 @@ non-JSON error pages. Transport failure, 429 and 5xx are temporary; 5xx remains
 temporary even with an `invalid_grant` body. Only a 400/401 `invalid_grant`
 establishes a permanent grant rejection. Configuration, permission, unavailable
 installation/account and unknown failures remain distinct through manager,
-internal route and MCP consumer. A temporary failure does not mark authorization
+internal route and MCP consumer. If the owning account disappears or lacks a
+data key after the initial precheck and before decryption, token resolution
+maps that `UserError` or `ValueError` to `unavailable` / `account_unavailable`
+(HTTP 404 on the authorized token route) without chaining account diagnostics,
+triggering provider refresh, or marking the installation as needing reconnect.
+Unauthorized callbacks remain 401 and storage failures keep their own error
+handling. A temporary failure does not mark authorization
 invalid; a later call may retry refresh. Successful refresh preserves an omitted refresh token
 and clears prior error state.
 

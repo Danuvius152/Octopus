@@ -19,10 +19,10 @@ beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn(async (url: unknown) => Response.json(String(url).endsWith("/submissions") ? { items: [], next_cursor: null } : [])));
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
-async function mount(extra?: React.ReactNode) {
+async function mount(extra?: React.ReactNode, sendMessage = vi.fn()) {
   const interrupt = vi.fn();
   await act(async () => { render(<VirtuosoMockContext.Provider value={{ viewportHeight: 600, itemHeight: 80 }}>
-    <ChatView sendMessage={vi.fn()} interrupt={interrupt} answerQuestion={vi.fn()} connected onToggleSidebar={vi.fn()} onOpenSchedules={vi.fn()} />
+    <ChatView sendMessage={sendMessage} interrupt={interrupt} answerQuestion={vi.fn()} connected onToggleSidebar={vi.fn()} onOpenSchedules={vi.fn()} />
     {extra}
   </VirtuosoMockContext.Provider>); });
   expect(screen.getByRole("button", { name: "Stop" })).toBeVisible();
@@ -87,6 +87,43 @@ it("consumes the same Escape that closes a form popover", async () => {
   const interrupt = await mount(<Popover open onClose={close} label="Foreground form" trigger={<button>Open form</button>}><button>Inside form</button></Popover>);
   fireEvent.keyDown(screen.getByRole("button", { name: "Inside form" }), { key: "Escape" });
   expect(close).toHaveBeenCalledTimes(1);
+  expect(interrupt).not.toHaveBeenCalled();
+});
+
+it.each(["textbox", "option"])("dismisses hovered send details before the slash menu with focus on the %s", async role => {
+  const send = vi.fn();
+  const close = vi.fn();
+  const interrupt = await mount(
+    <Popover open onClose={close} label="Other panel" trigger={<button>Open</button>}>Background</Popover>,
+    send,
+  );
+  const input = screen.getByRole("textbox");
+  fireEvent.change(input, { target: { value: "/mo" } });
+  const focused = screen.getByRole(role);
+  act(() => focused.focus());
+  fireEvent.pointerOver(screen.getByRole("button", { name: "Send action details" }), { pointerType: "mouse" });
+  fireEvent.keyDown(focused, { key: "Escape", isComposing: true });
+  expect(screen.getByRole("tooltip")).toBeVisible();
+  expect(screen.getByRole("listbox")).toBeVisible();
+  expect(focused).toHaveFocus();
+
+  fireEvent.keyDown(focused, { key: "Escape" });
+  expect(screen.queryByRole("tooltip")).toBeNull();
+  expect(screen.getByRole("listbox")).toBeVisible();
+  expect(focused).toHaveFocus();
+  expect(send).not.toHaveBeenCalled();
+  expect(interrupt).not.toHaveBeenCalled();
+
+  fireEvent.keyDown(focused, { key: "Escape", repeat: true });
+  expect(screen.getByRole("listbox")).toBeVisible();
+  expect(focused).toHaveFocus();
+  fireEvent.keyUp(focused, { key: "Escape" });
+  fireEvent.keyDown(focused, { key: "Escape" });
+  expect(screen.queryByRole("listbox")).toBeNull();
+  expect(input).toHaveFocus();
+  expect(input).toHaveValue("/mo");
+  expect(close).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
   expect(interrupt).not.toHaveBeenCalled();
 });
 

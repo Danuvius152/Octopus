@@ -4,6 +4,7 @@ import asyncio
 import gc
 import uuid
 import weakref
+from contextlib import asynccontextmanager
 
 import pytest
 from fastapi import FastAPI, Request
@@ -178,6 +179,67 @@ async def test_registered_restore_survives_its_http_waiter_and_seal_only_observe
     await manager.archive_session(sid, replace=False)
     # An old duplicate is historical proof, even after a later archive.
     assert (await client.post(path + "/unarchive", json=identity)).json()["state"] == "finished"
+    assert (await client.get(path)).json()["archived"] is True
+
+
+@asynccontextmanager
+async def _during_target_read(manager, monkeypatch, request):
+    entered, release = asyncio.Event(), asyncio.Event()
+    read = manager.db.get_session_binding
+
+    async def pause_first_read(session_id):
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+        return await read(session_id)
+
+    monkeypatch.setattr(manager.db, "get_session_binding", pause_first_read)
+    pending = asyncio.create_task(request)
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        yield pending
+    finally:
+        release.set()
+        await pending
+
+
+@pytest.mark.parametrize("boundary", ["shutdown", "deletion"])
+@pytest.mark.parametrize("action", ["unarchive", "restoration/seal", "query"])
+async def test_seal_won_during_permission_read_survives_target_changes(restoration, monkeypatch, boundary, action):
+    client, manager, _users, _user, sid = restoration
+    path = f"/api/sessions/{sid}"
+    generation = (await client.get(path + "/restoration")).json()["service_generation"]
+    identity = {"operation_id": "racing", "service_generation": generation}
+    request = (client.get(path + "/restoration", params=identity) if action == "query"
+               else client.post(f"{path}/{action}", json=identity))
+    async with _during_target_read(manager, monkeypatch, request) as pending:
+        sealed = await client.post(path + "/restoration/seal", json=identity)
+        assert sealed.json()["state"] == "sealed"
+        if boundary == "shutdown":
+            manager.close_admission()
+        else:
+            assert await manager.delete_session(sid)
+    result = pending.result()
+    assert result.status_code == (409 if action == "unarchive" else 200)
+    assert result.json() == sealed.json()
+
+
+@pytest.mark.parametrize("action", ["unarchive", "restoration/seal"])
+async def test_old_request_cannot_register_across_reinitialization(restoration, monkeypatch, action):
+    client, manager, _users, _user, sid = restoration
+    path = f"/api/sessions/{sid}"
+    generation = (await client.get(path + "/restoration")).json()["service_generation"]
+    identity = {"operation_id": "delayed", "service_generation": generation}
+    async with _during_target_read(manager, monkeypatch, client.post(f"{path}/{action}", json=identity)) as pending:
+        await manager.initialize(manager.db, previous_writers_retired=True)
+    if action == "unarchive":
+        assert pending.result().status_code == 503
+    else:
+        assert pending.result().json()["state"] == "generation_retired"
+    current = (await client.get(path + "/restoration")).json()["service_generation"]
+    assert current != generation
+    fresh = {**identity, "service_generation": current}
+    assert (await client.get(path + "/restoration", params=fresh)).json()["state"] == "not_registered"
     assert (await client.get(path)).json()["archived"] is True
 
 
@@ -398,51 +460,99 @@ async def test_deletion_does_not_finish_an_original_restore_that_is_still_publis
     assert (await client.get(path)).status_code == 404
 
 
-async def test_browser_restorations_evict_oldest_terminal_without_dropping_running(restoration, monkeypatch):
+async def _seal_later_identities(client, path, generation):
+    for index in range(1025):
+        identity = {"operation_id": f"seal-{index}", "service_generation": generation}
+        response = await client.post(path + "/restoration/seal", json=identity)
+        assert response.status_code == 200
+        assert response.json()["state"] == "sealed"
+
+
+async def test_earliest_seal_still_refuses_restore_after_1025_seals(restoration):
     client, manager, _users, _user, sid = restoration
-    monkeypatch.setattr(manager, "_MAX_BROWSER_RESTORATIONS", 3)
+    path = f"/api/sessions/{sid}"
+    generation = (await client.get(path + "/restoration")).json()["service_generation"]
+    effects = []
+
+    async def observe(event):
+        if event["type"] == "session_unarchived":
+            effects.append(event["session_id"])
+
+    manager.on_broadcast("count-restores", observe)
+    try:
+        await _seal_later_identities(client, path, generation)
+        first = {"operation_id": "seal-0", "service_generation": generation}
+        late = await client.post(path + "/unarchive", json=first)
+        assert late.status_code == 409
+        assert late.json()["state"] == "sealed"
+        assert effects == []
+        assert (await client.get(path)).json()["archived"] is True
+        fresh = await client.post(path + "/unarchive", json={**first, "operation_id": "fresh"})
+        assert fresh.json()["state"] == "finished"
+        assert effects == [sid]
+    finally:
+        manager.remove_broadcast("count-restores")
+
+
+async def test_original_results_survive_later_seals_rearchive_and_deletion(restoration):
+    client, manager, users, user_id, sid = restoration
     path = f"/api/sessions/{sid}"
     generation = (await client.get(path + "/restoration")).json()["service_generation"]
 
-    # Seal 4 operations -> oldest evicted, newest 3 retained.
-    sealed_ids = [f"seal-{i}" for i in range(4)]
-    for op_id in sealed_ids:
-        resp = await client.post(path + "/restoration/seal", json={"operation_id": op_id, "service_generation": generation})
-        assert resp.status_code == 200
-        assert resp.json()["state"] == "sealed"
-    assert len(manager._browser_restorations) == 3
-    assert sealed_ids[0] not in manager._browser_restorations
-    assert set(sealed_ids[1:]) == set(manager._browser_restorations)
+    def identity(name):
+        return {"operation_id": name, "service_generation": generation}
 
-    # Start an in-flight restoration and seal 4 more while it is running.
+    effects = []
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def observe(event):
-        if event.get("type") == "session_unarchived":
-            entered.set()
-            await release.wait()
+    async def hold_second(event):
+        if event["type"] == "session_unarchived":
+            effects.append(event["session_id"])
+            if len(effects) == 2:
+                entered.set()
+                await release.wait()
 
-    manager.on_broadcast("hold-eviction", observe)
-    running_id = "running-restore"
-    restoring = asyncio.create_task(client.post(path + "/unarchive", json={"operation_id": running_id, "service_generation": generation}))
+    manager.on_broadcast("hold-second", hold_second)
+    running = None
     try:
-        await asyncio.wait_for(entered.wait(), 2)
-        more_sealed = [f"seal-more-{i}" for i in range(4)]
-        for op_id in more_sealed:
-            resp = await client.post(path + "/restoration/seal", json={"operation_id": op_id, "service_generation": generation})
-            assert resp.status_code == 200
-        assert running_id in manager._browser_restorations
-        assert manager._browser_restorations[running_id].state == "running"
-        terminal_count = sum(1 for r in manager._browser_restorations.values() if r.state != "running")
-        assert terminal_count == 3
+        success = await client.post(path + "/unarchive", json=identity("success"))
+        assert success.json()["state"] == "finished" and success.json()["status_code"] is None
+        failure = await client.post(path + "/unarchive", json=identity("failure"))
+        assert failure.json()["status_code"] == 404 and failure.json()["message"]
+        await manager.archive_session(sid, replace=False)
+        running = asyncio.create_task(client.post(path + "/unarchive", json=identity("running")))
+        await asyncio.wait_for(entered.wait(), 3)
+        conflict = await client.post(path + "/unarchive", json=identity("conflict"))
+        assert conflict.json()["status_code"] == 409 and conflict.json()["message"]
+        await _seal_later_identities(client, path, generation)
+        observed = await client.post(path + "/restoration/seal", json=identity("running"))
+        assert observed.json()["state"] == "running"
     finally:
         release.set()
-        done = await asyncio.wait_for(restoring, 3)
-        manager.remove_broadcast("hold-eviction")
+        if running is not None:
+            await running
 
-    assert done.json()["state"] == "finished"
-    # Newly finished operation is kept as most recent; total terminal entries stay bounded at 3.
-    assert running_id in manager._browser_restorations
-    assert len(manager._browser_restorations) == 3
-    assert manager._browser_restorations[running_id].state == "finished"
-    assert list(manager._browser_restorations)[-1] == running_id
+    await manager.archive_session(sid, replace=False)
+    results = (("success", success), ("failure", failure), ("conflict", conflict))
+    for name, original in results:
+        repeated = await client.post(path + "/unarchive", json=identity(name))
+        assert repeated.status_code == original.status_code == 200
+        assert repeated.json() == original.json()
+    manager.remove_broadcast("hold-second")
+    assert effects == [sid, sid]
+    assert (await client.get(path)).json()["archived"] is True
+
+    other = await users.create_user(username="other-owner", password="other-owner-password")
+    foreign = {"Authorization": "Bearer " + await users.issue_token(other["id"])}
+    agent = await manager.db.get_system_agent(user_id)
+    different = await manager.create_session(agent["id"], "Other target")
+    for target, headers in ((path, foreign), (f"/api/sessions/{different.id}", None)):
+        assert (await client.get(target + "/restoration", params=identity("success"), headers=headers)).status_code == 404
+        assert (await client.post(target + "/unarchive", json=identity("success"), headers=headers)).status_code == 404
+        assert (await client.post(target + "/restoration/seal", json=identity("success"), headers=headers)).status_code == 404
+
+    assert await manager.delete_session(sid)
+    for name, original in results:
+        assert (await client.get(path + "/restoration", params=identity(name))).json() == original.json()
+        assert (await client.post(path + "/unarchive", json=identity(name))).json() == original.json()
+    assert (await client.get(path)).status_code == 404

@@ -219,6 +219,45 @@ async def _create_custom(client, kind="linear", *, expected_status=201, **overri
      {"X-Forwarded-Host": "evil.test#frag", "X-Forwarded-Proto": "https"}, "https://internal.test:8000"),
     (None, "http://internal.test:8000",
      {"X-Forwarded-Host": "evil.test:99999", "X-Forwarded-Proto": "https"}, "https://internal.test:8000"),
+    pytest.param(None, "http://internal.test:8000",
+                 {"X-Forwarded-Host": "[::1]:" + "9" * 5000, "X-Forwarded-Proto": "https"},
+                 "https://internal.test:8000", id="oversized-port"),
+    (None, "http://internal.test:8000",
+     {"X-Forwarded-Host": "intranet", "X-Forwarded-Proto": "https"}, "https://intranet"),
+    (None, "http://internal.test:8000",
+     {"X-Forwarded-Host": "192.0.2.10:8443", "X-Forwarded-Proto": "https"}, "https://192.0.2.10:8443"),
+    (None, "http://internal.test:8000",
+     {"X-Forwarded-Host": "[2001:db8::1]:8443", "X-Forwarded-Proto": "https"}, "https://[2001:db8::1]:8443"),
+    (None, "http://internal.test:8000",
+     {"X-Forwarded-Host": "[::1", "X-Forwarded-Proto": "https"}, "https://internal.test:8000"),
+    (None, "http://internal.test:8000",
+     {"X-Forwarded-Host": "[::1]extra", "X-Forwarded-Proto": "https"}, "https://internal.test:8000"),
+    (None, "http://internal.test:8000",
+     {"X-Forwarded-Host": "[not-ipv6]", "X-Forwarded-Proto": "https"}, "https://internal.test:8000"),
+    (None, "http://internal.test:8000",
+     {"X-Forwarded-Host": "proxy.test:", "X-Forwarded-Proto": "https"}, "https://internal.test:8000"),
+    (None, "http://internal.test:8000",
+     {"X-Forwarded-Host": "[::1]:", "X-Forwarded-Proto": "https"}, "https://internal.test:8000"),
+    (None, "http://internal.test:8000",
+     {"X-Forwarded-Host": "proxy.test:0", "X-Forwarded-Proto": "https"}, "https://internal.test:8000"),
+    (None, "http://internal.test:8000",
+     {"X-Forwarded-Host": "proxy.test:+80", "X-Forwarded-Proto": "https"}, "https://internal.test:8000"),
+    (None, "http://internal.test:8000",
+     {"X-Forwarded-Host": "proxy.test:8_0", "X-Forwarded-Proto": "https"}, "https://internal.test:8000"),
+    (None, "http://internal.test:8000",
+     {"X-Forwarded-Host": "a..b", "X-Forwarded-Proto": "https"}, "https://internal.test:8000"),
+    (None, "http://internal.test:8000",
+     {"X-Forwarded-Host": ".proxy.test", "X-Forwarded-Proto": "https"}, "https://internal.test:8000"),
+    (None, "http://internal.test:8000",
+     {"X-Forwarded-Host": "proxy.test..", "X-Forwarded-Proto": "https"}, "https://internal.test:8000"),
+    (None, "http://internal.test:8000",
+     {"X-Forwarded-Host": "bad!host", "X-Forwarded-Proto": "https"}, "https://internal.test:8000"),
+    (None, "http://internal.test:8000",
+     {"X-Forwarded-Host": "proxy.test;evil", "X-Forwarded-Proto": "https"}, "https://internal.test:8000"),
+    (None, "http://internal.test:8000",
+     {"X-Forwarded-Host": "proxy.test\t", "X-Forwarded-Proto": "https"}, "https://internal.test:8000"),
+    (None, "https://internal.test:8443",
+     {"X-Forwarded-Host": "proxy.test", "X-Forwarded-Proto": "javascript"}, "https://proxy.test"),
 ])
 async def test_public_origin_is_fixed_through_setup_authorize_and_exchange(
     client, monkeypatch, public_base, request_base, forwarded, expected_base,
@@ -625,6 +664,48 @@ async def test_oauth_client_set_get_delete(client):
     assert (
         await client.get("/api/connectors/ghost/oauth-client", headers=client.headers)
     ).status_code == 404
+
+
+@pytest.mark.parametrize("bad_host", [
+    pytest.param("proxy.test:" + "9" * 5000, id="oversized-port"),
+    "[::1",
+    "evil.test:0",
+    "evil.test:",
+    "evil.test/path",
+    "evil.test\t",
+    "a..b",
+])
+async def test_invalid_request_host_returns_400_without_writing_or_starting_oauth(client, bad_host):
+    from starlette.datastructures import Headers
+    from starlette.requests import Request
+
+    await _configure(client)
+    # Direct resolver check covers CRLF / raw headers that httpx refuses to send.
+    raw_headers = Headers({"host": "evil.test\r\n" if bad_host == "evil.test\t" else bad_host}).raw
+    raw_req = Request({"type": "http", "scheme": "http", "path": "/", "headers": raw_headers})
+    with pytest.raises(connector_manager_mod.ConnectorError):
+        connectors_mod._public_base(raw_req)
+
+    # HTTP routes reject bad Host before reading/writing OAuth config or creating a login.
+    bad_headers = {**client.headers, "Host": bad_host}
+    g = await client.get("/api/connectors/fakekind/oauth-client", headers=bad_headers)
+    assert g.status_code == 400, (bad_host, g.status_code, g.text)
+    assert bad_host.strip() not in g.text
+
+    p = await client.put(
+        "/api/connectors/fakekind/oauth-client",
+        json={"client_id": "overwritten", "client_secret": "overwritten-sec"},
+        headers=bad_headers,
+    )
+    assert p.status_code == 400, (bad_host, p.status_code, p.text)
+    after = await client.get("/api/connectors/fakekind/oauth-client", headers=client.headers)
+    assert after.status_code == 200
+    assert after.json()["client_id"] == "cid"
+
+    pending_before = dict(connectors_mod._login_mgr._pending)
+    s = await client.post("/api/connectors/oauth/start", json={"kind": "fakekind"}, headers=bad_headers)
+    assert s.status_code == 400, (bad_host, s.status_code, s.text)
+    assert connectors_mod._login_mgr._pending == pending_before
 
 
 # --- custom connectors -----------------------------------------------------
@@ -1049,6 +1130,76 @@ async def test_mark_needs_reconnect_route(client):
     rows = (await client.get("/api/connectors", headers=client.headers)).json()
     assert rows[0]["needs_reconnect"] is True
     assert rows[0]["last_refresh_error_code"] == "auth_rejected"
+
+
+@pytest.mark.parametrize("loss", ["deleted", "null_dek", "empty_dek"])
+async def test_token_route_maps_post_precheck_account_or_key_loss_to_404(
+    client, monkeypatch, caplog, loss,
+):
+    from server.mcp_identity import connector_bearer
+    from server.users import UserManager
+
+    manager = connectors_mod._require_manager()
+    await _configure(client)
+    started = await _start(client)
+    login_id = started.json()["login_id"]
+    raw_state = connectors_mod._login_mgr.get(login_id).state
+    expired_exchange = FakeProvider.exchange_code
+    refreshes = 0
+
+    async def short_exchange(self, **kwargs):
+        return OAuthTokenSet("at-exp", "rt-exp", time.time() - 10, scopes=["s"])
+
+    async def counted_refresh(self, **kwargs):
+        nonlocal refreshes
+        refreshes += 1
+        return await expired_exchange(self, **kwargs)
+
+    monkeypatch.setattr(FakeProvider, "exchange_code", short_exchange)
+    monkeypatch.setattr(FakeProvider, "refresh", counted_refresh)
+    cb = await client.get("/api/connectors/oauth/callback", params={"code": "abc", "state": f"{login_id}:{raw_state}"})
+    assert cb.status_code == 200
+    inst = (await client.get("/api/connectors")).json()[-1]
+    iid = inst["id"]
+    agent = await manager.db.get_system_agent()
+    owner_row = await manager.db.get_user(agent["user_id"])
+    owner_username = owner_row["username"]
+    await manager.set_agent_connector(agent["id"], iid, True, agent["user_id"])
+
+    real_data_key_for = UserManager.data_key_for
+
+    async def lose_account_then_read(self, user_id):
+        if loss == "deleted":
+            async with self.db.transaction(write=True) as tx:
+                await tx.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        else:
+            value = None if loss == "null_dek" else ""
+            async with self.db.transaction(write=True) as tx:
+                await tx.execute("UPDATE users SET dek_wrapped = ? WHERE id = ?", (value, user_id))
+        return await real_data_key_for(self, user_id)
+
+    async with connector_run(manager.db, agent) as entries:
+        with connector_entry(entries[0], "search"):
+            read = {"Authorization": f"Bearer {connector_bearer('GET')}"}
+        monkeypatch.setattr(UserManager, "data_key_for", lose_account_then_read)
+        response = await client.get(f"/api/connectors/{iid}/token", headers=read)
+    assert response.status_code == 404, response.text
+    assert response.json() == {
+        "detail": {
+            "kind": "unavailable",
+            "code": "account_unavailable",
+            "message": "Account is unavailable",
+        }
+    }
+    assert refreshes == 0
+    assert owner_username not in response.text
+    assert "has no data key" not in response.text
+    assert "no such account" not in response.text
+    assert owner_username not in caplog.text
+    assert "has no data key" not in caplog.text
+    if loss != "deleted":
+        current = await manager.db.get_connector_installation(iid)
+        assert current["needs_reconnect"] is False
 
 
 # --- agent-scoped enablement ----------------------------------------------

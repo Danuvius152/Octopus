@@ -85,10 +85,15 @@ def reconcile(user_id: str, receipt: Path | None = None) -> dict:
         if state.resolve() != state:
             raise WikiError("Original Wiki lock is unavailable", 409)
         try:
-            descriptor = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW)
+            descriptor = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except OSError as exc:
             raise WikiError("Original Wiki lock is unavailable", 409) from exc
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        try:
+            is_regular = stat.S_ISREG(os.fstat(descriptor).st_mode)
+        except OSError as exc:
+            os.close(descriptor)
+            raise WikiError("Original Wiki lock is unavailable", 409) from exc
+        if not is_regular:
             os.close(descriptor)
             raise WikiError("Original Wiki lock is unavailable", 409)
         try:
@@ -97,7 +102,10 @@ def reconcile(user_id: str, receipt: Path | None = None) -> dict:
             os.close(descriptor)
             raise
         with lock_handle as handle, registry.registration_lock(user_id):
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise WikiError("Original Wiki lock is unavailable", 409) from exc
             config, root, trash = _registration(database, user_id, state)
             journal = state / "external-change.json"
             guard = state / "external-withdrawal.json"

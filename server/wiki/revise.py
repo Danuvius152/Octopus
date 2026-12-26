@@ -41,6 +41,7 @@ def revise(curation: Any, body: Any, actor: str, task: Any, *, owner: bool = Fal
             tasks.require_read(task, store, path, body.expected_revision)
             curation.history.blob(text.encode())
             with store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
                 receipt = operations.record(db, doc_id=document["id"], path=path, before=document["revision"], after=document["revision"], operation="no_change", reason=body.reason, publication=context, store=store)
             from .readback import response
 

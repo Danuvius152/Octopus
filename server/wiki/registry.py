@@ -26,7 +26,7 @@ from ..service_installation import (
 )
 from ..workspace import user_root
 from . import job_events, protocols, storage
-from .store import WikiError, WikiStore
+from .store import WikiDatabaseBusy, WikiError, WikiStore
 
 logger = logging.getLogger(__name__)
 
@@ -582,6 +582,9 @@ class WikiRegistry:
         try:
             WikiHistory(candidate).recover()
             candidate.refresh()
+        except WikiDatabaseBusy:
+            # The next construction can resume from the durable journal.
+            raise
         except BaseException as error:
             self._recovery_results[key] = error
             raise
@@ -592,6 +595,8 @@ class WikiRegistry:
             try:
                 jobs = WikiJobs(user_id, store=candidate, registration=config)
                 jobs.recover_jobs(previous_writers_retired=self._previous_writers_retired)
+            except WikiDatabaseBusy:
+                raise
             except BaseException as error:
                 self._recovery_results[key] = error
                 raise

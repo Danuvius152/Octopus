@@ -1119,3 +1119,194 @@ async def test_transferred_shared_link_chain_preserves_other_application_and_cle
         applications.shutdown()
         await manager.close_session_owners()
         await copied.close()
+
+
+def _inject_app_file(manifest, members, relative_path: str, raw: bytes = b"smuggled", *, add_root: bool = False):
+    rel = Path(relative_path)
+    for parent in reversed(rel.parents):
+        if str(parent) != "." and parent.as_posix() not in manifest["entries"]:
+            manifest["entries"][parent.as_posix()] = {"kind": "directory", "mode": 0o700}
+    manifest["entries"][relative_path] = {
+        "kind": "file", "mode": 0o600, "size": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
+    members["files/" + relative_path] = raw
+    if add_root and relative_path not in manifest["roots"]:
+        manifest["roots"].append(relative_path)
+
+
+def _inject_app_symlink(manifest, relative_path: str, target: str, *, add_root: bool = False):
+    rel = Path(relative_path)
+    for parent in reversed(rel.parents):
+        if str(parent) != "." and parent.as_posix() not in manifest["entries"]:
+            manifest["entries"][parent.as_posix()] = {"kind": "directory", "mode": 0o700}
+    manifest["entries"][relative_path] = {"kind": "symlink", "target": target}
+    if add_root and relative_path not in manifest["roots"]:
+        manifest["roots"].append(relative_path)
+
+
+@pytest.mark.parametrize("case", [
+    "users-parent-root",
+    "project-files-root",
+    "entry-points-root",
+    "nested-traversal-root",
+    "entry-points-sibling",
+    "traversal-nested-sibling",
+    "traversal-nested-sibling-no-key",
+])
+async def test_account_import_rejects_overbroad_roots_and_traversal_siblings(tmp_path, monkeypatch, case):
+    key_in_traversal = case in {"nested-traversal-root", "traversal-nested-sibling"}
+    archive, db_relative = await _export_parent_link_account(
+        tmp_path, monkeypatch, key_in_traversal=key_in_traversal,
+    )
+    with zipfile.ZipFile(archive) as package:
+        members = {name: package.read(name) for name in package.namelist()}
+    manifest = json.loads(members["manifest.json"])
+    if case == "users-parent-root":
+        account_root = next(r for r in manifest["roots"] if r.startswith("users/"))
+        manifest["roots"] = ["users" if r == account_root else r for r in manifest["roots"]]
+    elif case == "project-files-root":
+        manifest["roots"] = [r for r in manifest["roots"] if not r.startswith("project files/")]
+        manifest["roots"].append("project files")
+    elif case == "entry-points-root":
+        manifest["roots"] = [r for r in manifest["roots"] if r != "entry points/jump"]
+        manifest["roots"].append("entry points")
+    elif case == "nested-traversal-root":
+        manifest["roots"] = [
+            "project files/nested" if r == "project files/nested/master.key" else r
+            for r in manifest["roots"]
+        ]
+    elif case == "entry-points-sibling":
+        _inject_app_file(manifest, members, "entry points/smuggled.txt", b"sibling")
+    else:
+        _inject_app_file(manifest, members, "project files/nested/smuggled.txt", b"sibling")
+    modified = tmp_path / f"overbroad-{case}.zip"
+    _write_modified_archive(modified, manifest, members)
+    target = tmp_path / "target"
+    with pytest.raises(ValueError):
+        import_account(modified, home=target)
+    assert not (target / db_relative).exists()
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("case", [
+    "internal-runtime-dir",
+    "internal-runtime-symlink",
+    "external-runtime-symlink",
+    "app-code-marker",
+    "app-data-marker",
+    "runtime-under-shared-parent",
+    "runtime-overlaps-required",
+])
+async def test_account_import_rejects_smuggled_runtime_and_marker(tmp_path, monkeypatch, case):
+    if case in {"internal-runtime-dir", "internal-runtime-symlink"}:
+        archive, db_relative = await _export_parent_link_account(tmp_path, monkeypatch, external=False)
+    elif case in {"runtime-under-shared-parent", "runtime-overlaps-required"}:
+        home = tmp_path / "old user"
+        config, _ = installation_settings(home)
+        for name, value in config.model_dump().items():
+            monkeypatch.setattr(settings, name, value)
+        database = Database(config.db_path)
+        await database.initialize()
+        try:
+            owner, _ = await create_account(database)
+            actual = home / "project files"
+            nested = actual / "nested"
+            nested.mkdir(parents=True)
+            (home / "entry points").mkdir()
+            (home / "entry points" / "jump").symlink_to(nested, target_is_directory=True)
+            demo = actual / "demo"
+            demo.mkdir()
+            (demo / "marker.txt").write_text("code")
+            other = actual / "other"
+            other.mkdir()
+            (other / "marker.txt").write_text("other")
+            await database.save_application(
+                app_id="demo", name="Demo", app_dir=str(home / "entry points" / "jump" / ".." / "demo"),
+                status="ready", created_at="time", updated_at="time", user_id=owner["id"],
+            )
+            await database.save_application(
+                app_id="other", name="Other", app_dir=str(other),
+                status="ready", created_at="time", updated_at="time", user_id=owner["id"],
+            )
+        finally:
+            await database.close()
+        archive = tmp_path / "account.zip"
+        export_account(config, owner["id"], archive, home=home)
+        db_relative = Path(config.db_path).relative_to(home)
+    else:
+        archive, db_relative = await _export_parent_link_account(tmp_path, monkeypatch, external=True)
+
+    with zipfile.ZipFile(archive) as package:
+        members = {name: package.read(name) for name in package.namelist()}
+    manifest = json.loads(members["manifest.json"])
+    if case == "internal-runtime-dir":
+        account_root = next(r for r in manifest["roots"] if r.startswith("users/"))
+        _inject_app_file(manifest, members, f"{account_root}/applications/actual/demo.runtime/evil.txt", b"rt")
+    elif case == "internal-runtime-symlink":
+        account_root = next(r for r in manifest["roots"] if r.startswith("users/"))
+        _inject_app_file(manifest, members, f"{account_root}/shared-target/evil.txt", b"rt")
+        _inject_app_symlink(manifest, f"{account_root}/applications/actual/demo.runtime", f"{account_root}/shared-target")
+    elif case == "external-runtime-symlink":
+        _inject_app_file(manifest, members, "project files/runtime-target/evil.txt", b"rt", add_root=True)
+        _inject_app_symlink(manifest, "project files/demo.runtime", "project files/runtime-target", add_root=True)
+    elif case == "app-code-marker":
+        _inject_app_file(manifest, members, "project files/demo/.octopus-installation", b"marker")
+    elif case == "app-data-marker":
+        _inject_app_file(manifest, members, "project files/demo.data/.octopus-installation", b"marker")
+    elif case == "runtime-under-shared-parent":
+        # Point other.runtime to project files/nested, which demo traverses.
+        _inject_app_symlink(manifest, "project files/other.runtime", "project files/nested", add_root=True)
+    else:
+        # Point other.runtime to project files/demo, which is demo's required code.
+        _inject_app_symlink(manifest, "project files/other.runtime", "project files/demo", add_root=True)
+    modified = tmp_path / f"smuggled-{case}.zip"
+    _write_modified_archive(modified, manifest, members)
+    target = tmp_path / "target"
+    with pytest.raises(ValueError):
+        import_account(modified, home=target)
+    assert not (target / db_relative).exists()
+    assert not target.exists()
+
+
+async def test_account_transfer_round_trips_multi_hop_external_app_links(tmp_path, monkeypatch):
+    home = tmp_path / "source"
+    home.mkdir()
+    config, _ = installation_settings(home)
+    for name, value in config.model_dump().items():
+        monkeypatch.setattr(settings, name, value)
+    database = Database(config.db_path)
+    await database.initialize()
+    try:
+        owner, _ = await create_account(database)
+        actual = home / "actual-apps" / "demo"
+        actual.mkdir(parents=True)
+        (actual / "index.html").write_text("multi-hop code")
+        data = home / "actual-apps" / "demo.data"
+        data.mkdir()
+        (data / "state.txt").write_text("multi-hop data")
+        inner = home / "links" / "inner"
+        outer = home / "links" / "outer"
+        inner.parent.mkdir(parents=True)
+        inner.symlink_to(actual.parent, target_is_directory=True)
+        outer.symlink_to(inner, target_is_directory=True)
+        stored = outer / "demo"
+        await database.save_application(
+            app_id="demo", name="Demo", app_dir=str(stored), status="ready",
+            created_at="time", updated_at="time", user_id=owner["id"],
+        )
+    finally:
+        await database.close()
+    archive = tmp_path / "multi-hop.zip"
+    export_account(config, owner["id"], archive, home=home)
+    target = tmp_path / "target"
+    restored = import_account(archive, home=target)
+    restored_app = target / stored.relative_to(home)
+    assert (restored_app / "index.html").read_text() == "multi-hop code"
+    assert (Path(data_dir_for(str(restored_app))) / "state.txt").read_text() == "multi-hop data"
+    copied = Database(restored.db_path)
+    await copied.initialize()
+    try:
+        assert (await copied.get_application("demo"))["app_dir"] == str(restored_app)
+    finally:
+        await copied.close()

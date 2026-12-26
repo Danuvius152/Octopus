@@ -4,7 +4,9 @@ Current Codex creation and cleanup use the native history saga, covered by
 test_codex_app_server_fork.py and its real product-history counterpart.
 """
 
+import asyncio
 import json
+import os
 import threading
 from pathlib import Path
 
@@ -347,3 +349,178 @@ async def test_codex_legacy_fork_cleanup_exact_match_preserves_other_rollouts(tm
     assert not legacy.exists()
     assert original.exists()
     assert other_suffix.exists()
+
+
+# ----------------------------------------------------------------- B2 / B10 / B12
+
+
+@pytest.mark.asyncio
+async def test_claude_fork_copy_waits_for_writer_thread_across_repeated_cancellation(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    parent_wd, dest_wd = "/proj/parent", "/proj/dest-cancel"
+    _write_claude_transcript(tmp_path, parent_wd, "pid-1")
+
+    started = asyncio.Event()
+    release = threading.Event()
+    exited = threading.Event()
+    loop = asyncio.get_running_loop()
+    real_copy = cc._copy_claude_transcript
+
+    def blocked_copy(*args, **kwargs):
+        loop.call_soon_threadsafe(started.set)
+        try:
+            if not release.wait(5):
+                raise TimeoutError("copy barrier was not released")
+            return real_copy(*args, **kwargs)
+        finally:
+            exited.set()
+
+    monkeypatch.setattr(cc, "_copy_claude_transcript", blocked_copy)
+    task = asyncio.create_task(
+        cc._fork_copy(
+            parent_working_dir=parent_wd,
+            parent_resume_id="pid-1",
+            dest_working_dir=dest_wd,
+            new_resume_id="nid-cancel",
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        task.cancel()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not task.done(), "fork_copy returned before writer thread exited on first cancel"
+        assert not exited.is_set()
+        task.cancel()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not task.done(), "fork_copy returned before writer thread exited on repeat cancel"
+        assert not exited.is_set()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+    assert exited.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unreadable_target", ["home", "sessions", "day"])
+async def test_codex_legacy_fork_cleanup_propagates_unreadable_directory(tmp_path, unreadable_target):
+    if os.geteuid() == 0:
+        pytest.skip("root bypasses POSIX directory permission checks")
+    home = tmp_path / "codexhome"
+    copied = _write_codex_rollout(home, "rid-unreadable")
+    cred = HarnessCredential(backend="codex", auth_type="oauth", home_dir=str(home))
+    target = {
+        "home": home,
+        "sessions": home / "sessions",
+        "day": copied.parent,
+    }[unreadable_target]
+    old_mode = target.stat().st_mode
+    target.chmod(0o000)
+    try:
+        with pytest.raises(PermissionError):
+            await get_harness("codex").cleanup_incomplete_fork_artifacts(
+                "/y", "rid-unreadable", "fork-perm", credential=cred
+            )
+    finally:
+        target.chmod(old_mode)
+    assert copied.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("root_kind", ["file", "dangling_symlink"])
+async def test_codex_legacy_fork_cleanup_rejects_unverifiable_sessions_root(tmp_path, root_kind):
+    home = tmp_path / "codexhome"
+    home.mkdir()
+    sessions = home / "sessions"
+    if root_kind == "file":
+        sessions.write_text("not a dir", encoding="utf-8")
+        expected = NotADirectoryError
+    else:
+        sessions.symlink_to(tmp_path / "missing-target")
+        expected = FileNotFoundError
+    cred = HarnessCredential(backend="codex", auth_type="oauth", home_dir=str(home))
+    with pytest.raises(expected):
+        await get_harness("codex").cleanup_incomplete_fork_artifacts(
+            "/y", "rid-root", "fork-root", credential=cred
+        )
+
+
+@pytest.mark.asyncio
+async def test_codex_legacy_fork_cleanup_allows_absent_sessions_root(tmp_path):
+    home = tmp_path / "codexhome"
+    home.mkdir()
+    cred = HarnessCredential(backend="codex", auth_type="oauth", home_dir=str(home))
+    await get_harness("codex").cleanup_incomplete_fork_artifacts(
+        "/y", "rid-absent", "fork-absent", credential=cred
+    )
+
+
+_LEADING_HYPHEN_IDS = ["-p", "--resume", "--dangerously-skip-permissions", "-abc", "-"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_id", _LEADING_HYPHEN_IDS)
+async def test_claude_fork_copy_rejects_leading_hyphen_ids(tmp_path, monkeypatch, bad_id):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    parent_wd, dest_wd = "/proj/parent", "/proj/dest-hyphen"
+    _write_claude_transcript(tmp_path, parent_wd, "pid-1")
+    with pytest.raises(ValueError, match="Unsafe"):
+        await cc._fork_copy(
+            parent_working_dir=parent_wd,
+            parent_resume_id=bad_id,
+            dest_working_dir=dest_wd,
+            new_resume_id="safe-new",
+        )
+    with pytest.raises(ValueError, match="Unsafe"):
+        await cc._fork_copy(
+            parent_working_dir=parent_wd,
+            parent_resume_id="pid-1",
+            dest_working_dir=dest_wd,
+            new_resume_id=bad_id,
+        )
+    assert not cc._claude_project_dir(dest_wd).exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("good_id", ["_valid_id", "valid_id_123"])
+async def test_claude_fork_copy_accepts_underscore_ids(tmp_path, monkeypatch, good_id):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    parent_wd, dest_wd = "/proj/parent", f"/proj/dest-{good_id}"
+    _write_claude_transcript(tmp_path, parent_wd, good_id)
+    art = await cc._fork_copy(
+        parent_working_dir=parent_wd,
+        parent_resume_id=good_id,
+        dest_working_dir=dest_wd,
+        new_resume_id=f"{good_id}_copy",
+    )
+    assert art.resume_id == f"{good_id}_copy"
+    assert art.needs_replay is False
+
+
+@pytest.mark.asyncio
+async def test_legacy_cleanup_still_removes_leading_hyphen_artifacts(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    dest_wd = "/proj/legacy-hyphen"
+    claude_dir = cc._claude_project_dir(dest_wd)
+    claude_dir.mkdir(parents=True, exist_ok=True)
+    claude_file = claude_dir / "-legacy-id.jsonl"
+    claude_file.write_text("{}\n", encoding="utf-8")
+    await cc._fork_cleanup(dest_wd, "-legacy-id", "fork-claude-legacy")
+    assert not claude_file.exists()
+
+    home = tmp_path / "codexhome"
+    rollout = _write_codex_rollout(home, "-legacy-id")
+    legacy = rollout.parent / "rollout-fork--legacy-id.jsonl"
+    legacy.write_text('{"type":"session_meta","payload":{"id":"-legacy-id"}}\n', encoding="utf-8")
+    cred = HarnessCredential(backend="codex", auth_type="oauth", home_dir=str(home))
+    await get_harness("codex").cleanup_incomplete_fork_artifacts(
+        "/y", "-legacy-id", "fork-codex-legacy", credential=cred
+    )
+    assert not rollout.exists()
+    assert not legacy.exists()

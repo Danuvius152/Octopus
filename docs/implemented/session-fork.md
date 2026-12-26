@@ -50,14 +50,21 @@ can change while the copy is in progress.
   first turn continues with genuine context:
   - **Claude**: copy `~/.claude/projects/<parent-slug>/<id>.jsonl` →
     `<dest-slug>/<new-id>.jsonl`, rewriting each line's `cwd`→dest and
-    `sessionId`→new id.
+    `sessionId`→new id. The transcript copy joins its worker thread before
+    compensation or parent reservation release, matching the working-directory
+    copy. Executable native session/resume IDs (event acceptance, persistence,
+    copy, and launch) must be safe path segments and must not start with `-`;
+    legacy cleanup keeps path-segment safety so previously saved artifacts can
+    still be removed.
   - **Codex App Server**: use native `thread/fork` in the same home,
     save its actual returned identity and retire its short management host before
     installing the branch. This supports both old exec and native source histories;
     branch creation sends no model input. [Native protocol details](codex-backend.md#native-history-branching).
     New Codex branches use the native fork identity. Saved legacy
     initializing forks without a `native_fork` key retain their original file
-    cleanup strategy. A present but malformed native checkpoint preserves the
+    cleanup strategy, verifying the rollout store root and propagating
+    directory-enumeration errors so unreadable stores keep the recovery row for
+    retry. A present but malformed native checkpoint preserves the
     recovery row and files; it cannot select legacy deletion by omission.
     `ForkCheckpoint` describes saved creation evidence, not a validated artifact
     or cleanup permission. Its returned `path` remains untrusted until the

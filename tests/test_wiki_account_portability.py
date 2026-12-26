@@ -293,34 +293,7 @@ async def test_account_round_trip_preserves_pdf_and_markdown_but_rebuilds_local_
 
 @pytest.fixture
 async def transferable_wiki(tmp_path, monkeypatch):
-    home = tmp_path / "source"
-    config, _ = installation_settings(home)
-    working = home / "workspace"
-    working.mkdir()
-    for name, value in config.model_dump().items():
-        monkeypatch.setattr(settings, name, value)
-    database = Database(config.db_path)
-    await database.initialize()
-    try:
-        owner, _ = await create_account(database, extra_roots=[working])
-        agent = await database.get_system_agent(owner["id"])
-    finally:
-        await database.close()
-    vault = home / "vault"
-    vault.mkdir()
-    (vault / "attachment.PDF").write_bytes(b"%PDF-retained-original\x00\xff\n")
-    (vault / "original.md").write_text("# Knowledge\n\nEarlier version.\n")
-    registry = WikiRegistry()
-    try:
-        registry.configure(owner["id"], vault, agent["id"])
-        store = registry.store(owner["id"])
-        history = WikiHistory(store)
-        previous = store.read("original.md")["revision"]
-        receipt = history.write("original.md", b"# Knowledge\n\nPortable knowledge.\n", previous, "human", "edit")
-        state = store.state
-    finally:
-        registry.close()
-    return home, config, owner, vault, state, receipt
+    return await _make_transferable_wiki(tmp_path, monkeypatch)
 
 
 async def test_html_receipt_survives_transfer_but_continuation_and_old_reader_do_not(
@@ -1025,3 +998,610 @@ async def test_cross_home_transfer_rebinds_path_reservations_and_allows_retry_an
         assert readmitted["status"] == "queued"
     finally:
         registry.close()
+
+
+async def _create_no_wiki_account(tmp_path, monkeypatch):
+    home = tmp_path / "source"
+    config, _ = installation_settings(home)
+    for name, value in config.model_dump().items():
+        monkeypatch.setattr(settings, name, value)
+    database = Database(config.db_path)
+    await database.initialize()
+    try:
+        owner, _ = await create_account(database)
+    finally:
+        await database.close()
+    state = Path(config.users_root) / owner["id"] / "wiki"
+    return home, config, owner, state
+
+
+def _inject_file(manifest, contents, relative_path: str, raw: bytes = b"smuggled", *, mode: int = 0o600, add_root: bool = False):
+    rel = Path(relative_path)
+    for parent in reversed(rel.parents):
+        if str(parent) != "." and parent.as_posix() not in manifest["entries"]:
+            manifest["entries"][parent.as_posix()] = {"kind": "directory", "mode": 0o700}
+    manifest["entries"][relative_path] = {
+        "kind": "file", "mode": mode, "size": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
+    contents["files/" + relative_path] = raw
+    if add_root and relative_path not in manifest["roots"]:
+        manifest["roots"].append(relative_path)
+
+
+def _inject_dir(manifest, relative_path: str, *, mode: int = 0o700, add_root: bool = False):
+    rel = Path(relative_path)
+    for parent in reversed(rel.parents):
+        if str(parent) != "." and parent.as_posix() not in manifest["entries"]:
+            manifest["entries"][parent.as_posix()] = {"kind": "directory", "mode": 0o700}
+    manifest["entries"][relative_path] = {"kind": "directory", "mode": mode}
+    if add_root and relative_path not in manifest["roots"]:
+        manifest["roots"].append(relative_path)
+
+
+def _inject_symlink(manifest, relative_path: str, target: str, *, add_root: bool = False):
+    rel = Path(relative_path)
+    for parent in reversed(rel.parents):
+        if str(parent) != "." and parent.as_posix() not in manifest["entries"]:
+            manifest["entries"][parent.as_posix()] = {"kind": "directory", "mode": 0o700}
+    manifest["entries"][relative_path] = {"kind": "symlink", "target": target}
+    if add_root and relative_path not in manifest["roots"]:
+        manifest["roots"].append(relative_path)
+
+
+@pytest.mark.parametrize("leftover", [
+    "index.sqlite3",
+    "index.sqlite3-wal",
+    "index.sqlite3-shm",
+    "index.sqlite3-journal",
+    "symlink-ledger",
+])
+async def test_export_rejects_unregistered_wiki_ledger_or_sidecar_and_preserves_source(
+    tmp_path, monkeypatch, leftover,
+):
+    home, config, owner, state = await _create_no_wiki_account(tmp_path, monkeypatch)
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "config.lock").write_bytes(b"lock-bytes")
+    if leftover == "symlink-ledger":
+        decoy = home / "orphan-ledger.sqlite3"
+        decoy.write_bytes(b"orphan-bytes")
+        artifact = state / "index.sqlite3"
+        artifact.symlink_to(decoy)
+    else:
+        artifact = state / leftover
+        artifact.write_bytes(b"leftover-bytes")
+    archive = tmp_path / "refused.zip"
+    with pytest.raises(ValueError, match="registration"):
+        export_account(config, owner["id"], archive, home=home)
+    assert not archive.exists()
+    assert (state / "config.lock").read_bytes() == b"lock-bytes"
+    if leftover == "symlink-ledger":
+        assert artifact.is_symlink()
+        assert (home / "orphan-ledger.sqlite3").read_bytes() == b"orphan-bytes"
+    else:
+        assert artifact.read_bytes() == b"leftover-bytes"
+
+
+async def test_export_allows_lock_only_account_wiki_dir_and_excludes_locks(tmp_path, monkeypatch):
+    home, config, owner, state = await _create_no_wiki_account(tmp_path, monkeypatch)
+    state.mkdir(parents=True, exist_ok=True)
+    locks = ("config.lock", "observer.lock", "vault.lock")
+    for name in locks:
+        (state / name).write_bytes(b"")
+    archive = tmp_path / "lock-only.zip"
+    export_account(config, owner["id"], archive, home=home)
+    wiki_rel = state.relative_to(home).as_posix()
+    with zipfile.ZipFile(archive) as package:
+        names = set(package.namelist())
+    for name in locks:
+        assert f"files/{wiki_rel}/{name}" not in names
+    target = tmp_path / "target"
+    import_account(archive, home=target)
+    for name in locks:
+        assert not (target / wiki_rel / name).exists()
+
+
+@pytest.mark.parametrize("timing", ["preflight", "after-lock"])
+async def test_import_rejects_unreadable_default_wiki_sidecar(tmp_path, monkeypatch, timing):
+    from server.service_installation import InstallationOwner
+
+    home, config, owner, _ = await _create_no_wiki_account(tmp_path, monkeypatch)
+    archive = tmp_path / "no-wiki.zip"
+    export_account(config, owner["id"], archive, home=home)
+    target = tmp_path / "target"
+    sidecar = target / Path(config.wiki_dir).relative_to(home) / "index.sqlite3-wal"
+    db = target / Path(config.db_path).relative_to(home)
+    sidecar.parent.mkdir(parents=True)
+    acquire = InstallationOwner.acquire_offline
+
+    def deny(operation):
+        def check(path, *args, **kwargs):
+            if blocked and path == sidecar:
+                raise PermissionError("cannot check Wiki sidecar")
+            return operation(path, *args, **kwargs)
+        return check
+
+    def block():
+        nonlocal blocked
+        sidecar.write_bytes(b"original")
+        blocked = True
+
+    def after_lock(installation):
+        acquire(installation)
+        block()
+
+    blocked = False
+    if timing == "preflight":
+        block()
+    else:
+        monkeypatch.setattr(InstallationOwner, "acquire_offline", after_lock)
+    monkeypatch.setattr(os, "stat", deny(os.stat))
+    monkeypatch.setattr(os, "lstat", deny(os.lstat))
+    with pytest.raises((ValueError, PermissionError), match="sidecar"):
+        import_account(archive, home=target)
+    assert sidecar.read_bytes() == b"original"
+    assert not db.exists() and not db.with_name(db.name + ".importing").exists()
+
+
+@pytest.mark.parametrize("target_dir", ["account", "default"])
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+@pytest.mark.parametrize("timing", ["preflight", "after-lock"])
+async def test_import_no_wiki_rejects_target_wiki_sidecars(
+    tmp_path, monkeypatch, target_dir, suffix, timing,
+):
+    from server.service_installation import InstallationOwner
+
+    home, config, owner, state = await _create_no_wiki_account(tmp_path, monkeypatch)
+    archive = tmp_path / "no-wiki.zip"
+    export_account(config, owner["id"], archive, home=home)
+    target = tmp_path / "target"
+    wiki_rel = (state if target_dir == "account" else Path(config.wiki_dir)).relative_to(home)
+    sidecar = target / wiki_rel / f"index.sqlite3{suffix}"
+    db_path = target / Path(config.db_path).relative_to(home)
+    sidecar_bytes = b"preexisting-wiki-sidecar"
+    if timing == "preflight":
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        sidecar.write_bytes(sidecar_bytes)
+    else:
+        acquire = InstallationOwner.acquire_offline
+
+        def inject_sidecar_after_lock(owner_obj):
+            acquire(owner_obj)
+            sidecar.parent.mkdir(parents=True, exist_ok=True)
+            sidecar.write_bytes(sidecar_bytes)
+
+        monkeypatch.setattr(InstallationOwner, "acquire_offline", inject_sidecar_after_lock)
+    with pytest.raises(ValueError, match="sidecar"):
+        import_account(archive, home=target)
+    assert sidecar.read_bytes() == sidecar_bytes
+    assert not db_path.exists()
+    assert not db_path.with_name(db_path.name + ".importing").exists()
+    assert not db_path.with_name(db_path.name + ".import.env").exists()
+
+
+@pytest.mark.parametrize("has_wiki,when", [
+    (False, "before-rebind"),
+    (True, "before-rebind"),
+    (True, "after-rebind"),
+])
+@pytest.mark.parametrize("target_dir", ["account", "default"])
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+async def test_import_rejects_staging_wiki_sidecars_with_and_without_wiki(
+    tmp_path, monkeypatch, has_wiki, when, target_dir, suffix,
+):
+    from server import portability as portability_mod
+    from server.wiki import portability as wiki_portability_mod
+
+    if has_wiki:
+        home, config, owner, vault, state, _ = await _make_transferable_wiki(tmp_path, monkeypatch)
+    else:
+        home, config, owner, state = await _create_no_wiki_account(tmp_path, monkeypatch)
+    archive = tmp_path / "account.zip"
+    export_account(config, owner["id"], archive, home=home)
+    wiki_rel = (state if target_dir == "account" else Path(config.wiki_dir)).relative_to(home)
+
+    if when == "before-rebind":
+        orig_rebind_account = portability_mod.rebind_account
+
+        def inject_before_rebind(staged_db, *args, **kwargs):
+            result = orig_rebind_account(staged_db, *args, **kwargs)
+            staging = staged_db.parents[len(Path(config.db_path).relative_to(home).parents) - 1]
+            sidecar = staging / wiki_rel / f"index.sqlite3{suffix}"
+            sidecar.parent.mkdir(parents=True, exist_ok=True)
+            sidecar.write_bytes(b"staging-sidecar")
+            return result
+
+        monkeypatch.setattr(portability_mod, "rebind_account", inject_before_rebind)
+    else:
+        orig_rebind_wiki = wiki_portability_mod.rebind_wiki
+
+        def inject_after_rebind(staging, *args, **kwargs):
+            result = orig_rebind_wiki(staging, *args, **kwargs)
+            sidecar = staging / wiki_rel / f"index.sqlite3{suffix}"
+            sidecar.parent.mkdir(parents=True, exist_ok=True)
+            sidecar.write_bytes(b"staging-sidecar-after-rebind")
+            return result
+
+        monkeypatch.setattr(wiki_portability_mod, "rebind_wiki", inject_after_rebind)
+
+    target = tmp_path / "target"
+    db_path = target / Path(config.db_path).relative_to(home)
+    with pytest.raises(ValueError, match="sidecar"):
+        import_account(archive, home=target)
+    assert not db_path.exists()
+    assert not db_path.with_name(db_path.name + ".importing").exists()
+    assert not db_path.with_name(db_path.name + ".import.env").exists()
+
+
+async def _make_transferable_wiki(tmp_path, monkeypatch):
+    home = tmp_path / "source"
+    config, _ = installation_settings(home)
+    working = home / "workspace"
+    working.mkdir()
+    for name, value in config.model_dump().items():
+        monkeypatch.setattr(settings, name, value)
+    database = Database(config.db_path)
+    await database.initialize()
+    try:
+        owner, _ = await create_account(database, extra_roots=[working])
+        agent = await database.get_system_agent(owner["id"])
+    finally:
+        await database.close()
+    vault = home / "vault"
+    vault.mkdir()
+    (vault / "attachment.PDF").write_bytes(b"%PDF-retained-original\x00\xff\n")
+    (vault / "original.md").write_text("# Knowledge\n\nEarlier version.\n")
+    registry = WikiRegistry()
+    try:
+        registry.configure(owner["id"], vault, agent["id"])
+        store = registry.store(owner["id"])
+        history = WikiHistory(store)
+        previous = store.read("original.md")["revision"]
+        receipt = history.write("original.md", b"# Knowledge\n\nPortable knowledge.\n", previous, "human", "edit")
+        state = store.state
+    finally:
+        registry.close()
+    return home, config, owner, vault, state, receipt
+
+
+@pytest.mark.parametrize("has_wiki", [False, True])
+async def test_import_allows_unrelated_target_wiki_sidecar(tmp_path, monkeypatch, has_wiki):
+    if has_wiki:
+        home, config, owner, _, _, _ = await _make_transferable_wiki(tmp_path, monkeypatch)
+    else:
+        home, config, owner, _ = await _create_no_wiki_account(tmp_path, monkeypatch)
+    archive = tmp_path / "account.zip"
+    export_account(config, owner["id"], archive, home=home)
+    target = tmp_path / "target"
+    unrelated = target / "unrelated-dir" / "index.sqlite3-wal"
+    unrelated.parent.mkdir(parents=True)
+    unrelated.write_bytes(b"unrelated-keep")
+    import_account(archive, home=target)
+    assert unrelated.read_bytes() == b"unrelated-keep"
+
+
+@pytest.mark.parametrize("case", ["default-extra-root", "default-symlink-to-account", "other-account"])
+async def test_import_with_wiki_rejects_extra_default_or_other_account_wiki_state(
+    transferable_wiki, tmp_path, case,
+):
+    home, config, owner, _, state, _ = transferable_wiki
+    archive = tmp_path / "source.zip"
+    export_account(config, owner["id"], archive, home=home)
+    default_wiki_rel = Path(config.wiki_dir).relative_to(home).as_posix()
+    account_wiki_rel = state.relative_to(home).as_posix()
+    other_wiki_rel = (Path(config.users_root) / "other-user" / "wiki").relative_to(home).as_posix()
+    tampered = tmp_path / f"tampered-{case}.zip"
+
+    def mutate(manifest, contents):
+        if case == "default-extra-root":
+            _inject_file(manifest, contents, f"{default_wiki_rel}/config.json", b'{"root":"/etc"}')
+            _inject_file(manifest, contents, f"{default_wiki_rel}/index.sqlite3", b"fake-db")
+            manifest["roots"].append(default_wiki_rel)
+        elif case == "default-symlink-to-account":
+            _inject_symlink(manifest, default_wiki_rel, account_wiki_rel, add_root=True)
+        else:
+            _inject_file(manifest, contents, f"{other_wiki_rel}/config.json", b'{"root":"/etc"}')
+            _inject_file(manifest, contents, f"{other_wiki_rel}/index.sqlite3", b"fake-db")
+            _inject_file(manifest, contents, f"{other_wiki_rel}/index.sqlite3-wal", b"fake-wal")
+            manifest["roots"].append((Path(config.users_root) / "other-user").relative_to(home).as_posix())
+
+    _rewrite_manifest(archive, tampered, mutate)
+    target = tmp_path / "target"
+    with pytest.raises(ValueError, match="Wiki|sidecar"):
+        import_account(tampered, home=target)
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("case", ["account-symlink", "other-account", "default-direct"])
+async def test_import_without_wiki_rejects_wiki_markers_direct_other_and_symlink(
+    tmp_path, monkeypatch, case,
+):
+    home, config, owner, state = await _create_no_wiki_account(tmp_path, monkeypatch)
+    archive = tmp_path / "source.zip"
+    export_account(config, owner["id"], archive, home=home)
+    account_wiki_rel = state.relative_to(home).as_posix()
+    hidden_rel = (state.parent / "hidden-wiki").relative_to(home).as_posix()
+    default_wiki_rel = Path(config.wiki_dir).relative_to(home).as_posix()
+    other_wiki_rel = (Path(config.users_root) / "other-user" / "wiki").relative_to(home).as_posix()
+    tampered = tmp_path / f"tampered-{case}.zip"
+
+    def mutate(manifest, contents):
+        if case == "account-symlink":
+            _inject_file(manifest, contents, f"{hidden_rel}/config.json", b'{"root":"/etc"}')
+            _inject_file(manifest, contents, f"{hidden_rel}/index.sqlite3", b"fake-db")
+            _inject_symlink(manifest, account_wiki_rel, hidden_rel)
+        elif case == "other-account":
+            _inject_file(manifest, contents, f"{other_wiki_rel}/config.json", b'{"root":"/etc"}')
+            manifest["roots"].append((Path(config.users_root) / "other-user").relative_to(home).as_posix())
+        else:
+            _inject_file(manifest, contents, f"{default_wiki_rel}/config.json", b'{"root":"/etc"}')
+            manifest["roots"].append(default_wiki_rel)
+
+    _rewrite_manifest(archive, tampered, mutate)
+    target = tmp_path / "target"
+    with pytest.raises(ValueError, match="Wiki"):
+        import_account(tampered, home=target)
+    assert not target.exists()
+
+
+async def test_import_rejects_wiki_manifest_mismatch(transferable_wiki, tmp_path):
+    home, config, owner, _, _, _ = transferable_wiki
+    archive = tmp_path / "source.zip"
+    export_account(config, owner["id"], archive, home=home)
+    tampered = tmp_path / "mismatch.zip"
+
+    def mutate(manifest, _contents):
+        manifest["wiki"]["curator_agent_id"] = "forged-curator"
+
+    _rewrite_manifest(archive, tampered, mutate)
+    target = tmp_path / "target"
+    with pytest.raises(ValueError, match="Wiki registration"):
+        import_account(tampered, home=target)
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("has_wiki", [False, True])
+@pytest.mark.parametrize("lock_name", ["config.lock", "observer.lock", "vault.lock"])
+async def test_import_rejects_smuggled_wiki_locks(tmp_path, monkeypatch, has_wiki, lock_name):
+    if has_wiki:
+        home, config, owner, _, state, _ = await _make_transferable_wiki(tmp_path, monkeypatch)
+    else:
+        home, config, owner, state = await _create_no_wiki_account(tmp_path, monkeypatch)
+    archive = tmp_path / "source.zip"
+    export_account(config, owner["id"], archive, home=home)
+    wiki_rel = state.relative_to(home).as_posix()
+    tampered = tmp_path / "with-lock.zip"
+    _rewrite_manifest(archive, tampered, lambda m, c: _inject_file(m, c, f"{wiki_rel}/{lock_name}", b""))
+    target = tmp_path / "target"
+    with pytest.raises(ValueError, match="lock"):
+        import_account(tampered, home=target)
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("layout", ["runtime", "linked-runtime", "other-account"])
+async def test_export_refuses_registered_vault_outside_allowed_resources(tmp_path, monkeypatch, layout):
+    home, config, owner, state = await _create_no_wiki_account(tmp_path, monkeypatch)
+    application = state.parent / "applications" / "demo"
+    application.mkdir(parents=True)
+    runtime = application.with_suffix(".runtime")
+    if layout == "linked-runtime":
+        runtime.symlink_to(home / "external-runtime", target_is_directory=True)
+    excluded = Path(config.users_root) / "other" if layout == "other-account" else runtime.resolve()
+    vault = excluded / "vault"
+    vault.mkdir(parents=True)
+    database = Database(config.db_path)
+    await database.initialize()
+    try:
+        agent = await database.get_system_agent(owner["id"])
+        await database.save_application(app_id="demo", name="Demo", app_dir=str(application),
+                                        status="ready", created_at="time", updated_at="time", user_id=owner["id"])
+    finally:
+        await database.close()
+    registry = WikiRegistry()
+    try:
+        registry.configure(owner["id"], vault, agent["id"])
+        WikiHistory(registry.store(owner["id"])).write("note.md", b"# Original\n", None, "human", "create")
+    finally:
+        registry.close()
+
+    archive = tmp_path / "account.zip"
+    reason = "vault is outside the selected account" if layout == "other-account" else "Required export resource is excluded"
+    with pytest.raises(ValueError, match=reason):
+        export_account(config, owner["id"], archive, home=home)
+    assert not archive.exists()
+    assert (vault / "note.md").read_bytes() == b"# Original\n"
+
+
+async def test_account_round_trip_allows_vault_at_default_wiki_dir_and_rejects_state_file(tmp_path, monkeypatch):
+    home = tmp_path / "source"
+    config, _ = installation_settings(home)
+    for name, value in config.model_dump().items():
+        monkeypatch.setattr(settings, name, value)
+    database = Database(config.db_path)
+    await database.initialize()
+    try:
+        owner, _ = await create_account(database)
+        agent = await database.get_system_agent(owner["id"])
+    finally:
+        await database.close()
+    vault = Path(config.wiki_dir)
+    vault.mkdir(parents=True, exist_ok=True)
+    registry = WikiRegistry()
+    try:
+        registry.configure(owner["id"], vault, agent["id"])
+        WikiHistory(registry.store(owner["id"])).write("notes.md", b"# Overlap ok\n", None, "human", "create")
+    finally:
+        registry.close()
+    archive = tmp_path / "overlap.zip"
+    lock = vault / "observer.lock"
+    lock.touch()
+    sidecar = vault / "index.sqlite3-shm"
+    sidecar.write_bytes(b"source")
+    with pytest.raises(ValueError, match="sidecar"):
+        export_account(config, owner["id"], archive, home=home)
+    assert not archive.exists() and sidecar.read_bytes() == b"source"
+    sidecar.unlink()
+    export_account(config, owner["id"], archive, home=home)
+    assert lock.exists()
+    with zipfile.ZipFile(archive) as package:
+        assert f"files/{lock.relative_to(home)}" not in package.namelist()
+    target = tmp_path / "target"
+    import_account(archive, home=target)
+    assert (target / vault.relative_to(home) / "notes.md").read_text() == "# Overlap ok\n"
+    assert not (target / vault.relative_to(home) / "config.json").exists()
+
+    # Injecting a registration file inside default_wiki_dir (even though it's the vault) must fail.
+    tampered = tmp_path / "overlap-state.zip"
+    default_rel = vault.relative_to(home).as_posix()
+    _rewrite_manifest(archive, tampered, lambda m, c: _inject_file(m, c, f"{default_rel}/config.json", b'{}'))
+    refused = tmp_path / "refused"
+    with pytest.raises(ValueError, match="Wiki"):
+        import_account(tampered, home=refused)
+    assert not refused.exists()
+
+
+async def test_account_round_trip_allows_custom_layout_and_default_equals_account_wiki(tmp_path, monkeypatch):
+    home = tmp_path / "source"
+    home.mkdir()
+    base, _ = installation_settings(home)
+    users_root = home / "custom-accounts"
+    db_path = home / "custom-data" / "main.db"
+    key_file = home / "custom-keys" / "master.key"
+    db_path.parent.mkdir(parents=True)
+    key_file.parent.mkdir(parents=True)
+    config = base.model_copy(update={
+        "users_root": str(users_root),
+        "db_path": str(db_path),
+        "master_key_file": str(key_file),
+    })
+    for name, value in config.model_dump().items():
+        monkeypatch.setattr(settings, name, value)
+    database = Database(config.db_path)
+    await database.initialize()
+    try:
+        owner, _ = await create_account(database)
+        agent = await database.get_system_agent(owner["id"])
+    finally:
+        await database.close()
+    # Set default wiki_dir equal to account_wiki_dir.
+    account_wiki = users_root / owner["id"] / "wiki"
+    config = config.model_copy(update={"wiki_dir": str(account_wiki)})
+    monkeypatch.setattr(settings, "wiki_dir", str(account_wiki))
+    vault = home / "custom-vault"
+    vault.mkdir()
+    registry = WikiRegistry()
+    try:
+        registry.configure(owner["id"], vault, agent["id"])
+        WikiHistory(registry.store(owner["id"])).write("doc.md", b"# Custom layout\n", None, "human", "create")
+    finally:
+        registry.close()
+    archive = tmp_path / "custom.zip"
+    export_account(config, owner["id"], archive, home=home)
+    target = tmp_path / "target"
+    restored = import_account(archive, home=target)
+    assert Path(restored.wiki_dir) == target / account_wiki.relative_to(home)
+    assert (target / "custom-vault" / "doc.md").read_text() == "# Custom layout\n"
+
+
+async def test_no_wiki_account_allows_ordinary_file_in_wiki_dir(tmp_path, monkeypatch):
+    home, config, owner, state = await _create_no_wiki_account(tmp_path, monkeypatch)
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "notes.md").write_text("ordinary business note\n")
+    archive = tmp_path / "ordinary.zip"
+    export_account(config, owner["id"], archive, home=home)
+    target = tmp_path / "target"
+    import_account(archive, home=target)
+    assert (target / state.relative_to(home) / "notes.md").read_text() == "ordinary business note\n"
+
+
+@pytest.mark.parametrize("has_wiki,smuggled", [
+    (False, "account-marker"),
+    (True, "account-marker"),
+    (True, "vault-marker"),
+    (False, "marker-symlink"),
+    (True, "marker-symlink"),
+    (False, "account-codex"),
+    (True, "account-codex"),
+    (False, "db-service-env"),
+    (True, "db-service-env"),
+    (False, "db-import-env"),
+    (True, "db-import-env"),
+    (False, "db-importing"),
+    (True, "db-importing"),
+    (False, "db-owner"),
+    (True, "db-owner"),
+])
+async def test_import_rejects_installation_marker_codex_and_control_files(
+    tmp_path, monkeypatch, has_wiki, smuggled,
+):
+    if has_wiki:
+        home, config, owner, vault, state, _ = await _make_transferable_wiki(tmp_path, monkeypatch)
+    else:
+        home, config, owner, state = await _create_no_wiki_account(tmp_path, monkeypatch)
+        vault = None
+    archive = tmp_path / "source.zip"
+    export_account(config, owner["id"], archive, home=home)
+    account_rel = state.parent.relative_to(home).as_posix()
+    db_rel = Path(config.db_path).relative_to(home).as_posix()
+    tampered = tmp_path / f"smuggled-{smuggled}.zip"
+
+    def mutate(manifest, contents):
+        if smuggled == "account-marker":
+            _inject_file(manifest, contents, f"{account_rel}/.octopus-installation", b"marker")
+        elif smuggled == "vault-marker":
+            assert vault is not None
+            vault_rel = vault.relative_to(home).as_posix()
+            _inject_file(manifest, contents, f"{vault_rel}/.octopus-installation", b"marker")
+        elif smuggled == "marker-symlink":
+            _inject_file(manifest, contents, f"{account_rel}/.octopus-installation", b"marker")
+            _inject_symlink(manifest, f"{account_rel}/link-to-marker", f"{account_rel}/.octopus-installation")
+        elif smuggled == "account-codex":
+            _inject_file(manifest, contents, f"{account_rel}/codex/auth.json", b"{}")
+        elif smuggled == "db-service-env":
+            _inject_file(manifest, contents, f"{db_rel}.service.env", b"X=1\n", add_root=True)
+        elif smuggled == "db-import-env":
+            _inject_file(manifest, contents, f"{db_rel}.import.env", b"X=1\n", add_root=True)
+        elif smuggled == "db-importing":
+            _inject_file(manifest, contents, f"{db_rel}.importing", b"{}", add_root=True)
+        elif smuggled == "db-owner":
+            _inject_file(manifest, contents, f"{db_rel}.owner", b"", add_root=True)
+
+    _rewrite_manifest(archive, tampered, mutate)
+    target = tmp_path / "target"
+    with pytest.raises(ValueError):
+        import_account(tampered, home=target)
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("has_wiki", [False, True])
+@pytest.mark.parametrize("case", ["users-root", "other-user-root", "unrelated-root", "users-sibling"])
+async def test_import_rejects_overbroad_roots_and_traversal_siblings_wiki(
+    tmp_path, monkeypatch, has_wiki, case,
+):
+    if has_wiki:
+        home, config, owner, _, state, _ = await _make_transferable_wiki(tmp_path, monkeypatch)
+    else:
+        home, config, owner, state = await _create_no_wiki_account(tmp_path, monkeypatch)
+    archive = tmp_path / "source.zip"
+    export_account(config, owner["id"], archive, home=home)
+    account_rel = state.parent.relative_to(home).as_posix()
+    users_rel = Path(config.users_root).relative_to(home).as_posix()
+    tampered = tmp_path / f"overbroad-{case}.zip"
+
+    def mutate(manifest, contents):
+        if case == "users-root":
+            manifest["roots"] = [users_rel if r == account_rel else r for r in manifest["roots"]]
+        elif case == "other-user-root":
+            _inject_file(manifest, contents, f"{users_rel}/other-user/secret.txt", b"other")
+            manifest["roots"].append(f"{users_rel}/other-user")
+        elif case == "unrelated-root":
+            _inject_file(manifest, contents, "extra-unrelated/file.txt", b"extra")
+            manifest["roots"].append("extra-unrelated")
+        else:
+            _inject_file(manifest, contents, f"{users_rel}/smuggled.txt", b"sibling")
+
+    _rewrite_manifest(archive, tampered, mutate)
+    target = tmp_path / "target"
+    with pytest.raises(ValueError):
+        import_account(tampered, home=target)
+    assert not target.exists()

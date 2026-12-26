@@ -1007,3 +1007,158 @@ async def test_close_joins_an_owner_plan_that_has_not_created_its_receiver_yet(u
         release.set()
         await asyncio.gather(planning, *([closing] if closing else []), return_exceptions=True)
         await asyncio.to_thread(manager.close)
+
+
+async def test_replan_timeout_invalidates_old_plan_after_receiver_exits(uncertain, monkeypatch):
+    client, *_ = uncertain
+    original = await plan(client)
+    live = handle()
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_drain():
+        entered.set()
+        release.wait(5)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(live, "drain", slow_drain)
+        thread = live.thread
+        assert await asyncio.to_thread(entered.wait, 2)
+        patch.setattr(thread, "join", lambda timeout: None)
+        try:
+            response = await client.post("/api/wiki/recovery/plan", headers=client.headers, json={"retain": []})
+            assert response.status_code == 503
+        finally:
+            release.set()
+    thread.join(2)
+    assert not thread.is_alive()
+    assert (await apply(client, original)).status_code == 503
+    with pytest.raises(WikiError), registry.recoveries().handoff_guard():
+        pass
+    replacement = await plan(client)
+    await approve(client, replacement)
+
+
+async def test_begin_releases_new_handle_and_lock_on_precommit_failure(uncertain, monkeypatch):
+    from server.wiki import recovery as recovery_mod
+
+    client, _, _, _, _ = uncertain
+    owner = (await wiki_api.session_manager.db.get_system_agent())["user_id"]
+    metadata = recovery_mod.Metadata(registry, owner, health=registry.health)
+    # Close cached normal store so VaultEvents.acquire must actually open observer.lock.
+    registry.close()
+    manager = registry.recoveries()
+    if manager._closing:
+        manager.resume()
+    key = manager.key(owner)
+    assert key not in manager._handles
+
+    # 1. Symlink observer.lock fails with WikiError 503 (not raw OSError) and leaks no handle.
+    observer_lock = metadata.state / "observer.lock"
+    outside = metadata.state / "observer-target"
+    outside.write_bytes(b"")
+    observer_lock.unlink(missing_ok=True)
+    observer_lock.symlink_to(outside)
+    try:
+        try:
+            with manager.gate(owner), pytest.raises(WikiError) as exc_info:
+                manager._begin(metadata)
+            assert exc_info.value.status == 503
+            assert key not in manager._handles
+            with manager.handoff_guard():
+                pass
+        finally:
+            observer_lock.unlink(missing_ok=True)
+
+        # 1b. Contested observer.lock fails with WikiError 503 and leaks no handle.
+        import fcntl
+
+        observer_lock.write_bytes(b"")
+        held = observer_lock.open("rb")
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with manager.gate(owner), pytest.raises(WikiError) as exc_info:
+                manager._begin(metadata)
+            assert exc_info.value.status == 503
+            assert key not in manager._handles
+            with manager.handoff_guard():
+                pass
+        finally:
+            held.close()
+
+        # 2. Pre-commit failure (invalid observer mode) releases observer & removes handle, allowing re-acquire & handoff.
+        real_mode = recovery_mod.VaultEvents.mode.fget
+        monkeypatch.setattr(recovery_mod.VaultEvents, "mode", property(lambda self: "disabled"))
+        with manager.gate(owner), pytest.raises(WikiError) as exc_info:
+            manager._begin(metadata)
+        assert exc_info.value.status == 503
+        assert key not in manager._handles
+        with manager.handoff_guard():
+            pass
+
+        # 2b. Unconfirmed release during pre-commit failure keeps the handle registered (blocking handoff).
+        real_close = recovery_mod.Handle.close
+        failed_close_once = False
+
+        def fail_close_once(self):
+            nonlocal failed_close_once
+            if not failed_close_once:
+                failed_close_once = True
+                raise RuntimeError("observer release failed")
+            return real_close(self)
+
+        monkeypatch.setattr(recovery_mod.Handle, "close", fail_close_once)
+        with manager.gate(owner), pytest.raises(RuntimeError, match="observer release failed"):
+            manager._begin(metadata)
+        assert key in manager._handles
+        with pytest.raises(WikiError) as exc_info, manager.handoff_guard():
+            pass
+        assert exc_info.value.status == 409
+        monkeypatch.setattr(recovery_mod.Handle, "close", real_close)
+        manager.close()
+        manager.resume()
+        assert key not in manager._handles
+
+        # 3. After restoring observer mode, _begin succeeds and replan failure keeps the live receiver pumping.
+        monkeypatch.setattr(recovery_mod.VaultEvents, "mode", property(real_mode))
+        with manager.gate(owner):
+            live = manager._begin(metadata)
+        assert live.thread is not None and live.thread.is_alive()
+        assert manager._handles.get(key) is live
+        real_check = metadata.check_binding
+        calls = 0
+
+        def fail_inside_tx(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise WikiError("binding changed during replan", 409)
+            return real_check(*args, **kwargs)
+
+        monkeypatch.setattr(metadata, "check_binding", fail_inside_tx)
+        with manager.gate(owner), pytest.raises(WikiError) as exc_info:
+            manager._begin(metadata)
+        assert exc_info.value.status == 409
+        assert manager._handles.get(key) is live
+        assert live.thread is not None and live.thread.is_alive()
+        assert live.permit is not None and live.permit.active
+
+        monkeypatch.setattr(metadata, "check_binding", real_check)
+        # 4. Post-commit failure keeps the handle registered so handoff stays blocked.
+        manager.close()
+        manager.resume()
+        real_block = registry.block
+
+        def fail_after_commit(user_id):
+            raise WikiError("post-commit block failed", 503)
+
+        monkeypatch.setattr(registry, "block", fail_after_commit)
+        with manager.gate(owner), pytest.raises(WikiError) as exc_info:
+            manager._begin(metadata)
+        assert exc_info.value.status == 503
+        assert key in manager._handles
+        with pytest.raises(WikiError) as exc_info, manager.handoff_guard():
+            pass
+        assert exc_info.value.status == 409
+        monkeypatch.setattr(registry, "block", real_block)
+    finally:
+        manager.close()

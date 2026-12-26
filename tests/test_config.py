@@ -206,6 +206,7 @@ def test_public_base_configuration_is_normalized_independently_of_client_credent
     "https://user:password@public.test", "https://user@public.test",
     "https://public.test?next=elsewhere", "https://public.test?",
     "https://public.test/#part", "https://public.test/#", "https://public.test:99999",
+    "https://a..b", "https://a.test:0", "https://a.test:", "https://a.test\t/b",
 ])
 def test_public_base_refuses_nonempty_configuration_that_cannot_form_a_callback(configured):
     from pydantic import ValidationError

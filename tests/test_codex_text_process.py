@@ -183,6 +183,47 @@ async def test_cancelled_worker_retires_native_control_and_its_descendant(text_b
         await asyncio.gather(task, return_exceptions=True)
 
 
+async def test_repeatedly_cancelled_worker_still_retires_sigterm_ignoring_control_group(
+    text_backend, text_context, tmp_path, monkeypatch,
+):
+    _, endpoint = text_backend
+    control = tmp_path / "native-control-repeat"
+    ready = tmp_path / "control-repeat-pids.json"
+    control.write_text(
+        f"#!{sys.executable}\n"
+        "import json,os,signal,subprocess,sys,time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "child=subprocess.Popen([sys.executable,'-c','import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);time.sleep(30)'])\n"
+        f"open({str(ready)!r},'w').write(json.dumps([os.getpid(),child.pid]))\n"
+        "time.sleep(30)\n"
+    )
+    control.chmod(0o700)
+    monkeypatch.setattr("server.harness.spawn.which_with_fallback", lambda name: str(control))
+    task = asyncio.create_task(worker_harness(endpoint).run_oneshot(replace(text_context, model=None)))
+    try:
+        async with asyncio.timeout(3):
+            while not ready.exists() or not ready.read_text():
+                await asyncio.sleep(0.01)
+        pids = json.loads(ready.read_text())
+        task.cancel()
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        for pid in pids:
+            try:
+                state = (Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[0]
+            except FileNotFoundError:
+                continue
+            assert state in {"Z", "X"}, f"Native control process {pid} survived repeated cancellation"
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_worker_reuses_single_control_connection_across_options_auth_and_large_model_page(
     text_backend, text_context, tmp_path, monkeypatch,
 ):

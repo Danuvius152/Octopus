@@ -1826,7 +1826,10 @@ def test_in_progress():
                 process.communicate(timeout=20)
     assert all(not Path(f"/proc/{pid}").exists() for pid in (worker, child))
     assert not Path(temporary).exists()
-    assert json.loads((output / "results.json").read_text())["state"] == "interrupted"
+    report = json.loads((output / "results.json").read_text())
+    assert report["state"] == "interrupted" and report["exit_code"] == 128 + signal.SIGTERM
+    with (root / ".git/octopus-check/backend.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     # The cancelled new candidate has no pass; original's pass remains valid only for original.
     assert backend_plan(root, env)["targets"] == ["tests/"]
@@ -2325,27 +2328,75 @@ def test_whole_gate_pass_rejects_legacy_corrupt_and_partial_edits(pytest_checkou
     assert loaded.matches(edited, "env-1", {"pidfd": True}) == (False, "backend inputs changed")
 
 
-def test_git_caller_handles_hidepid_permission_error(monkeypatch):
-    from scripts.backend_staged import git_caller
+@pytest.mark.parametrize("mode", ["--staged-backend", "--staged-vitest"])
+@pytest.mark.parametrize("case", ["hidden", "denied", "vanished", "exited", "unwatchable", "reused"])
+def test_staged_checks_require_a_watch_only_after_identifying_git(monkeypatch, capsys, tmp_path, mode, case):
+    from scripts import backend_staged
 
-    real_read_text = Path.read_text
+    output = tmp_path / "checks"
+    monkeypatch.setattr(sys, "argv", ["check", mode, "--output", str(output)])
+    real_open = Path.open
+    pidfd_open = os.pidfd_open
+    dispatched = []
+    opened = []
 
-    def deny_proc_stat(self, *args, **kwargs):
-        if str(self).startswith("/proc/") and self.name == "stat":
+    def hide_parent(self, *args, **kwargs):
+        if self == Path(f"/proc/{git_process.pid}/stat"):
             raise PermissionError("hidepid")
-        return real_read_text(self, *args, **kwargs)
+        return real_open(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", deny_proc_stat)
-    assert git_caller() is None
+    def watch(pid):
+        assert pid == git_process.pid and case != "hidden"
+        if case == "denied":
+            raise PermissionError("permission denied")
+        if case == "vanished":
+            raise ProcessLookupError("no such process")
+        if case == "reused":
+            # Reap the identified Git, then model pidfd_open resolving the
+            # number to another live process without forcing kernel PID reuse.
+            git_process.communicate(timeout=3)
+            opened.append(pidfd_open(os.getpid()))
+            return opened[-1]
+        # Like an exited process's pidfd, a pipe at EOF is immediately readable.
+        read, write = os.pipe()
+        os.close(write)
+        opened.append(read)
+        return read
 
-    def git_parent_stat(self, *args, **kwargs):
-        if str(self).startswith("/proc/") and self.name == "stat":
-            return f"{self.parent.name} (git) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 1 0\n"
-        return real_read_text(self, *args, **kwargs)
+    def dispatch(*args, **kwargs):
+        dispatched.append(kwargs["caller"])
+        return 0
 
-    def deny_pidfd_open(_pid):
-        raise PermissionError("hidepid")
+    def reject_watch(*args):
+        raise ValueError("filedescriptor out of range in select()")
 
-    monkeypatch.setattr(Path, "read_text", git_parent_stat)
-    monkeypatch.setattr(os, "pidfd_open", deny_pidfd_open)
-    assert git_caller() is None
+    monkeypatch.setattr(backend_staged, "detach_hook_runner", lambda: pytest.fail("unexpected detach"))
+    monkeypatch.setattr(runner, "run_checks", dispatch)
+    try:
+        with subprocess.Popen(["git", "hash-object", "--stdin"], stdin=subprocess.PIPE,
+                              stdout=subprocess.DEVNULL) as git_process:
+            if case == "unwatchable":
+                monkeypatch.setattr(runner.select, "select", reject_watch)
+            if case == "hidden":
+                monkeypatch.setattr(Path, "open", hide_parent)
+            monkeypatch.setattr(os, "pidfd_open", watch)
+            monkeypatch.setattr(os, "getppid", lambda: git_process.pid)
+            code = runner.main()
+        if case == "hidden":
+            assert code == 0 and dispatched == [None]
+        else:
+            assert code == (128 + signal.SIGTERM if case == "exited" else 1)
+            assert not dispatched and not output.exists()
+            error = capsys.readouterr().err.lower()
+            reason = {"denied": "permission denied", "unwatchable": "out of range"}.get(case, "exited")
+            assert "git" in error and reason in error
+        assert len(opened) == int(case in {"exited", "unwatchable", "reused"})
+    finally:
+        for fd in opened:
+            try:
+                os.fstat(fd)
+            except OSError:
+                pass
+            else:
+                os.close(fd)
+                pytest.fail("Git watch descriptor leaked")

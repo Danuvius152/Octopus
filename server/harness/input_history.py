@@ -4,18 +4,15 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import stat
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-_SAFE_ASCII_MARKER = re.compile(r"[A-Za-z0-9._:-]+")
 
-
-def read_complete_lines(
+def read_complete_records(
     path: Path, line_limit: int, *, tail_bytes: int | None = None, should_stop: Callable[[], bool] | None = None,
-) -> Iterator[bytes]:
+) -> Iterator[dict[str, Any]]:
     def open_nonblocking(target: str, flags: int) -> int:
         return os.open(target, flags | os.O_NONBLOCK)
 
@@ -46,14 +43,11 @@ def read_complete_lines(
                 raise ValueError("Incomplete native input history")
             if remaining is not None:
                 remaining -= len(raw)
-            yield raw
-
-
-def read_complete_records(
-    path: Path, line_limit: int, *, tail_bytes: int | None = None, should_stop: Callable[[], bool] | None = None,
-) -> Iterator[dict[str, Any]]:
-    for raw in read_complete_lines(path, line_limit, tail_bytes=tail_bytes, should_stop=should_stop):
-        yield json.loads(raw)
+            try:
+                record = json.loads(raw)
+            except RecursionError as error:
+                raise ValueError("Native input history exceeds decoder depth") from error
+            yield record
 
 
 def codex_input_installed(
@@ -63,21 +57,15 @@ def codex_input_installed(
 
     if should_stop is not None and should_stop():
         return False
-    turn_marker = turn_id.encode("ascii") if _SAFE_ASCII_MARKER.fullmatch(turn_id) else None
     try:
-        lines = read_complete_lines(Path(path), NATIVE_LINE_BYTES, should_stop=should_stop)
-        first = json.loads(next(lines))
+        records = read_complete_records(Path(path), NATIVE_LINE_BYTES, should_stop=should_stop)
+        first = next(records)
         first_payload = first.get("payload") if isinstance(first, dict) else None
         if (not isinstance(first, dict) or first.get("type") != "session_meta"
                 or not isinstance(first_payload, dict) or first_payload.get("id") != thread_id):
             return False
         installed = False
-        for raw in lines:
-            if not (b'"compacted"' in raw or b'"thread_rolled_back"' in raw
-                    or (b"internal_chat_message_metadata_passthrough" in raw
-                        and (turn_marker is None or turn_marker in raw))):
-                continue
-            row = json.loads(raw)
+        for row in records:
             if not isinstance(row, dict):
                 continue
             payload = row.get("payload")

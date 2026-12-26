@@ -263,6 +263,8 @@ async def lifespan(app: FastAPI):
         raise
     finally:
         _begin_shutdown(app)
+        if "app_agent" in started:
+            app_agent_manager.begin_shutdown()
         cancelled_mcp_startup = mcp_owner is not None and not ready.done()
         if cancelled_mcp_startup and mcp_owner is not None:
             mcp_owner.cancel("service-startup-aborted")

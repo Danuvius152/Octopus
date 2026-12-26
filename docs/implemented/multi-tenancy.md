@@ -77,7 +77,13 @@ MCP transport format. Diagnostics alone cannot claim a Run.
 Malformed/revoked tokens and disabled accounts remain refused.
 
 Account authentication selects the bearer once, in header → query → App-cookie
-order, and binds the resolved account to that bearer's digest. Shared token
+order, and binds the resolved account to that bearer's digest. An explicit
+`Authorization: Bearer` header always wins across both framework dependencies
+and direct token extraction: an empty, whitespace-only or invalid Bearer value
+fails authentication without falling back to `?token=` or `octopus_app_token`.
+Requests without a Bearer header (absent, empty, or non-Bearer `Authorization`
+such as `Basic`) preserve query → percent-decoded `octopus_app_token` order
+and App-scoped credentials (`X-Octopus-App-Token`). Shared token
 extraction percent-decodes `octopus_app_token` across account and `/apps/*`
 routes, and a per-request cache keyed by manager instance and token digest
 avoids duplicate `auth_tokens` lookups when a route combines `AccountId` and
@@ -197,7 +203,11 @@ without caching plaintext DEKs in process memory; unprefixed legacy PBKDF2
 ciphertexts remain readable, and async decryption offloads legacy PBKDF2
 derivation to a worker thread.
 The server/operator can decrypt secrets it must use; this is not a promise of
-cryptographic isolation from the host administrator.
+cryptographic isolation from the host administrator. Session credential
+validation and execution resolution map a missing account or missing data key
+after precheck to `CredentialBindingError("Account is unavailable")` without
+chaining account diagnostics, triggering refresh, or altering reconnect state;
+storage errors continue to propagate.
 
 `credential_secrets` is the unique stored secret authority. App tokens and MCP
 signatures use their scoped master-key mechanisms; neither is the retired global

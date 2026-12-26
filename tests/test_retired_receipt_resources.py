@@ -6,6 +6,8 @@ import json
 import weakref
 from pathlib import Path
 
+import pytest
+
 from tests.claude_runtime import claude_runtime as claude_runtime
 from tests.claude_runtime import inputs
 from tests.fake_run import capture_model_runs
@@ -261,55 +263,129 @@ async def test_owner_failure_waits_for_original_resource_retirement(native_runti
         release.set()
 
 
-async def test_delivery_receipts_evict_oldest_settled_and_keep_inflight_and_unsettled_schedule(native_runtime, monkeypatch):
-    from types import SimpleNamespace
+async def _assert_delivery_receipt_retained(manager, database, session, monkeypatch, holder):
+    from server.submission_models import SubmissionConflict
 
-    from server.db.schedules import ScheduleFire
+    runs = capture_model_runs(manager, monkeypatch)
 
-    manager, _, session, mode, _, _ = native_runtime
-    monkeypatch.setattr(manager, "_MAX_DELIVERY_RECEIPTS", 3)
-
-    # Plant an unsettled schedule fire receipt that must survive pruning.
-    schedule_fire = ScheduleFire.periodic("sched-unsettled", "2026-01-01T00:00:00+00:00")
-    schedule_receipt = await manager.start_message(
-        session.id, "schedule fire", source="schedule", delivery_id=schedule_fire.delivery_id,
-    )
-    assert (await asyncio.wait_for(schedule_receipt.wait(), 5)).outcome.status == "success"
+    first_id = "bg:first"
+    first_prompt = "Original BG delivery"
+    first = await manager.start_message(session.id, first_prompt, source="bg", delivery_id=first_id)
+    assert (await asyncio.wait_for(first.wait(), 5)).outcome.status == "success"
     await wait_dispatch_idle(manager, session.id)
-    unsettled_fires = {schedule_fire}
-    runner = SimpleNamespace(unsettled_delivery_ids=lambda: {fire.delivery_id for fire in unsettled_fires})
-    monkeypatch.setattr(manager, "_schedule_runner", runner)
+    await first.execution.wait_driver()
+    assert first.execution.driver_state == "proven"
 
-    # Submit 5 settled bg deliveries sequentially -> oldest evicted while unsettled schedule stays.
-    bg_ids = []
-    for index in range(5):
-        delivery_id = f"bg:prune:{index}"
-        receipt = await manager.start_message(session.id, f"bg {index}", source="bg", delivery_id=delivery_id)
+    dup_first = await manager.start_message(session.id, first_prompt, source="bg", delivery_id=first_id)
+    assert dup_first.disposition == "duplicate"
+    assert dup_first.request_id == first.request_id
+    assert dup_first._completion is first._completion
+    assert dup_first.execution is first.execution
+
+    expected_request_id = first.request_id
+    expected_completion_ref = weakref.ref(first._completion)
+    expected_execution_ref = weakref.ref(first.execution)
+    expected_notification = (await first.wait()).notification_state
+
+    if holder == "original":
+        del dup_first
+    elif holder == "duplicate":
+        del first
+    else:
+        del first, dup_first
+    gc.collect()
+
+    # Complete 256 additional deliveries and wait for every driver to retire.
+    for index in range(256):
+        delivery_id = f"bg:other:{index}"
+        receipt = await manager.start_message(session.id, f"other {index}", source="bg", delivery_id=delivery_id)
         assert (await asyncio.wait_for(receipt.wait(), 5)).outcome.status == "success"
-        await wait_dispatch_idle(manager, session.id)
-        await manager.stop_all_held_processes()
-        await receipt.execution.wait_resources()
-        bg_ids.append(delivery_id)
+        await receipt.execution.wait_driver()
+        assert receipt.execution.driver_state == "proven"
+    await wait_dispatch_idle(manager, session.id)
+    del receipt
+    gc.collect()
 
-    assert schedule_fire.delivery_id in session._delivery_receipts
-    assert all(did not in session._delivery_receipts for did in bg_ids[:2])
-    assert all(did in session._delivery_receipts for did in bg_ids[2:])
-    assert len(session._delivery_receipts) == 4  # 1 unsettled schedule + 3 newest settled
+    runs_before_replay = len(runs)
+    assert runs_before_replay == 257
 
-    # An in-flight delivery must never be evicted while other deliveries settle.
-    unsettled_fires.clear()
-    mode[0] = "held"
-    inflight_id = "bg:inflight"
-    inflight = await manager.start_message(session.id, "hold me", source="bg", delivery_id=inflight_id)
-    try:
-        await until(lambda: session._run.backend is not None and session._run.backend.active_turn is not None)
-        manager._prune_delivery_receipts(session)
-        assert inflight_id in session._delivery_receipts
-    finally:
-        await manager.interrupt(session.id)
-        await asyncio.wait_for(inflight.wait(), 5)
-        await wait_dispatch_idle(manager, session.id)
-        await manager.stop_all_held_processes()
-        await inflight.execution.wait_resources()
-    assert len(session._delivery_receipts) <= 3
-    assert inflight_id in session._delivery_receipts
+    replayed = await manager.start_message(session.id, first_prompt, source="bg", delivery_id=first_id)
+    assert replayed.disposition == "duplicate"
+    assert replayed.request_id == expected_request_id
+    assert replayed.execution is not None and replayed.execution.driver_state == "proven"
+    assert (await replayed.wait()).notification_state == expected_notification
+    original_completion = expected_completion_ref()
+    original_execution = expected_execution_ref()
+    assert original_completion is not None and replayed._completion is original_completion
+    assert original_execution is not None and replayed.execution is original_execution
+    assert len(runs) == runs_before_replay
+
+    # Conflicting content with the same delivery identity must still be rejected.
+    with pytest.raises(SubmissionConflict):
+        await manager.start_message(session.id, "Conflicting BG payload", source="bg", delivery_id=first_id)
+    assert len(runs) == runs_before_replay
+
+    # When the original in-memory observation is truly unavailable, reconstruction
+    # degrades conservatively from durable storage instead of inventing delivery state.
+    await manager.archive_session(session.id, replace=False)
+    assert manager.get_session(session.id) is None
+    archived, degraded = await manager.source_receipt("bg", first_id, session_id=session.id)
+    assert archived == session.id and len(runs) == runs_before_replay
+    assert degraded.request_id == expected_request_id
+    assert degraded.execution is None
+    assert (await degraded.wait()).notification_state == "unavailable"
+
+
+@pytest.mark.parametrize("holder", ["original", "duplicate", "none"])
+async def test_delivery_receipt_retains_original_observation_beyond_256_deliveries(claude_runtime, monkeypatch, holder):
+    manager, database, session, _, _ = claude_runtime
+    await _assert_delivery_receipt_retained(manager, database, session, monkeypatch, holder)
+
+
+async def test_codex_delivery_receipt_retains_original_observation_beyond_256_deliveries(native_runtime, monkeypatch):
+    manager, database, session, _, _, _ = native_runtime
+    await _assert_delivery_receipt_retained(manager, database, session, monkeypatch, "none")
+
+
+async def test_unsettled_schedule_receipt_survives_many_deliveries_then_releases(claude_runtime, monkeypatch):
+    from server.db.schedules import ScheduleFire
+    from server.sessions.schedule_fires import settle_original_fire
+
+    manager, database, session, _, _ = claude_runtime
+    capture_model_runs(manager, monkeypatch)
+    agent = await database.get_agent(session.agent_id)
+
+    await database.save_schedule(
+        schedule_id="sched-keep",
+        agent_id=agent["id"],
+        name="keep",
+        prompt="schedule keep",
+        interval_seconds=3600,
+        created_at="2026-01-01T00:00:00+00:00",
+    )
+    fire = ScheduleFire.periodic("sched-keep", "2026-01-02T00:00:00+00:00")
+    await database.conn.execute(
+        "UPDATE schedules SET active_fire_id = ?, active_request_id = ?, active_session_id = ?, active_fired_at = ? WHERE id = ?",
+        (fire.fire_id, fire.request_id, session.id, fire.fired_at, fire.schedule_id),
+    )
+    await database.conn.commit()
+    sched_receipt = await manager.start_message(
+        session.id, "schedule keep", source="schedule", delivery_id=fire.delivery_id, request_id=fire.request_id,
+    )
+    assert (await asyncio.wait_for(sched_receipt.wait(), 5)).outcome.status == "success"
+    await sched_receipt.execution.wait_driver()
+
+    # Complete 260 additional settled BG deliveries without settling the schedule fire.
+    for index in range(260):
+        did = f"bg:sched-keep:{index}"
+        r = await manager.start_message(session.id, f"other {index}", source="bg", delivery_id=did)
+        assert (await asyncio.wait_for(r.wait(), 5)).outcome.status == "success"
+        await r.execution.wait_driver()
+    await wait_dispatch_idle(manager, session.id)
+
+    assert fire.delivery_id in session._delivery_receipts
+    assert session._delivery_receipts[fire.delivery_id] is sched_receipt
+
+    # Once settled and driver retired, the schedule fire receipt is released.
+    assert await settle_original_fire(manager, fire, session.id, receipt=sched_receipt) is True
+    assert fire.delivery_id not in session._delivery_receipts

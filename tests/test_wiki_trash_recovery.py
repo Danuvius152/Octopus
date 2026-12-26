@@ -617,3 +617,79 @@ async def test_ambiguous_or_conflicting_delete_never_consumes_evidence(sapphire,
         assert mutation.journal.read_bytes() == raw
     finally:
         cold.close()
+
+
+@pytest.mark.parametrize("kind", ["fifo", "symlink", "held", "normal"])
+def test_offline_review_rejects_special_or_busy_lock_without_hanging_and_releases_install_lock(
+    installation, tmp_path, kind,
+):
+    import fcntl
+    import os
+    import subprocess
+
+    from server.service_installation import InstallationOwner
+
+    home, row, history = installation
+    uid = row["user_id"]
+    state = history.state
+    lock = state / "vault.lock"
+    registry.close()
+
+    held_handle = None
+    if kind == "fifo":
+        lock.unlink(missing_ok=True)
+        os.mkfifo(lock)
+    elif kind == "symlink":
+        target = tmp_path / "real-lock"
+        target.write_bytes(b"")
+        lock.unlink(missing_ok=True)
+        lock.symlink_to(target)
+    elif kind == "held":
+        lock.unlink(missing_ok=True)
+        lock.write_bytes(b"")
+        held_handle = lock.open("rb")
+        fcntl.flock(held_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    else:
+        lock.unlink(missing_ok=True)
+        lock.write_bytes(b"")
+
+    program = r'''
+import json, os, sys
+from pathlib import Path
+from server.config import settings
+for name, value in json.loads(sys.argv[1]).items():
+    setattr(settings, name, value)
+from server.wiki.store import WikiError
+from server.wiki.trash_review import reconcile
+try:
+    reconcile(sys.argv[2])
+except WikiError as exc:
+    print(f"WIKI:{exc.status}:{exc}")
+    raise SystemExit(0 if exc.status == 409 else 2)
+except BaseException as exc:
+    print(f"OTHER:{type(exc).__name__}:{exc}")
+    raise SystemExit(3)
+raise SystemExit(4)
+'''
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", program, json.dumps(settings.model_dump(mode="json")), uid],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        output = result.stdout.strip()
+        if kind == "normal":
+            assert output == "WIKI:409:No original application intent available"
+        else:
+            assert output == "WIKI:409:Original Wiki lock is unavailable"
+        # Installation lock must be released on every failure path.
+        with closing(InstallationOwner(settings)) as next_owner:
+            next_owner.acquire_offline()
+    finally:
+        if held_handle is not None:
+            held_handle.close()
+        if kind in {"fifo", "symlink"}:
+            lock.unlink(missing_ok=True)

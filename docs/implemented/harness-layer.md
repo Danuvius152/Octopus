@@ -23,7 +23,11 @@ silently changing backend or dropping a requested tool restriction.
 
 The wire and database field remains `backend`, and the shared resume field is
 still named `claude_session_id`. It stores the selected backend's native
-conversation identity.
+conversation identity. On import and when saving a turn's resume ID, the
+session asks `Harness.validate_resume_id` to check the value before writing.
+The selected profile owns any restrictions. Claude requires an ID safe for
+both a path segment and a CLI argument. Profiles without a validator keep
+the ID opaque. Clearing a binding supplies no new ID to validate.
 
 Login drivers also identify their original unpublished credential or unfinished
 deletion cleanup, and own deletion through binding removal and local cleanup.

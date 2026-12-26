@@ -195,6 +195,11 @@ class Harness:
         if self._model_discoveries:
             await asyncio.gather(*(flight.task for flight in self._model_discoveries.values()), return_exceptions=True)
 
+    def validate_resume_id(self, resume_id: str | None) -> None:
+        """Check a native identity before persistence. None clears the binding."""
+        if resume_id is not None and self.profile.validate_resume_id is not None:
+            self.profile.validate_resume_id(resume_id)
+
     def model_settings(self, credential: HarnessCredential | None = None) -> ModelSettings:
         if self.profile.model_settings:
             return self.profile.model_settings(credential)

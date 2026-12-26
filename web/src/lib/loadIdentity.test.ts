@@ -1,17 +1,41 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { loadIdentity } from "./loadIdentity";
 import { handleWsMessage } from "../hooks/useWebSocket";
-import { useSessionStore, type Identity } from "../stores/sessionStore";
+import { commitBrowserLogin, useSessionStore, type Identity } from "../stores/sessionStore";
 import { deferred } from "../test-support/deferred";
 
-beforeEach(() => {
+vi.unmock("./browserLoginWrite");
+
+// Keep the real login writer. jsdom lacks IndexedDB, so supply just its two
+// asynchronous success events for an existing database.
+function loginDatabase(hold?: "open" | "transaction") {
+  const waiting = deferred<void>();
+  const release = deferred<void>();
+  function request(phase: "open" | "transaction", result?: unknown) {
+    const req = { result, onsuccess: () => {} };
+    if (phase === hold) waiting.resolve();
+    void (phase === hold ? release.promise : Promise.resolve()).then(() => req.onsuccess());
+    return req;
+  }
+  vi.stubGlobal("indexedDB", {
+    open: () => request("open", {
+      transaction: () => ({ objectStore: () => ({ get: () => request("transaction") }) }),
+      close: () => {},
+    }),
+  });
+  return { waiting: waiting.promise, release: release.resolve };
+}
+
+beforeEach(async () => {
+  loginDatabase();
   useSessionStore.setState(useSessionStore.getInitialState(), true);
-  useSessionStore.getState().setToken("tok-1");
+  await commitBrowserLogin("tok-1");
 });
 
 afterEach(() => {
   localStorage.removeItem("octopus_token");
   vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -149,7 +173,7 @@ it("keeps the new token when the previous token's read returns 401", async () =>
   const reply = deferred<Response>();
   vi.stubGlobal("fetch", vi.fn(() => reply.promise));
   const stale = loadIdentity();
-  useSessionStore.getState().setToken("tok-2");
+  await commitBrowserLogin("tok-2");
   reply.resolve(new Response(null, { status: 401 }));
   await stale;
 
@@ -166,6 +190,87 @@ it.each([
   await loadIdentity();
 
   expect(useSessionStore.getState()).toMatchObject({ token: "tok-1", identity: memberIdentity });
+});
+
+it.each(["open", "transaction"] as const)("includes IndexedDB %s in the original 30s identity deadline", async phase => {
+  vi.useFakeTimers();
+  const lock = loginDatabase(phase);
+  const headers = deferred<Response>();
+  const fetcher = vi.fn().mockReturnValueOnce(headers.promise).mockResolvedValueOnce(Response.json(memberIdentity));
+  vi.stubGlobal("fetch", fetcher);
+  const finished = vi.fn();
+  const first = loadIdentity().then(finished);
+  await vi.advanceTimersByTimeAsync(29_000);
+  headers.resolve(new Response(null, { status: 401 }));
+  await lock.waiting;
+  await vi.advanceTimersByTimeAsync(999);
+  expect(finished).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  try {
+    expect(finished).toHaveBeenCalledOnce();
+  } catch (error) {
+    lock.release();
+    await first;
+    throw error;
+  }
+
+  // Release one stale login write without a newer read to protect us.
+  if (phase === "transaction") {
+    lock.release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(localStorage.getItem("octopus_token")).toBe("tok-1");
+  }
+  await loadIdentity();
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(useSessionStore.getState()).toMatchObject({ token: "tok-1", identity: memberIdentity });
+  if (phase === "open") {
+    loginDatabase();
+    await commitBrowserLogin("tok-2");
+    lock.release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(localStorage.getItem("octopus_token")).toBe("tok-2");
+    expect(useSessionStore.getState().token).toBe("tok-2");
+  }
+});
+
+it.each(["new read", "retired generation", "shared login", "new account"] as const)(
+  "rechecks a queued 401 after a %s before clearing the browser login", async change => {
+    const lock = loginDatabase("transaction");
+    vi.stubGlobal("fetch", vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 401 }))
+      .mockResolvedValueOnce(Response.json(memberIdentity)));
+    useSessionStore.getState().setIdentity(adminIdentity);
+    const read = loadIdentity();
+    await lock.waiting;
+    acceptDispatchGeneration("gen-1");
+    if (change === "new read") await loadIdentity();
+    if (change === "retired generation") acceptDispatchGeneration("gen-2");
+    if (change === "shared login") localStorage.setItem("octopus_token", "tok-2");
+    if (change === "new account") useSessionStore.getState().setIdentity({ ...memberIdentity, user_id: "u2" });
+    lock.release();
+    await read;
+    const token = change === "shared login" ? "tok-2" : "tok-1";
+    expect(localStorage.getItem("octopus_token")).toBe(token);
+    expect(useSessionStore.getState().token).toBe(token);
+  },
+);
+
+it("preserves login if reading the shared token consumes the last of the deadline before timers run", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 401 })));
+  const lock = loginDatabase("transaction");
+  const read = loadIdentity();
+  await lock.waiting;
+  await vi.advanceTimersByTimeAsync(29_999);
+  const get = localStorage.getItem.bind(localStorage);
+  vi.spyOn(Storage.prototype, "getItem").mockImplementationOnce(key => {
+    vi.setSystemTime(Date.now() + 1);
+    return get(key);
+  });
+  lock.release();
+  await read;
+  expect(useSessionStore.getState().token).toBe("tok-1");
+  expect(localStorage.getItem("octopus_token")).toBe("tok-1");
 });
 
 it.each(["headers", "body"] as const)(

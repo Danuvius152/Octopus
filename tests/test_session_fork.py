@@ -10,6 +10,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import threading
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
@@ -1615,3 +1616,303 @@ async def test_finish_full_copy_fork_rechecks_directory_after_sql_and_before_com
     row = next(r for r in await manager.db.load_sessions() if r["id"] == fork_id)
     assert row["fork_status"] == "initializing"
     assert row["claude_session_id"] is None
+
+
+# ----------------------------------------------------------------- B2 / B10 / B12
+
+
+async def _seed_claude_fork_source(manager, tmp_path, monkeypatch, *, repo_name: str, resume_id: str):
+    from server.harness import claude_code as cc
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    parent_dir = tmp_path / repo_name
+    parent_dir.mkdir()
+    (parent_dir / "file.txt").write_text("hello\n", encoding="utf-8")
+    parent = await _seed_parent(manager, backend="claude-code", working_dir=str(parent_dir))
+    parent.claude_session_id = resume_id
+    await manager.db.update_session_field(parent.id, claude_session_id=resume_id)
+
+    proj = cc._claude_project_dir(str(parent_dir))
+    proj.mkdir(parents=True, exist_ok=True)
+    (proj / f"{resume_id}.jsonl").write_text(
+        json.dumps({"type": "user", "sessionId": resume_id, "cwd": str(parent_dir), "message": "hi"}) + "\n",
+        encoding="utf-8",
+    )
+    return parent, cc
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_command", [False, True], ids=["waiter", "original-command-double-cancel"])
+async def test_duplicate_claude_transcript_cancellation_retains_writer(manager, tmp_path, monkeypatch, cancel_command):
+    parent, cc = await _seed_claude_fork_source(
+        manager, tmp_path, monkeypatch, repo_name="parent_repo", resume_id="parent-native-1"
+    )
+
+    started = asyncio.Event()
+    release = threading.Event()
+    exited = threading.Event()
+    loop = asyncio.get_running_loop()
+    dest_transcripts: list[Path] = []
+    real_copy = cc._copy_claude_transcript
+
+    def held_copy(s, d, parent_rid, new_rid, dest_wd):
+        dest_transcripts.append(d)
+        loop.call_soon_threadsafe(started.set)
+        try:
+            if not release.wait(5):
+                raise TimeoutError("transcript copy barrier was not released")
+            return real_copy(s, d, parent_rid, new_rid, dest_wd)
+        finally:
+            exited.set()
+
+    monkeypatch.setattr(cc, "_copy_claude_transcript", held_copy)
+    waiter = asyncio.create_task(manager.duplicate_session(parent.id))
+    command = None
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        command = next(task for task in manager._owned_tasks if task.get_name().startswith("agent-operation-"))
+        target = command if cancel_command else waiter
+        target.cancel()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        if cancel_command:
+            # Second cancellation must still wait for the real writer thread.
+            command.cancel()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        assert not command.done()
+        assert not exited.is_set()
+        assert parent._forking is True
+        pending = await manager.db.load_incomplete_forks()
+        assert len(pending) == 1
+    finally:
+        release.set()
+        await asyncio.gather(waiter, return_exceptions=True)
+        if command is not None:
+            await asyncio.gather(command, return_exceptions=True)
+
+    assert exited.is_set()
+    assert parent._forking is False
+    assert len(dest_transcripts) == 1
+    if cancel_command:
+        assert not dest_transcripts[0].exists()
+        assert not await manager.db.load_incomplete_forks()
+    else:
+        assert dest_transcripts[0].is_file()
+        rows = [row for row in await manager.db.load_sessions() if row["id"] != parent.id]
+        assert len(rows) == 1 and rows[0]["fork_status"] == "ready"
+
+
+@pytest.mark.asyncio
+async def test_duplicate_claude_transcript_cancel_cleanup_failure_retains_recovery(manager, tmp_path, monkeypatch):
+    from server.harness.harness import Harness
+
+    parent, cc = await _seed_claude_fork_source(
+        manager, tmp_path, monkeypatch, repo_name="parent_repo_fail", resume_id="parent-native-fail"
+    )
+
+    started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    real_copy = cc._copy_claude_transcript
+    real_cleanup = Harness.cleanup_incomplete_fork_artifacts
+    dest_transcripts: list[Path] = []
+    fail_cleanup = True
+
+    def held_copy(s, d, parent_rid, new_rid, dest_wd):
+        dest_transcripts.append(d)
+        loop.call_soon_threadsafe(started.set)
+        if not release.wait(5):
+            raise TimeoutError("transcript copy barrier was not released")
+        return real_copy(s, d, parent_rid, new_rid, dest_wd)
+
+    async def maybe_fail_cleanup(self, working_dir, resume_id_hint, fork_id, **kwargs):
+        if fail_cleanup and self.backend == "claude-code":
+            raise OSError("temporary cleanup failure")
+        return await real_cleanup(self, working_dir, resume_id_hint, fork_id, **kwargs)
+
+    monkeypatch.setattr(cc, "_copy_claude_transcript", held_copy)
+    monkeypatch.setattr(Harness, "cleanup_incomplete_fork_artifacts", maybe_fail_cleanup)
+
+    waiter = asyncio.create_task(manager.duplicate_session(parent.id))
+    command = None
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        command = next(task for task in manager._owned_tasks if task.get_name().startswith("agent-operation-"))
+        command.cancel()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not command.done()
+        assert parent._forking is True
+    finally:
+        release.set()
+        await asyncio.gather(waiter, return_exceptions=True)
+        if command is not None:
+            await asyncio.gather(command, return_exceptions=True)
+
+    pending = await manager.db.load_incomplete_forks()
+    assert len(pending) == 1
+    assert dest_transcripts[0].is_file()
+
+    # Once cleanup can succeed, startup sweep removes both artifact and row.
+    fail_cleanup = False
+    recovered = SessionManager()
+    await recovered.initialize(manager.db)
+    assert not dest_transcripts[0].exists()
+    assert not await manager.db.load_incomplete_forks()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_mode", ["unreadable_day", "unlink_error"])
+async def test_legacy_codex_recovery_retains_row_until_cleanup_succeeds(manager, tmp_path, monkeypatch, failure_mode):
+    if failure_mode == "unreadable_day" and os.geteuid() == 0:
+        pytest.skip("root bypasses POSIX directory permission checks")
+    codex_home = tmp_path / "codex_home"
+    day = codex_home / "sessions" / "2026" / "06" / "15"
+    day.mkdir(parents=True, exist_ok=True)
+    rollout = day / "rollout-2026-06-15T00-00-00-legacy-rid.jsonl"
+    rollout.write_text('{"type":"session_meta","payload":{"id":"legacy-rid"}}\n', encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+    from server.sessions.fork_directory import fork_copy_root
+
+    parent = await _seed_parent(manager, backend="codex")
+    fork_id = "legacycodex01"
+    copy_root = fork_copy_root(parent.user_id)
+    copy_root.mkdir(parents=True, exist_ok=True)
+    await manager.db.create_fork_session(
+        fork_id=fork_id,
+        name="Legacy Codex Fork",
+        working_dir=str(copy_root / f"legacy-codex-{fork_id}"),
+        created_at="2026-06-15T00:00:00Z",
+        parent_id=parent.id,
+        backend="codex",
+        model=parent.model,
+        agent_id=parent.agent_id,
+        user_id=parent.user_id,
+        credential_id=None,
+        resume_id="legacy-rid",
+        fork_after_seq=0,
+        fork_metadata=json.dumps({
+            "full_copy": True,
+            "copy_layout": "account",
+            "copy_creation": "a" * 32,
+            "cleanup_credential_id": None,
+        }),
+    )
+    await manager.db.update_session_field(fork_id, fork_status="initializing")
+
+    if failure_mode == "unreadable_day":
+        old_mode = day.stat().st_mode
+        day.chmod(0o000)
+        try:
+            recovered = SessionManager()
+            await recovered.initialize(manager.db)
+            pending = await manager.db.load_incomplete_forks()
+            assert [row["id"] for row in pending] == [fork_id]
+        finally:
+            day.chmod(old_mode)
+    else:
+        real_unlink = Path.unlink
+
+        def fail_rollout_unlink(self, *args, **kwargs):
+            if self == rollout:
+                raise OSError("temporary unlink failure")
+            return real_unlink(self, *args, **kwargs)
+
+        with monkeypatch.context() as injected:
+            injected.setattr(Path, "unlink", fail_rollout_unlink)
+            recovered = SessionManager()
+            await recovered.initialize(manager.db)
+            pending = await manager.db.load_incomplete_forks()
+            assert [row["id"] for row in pending] == [fork_id]
+
+    assert rollout.exists()
+    recovered2 = SessionManager()
+    await recovered2.initialize(manager.db)
+    assert not rollout.exists()
+    assert not await manager.db.load_incomplete_forks()
+
+
+@pytest.mark.asyncio
+async def test_resume_id_persistence_uses_selected_profile(manager, tmp_path, monkeypatch):
+    agent = await manager.db.get_system_agent()
+    harness = get_harness("codex")
+
+    async def import_id(value):
+        return await manager.import_session(
+            "Native import", working_dir=str(tmp_path), claude_session_id=value,
+            agent_id=agent["id"], backend=harness.backend,
+        )
+
+    # The shared column name does not impose Claude's argv rules on other profiles.
+    imported = await import_id("-opaque")
+    assert imported.claude_session_id == "-opaque"
+    session = manager.sessions[imported.id]
+
+    def reject(value):
+        raise ValueError(f"Profile rejected {value}")
+
+    monkeypatch.setattr(harness, "profile", replace(harness.profile, validate_resume_id=reject))
+    with pytest.raises(ValueError, match="Profile rejected new"):
+        await import_id("new")
+    with pytest.raises(ValueError, match="Profile rejected update"):
+        await manager._remember_resume_id(session, "update")
+    assert session.claude_session_id == "-opaque"
+    rows = [row for row in await manager.db.load_sessions() if row["name"] == "Native import"]
+    assert [row["claude_session_id"] for row in rows] == ["-opaque"]
+
+    # Clearing an obsolete binding supplies no new native identity to validate.
+    await manager._remember_resume_id(session, None)
+    assert session.claude_session_id is None
+    row = next(row for row in await manager.db.load_sessions() if row["id"] == session.id)
+    assert row["claude_session_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_claude_session_persistence_rejects_leading_hyphen_id(manager, tmp_path, monkeypatch):
+    agent = await manager.db.get_system_agent()
+    with pytest.raises(ValueError, match="Unsafe"):
+        await manager.import_session(
+            "Bad Import",
+            working_dir=str(tmp_path),
+            claude_session_id="-p",
+            agent_id=agent["id"],
+            backend="claude-code",
+        )
+    assert [s for s in await manager.db.load_sessions() if s["name"] == "Bad Import"] == []
+
+    # Underscore IDs remain accepted.
+    imported = await manager.import_session(
+        "Good Import",
+        working_dir=str(tmp_path),
+        claude_session_id="_valid_id_1",
+        agent_id=agent["id"],
+        backend="claude-code",
+    )
+    assert imported.claude_session_id == "_valid_id_1"
+
+    session = await _seed_parent(manager, backend="claude-code", working_dir=str(tmp_path))
+    with pytest.raises(ValueError, match="Unsafe"):
+        await manager._remember_resume_id(session, "--dangerously-skip-permissions")
+    assert session.claude_session_id is None
+
+    # Pre-existing invalid DB value must fail launch before spawning or starting fresh.
+    await manager.db.update_session_field(session.id, claude_session_id="-p")
+    session.claude_session_id = "-p"
+    spawned = []
+
+    async def forbid_spawn(*args, **kwargs):
+        spawned.append((args, kwargs))
+        raise AssertionError("claude subprocess must not be spawned")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", forbid_spawn)
+    with pytest.raises(ValueError, match="Unsafe"):
+        await get_harness("claude-code").create_run().start(
+            "hello", str(tmp_path), resume_id=session.claude_session_id
+        )
+    assert spawned == []
+    row = next(r for r in await manager.db.load_sessions() if r["id"] == session.id)
+    assert row["claude_session_id"] == "-p"

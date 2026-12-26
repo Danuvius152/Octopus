@@ -394,7 +394,7 @@ def get_guide(request: Request, module: GuideModule, known_context_digest: str |
     from ..wiki.workflow import view
 
     task = access(request)
-    scope = verify(request.headers.get("authorization", "").split(" ", 1)[-1])
+    scope = _mcp_scope(request)
     if task is None or scope is None or task.user_id != user_id:
         raise WikiError("Wiki guides require an active authorized turn", 403)
     current = view(task)

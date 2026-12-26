@@ -1,20 +1,43 @@
-"""Keep the backend hook alive long enough to retire pytest when Git exits."""
+"""Keep staged hooks alive long enough to retire checks when Git exits."""
 
 import os
+from contextlib import ExitStack
 from pathlib import Path
+from typing import BinaryIO
+
+
+def _watch_git(pid: int, stat: BinaryIO) -> int:
+    caller = None
+    try:
+        caller = os.pidfd_open(pid)
+        # The open proc file still refers to the identified Git even if its
+        # numeric PID was reused before pidfd_open. Recheck through that file.
+        stat.seek(0)
+        if not stat.read(1):
+            raise ProcessLookupError
+        return caller
+    except (AttributeError, OSError) as error:
+        if caller is not None:
+            os.close(caller)
+        if isinstance(error, ProcessLookupError):
+            raise OSError(f"Git caller {pid} exited before monitoring started") from error
+        raise OSError(f"Cannot monitor Git caller {pid}: {error}") from error
 
 
 def git_caller() -> int | None:
     """Observe an invoking Git even when Lefthook puts its job in another group."""
     pid = os.getppid()
     while pid > 1:
-        try:
-            status = Path(f"/proc/{pid}/stat").read_text()
-            if status.split("(", 1)[1].rsplit(")", 1)[0] == "git":
-                return os.pidfd_open(pid)
-            pid = int(status.rsplit(")", 1)[1].split()[1])
-        except (FileNotFoundError, ProcessLookupError, PermissionError):
-            break
+        with ExitStack() as stack:
+            try:
+                stat = stack.enter_context(Path(f"/proc/{pid}/stat").open("rb"))
+                status = stat.read()
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                break
+            command, fields = status.rsplit(b")", 1)
+            if command.split(b"(", 1)[1] == b"git":
+                return _watch_git(pid, stat)
+            pid = int(fields.split()[1])
     return None
 
 
