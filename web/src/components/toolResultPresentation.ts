@@ -1,16 +1,69 @@
-import type { Message } from "../stores/sessionStore";
-import { nativeToolItem, readRuntimeMetadata } from "../lib/toolIdentity";
+import type { Message, useSessionStore } from "../stores/sessionStore";
+import { effectiveToolInput } from "../lib/messagePresentation";
+import { isAcpReadOrSearch } from "../lib/ordinarySteps";
+import { nativeToolItem, projectToolCall, readRuntimeMetadata } from "../lib/toolIdentity";
 
 export const toolResultCardClass = "msg msg-tool-result rounded-lg border overflow-hidden";
 export const toolResultHeaderClass = "tool-header w-full flex items-center gap-2 px-3 py-2 pr-12 text-left text-sm";
 export const toolResultIconClass = "tool-icon text-muted-foreground size-[14px] shrink-0";
 export const toolResultLabelClass = "tool-result-label text-xs font-semibold uppercase tracking-wider shrink-0 max-w-[calc(100%_-_2rem)] [overflow-wrap:anywhere]";
 export const toolResultPreviewClass = "tool-preview truncate text-xs text-muted-foreground font-mono";
+export const toolDetailClass = "tool-detail border-t px-4 py-2.5 text-xs font-mono whitespace-pre-wrap break-words max-h-80 overflow-y-auto";
 const previewLength = 120;
 const nativeResultPreviews = new WeakMap<Message, string>();
 
+/** Legacy cards require a matching opener. Versioned receipts stand on their own. */
+export function taskReceipt(message: Message, messages?: Message[]) {
+  const versioned = !!message.runtime_metadata?.record;
+  const name = message.type === "tool_use" ? message.tool_name : undefined;
+  if (!versioned && name !== "mcp__bg__run" && name !== "mcp__ask_agent__ask") return;
+  const { receipt } = projectToolCall(message, messages);
+  if (versioned || (receipt?.kind === "bg" && name === "mcp__bg__run") ||
+      (receipt?.kind === "delegation" && name === "mcp__ask_agent__ask")) return receipt;
+}
+
+/** Receipt identity owns the reader. A missing summary only changes the heading. */
+export function taskRecordMode(message: Message, sid: string, state: ReturnType<typeof useSessionStore.getState>) {
+  const receipt = taskReceipt(message, state.messages[sid]);
+  if (receipt?.kind === "bg") {
+    return !state.bgTaskReadFailures[sid]?.has(receipt.task_id) &&
+      state.bgTasks[sid]?.some(task => task.id === receipt.task_id) ? "receipt" : "task-start";
+  }
+  if (receipt?.kind === "delegation") {
+    return state.delegations[sid]?.some(round => round.delegation_id === receipt.delegation_id &&
+      round.work_id === receipt.work_id) ? "receipt" : "task-start";
+  }
+  return "original";
+}
+
 function record(value: unknown): Record<string, unknown> | undefined {
   if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
+}
+
+function commandExitCode(value: unknown) {
+  return typeof value === "number" && Number.isSafeInteger(value) ? value : undefined;
+}
+
+function acpCommand(message: Message, kind: ReturnType<typeof acpToolKind>) {
+  const fields = kind === "command" ? record(message.tool_raw_output) : undefined;
+  return fields && ("output" in fields || "exit_code" in fields) ? fields : undefined;
+}
+
+/** Compact labels use producer names and settlement facts, never raw arguments. */
+export function shortToolAction(call: Message) {
+  const result = call.tool_output_message ?? (call.type === "tool_result" ? call : undefined);
+  const item = result && nativeToolItem(result);
+  const current = result ?? call;
+  const acp = current.runtime_metadata?.record?.source.kind === "acp" ? record(current.tool_input?._acp) : undefined;
+  const status = (result ? item : nativeToolItem(call))?.status ?? acp?.status;
+  const code = commandExitCode(item?.type === "commandExecution" ? item.exitCode :
+    result && usesSavedAcpOutput(result) ? acpCommand(result, acpToolKind(result))?.exit_code : undefined);
+  const error = status === "cancelled" ? "Cancelled" : status === "interrupted" ? "Interrupted" :
+    status === "failed" || status === "declined" || result?.is_error || code != null && code !== 0 ? "Failed" : undefined;
+  const name = call.tool_name || result?.tool_name;
+  const action = name && /^[\w.:-]{1,80}$/.test(name) ? name : "Tool";
+  const outcome = error && code !== undefined ? `${error} · Exit ${code}` : error;
+  return { action, outcome, result, status, code, label: outcome ? `${action} · ${outcome}` : action };
 }
 
 /** Only the verified spawn for this receiver can restore a missing brief. */
@@ -206,12 +259,65 @@ export function conflictingPaths(message: Message, input: unknown, changes: Save
       Array.isArray(meta?.locations) && meta.locations.some(item => !paths.has(String(record(item)?.path))));
 }
 
-function blockText(value: unknown) {
+function plainBlockText(value: unknown) {
+  if (typeof value === "string") return value;
   const block = record(value);
   const content = block?.type === "content" ? record(block.content) : block;
   if (content?.type === "text" && typeof content.text === "string" && Object.keys(content).length === 2 &&
       (block === content || block && Object.keys(block).length === 2)) return content.text;
-  return typeof value === "string" ? value : JSON.stringify(value, null, 2);
+}
+
+function blockText(value: unknown) {
+  return plainBlockText(value) ?? JSON.stringify(value, null, 2);
+}
+
+/** Select diagnostic text before the detail renderer serializes structured blocks. */
+function toolFailureLine(result: Message) {
+  let text = result.content;
+  if (usesSavedAcpOutput(result)) {
+    if (typeof result.tool_raw_output === "string") text = result.tool_raw_output;
+    if (!text?.trim()) {
+      for (const block of result.tool_content ?? []) {
+        text = plainBlockText(block);
+        if (text?.trim()) break;
+      }
+    }
+  }
+  return text?.trimStart().split(/[\r\n]/, 1)[0].trimEnd();
+}
+
+const sensitive = /secret|password|token|credential|\.env|key|bearer|[a-z0-9_-]{32}/i;
+
+export function shortTaskTitle(task?: string | null) {
+  const text = task?.trim();
+  if (!text || text.startsWith("/") || /[\r\n|`;&<>]|\$\(/.test(text)) return;
+  // Omit command switches, assignments and user:password pairs without guessing flag names.
+  if (/(?:^|\s)--?[a-z]|\S[:=]\S/i.test(text)) return;
+  // A task like "Find token" names the subject without supplying a value.
+  if (/(?:secret|password|token|credential|key|bearer)["']?[\s:=]+\S|\.env|[a-z0-9_-]{32}/i.test(text)) return;
+  return text.slice(0, 120);
+}
+
+export function shortFailure(result: Message) {
+  const text = toolFailureLine(result);
+  if (text && !sensitive.test(text) && /^[\p{L}\p{N} .,:_()/-]+$/u.test(text)) return text.slice(0, 120);
+}
+
+export function shortTarget(message: Message) {
+  const input = effectiveToolInput(message) as Record<string, unknown> | undefined;
+  const path = input?.file_path ?? input?.Path ?? input?.path ?? input?.AbsolutePath;
+  if (typeof path !== "string" || !/^[\w./@ -]+$/u.test(path) || sensitive.test(path)) return;
+  return path.length > 48 ? path.slice(0, 16) + "…" + path.slice(-30) : path;
+}
+
+export function stepOutput(message: Message) {
+  return message.tool_output_message ?? (message.type === "tool_result" || message.tool_content ||
+    message.tool_raw_output != null ? message : undefined);
+}
+
+export interface ToolOutputPart {
+  field?: "raw_output" | "content" | "message";
+  text: string;
 }
 
 export function toolResultPresentation(message: Message) {
@@ -219,9 +325,8 @@ export function toolResultPresentation(message: Message) {
   const omitted = message.tool_patch_omitted ?? [];
   const kind = usesSavedAcpOutput(message) || message.type === "tool_use" ? acpToolKind(message) : undefined;
   const file = kind === "file";
-  const fields = kind === "command" ? record(raw) : undefined;
-  const command = fields && ("output" in fields || "exit_code" in fields) ? fields : undefined;
-  const exit = typeof command?.exit_code === "number" && Number.isSafeInteger(command.exit_code) ? command.exit_code : undefined;
+  const command = acpCommand(message, kind);
+  const exit = commandExitCode(command?.exit_code);
   const output = command && (command.output == null || typeof command.output === "string") ? command.output : raw;
   const extra = command && output !== raw ? Object.fromEntries(Object.entries(command).filter(([key]) =>
     key !== "output" && (key !== "exit_code" || exit === undefined))) : undefined;
@@ -233,9 +338,15 @@ export function toolResultPresentation(message: Message) {
   const acp = message.runtime_metadata?.record?.source.kind === "acp";
   const outputField = message.tool_input?.acp_output;
   const acpRaw = acp && outputField === "raw_output";
-  const patchBacked = usesSavedAcpOutput(message) || message.type === "tool_use" && acp && !!message.tool_output_capture;
+  const patchBacked = usesSavedAcpOutput(message) || message.type === "tool_use" && acp &&
+    (!!message.tool_output_capture || isAcpReadOrSearch(message));
   const useContent = !!kind || raw === null || !acpRaw || patchBacked && omitted.includes("raw_output");
-  const showBlocks = (items: unknown[]) => kind ? items.map(blockText).join("\n\n") : JSON.stringify(items, null, 2);
+  const showBlocks = (items: unknown[]) => {
+    if (kind || isAcpReadOrSearch(message) && items.some(item => plainBlockText(item) !== undefined)) {
+      return items.map(blockText).join("\n\n");
+    }
+    return JSON.stringify(items, null, 2);
+  };
   const pending = omitted.includes("raw_output") || omitted.includes("content") && (patchBacked || !useRaw && useContent);
   const placeholder = "Tool output is available in the saved update.";
   const unavailable = pending && !changes.length && !(useRaw && output !== "") && !(useContent && blocks?.length);
@@ -265,7 +376,7 @@ export function toolResultPresentation(message: Message) {
   // A local read can put an earlier field before a newly delivered one.
   // Keep their identities even when both fields have identical text.
   const parts = () => {
-    const sections: { field?: "raw_output" | "content" | "message"; text: string }[] = [];
+    const sections: ToolOutputPart[] = [];
     if (unavailable) {
       sections.push({ text: placeholder });
       return sections;

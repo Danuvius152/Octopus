@@ -135,6 +135,8 @@ async def test_acp_command_queries_keep_distinct_calls_and_one_work(acp_installa
             page = response.json()
             assert page["child"]["card_id"] in card_ids
             assert page["child"]["status"] == disposition
+            assert page["child"]["runtime_metadata"]["record"]["work"]["kind"] == "command"
+            assert all(row["type"] != "text" for row in page["messages"])
             audit.extend(row["runtime_metadata"]["tool_call_id"]
                          for row in page["messages"] if row["type"] == "tool_use")
             if not page["has_more"]:

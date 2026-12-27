@@ -79,6 +79,7 @@ test("typed ACP import keeps child blocks inside the card and restores structure
   const chat = page.locator(".chat-messages");
   const toggle = chat.locator(".subagent-summary-row");
   await toggle.click();
+  await chat.getByText("View saved log").click();
   const details = chat.getByRole("region", { name: "Saved helper details" });
   await expect(details.getByText("Child message", { exact: true })).toBeVisible();
   const expand = { name: "View full message", exact: true };

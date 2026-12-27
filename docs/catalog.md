@@ -63,6 +63,7 @@
 
 | 未完成计划 | 状态 | 范围 |
 |---|---|---|
+| [Octopus 手机弱网加载优化计划](plans/mobile-loading.md) | in-progress | 待真机对照蜂窝 Peer Relay 与同 Wi-Fi 直连，验证首次可读时间、断线恢复及工具全文读取成本。 |
 | [Agent 协作许可与人工控制](plans/agent-collaboration-controls.md) | proposed | 调用许可、进度展示与人工接管的待决范围。 |
 | [App 配置与交互能力](plans/application-evolution.md) | proposed | App secret、问题交互、版本恢复和 SmartReader 阅读上下文覆盖的待决需求。 |
 | [Codex 自定义原生角色](plans/codex-native-roles.md) | proposed | Codex 尚无与已保存子角色配置对应的原生角色映射。 |

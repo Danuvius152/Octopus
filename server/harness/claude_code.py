@@ -704,6 +704,9 @@ class ClaudeDriver(StreamJsonDriver):
                 continue
             if tool_binding is not None:
                 self._remember_source(("tool", "", event.tool_use_id), tool_binding)
+                if (assistant and not child_output and tool_binding.identity
+                        and event.tool_name in ("Read", "Glob", "Grep", "Bash")):
+                    event.observation_source = ClaudeRecordSource(kind="claude", session_id=self._session_id)
             if event.tool_name in ("Agent", "Task"):
                 if tool_binding and tool_binding.identity:
                     self._remember_source(("agent", tool_binding.identity[1], event.tool_use_id), tool_binding)

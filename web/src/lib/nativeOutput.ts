@@ -209,7 +209,8 @@ function nativeHistory(messages: Message[]): NativeHistory {
     const key = nativeWorkKey(identity, identity?.native?.thread_id, identity?.native?.turn_id);
     if (key && isNativeChild(identity)) {
       groupRow(history.work, key, message);
-      if (message.type === "text" && message.role === "assistant") groupRow(history.answers, key, message);
+      if (message.type === "text" && !message.identity_unavailable &&
+          (message.role === "assistant" || acpMessagePartKey(message))) groupRow(history.answers, key, message);
     }
   }
   nativeHistories.set(messages, history);
@@ -245,7 +246,20 @@ export function nativeCardRows(messages: Message[] | undefined, cardId: string |
 
 function nativeAnswerRows(messages: Message[], run: SubagentRun): Message[] | undefined {
   const key = nativeWorkKey(run.runtime_metadata, run.native_thread_id, run.native_turn_id);
-  return key ? nativeHistory(messages).answers.get(key) : undefined;
+  const rows = key ? nativeHistory(messages).answers.get(key) : undefined;
+  if (!rows || run.runtime_metadata?.record?.source.kind !== "acp") return rows;
+  // Participant-only patches can change attribution without changing the body.
+  return projectAcpSessionMessages(rows).filter(isChildOutput);
+}
+
+/** Check direction only after folding the participants of the displayed message. */
+export function isChildOutput(row: Message) {
+  if (row.type !== "text" || row.identity_unavailable) return false;
+  if (row.role === "assistant") return true;
+  const source = row.runtime_metadata?.record?.source;
+  const patch = acpSessionPatch(row);
+  return source?.kind === "acp" && source.session_id !== source.root_session_id &&
+    patch?.sender_session_id === source.session_id && patch.recipient_session_id !== source.session_id;
 }
 
 type NativeAnswerPart = { text: string; final?: boolean } & (
@@ -254,19 +268,54 @@ type NativeAnswerPart = { text: string; final?: boolean } & (
 
 const NATIVE_ANSWER_SEPARATOR = "\n\n";
 
-export function nativeAnswer(run: SubagentRun, workPreviews: StreamingItems | undefined, messages?: Message[]) {
-  const collected = messages && nativeAnswerRows(messages, run);
-  const parts: NativeAnswerPart[] = collected && (collected.length > 1 || collected[0]?.content)
+// Legacy Codex and Claude can both be attached to a parent tool without
+// a native thread. Only Claude's completed summary is an answer.
+export function classicHelper(run?: SubagentRun, parentTool?: string) {
+  return !parentTool?.startsWith("subagent:") && !run?.native_thread_id && !run?.runtime_metadata?.native &&
+    !run?.runtime_metadata?.record && !run?.acp_subagent_invocation;
+}
+
+export function nativeAnswer(run: SubagentRun, workPreviews: StreamingItems | undefined, messages?: Message[],
+  classic = classicHelper(run)) {
+  const collected = messages && nativeAnswerRows(messages, run)?.filter(row => row.content?.trim());
+  const parts: NativeAnswerPart[] = collected?.length
     ? collected.map((message) => {
       const native = message.runtime_metadata?.native;
-      const final = !!(native?.item_id && native.phase === "final_answer" && message.seq != null &&
+      const final = !!(!message.identity_unavailable && native?.item_id && native.phase === "final_answer" && message.seq != null &&
         native.thread_id !== native.root_thread_id && message.content?.trim());
       return { source: "saved" as const, message, text: message.content ?? "", final };
-    }).sort((a, b) => Number(b.final) - Number(a.final))
-    : run.summary ? [{ source: "summary", text: run.summary }] : [];
-  for (const [key, item] of Object.entries(workPreviews ?? EMPTY_STREAMING_ITEMS)) {
-    if (item.content && item.kind !== "thinking") parts.push({ source: "preview", key, text: item.content });
+    })
+    : [];
+  if (run.summary?.trim() && run.runtime_metadata?.record?.source.kind !== "acp") {
+    parts.push({ source: "summary", text: run.summary, final: classic && run.status === "completed" });
   }
+  for (const [key, item] of Object.entries(workPreviews ?? EMPTY_STREAMING_ITEMS)) {
+    if (item.content.trim() && item.kind !== "thinking") parts.push({ source: "preview", key, text: item.content });
+  }
+  // ACP keeps the first occurrence for display order, but an append can
+  // make an earlier message the most recent activity.
+  let latest: NativeAnswerPart | undefined;
+  let textSeq = -1;
+  for (const part of parts) {
+    if (part.source === "saved") {
+      const seq = part.message.acpMessageParts?.at(-1)?.seq ?? part.message.seq ?? -1;
+      if (seq < textSeq) continue;
+      textSeq = seq;
+    } else if (part.source === "summary" && latest) continue;
+    latest = part;
+  }
+  const work = nativeWorkKey(run.runtime_metadata, run.native_thread_id, run.native_turn_id);
+  const newerTool = run.status === "running" && latest?.source !== "preview" &&
+    nativeWorkRows(messages, work).some(row => (row.seq ?? -1) > textSeq &&
+      (row.type === "tool_use" || row.type === "tool_result"));
+  const finals = parts.filter(part => part.final);
+  const collapsed = run.status !== "running" && (run.status === "completed" || finals.length) ? finals :
+    latest && !newerTool ? [latest] : [];
+  return { ...positionAnswer([...finals, ...parts.filter(part => !part.final)]),
+    collapsed: positionAnswer(collapsed), confirmed: finals.length > 0 };
+}
+
+function positionAnswer(parts: NativeAnswerPart[]) {
   let offset = 0;
   const occurrences = new Map<string, number>();
   const positioned = parts.map((part, index) => {
@@ -275,7 +324,8 @@ export function nativeAnswer(run: SubagentRun, workPreviews: StreamingItems | un
     const start = offset;
     offset += part.text.length;
     const item = part.source === "preview" ? part.key : part.source === "saved" ? nativeItemKey(part.message.runtime_metadata) : undefined;
-    const identity = item ? `item:${item}` : part.source === "saved" ? `saved:${part.message.seq}` : "summary";
+    const identity = item ? `item:${item}` : part.source === "saved" ?
+      acpMessageKey(part.message) ?? `saved:${part.message.seq}` : "summary";
     const occurrence = occurrences.get(identity) ?? 0;
     occurrences.set(identity, occurrence + 1);
     return { ...part, start, separator, id: JSON.stringify([identity, occurrence]) };
@@ -292,16 +342,16 @@ export function nativeDetailAnchor(messages: Message[], card: SubagentRun): numb
   const key = subagentCacheKey(card);
   const status = (key && history.statuses.get(key) || []).find((message) => {
     const source = message.runtime_metadata;
-    return message.seq !== undefined && source &&
+    return message.seq !== undefined && !message.identity_unavailable && source &&
       (source.native && source.native.thread_id === card.native_thread_id &&
         source.native.turn_id === card.native_turn_id || source.record?.work?.card_id === card.card_id) &&
       source.request_id === identity?.request_id && source.attempt_id === identity?.attempt_id;
   });
   if (status) return status.seq;
-  if (identity?.record?.work) return history.work.get(work)?.find((row) => row.seq !== undefined)?.seq;
+  if (identity?.record?.work) return history.work.get(work)?.find((row) => !row.identity_unavailable && row.seq !== undefined)?.seq;
   if (!identity || !card.native_thread_id || !card.native_turn_id) return undefined;
   return history.work.get(work)?.find((message) =>
-    message.seq !== undefined && isNativeChild(message.runtime_metadata) &&
+    !message.identity_unavailable && message.seq !== undefined && isNativeChild(message.runtime_metadata) &&
     message.runtime_metadata?.native?.root_thread_id === identity.native?.root_thread_id &&
     message.runtime_metadata?.native?.root_turn_id === identity.native?.root_turn_id)?.seq;
 }
@@ -528,20 +578,26 @@ export function foldAcpMessage(anchor: Message, parts: Message[]): Message {
     tool_input: { ...anchor.tool_input, acp_session_message: patch } };
 }
 
+function acpMessageKey(message: Message) {
+  const metadata = message.runtime_metadata;
+  const source = metadata?.record?.source;
+  const patch = acpSessionPatch(message);
+  if (message.role !== "system" || message.type !== "text" || !metadata || source?.kind !== "acp" ||
+    !patch || typeof patch.message_id !== "string" || patch.mode !== "patch" && patch.mode !== "append") return;
+  return JSON.stringify([metadata.request_id, metadata.attempt_id, source.root_session_id, source.session_id,
+    source.input_group_id, metadata.record?.work?.card_id, patch.message_id]);
+}
+
 export function projectAcpSessionMessages(messages: Message[]): Message[] {
   const rows: Message[] = [];
   const groups = new Map<string, { index: number; parts: Message[] }>();
   for (const message of messages) {
-    const metadata = message.runtime_metadata;
-    const source = metadata?.record?.source;
+    const key = acpMessageKey(message);
     const patch = acpSessionPatch(message);
-    if (message.role !== "system" || message.type !== "text" || !metadata || source?.kind !== "acp" ||
-        !patch || typeof patch.message_id !== "string" || patch.mode !== "patch" && patch.mode !== "append") {
+    if (!key || !patch) {
       rows.push(message);
       continue;
     }
-    const key = JSON.stringify([metadata.request_id, metadata.attempt_id, source.root_session_id, source.session_id,
-      source.input_group_id, metadata.record?.work?.card_id, patch.message_id]);
     const group = groups.get(key);
     if (!group) {
       groups.set(key, { index: rows.length, parts: [message] });

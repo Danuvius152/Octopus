@@ -48,6 +48,108 @@ def terminal(input_id, models=None, *, reply=None):
             "wrong-first": {"contextWindow": 1000000}, MODEL: {"contextWindow": 200000}}}
 
 
+async def test_claude_root_tool_pairs_keep_their_source_live_and_after_reload(claude_runtime, tmp_path):
+    manager, _, session, _, events = claude_runtime
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+    turn = await manager.start_message(session.id, "Inspect two files and run commands")
+    source = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+    frame = assistant(source, "tools")
+    names = ["Read", "Glob", "Grep", "Bash", "Bash"]
+    frame["message"]["content"] = [
+        {"type": "tool_use", "id": str(i), "name": name, "input": {}} for i, name in enumerate(names)
+    ]
+    child = assistant(source, "child", parent_tool_use_id="spawn", agent_id="helper")
+    child["message"]["content"] = [{"type": "tool_use", "id": "c", "name": "Read", "input": {}}]
+    inject(tmp_path, frame, {"type": "user", "session_id": SID, "message": {"content": [
+        {"type": "tool_result", "tool_use_id": str(i), "content": "ok"} for i in reversed(range(len(names)))
+    ]}}, child, terminal(source))
+    assert (await asyncio.wait_for(turn.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    saved = await get_session(manager, session.id, user_id=session.user_id, view="browser")
+    for rows in (events, [row.model_dump() for row in saved.messages]):
+        tools = [row for row in rows if row["type"] in ("tool_use", "tool_result")]
+        assert len(tools) == 11
+        assert (tools[-1].get("runtime_metadata") or {}).get("record") is None
+        for opening, result in zip(tools[:5], reversed(tools[5:10]), strict=True):
+            meta = opening["runtime_metadata"]
+            assert meta["request_id"] == turn.request_id and meta["tool_call_id"]
+            assert meta["record"]["source"]["kind"] == "claude"
+            assert meta["record"]["source"]["session_id"] == SID
+            assert result["runtime_metadata"] == meta and result["is_error"] is False
+
+
+@pytest.mark.parametrize("order", ["root-root", "child-root", "root-child", "closed-root"])
+async def test_claude_reused_tool_id_cannot_settle_another_call(claude_runtime, tmp_path, order):
+    manager, _, session, _, events = claude_runtime
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+    turn = await manager.start_message(session.id, "Read files")
+    source = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+
+    def opening(label, child):
+        frame = assistant(source, label, **({"parent_tool_use_id": "spawn", "agent_id": "helper"} if child else {}))
+        frame["message"]["content"] = [{"type": "tool_use", "id": "same", "name": "Read", "input": {"file_path": label}}]
+        return frame
+
+    result = {"type": "user", "session_id": SID, "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "same", "content": "late"},
+    ]}}
+    inject(tmp_path, opening("first", order == "child-root"), *([result] if order == "closed-root" else []),
+           opening("second", order == "root-child"), result, terminal(source))
+    assert (await asyncio.wait_for(turn.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    saved = await get_session(manager, session.id, user_id=session.user_id, view="browser")
+    for rows in (events, [row.model_dump() for row in saved.messages]):
+        uses = [row["runtime_metadata"]["tool_call_id"] for row in rows if row["type"] == "tool_use"]
+        assert len(set(uses)) == 2
+        results = [row.get("runtime_metadata") or {} for row in rows if row["type"] == "tool_result"]
+        if order == "closed-root":
+            assert results[0]["tool_call_id"] == uses[0]
+        assert not results[-1].get("tool_call_id") and not results[-1].get("record")
+
+
+@pytest.mark.parametrize("settled", [True, False])
+async def test_held_evicted_tool_id_cannot_claim_late_results(claude_runtime, tmp_path, monkeypatch, settled):
+    monkeypatch.setattr("server.harness.run._RETAINED_TOOL_IDENTITY_LIMIT", 1)
+    manager, _, session, starts, events = claude_runtime
+    first, original = await hold_next(manager, session, tmp_path, 1)
+
+    def calls(source, message, *ids):
+        frame = assistant(source, message)
+        frame["message"]["content"] = [
+            {"type": "tool_use", "id": key, "name": "Read", "input": {"file_path": message}} for key in ids
+        ]
+        return frame
+
+    def result(source, key, text):
+        return {"type": "user", "session_id": SID, "user_message_uuid": source, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": key, "content": text},
+        ]}}
+
+    inject(tmp_path, calls(original, "before", "evicted", "recent"),
+           *([result(original, "evicted", "first"), result(original, "recent", "second")] if settled else []),
+           terminal(original))
+    assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    second, current = await hold_next(manager, session, tmp_path, 2)
+    inject(tmp_path, calls(original, "reuse", "evicted"), result(original, "evicted", "late"),
+           *([] if settled else [result(original, "recent", "retained")]),
+           calls(current, "fresh", "fresh"), result(current, "fresh", "current"), terminal(current))
+    assert (await asyncio.wait_for(second.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    assert len(starts) == 1
+    saved = await get_session(manager, session.id, user_id=session.user_id, view="browser")
+    for rows in (events, [row.model_dump() for row in saved.messages]):
+        uses = [row["runtime_metadata"] for row in rows if row["type"] == "tool_use"]
+        assert len({use["tool_call_id"] for use in uses}) == 4
+        assert uses[2]["request_id"] == first.request_id
+        results = {row.get("output", row.get("content")): row["runtime_metadata"]
+                   for row in rows if row["type"] == "tool_result"}
+        assert results["late"]["request_id"] == first.request_id
+        assert not results["late"].get("tool_call_id") and not results["late"].get("record")
+        assert results["second" if settled else "retained"] == uses[1]
+        assert results["current"] == uses[3] and uses[3]["request_id"] == second.request_id
+
+
 async def test_claude_opening_uses_the_original_installed_user_record(claude_runtime, tmp_path):
     manager, _, original, _, _ = claude_runtime
     (tmp_path / "claude-fresh-ids.json").write_text(json.dumps(["source-claude", "handoff-claude"]))

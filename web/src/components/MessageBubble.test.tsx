@@ -1589,12 +1589,17 @@ it("keeps a native follow-up card separate from the same helper's earlier result
     },
   ];
   const rows = nativeChatMessages(openings, Object.values(useSessionStore.getState().subagents[sessionId]));
-  const { getByText, getAllByText, container } = render(<>{rows.map((row) =>
+  const { getByText, queryByText, getByRole, container } = render(<>{rows.map((row) =>
     <MessageBubble key={row.runtime_metadata?.tool_call_id} sessionId={sessionId} message={row} />)}</>);
   expect(getByText("Continue task · subagent:followup_task")).toBeVisible();
-  expect(getAllByText("Earlier verified answer")).toHaveLength(1);
-  expect(getByText("done")).toBeTruthy();
-  expect(getByText("interrupted")).toBeTruthy();
+  const previous = getByRole("button", { name: /Completed · No confirmed answer yet/ });
+  const follow = getByRole("button", { name: /Interrupted/ });
+  expect(queryByText("Earlier verified answer")).toBeNull();
+  fireEvent.click(follow);
+  expect(queryByText("Earlier verified answer")).toBeNull();
+  fireEvent.click(previous);
+  expect(getByText("Observed output").closest(".subagent-card")).toContainElement(getByText("Earlier verified answer"));
+  expect(follow.closest(".subagent-card")).not.toHaveTextContent("Earlier verified answer");
   expect(getByText("Parent turn ended before completion")).toBeTruthy();
   expect(container.querySelectorAll(".subagent-card")).toHaveLength(2);
 });

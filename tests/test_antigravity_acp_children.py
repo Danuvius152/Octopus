@@ -814,6 +814,31 @@ async def test_acp_session_communication_and_tool_reference_keep_separate_observ
         assert [frame["session"] for frame in _wire(work) if frame.get("method") == "session/prompt"] == [NATIVE_SESSION]
 
 
+async def test_completed_child_progress_retains_sender_but_no_answer_phase(acp_installation, monkeypatch):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, _, work, agent_id = acp_installation
+    (work / "child-progress").touch()
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "child-progress", "fixture child communication")
+        status = [frame for frame in frames if frame.get("task_id") == "message-child"][-1]
+        assert status["status"] == "completed"
+        progress, = [frame for frame in frames if frame.get("content") == "Checking notes"]
+        assert progress["type"] == "assistant_text"
+        patch = progress["tool_input"]["acp_session_message"]
+        assert patch["sender_session_id"] == "message-child"
+        assert patch["recipient_session_id"] == NATIVE_SESSION
+        assert progress["runtime_metadata"]["record"]["work"]["card_id"] == status["card_id"]
+    async with boot() as (client, _):
+        snapshot = await client.get(f"/api/sessions/{sid}?view=browser")
+        assert snapshot.status_code == 200
+        row, = [row for row in snapshot.json()["messages"] if row["seq"] == progress["seq"]]
+        assert (row["role"], row["type"], row["content"]) == ("system", "text", "Checking notes")
+        assert row["tool_input"]["acp_session_message"] == patch
+        assert row["runtime_metadata"]["record"]["work"]["card_id"] == status["card_id"]
+        assert not row["runtime_metadata"].get("native")
+
+
 async def test_acp_split_communication_replaces_once_and_records_overflow(acp_installation, monkeypatch):
     from server.harness import _agy_acp_messages
 

@@ -529,7 +529,9 @@ function delegationInput(value: unknown): Record<string, unknown> | undefined {
 }
 
 /** Task controls follow the original settlement, even in a cold window. */
-function ToolReceiptControls({ sessionId, message }: { sessionId: string; message: Message }) {
+type ReceiptProps = { sessionId: string; message: Message };
+
+function ToolReceiptControls({ sessionId, message }: ReceiptProps) {
   const settlement = message.runtime_metadata?.record ? projectToolCall(message, undefined) : undefined;
   if (settlement?.result?.tool_receipt_deferred) {
     return <p className="px-3 py-2 text-xs text-muted-foreground">The task receipt is available in the full saved result.</p>;
@@ -542,14 +544,13 @@ function ToolReceiptControls({ sessionId, message }: { sessionId: string; messag
   if (receipt?.kind !== "delegation" && (message.type !== "tool_use" || message.tool_name !== "mcp__ask_agent__ask")) return null;
   const input = message.type === "tool_use" ? delegationInput(effectiveToolInput(message)) : undefined;
   const request = typeof input?.request === "string" ? input.request : "";
-  if (!receipt && !request) return null;
   return <AgentDelegationRequestCard sessionId={sessionId} message={message}
     agentName={typeof input?.name === "string" ? input.name : ""}
     continued={typeof input?.delegation_id === "string"} request={request}
     files={Array.isArray(input?.files) ? input.files.filter((file): file is string => typeof file === "string") : undefined} />;
 }
 
-function BgChipForToolUse({ sessionId, message }: { sessionId: string; message: Message }) {
+function BgChipForToolUse({ sessionId, message }: ReceiptProps) {
   const messages = useSessionStore((s) => s.messages[sessionId]);
   const projection = useMemo(() => projectToolCall(message, messages), [message, messages]);
   const taskId = projection.receipt?.kind === "bg" ? projection.receipt.task_id : undefined;

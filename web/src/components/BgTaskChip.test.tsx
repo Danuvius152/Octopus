@@ -471,6 +471,18 @@ describe("BgTaskChip", () => {
     expect(screen.getByText(/loading bg task/i)).toBeInTheDocument();
   });
 
+  it.each([null, "Use password abc123", "echo first && echo second", "curl -u demo:abc123 https://example.test/",
+    "https://demo:abc123@example.test/"])("does not expose unsafe launch text (%s)", description => {
+    const task = makeTask({ description, command: "echo password abc123\necho second" });
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json([task])));
+    useSessionStore.getState().upsertBgTask("s1", task);
+    render(<BgTaskChip sessionId="s1" taskId="t1" />);
+    const title = screen.getByRole("button", { name: "Expand bg task" });
+    expect(title).toHaveTextContent("bg · running");
+    expect(title).not.toHaveTextContent(/abc123|second/);
+    expect(title.querySelector("[title]")).toBeNull();
+  });
+
   it("renders the running state with description + cancel button", () => {
     // Stub fetch to return an empty JSON object — the chip's mount-time
     // refetch shouldn't crash the test; we already pre-seeded the store.

@@ -87,7 +87,9 @@ test("native root and helper items stay separate through completion, reconnect a
   // anchor, without manufacturing a stored message or executable work.
   await expect(card).toHaveCount(1);
   await expect(card.locator(".subagent-name")).toHaveText("reviewer");
+  await expect(card.locator(".subagent-summary-row")).not.toContainText("/root/reviewer");
   await card.locator(".subagent-summary-row").click();
+  await expect(card.locator(".subagent-detail")).toContainText("/root/reviewer");
   await expect(card.getByText(/No saved reference/)).toBeVisible();
   expect(detailReads).toEqual([]);
   const originalShell = await card.elementHandle();
@@ -156,12 +158,15 @@ test("native root and helper items stay separate through completion, reconnect a
   await expect(card.getByText("/root/reviewer", { exact: true })).toBeVisible();
   await expect(card.getByText("Original task")).toHaveCount(0);
   await expect(card.locator(".subagent-step")).toHaveCount(0);
-  await expect(card.locator(".subagent-status")).toHaveText("helper finished");
+  await expect(card.locator(".subagent-status")).toHaveText("Completed");
   await expect(card.locator(".subagent-summary-row")).toHaveAttribute("aria-expanded", "true");
+  expect(await selected()).toBe("Helper");
+  expect(detailReads).toEqual([]);
+  await card.getByText("View saved log").click();
+  await expect(card.locator(".subagent-summary")).toHaveCount(0);
   const savedDetails = card.getByRole("region", { name: "Saved helper details" });
   await expect(savedDetails.getByText("Helper saved answer", { exact: true })).toBeVisible();
   await expect(savedDetails.getByText(/parent has consumed/)).toBeVisible();
-  expect(await selected()).toBe("Helper");
   const detailText = savedDetails.getByText("Helper saved answer", { exact: true });
   const originalDetail = await detailText.elementHandle();
   await detailText.evaluate(element => {
@@ -175,13 +180,14 @@ test("native root and helper items stay separate through completion, reconnect a
   await expect.poll(() => reconnectDetails).toBeGreaterThan(0);
   // This name exists only in the reconnected HTTP snapshot. Its rendered
   // appearance proves that hydration applied; the old DOM cannot satisfy it.
-  await expect(card.locator(".subagent-name")).toHaveText("/root/reviewer restored");
+  await expect(card.locator(".subagent-name")).toHaveText("reviewer restored");
   await expect(card.locator(".subagent-summary-row")).toHaveAttribute("aria-expanded", "true");
   await expect(savedDetails.getByText("Helper saved answer", { exact: true })).toBeVisible();
   await expect(savedDetails.getByRole("status")).toHaveCount(0);
   expect(await originalDetail!.evaluate(element => element.isConnected)).toBe(true);
   expect(await selected()).toBe("saved");
   await expect(card).toHaveCount(1);
+  await card.getByText("Back to summary").click();
   await expect(card.locator(".subagent-summary")).toHaveText("Helper saved answer");
   await page.reload();
   await open();
@@ -192,6 +198,7 @@ test("native root and helper items stay separate through completion, reconnect a
   await expect(questionCard).toBeVisible();
   await expect(questionCard).toContainText("是否保留默认 triage 标签？");
   await card.locator(".subagent-summary-row").click();
+  await card.getByText("View saved log").click();
   await expect(card.getByRole("region", { name: "Saved helper details" }).getByText("Helper saved answer", { exact: true })).toBeVisible();
   expect(detailReads.length).toBeGreaterThanOrEqual(2);
   expect(fullRecordReads).toBe(0);

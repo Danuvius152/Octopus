@@ -129,9 +129,9 @@ def _small_fields(value: dict[str, Any], budget: int) -> dict[str, Any]:
     return result
 
 
-def _body_view(body: Any, kind: str, *, minimal: bool = False) -> Any:
+def _body_view(body: Any, kind: str, *, minimal: bool, text_budget: int) -> Any:
     if isinstance(body, str):
-        return text_preview(body, 512 if minimal else 24 * 1024)
+        return text_preview(body, 512 if minimal else text_budget)
     if not minimal and encoded_size(body) <= 24 * 1024:
         return body
     if isinstance(body, dict) and kind == "tool_patch":
@@ -378,7 +378,14 @@ def _project_message(
         values["tool_input"] = _input_view(*input_parts, message.type, source["content"],
                                          minimal=minimal, versioned_tool=versioned_tool,
                                          native_item_id=native.item_id if native else None)
-    values["content"] = _body_view(values["content"], message.type, minimal=minimal)
+    # Keep diagnostics and native JSON actions intact. Only successful,
+    # saved plain text can safely defer the rest of its output to expansion.
+    plain_result = (message.type == "tool_result" and message.is_error is False
+                    and message.seq is not None and not inputs and not native
+                    and (not record or record.source.kind == "claude")
+                    and not (message.runtime_metadata and message.runtime_metadata.receipt))
+    values["content"] = _body_view(values["content"], message.type, minimal=minimal,
+                                   text_budget=8 * 1024 if plain_result else 24 * 1024)
     if message.type in _TOOL_TYPES and message.tool_name is not None:
         values["tool_name"] = text_preview(message.tool_name, 512 if minimal else 4 * 1024)
     compared = dict(values)
@@ -753,6 +760,7 @@ def _event_view(event: dict[str, Any]) -> dict[str, Any]:
     role, kind, body_field, input_field = shape
     view = message_view(event["session_id"], MessageContent(
         role=role, type=kind, content=event.get(body_field), seq=event.get("seq"),
+        is_error=event.get("is_error") if kind == "tool_result" else None,
         tool_name=event.get("tool"), tool_use_id=event.get("tool_use_id"),
         tool_input=event.get(input_field), runtime_metadata=event.get("runtime_metadata"),
         created_at=event.get("created_at"),

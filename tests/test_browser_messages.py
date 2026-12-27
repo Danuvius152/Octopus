@@ -187,6 +187,30 @@ async def test_large_acp_message_keeps_patch_controls_in_browser_reads_and_typed
         assert detail.json()["tool_input"] == complete
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_acp_read_patch_evidence_in_live_and_saved_previews(changed):
+    from server.browser_messages import event_view, page_view
+    from server.models import MessagePage, ToolPatchMessage
+
+    source = {"kind": "acp", "session_id": "root", "root_session_id": "root"}
+    identity = {"request_id": "r", "attempt_id": "a", "tool_call_id": "call", "record": {"version": 1, "source": source}}
+    meta = {"version": 1, "kind": "read", "status": "completed"}
+    block = {"type": "content", "content": {"type": "text", "text": "x" * 32000}}
+    if changed:
+        block = {"type": "diff", "path": "/" + "x" * 32000}
+        meta["content"] = [block]
+    patch = ToolPatchMessage(role="tool", type="tool_patch", seq=9, tool_use_id="read", tool_name="read_file",
+        runtime_metadata=identity, content={"mode": "update", "content": [block]}, tool_input={"_acp": meta})
+    saved = page_view("s", MessagePage(messages=[patch])).messages[0].model_dump()
+    live = event_view({"type": "tool_patch", "session_id": "s", "seq": 9, "tool_use_id": "read", "tool": "read_file",
+                       "runtime_metadata": identity, "content": patch.model_dump(exclude_unset=True)["content"],
+                       "tool_input": patch.tool_input})
+    for row in (live, saved):
+        assert row["body_state"] == "preview" and row["tool_patch_omitted"] == ["content"]
+        assert row["content"]["mode"] == "update" and "content" not in row["content"]
+        assert (row["tool_input"] or {}).get("_acp") == (None if changed else meta)
+
+
 def test_unnamed_acp_edits_for_browser_replay(request):
     from server.browser_messages import native_view, page_view, record_view
     from server.models import (
@@ -291,6 +315,56 @@ async def test_historical_ignored_baseline_stays_private_in_all_browser_message_
         assert response.status_code == 200
         assert "git_ignored_baseline" not in response.text
         assert "private-build-directory" not in response.text
+
+
+@pytest.mark.parametrize("is_error", [True, None, False])
+async def test_saved_claude_diagnostic_survives_browser_projection(export_runtime, is_error):
+    from server.browser_messages import event_view
+
+    db, _, session, client, _, _ = export_runtime
+    body = "Permission denied " * 512
+    metadata = {"request_id": "r", "attempt_id": "a", "tool_call_id": "read",
+                "record": {"version": 1, "source": {"kind": "claude", "session_id": session.claude_session_id}}}
+    await db.append_message(session.id, 0, "assistant", "tool_use", "", tool_name="Read", tool_use_id="read",
+                            tool_input={"file_path": "example"}, runtime_metadata=metadata)
+    await db.append_message(session.id, 1, "tool", "tool_result", body, tool_name="Read", tool_use_id="read",
+                            is_error=is_error, runtime_metadata=metadata)
+    base = f"/api/sessions/{session.id}"
+    current = (await client.get(base + "?view=browser")).json()["messages"][1]
+    history = (await client.get(base + "/messages?before_seq=2&view=browser")).json()["messages"][1]
+    saved = event_view({"type": "tool_result", "session_id": session.id, "seq": 1, "tool": "Read",
+                        "tool_use_id": "read", "output": body, "is_error": is_error, "runtime_metadata": metadata})
+    assert history == current
+    assert saved["output"] == current["content"]
+    if is_error is False:
+        assert current["body_state"] == "preview" and wire_size(current["content"]) <= 8192
+    else:
+        assert current["body_state"] == "inline" and current["content"] == body
+
+
+async def test_saved_tool_text_uses_a_short_browser_preview_and_an_exact_detail(export_runtime):
+    from server.browser_messages import event_view
+
+    db, _, session, client, _, _ = export_runtime
+    body = '结果 "ok"\n' * 1400
+    await db.append_message(session.id, 0, "tool", "tool_result", body, tool_use_id="read", is_error=False)
+    await db.append_message(session.id, 1, "assistant", "text", body)
+    base = f"/api/sessions/{session.id}"
+    snapshot = (await client.get(base + "?view=browser")).json()
+    history = (await client.get(base + "/messages?before_seq=2&view=browser")).json()
+    result, reply = snapshot["messages"]
+    assert history["messages"] == [result, reply]
+    assert result["body_state"] == "preview" and result["detail_ref"] == base + "/messages/0"
+    assert result["content"].endswith("…") and body.startswith(result["content"][:-1])
+    assert wire_size(result["content"]) <= 8192
+    assert reply["content"] == body and reply["body_state"] == "inline"
+    live = {"type": "tool_result", "session_id": session.id, "tool_use_id": "read", "output": body, "is_error": False}
+    assert event_view(live)["output"] == body
+    saved = event_view({**live, "seq": 0})
+    assert saved["output"] == result["content"] and saved["detail_ref"] == result["detail_ref"]
+    assert saved["is_error"] is False and saved["tool_use_id"] == result["tool_use_id"] == "read"
+    assert (await client.get(result["detail_ref"] + "?view=browser")).json()["content"] == body
+    assert (await client.get(base)).json()["messages"][0]["content"] == body
 
 
 @pytest.mark.parametrize("record", ["head_tail_inline", "head_tail_preview", "legacy_preview"])

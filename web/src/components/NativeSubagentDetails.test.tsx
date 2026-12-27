@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef } from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { NativeSubagentDetails } from "./NativeSubagentDetails";
+import { NativeSubagentCard } from "./SubagentCard";
 import { useSessionStore } from "../stores/sessionStore";
 import { handleWsMessage } from "../hooks/useWebSocket";
 import { applyTranscript } from "../lib/transcript";
@@ -19,6 +20,34 @@ beforeEach(() => {
     messageWindows: { s: Symbol("original window") }, lastAppliedSeq: { s: 10 } });
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); });
+
+test("losing a saved reference requires a new request to view the same work's log", async () => {
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", native: {
+    thread_id: "child", turn_id: "turn", root_thread_id: "root", root_turn_id: "root-turn" } };
+  const card = { role: "system", type: "native_subagent", seq: 1, runtime_metadata,
+    tool_input: { native_thread_id: "child", native_turn_id: "turn", task_id: "child", card_id: "card",
+      status: "running", name: "Reader", summary: "Current progress" } } as const;
+  const publish = (identity_unavailable: boolean) =>
+    useSessionStore.setState({ messages: { s: [{ ...card, identity_unavailable }] } });
+  const pending = deferred<Response>();
+  const get = vi.fn((_url: string, _init: RequestInit) => pending.promise);
+  vi.stubGlobal("fetch", get);
+  publish(false);
+  render(<NativeSubagentCard sessionId="s" row={card} />);
+  fireEvent.click(screen.getByRole("button", { name: /Reader/ }));
+  expect(get).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText("View saved log"));
+  expect(screen.getByText("Back to summary")).toBeVisible();
+  act(() => publish(true));
+  expect(get.mock.calls[0][1].signal?.aborted).toBe(true);
+  expect(screen.getByText(/No saved reference/)).toBeVisible();
+  act(() => publish(false));
+  await act(async () => pending.resolve(respond(page("Old log"))));
+  expect(screen.queryByText("Old log")).toBeNull();
+  expect(screen.getByText("Current progress")).toBeVisible();
+  expect(screen.getByText("View saved log")).toBeVisible();
+  expect(get).toHaveBeenCalledTimes(1);
+});
 
 // A layout-time snapshot of the public reader catches stale content before
 // passive effects can hide it. No reader internals are exposed to the test.
@@ -309,6 +338,33 @@ test("reconnect keeps the selected 51st item beyond the refreshed first page wit
   expect(fetch.mock.calls[2][0]).toContain("after_seq=50");
   expect(screen.getByText("Detail 51").firstChild).toBe(selected);
   expect(document.getSelection()?.toString()).toBe("51");
+});
+
+test("a shorter reconnect page checks the previously read range before allowing continuation", async () => {
+  const runtime_metadata = { request_id: "r", attempt_id: "a", native: {
+    thread_id: "child", turn_id: "turn", root_thread_id: "root", root_turn_id: "root-turn" } };
+  const owner = nativeWorkKey(runtime_metadata, "child", "turn");
+  useSessionStore.setState({ messages: { s: [{ role: "assistant", type: "text", seq: 1, content: "Anchor", runtime_metadata }] } });
+  const data = (seq: number, text: string, has_more = true) => {
+    const saved = page(text, 1, seq);
+    return respond({ ...saved, child: { ...saved.child, runtime_metadata }, has_more });
+  };
+  const fetch = vi.fn().mockResolvedValueOnce(data(2, "First")).mockResolvedValueOnce(data(4, "Second"))
+    .mockResolvedValueOnce(data(2, "First")).mockResolvedValueOnce(data(3, "Missing item"))
+    .mockResolvedValueOnce(data(4, "Second")).mockResolvedValueOnce(data(5, "Later", false));
+  vi.stubGlobal("fetch", fetch);
+  render(<NativeSubagentDetails sessionId="s" anchorSeq={1} owner={owner} requireNativeReference />);
+  fireEvent.click(await screen.findByText("More saved items"));
+  await screen.findByText("Second");
+  await act(async () => {
+    useSessionStore.getState().setConnected(false);
+    useSessionStore.getState().setConnected(true);
+  });
+  expect(fetch.mock.calls.slice(3).map(([url]) => new URL(url, document.baseURI).searchParams.get("after_seq"))).toEqual(["2", "3"]);
+  expect(screen.getByText("Missing item")).toBeVisible();
+  fireEvent.click(screen.getByText("More saved items"));
+  expect(await screen.findByText("Later")).toBeVisible();
+  expect(fetch.mock.calls[5][0]).toContain("after_seq=4");
 });
 
 test("reconnect preserves the verified detail selection while retiring the previous read", async () => {

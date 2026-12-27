@@ -151,6 +151,7 @@ it("keeps the verified work detail while the full card record reader retires thr
   }));
   const view = render(<MessageBubble sessionId="s" message={projectedWork("s")} />);
   fireEvent.click(view.container.querySelector<HTMLButtonElement>(".subagent-summary-row")!);
+  fireEvent.click(view.getByText("View saved log"));
   const loadedDetail = await view.findByText("Native detail 11");
   expect(loadedDetail).toBeVisible();
   const shell = view.container.querySelector(".subagent-card");

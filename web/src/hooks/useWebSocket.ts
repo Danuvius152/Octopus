@@ -518,7 +518,6 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
 
 export function useWebSocket() {
   const wsRef = useRef<WebSocket | null>(null);
-  const reconnectTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const token = useSessionStore((s) => s.token);
   const accountGeneration = useSessionStore((s) => s.accountGeneration);
   const dispatchGeneration = useSessionStore((s) => s.dispatchGeneration);
@@ -556,6 +555,18 @@ export function useWebSocket() {
     if (!token) return;
     const pendingSubmissions = submissions.current;
     const pendingControls = controls.current;
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+
+    function retry() {
+      if (reconnectTimer === undefined) return;
+      clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
+      if (getState().accountGeneration === accountGeneration && getState().token === token) connect();
+    }
+
+    function resume() {
+      if (document.visibilityState === "visible") retry();
+    }
 
     function connect() {
       if (wsRef.current?.readyState === WebSocket.OPEN ||
@@ -571,7 +582,6 @@ export function useWebSocket() {
         schedules.connect({ socket: ws, accountGeneration });
         void connectorInstallations.confirm();
         sessionList.connect({ socket: ws, accountGeneration });
-        if (reconnectTimer.current) clearTimeout(reconnectTimer.current);
 
         // Re-fetch state after reconnect
         const snapshotStart = getState();
@@ -605,7 +615,7 @@ export function useWebSocket() {
           getState().setToken("");
           return;
         }
-        reconnectTimer.current = setTimeout(connect, 3000);
+        reconnectTimer = setTimeout(retry, 3000);
       };
 
       ws.onerror = () => {
@@ -645,8 +655,13 @@ export function useWebSocket() {
     }
 
     connect();
+    document.addEventListener("visibilitychange", resume);
+    window.addEventListener("online", resume);
 
     return () => {
+      document.removeEventListener("visibilitychange", resume);
+      window.removeEventListener("online", resume);
+      clearTimeout(reconnectTimer);
       for (const pending of pendingSubmissions.values()) {
         pending.finish({ accepted: false, state: "unknown", message: "Admission was not confirmed. Retry confirmation with the same submission identity." });
       }
@@ -655,8 +670,6 @@ export function useWebSocket() {
         pending.finish({ accepted: false, state: "unknown", message: "Command delivery was not confirmed. Refresh the conversation before trying again." });
       }
       pendingControls.clear();
-      if (reconnectTimer.current) clearTimeout(reconnectTimer.current);
-      reconnectTimer.current = undefined;
       if (wsRef.current) applications.disconnect({ socket: wsRef.current, accountGeneration });
       if (wsRef.current) schedules.disconnect({ socket: wsRef.current, accountGeneration });
       if (wsRef.current) sessionList.disconnect({ socket: wsRef.current, accountGeneration });

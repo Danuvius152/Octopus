@@ -7,6 +7,7 @@ import { BgTaskChip } from "../components/BgTaskChip";
 import { SessionAuxiliaryNotice } from "../components/SessionAuxiliaryNotice";
 import { loadBgTaskSnapshot, loadSessionSnapshot } from "../lib/hydrateSession";
 import { deferred } from "../test-support/deferred";
+import { decodeWsEvent } from "../lib/wsEvents";
 import { useWebSocket } from "./useWebSocket";
 
 
@@ -15,13 +16,13 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("reconnects after overflow and reloads the result, tasks, questions and paused queue", async () => {
+it("reconnects on foreground return after overflow and reloads the result, tasks, questions and paused queue", async () => {
   vi.useFakeTimers();
   Socket.reset(0);
   vi.stubGlobal("WebSocket", Socket);
   const sid = "overflow-session";
   const outcome = {
-    kind: "outcome", operation: "message", request_id: "selected-request", status: "completed", message: "Finished",
+    kind: "outcome", operation: "message", request_id: "selected-request", status: "success", message: "Finished",
     recovery: { transient: 0, idle: 0, stale_session: 0, premature_exit: 0 },
   };
   const dispatch = {
@@ -60,7 +61,8 @@ it("reconnects after overflow and reloads the result, tasks, questions and pause
     act(() => {
       first.readyState = 3;
       first.onclose?.({ code: 1013 });
-      vi.advanceTimersByTime(3000);
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("online"));
     });
     expect(useSessionStore.getState().token).toBe("account-bearer");
     expect(Socket.instances).toHaveLength(2);
@@ -80,7 +82,9 @@ it("reconnects after overflow and reloads the result, tasks, questions and pause
     expect(state.pendingQuestions[sid]).toEqual([question]);
     expect(state.bgTasks[sid]).toEqual([task]);
     expect(state.delegations[sid]).toEqual([delegation]);
-    act(() => reconnected.onmessage?.({ data: JSON.stringify({ type: "result", session_id: sid, seq: 2, content: outcome }) }));
+    const replay = { type: "result", session_id: sid, seq: 2, terminal: true, content: outcome };
+    expect(decodeWsEvent(replay).kind).toBe("event");
+    act(() => reconnected.onmessage?.({ data: JSON.stringify(replay) }));
     expect(useSessionStore.getState().messages[sid].filter((m) => m.type === "result")).toHaveLength(1);
   } finally {
     hook.unmount();

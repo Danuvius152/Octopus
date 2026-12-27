@@ -56,7 +56,8 @@ describe("SubagentCard", () => {
     expect(container.querySelector(".subagent-description")?.textContent).toBe(
       "searching the repo"
     );
-    // Counters climb while it works — the reason to keep watching.
+    expect(container.querySelector(".subagent-meta")).toBeNull();
+    fireEvent.click(screen.getByRole("button"));
     expect(container.querySelector(".subagent-meta")?.textContent).toContain(
       "3 tools"
     );
@@ -71,15 +72,14 @@ describe("SubagentCard", () => {
       status: "completed", steps: ["Read notes"], tool_uses: 1, duration_ms: 25, tokens: 31, summary: "Token found",
     })]);
     const { container } = render(<NativeSubagentCard sessionId="s1" row={entry}
-      parent={{ type: "tool_use", role: "assistant", tool_name }} />);
+      parent={{ type: "tool_use", role: "assistant", tool_name, tool_input: { description: "Find token" } }} />);
     const toggle = screen.getByRole("button");
-    expect(toggle.textContent).toMatch(/Explore.*done.*1 tool.*31 tokens.*25ms/);
-    expect(container.querySelector(".subagent-description")).toHaveTextContent("done");
-    expect(screen.queryByText("searching the repo")).toBeNull();
-    expect(screen.getByText("Parent call: started · Child work: completed")).toBeVisible();
+    expect(toggle.textContent).toMatch(/Explore.*Find token.*Completed/);
+    expect(screen.queryByText(/Parent call:/)).toBeNull();
     expect(screen.getByText("Token found").closest("p")).toHaveClass("line-clamp-2");
     fireEvent.click(toggle);
-    expect(container.querySelector(".subagent-detail")?.textContent).toMatch(/answer.*Token found.*Read notes.*brief.*find the token/);
+    expect(screen.getByText("Parent call: started · Child work: completed")).toBeVisible();
+    expect(container.querySelector(".subagent-detail")?.textContent).toMatch(/Answer.*Token found.*Read notes.*1 tool.*31 tokens.*25ms.*brief.*find the token/);
   });
 
   it("keeps the task, status and known zero usage ahead of the Codex output", () => {
@@ -89,10 +89,11 @@ describe("SubagentCard", () => {
     render(<NativeSubagentCard sessionId="s1" row={entry}
       parent={{ type: "tool_use", role: "assistant", tool_name: "subagent:spawn_agent" }} />);
     const toggle = screen.getByRole("button");
-    expect(toggle.textContent).toMatch(/Explore.*searching the repo.*done.*0 tools.*0 tokens.*0ms/);
+    expect(toggle.textContent).toMatch(/Explore.*find the token.*Completed · No confirmed answer yet/);
     expect(screen.queryByText(/Parent call:/)).toBeNull();
     fireEvent.click(toggle);
-    expect(screen.getByText("Output")).toBeVisible();
+    expect(screen.getByText(/0 tools.*0 tokens.*0ms/)).toBeVisible();
+    expect(screen.getByText("Observed output")).toBeVisible();
     expect(screen.getByText("Original task")).toBeVisible();
   });
 
@@ -132,9 +133,9 @@ describe("SubagentCard", () => {
     fireEvent.click(container.querySelector(".subagent-summary-row")!);
     const steps = container.querySelectorAll(".subagent-step");
     expect([...steps].map((s) => s.textContent)).toEqual([
-      "1Searching the web",
-      "2Fetching bestbuy.com",
-      "3Reading the spec",
+      "Searching the web",
+      "Fetching bestbuy.com",
+      "Reading the spec",
     ]);
   });
 
@@ -145,8 +146,8 @@ describe("SubagentCard", () => {
         parent={codex ? { type: "tool_use", role: "assistant", tool_name: "subagent:spawn_agent" } : undefined} />
     );
     expect(container.querySelector(".subagent-failed")).toBeTruthy();
-    expect(container.querySelector(".subagent-description")).toHaveTextContent(codex ? "searching the repo" : "failed");
-    if (codex) expect(container.querySelector(".subagent-status")).toHaveTextContent("failed");
+    expect(container.querySelector(".subagent-description")).toHaveTextContent(codex ? "find the token" : "searching the repo");
+    expect(container.querySelector(".subagent-status")).toHaveTextContent("Failed");
   });
 
   it("keeps unfinished evidence readable and identifies a user interruption", () => {
@@ -155,7 +156,7 @@ describe("SubagentCard", () => {
       steps: ["Opened the file", "Compared the references"],
     })]);
     const { container } = render(<NativeSubagentCard sessionId="s1" row={entry} />);
-    expect(screen.getByText("interrupted")).toBeTruthy();
+    expect(screen.getByText("Interrupted")).toBeTruthy();
     expect(screen.getByText("Stopped by you")).toBeTruthy();
     expect(screen.getByText("Partial evidence")).toBeTruthy();
     expect(container.querySelector(".subagent-spinner")).toBeNull();
@@ -174,7 +175,7 @@ describe("SubagentCard", () => {
   ] as const)("shows %s accurately for %s", (status, stop_reason, label, explanation) => {
     useSessionStore.getState().setSubagents("s1", [run({ status, stop_reason })]);
     const { container } = render(<NativeSubagentCard sessionId="s1" row={entry} />);
-    expect(screen.getByText(label)).toBeTruthy();
+    expect(screen.getByText(label[0].toUpperCase() + label.slice(1))).toBeTruthy();
     if (explanation) expect(screen.getByText(explanation)).toBeTruthy();
     expect(container.querySelector(".subagent-spinner")).toBeNull();
     expect(container.querySelector(".text-success")).toBeNull();

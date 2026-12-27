@@ -50,7 +50,7 @@ test("names a wait receipt without calling it the helper result", () => {
   expect(screen.getByRole("button")).toHaveTextContent("Wait for assistants · Returned");
 });
 
-test("collected native helper body appears in its card after refresh with its actual completion", () => {
+test.each([true, false])("refreshed helper completion distinguishes a confirmed final from observed output (final=%s)", final => {
   const observed = { request_id: "r", attempt_id: "a", native: {
     thread_id: "child", turn_id: "t", root_thread_id: "root", root_turn_id: "rt",
   } };
@@ -58,7 +58,7 @@ test("collected native helper body appears in its card after refresh with its ac
     { role: "system", type: "native_subagent", seq: 1, runtime_metadata: observed,
       tool_input: { task_id: "child", card_id: "c", name: "/root/reviewer", status: "running", native_thread_id: "child", native_turn_id: "t" } },
     { role: "assistant", type: "text", seq: 2, content: "Helper result",
-      runtime_metadata: { ...observed, native: { ...observed.native, item_id: "answer" } } },
+      runtime_metadata: { ...observed, native: { ...observed.native, item_id: "answer", ...(final && { phase: "final_answer" }) } } },
     { role: "system", type: "native_subagent", seq: 3, runtime_metadata: observed,
       tool_input: { task_id: "child", card_id: "c", status: "completed", native_thread_id: "child", native_turn_id: "t" } },
     { role: "assistant", type: "text", seq: 4, content: "Root result" },
@@ -66,11 +66,12 @@ test("collected native helper body appears in its card after refresh with its ac
   const messages = nativeChatMessages(useSessionStore.getState().messages.s);
   const { container } = render(<>{messages.map((message) => <MessageBubble key={message.seq} message={message} sessionId="s" />)}</>);
   expect(container.querySelectorAll(".subagent-card")).toHaveLength(1);
-  expect(screen.getByText("helper finished")).toBeInTheDocument();
+  expect(screen.getByText(final ? "Completed" : "Completed · No confirmed answer yet")).toBeVisible();
   expect(screen.getByText("Root result")).toBeInTheDocument();
-  expect(screen.getAllByText("Helper result")).toHaveLength(1);
+  expect(screen.queryAllByText("Helper result")).toHaveLength(final ? 1 : 0);
   fireEvent.click(screen.getByRole("button", { name: /reviewer/ }));
-  expect(screen.getByText("Helper result")).toBeInTheDocument();
+  expect(screen.getByText(final ? "Result" : "Observed output")).toBeVisible();
+  expect(screen.getByText("Helper result")).toBeVisible();
 });
 
 test("the existing snapshot supplies an active card when the loaded window has only tool output", () => {
@@ -84,10 +85,12 @@ test("the existing snapshot supplies an active card when the loaded window has o
   const rows = nativeChatMessages([{ role: "tool", type: "tool_result", seq: 12, content: "Saved tool output" }],
     Object.values(store.subagents.s));
   render(<>{rows.map((row) => <MessageBubble key={row.seq ?? "snapshot"} sessionId="s" message={row} />)}</>);
-  expect(screen.getByText("/root/cached")).toBeInTheDocument();
+  expect(screen.getByText("cached")).toBeVisible();
+  expect(screen.queryByText("/root/cached")).toBeNull();
   expect(screen.getByText("working")).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: /cached/ }));
-  expect(screen.queryByText("Agent path")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: /cached.*Running/ }));
+  expect(screen.getByText("Agent path")).toBeVisible();
+  expect(screen.getByText("/root/cached")).toBeVisible();
   expect(screen.queryByText("Original task")).toBeNull();
-  expect(screen.queryByText("helper finished")).not.toBeInTheDocument();
+  expect(screen.getByText("Running")).toBeVisible();
 });

@@ -1,15 +1,35 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useState, type ReactNode } from "react";
+import { TranscriptOutputLayout } from "./chatOutputVisibility";
 import { useSessionStore, type Message, type ToolHistoryReadScope } from "../stores/sessionStore";
 import { normalizeMessage, type MessageInput } from "../lib/turnOutcome";
 import { hasVerifiedToolOpening, isVersionedToolOpening, savedToolRowKey, versionedToolOrigin, withFullToolRecords, withSavedToolContexts } from "../lib/versionedTool";
-import { MessageDetails, SavedMessageRecord, messageUrl, parseSavedMessage, useSavedRead } from "./MessageDetails";
+import { MessageDetails, SavedMessageRecord, messageUrl, parseSavedMessage, useSavedRead, useStepDetail } from "./MessageDetails";
+import type { StepReader } from "./transcriptExpansion";
+import { SavedHistoryContext } from "./transcriptDetails";
 
-function SavedToolUpdate({ sessionId, row, onBody }: {
+// Mounted only by the opened step. One update may supply multiple missing fields.
+function StepUpdate({ sessionId, row, onBody, reuseStep }: {
+  reuseStep?: StepReader;
+  sessionId: string; row: Message; onBody: (seq: number, body: MessageInput | null) => void;
+}) {
+  const { body, busy, load, error, reload } = useStepDetail(sessionId, reuseStep?.open === false ? undefined : row, reuseStep?.reuse);
+  const reuse = reuseStep?.reuse;
+  useEffect(() => {
+    if (body) onBody(row.seq!, body);
+    return () => { if (body && reuse) onBody(row.seq!, null); };
+  }, [row.seq, body, onBody, reuse]);
+  if (error) return <p role="alert">{error} <button type="button" className="step-action underline" onClick={load}>Retry saved update</button></p>;
+  if (reload && !busy) return <button type="button" className="step-action underline" onClick={load}>Reload full content</button>;
+  return busy ? <p role="status">Loading saved update…</p> : null;
+}
+
+function SavedToolUpdate({ sessionId, row, onBody, reuseStep }: {
+  reuseStep?: StepReader;
   sessionId: string; row: Message; onBody: (seq: number, body: MessageInput | null) => void;
 }) {
   const seq = row.seq!;
   const display = useCallback((body: MessageInput | null) => onBody(seq, body), [onBody, seq]);
-  return <MessageDetails sessionId={sessionId} message={row} onBody={display} toolRecord={row}>
+  return <MessageDetails sessionId={sessionId} message={row} onBody={display} toolRecord={row} step={reuseStep}>
     {(body) => {
       const saved = { ...body };
       delete saved.tool_context;
@@ -20,6 +40,8 @@ function SavedToolUpdate({ sessionId, row, onBody }: {
 }
 
 interface Props {
+  reuseStep?: StepReader;
+  step?: boolean;
   sessionId: string; message: Message; children: (projected: Message, updates: ReactNode) => ReactNode;
 }
 
@@ -37,6 +59,7 @@ function ToolContextRead({ sessionId, anchor, onContext }: {
   sessionId: string; anchor: Message; onContext: (seq: number, value: ContextRead | null) => void;
 }) {
   const anchorSeq = anchor.seq!;
+  const saveHistoryContext = useContext(SavedHistoryContext);
   const anchorKey = savedToolRowKey(anchor);
   const origin = versionedToolOrigin(anchor.runtime_metadata);
   const parse = useCallback((value: unknown) => {
@@ -60,14 +83,15 @@ function ToolContextRead({ sessionId, anchor, onContext }: {
     const scope = publicationScope();
     if (!body || !scope) return;
     onContext(anchorSeq, { body, publicationScope });
-    useSessionStore.getState().attachToolContext(sessionId, body, scope);
+    if (saveHistoryContext) saveHistoryContext(body);
+    else useSessionStore.getState().attachToolContext(sessionId, body, scope);
     return () => onContext(anchorSeq, null);
-  }, [body, sessionId, publicationScope, onContext, anchorSeq]);
+  }, [body, sessionId, publicationScope, onContext, anchorSeq, saveHistoryContext]);
   if (error) return <p role="alert">{error} <button type="button" onClick={load}>Retry saved tool history</button></p>;
   return anchor.tool_context_deferred && !body ? <p role="status">Loading earlier saved tool fields…</p> : null;
 }
 
-function ToolUpdateReader({ sessionId, message, children }: Props) {
+function ToolUpdateReader({ sessionId, message, children, step, reuseStep }: Props) {
   const account = useSessionStore((state) => state.accountGeneration);
   const window = useSessionStore((state) => state.messageWindows[sessionId]);
   const [contexts, setContexts] = useState(() => new Map<number, ContextRead>());
@@ -87,6 +111,11 @@ function ToolUpdateReader({ sessionId, message, children }: Props) {
     if (first) anchors.push(first);
   }
   const [detail, setDetail] = useState<{ account: number; window: typeof window; bodies: Map<number, Message> }>();
+  const onOutputLayout = useContext(TranscriptOutputLayout);
+  useLayoutEffect(() => {
+    // A field can replace a placeholder without changing the measured height.
+    if (step && detail?.bodies.size) onOutputLayout?.();
+  }, [step, detail, onOutputLayout]);
   const onBody = useCallback((seq: number, body: MessageInput | null) => {
     setDetail((previous) => {
       const current = previous?.account === account && previous.window === window ? previous : undefined;
@@ -103,12 +132,14 @@ function ToolUpdateReader({ sessionId, message, children }: Props) {
   }
   const call = withSavedToolContexts(message, currentContexts);
   const coveredThrough = call.tool_records?.filter((row) => row.tool_context_complete).at(-1)?.seq ?? -1;
-  const projected = detail?.account === account && detail.window === window
+  const projected = reuseStep?.open !== false && detail?.account === account && detail.window === window
     ? withFullToolRecords(call, detail.bodies.values()) : call;
   const updates = call.tool_records?.filter((row) => row.type === "tool_patch" && row.body_state === "preview"
     && row.seq !== undefined && row.seq !== call.seq);
   return <>
-    {children(projected, updates?.map((row) => <SavedToolUpdate key={row.seq} sessionId={sessionId} row={row} onBody={onBody} />))}
+    {children(projected, updates?.map((row) => step && row.tool_patch_omitted?.some(field => call.tool_writers?.[field] === row)
+      ? <StepUpdate key={row.seq} sessionId={sessionId} row={row} onBody={onBody} reuseStep={reuseStep} />
+      : <SavedToolUpdate key={row.seq} sessionId={sessionId} row={row} onBody={onBody} reuseStep={reuseStep} />))}
     {anchors.filter((anchor) => anchor.seq! >= coveredThrough)
       .map((anchor) => <ToolContextRead key={savedToolRowKey(anchor)} sessionId={sessionId} anchor={anchor} onContext={onContext} />)}
   </>;

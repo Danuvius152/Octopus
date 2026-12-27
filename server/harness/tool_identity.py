@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..models import RuntimeMetadata, ToolReceipt
+from ..runtime_records import ClaudeRecordSource
 from .events import AcpToolSettlement, ChildToolCall, HarnessEvent, SubagentUpdate
 
 type ToolKey = str | tuple[str, str, str, str, str | None]
@@ -35,6 +36,9 @@ class _CapturedCall:
     child_targets: dict[str, RuntimeMetadata | None] | None = None
     child_tool_conflict: bool = False
     result_seen: bool = False
+    # Claude settlements carry only a tool ID. Retain the root attribution
+    # of the matched opener, including when a held process reports it later.
+    claude_source: ClaudeRecordSource | None = None
 
     @property
     def has_child_capture(self) -> bool:
@@ -172,6 +176,7 @@ class ToolIdentityTracker:
         self._original_spawns: dict[str, _ChildRun] = {}
         # String IDs share the child tool namespace within the original attempt.
         self._closed_tool_ids: dict[str, None] = {}
+        self._tool_ids_truncated = False
         self._child_result_frame: ChildToolCall | None = None
         self._pending_result_updates: set[str] = set()
 
@@ -180,6 +185,7 @@ class ToolIdentityTracker:
             self._attempt_id = attempt_id
             self._calls.clear()
             self._closed_tool_ids.clear()
+            self._tool_ids_truncated = False
             self._child_result_frame = None
             self._pending_result_updates.clear()
 
@@ -207,6 +213,8 @@ class ToolIdentityTracker:
         if frame is None or not event.observed_children:
             self._calls.pop(raw_id, None)
         identity = captured.identity
+        if captured.claude_source is not None:
+            event.observation_source = captured.claude_source
         name = event.tool_name if event.tool_call_id is not None else captured.name
         if isinstance(event, AcpToolSettlement):
             receipt, event.receipt_candidate = event.receipt_candidate, None
@@ -364,6 +372,10 @@ class ToolIdentityTracker:
             # An unsolicited reuse cannot claim a result belonging to an old
             # pending call merely because the provider repeats its raw ID.
             self._calls.pop(event.tool_use_id, None)
+            # Without a bound attempt there is no captured call to protect.
+            # Let the first result close the ID so its child status survives.
+            if self._attempt_id is not None:
+                self._closed_tool_ids[event.tool_use_id] = None
         elif event.type == "tool_result":
             self._resolve_result(event)
         self._resolve_child(event)
@@ -402,10 +414,23 @@ class ToolIdentityTracker:
                 )
         elif raw and event.type in ("tool_use", "question_request"):
             if event.type == "tool_use" or raw not in self._calls:
+                identity = RuntimeMetadata(request_id=request_id, attempt_id=attempt_id,
+                                           tool_call_id=event.tool_call_id or uuid.uuid4().hex, native=native)
+                if (isinstance(raw, str) and event.tool_call_id is None and child_tool is None
+                        and (self._tool_ids_truncated or raw in self._calls or raw in self._closed_tool_ids)):
+                    # A provider ID alone cannot distinguish a late result from a
+                    # new one, even within one input (including root/child reuse).
+                    # Keep a distinct opening, but retire the alias for this attempt.
+                    self._calls.pop(raw, None)
+                    self._closed_tool_ids[raw] = None
+                    if event.opens_child or raw in self._spawn_claims:
+                        self._spawn_claims[raw] = None
+                    event.runtime_metadata = identity.model_dump()
+                    return True
                 self._calls[raw] = _CapturedCall(
-                    RuntimeMetadata(request_id=request_id, attempt_id=attempt_id,
-                                    tool_call_id=event.tool_call_id or uuid.uuid4().hex, native=native),
+                    identity,
                     event.tool_name, self._capture_child_targets(child_tool),
+                    claude_source=event.observation_source if isinstance(event.observation_source, ClaudeRecordSource) else None,
                 )
                 if raw in self._spawn_claims:
                     self._spawn_claims[raw] = None
@@ -436,6 +461,10 @@ class ToolIdentityTracker:
             while len(index) > limit:
                 index.pop(next(iter(index)))
 
+        # After eviction, absence no longer proves a new raw ID is unique.
+        # Existing retained calls can still settle under their captured identity.
+        if len(self._calls) > limit or len(self._closed_tool_ids) > limit:
+            self._tool_ids_truncated = True
         trim(self._calls)
         trim(self._children)
         trim(self._spawn_claims)

@@ -2,11 +2,14 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { Profiler } from "react";
 import { VirtuosoMockContext } from "react-virtuoso";
 import * as streamingText from "../hooks/useStreamingTextNode";
+import { deferred } from "../test-support/deferred";
 import { ChatTranscript } from "./ChatTranscript";
+import { matchTranscriptTransfers, recordTranscriptOutput, emptyPausedOutput } from "./chatOutputVisibility";
 import { mockChatViewport } from "./chatViewport.test-support";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { components } from "../api/contracts";
 import { NativeSubagentCard } from "./SubagentCard";
+import { shortToolAction, toolResultPresentation } from "./toolResultPresentation";
 import { applySessionSnapshot } from "../lib/hydrateSession";
 import * as nativeOutput from "../lib/nativeOutput";
 import { useSessionStore, type Message, type SubagentRun } from "../stores/sessionStore";
@@ -27,6 +30,36 @@ beforeEach(() => {
   useSessionStore.getState().setActiveAttempt("session", { request_id: "request", attempt_id: "attempt" });
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+it("only opens history on request and retires it on return or a same-key window replacement", async () => {
+  const replies: ((response: Response) => void)[] = [];
+  const get = vi.fn((_url: string, _init: RequestInit) => {
+    const { promise, resolve } = deferred<Response>();
+    replies.push(resolve);
+    return promise;
+  });
+  vi.stubGlobal("fetch", get);
+  render(<NativeSubagentCard sessionId="session" cardId="card-0" />);
+  const toggle = screen.getByRole("button", { name: /Child 0/ });
+  fireEvent.click(toggle);
+  expect(get).not.toHaveBeenCalled();
+  const log = () => screen.getByRole("button", { name: "View saved log" });
+  fireEvent.click(log());
+  expect(screen.queryByText("Saved child 0")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Back to summary" }));
+  expect(get.mock.calls[0][1].signal?.aborted).toBe(true);
+  expect(toggle).toHaveAttribute("aria-expanded", "true");
+  expect(log()).toHaveFocus();
+  fireEvent.click(log());
+  act(() => useSessionStore.setState({ messageWindows: { session: Symbol("replacement") } }));
+  expect(get.mock.calls[1][1].signal?.aborted).toBe(true);
+  await act(async () => replies.forEach(resolve => resolve(Response.json({ anchor_seq: 0,
+    child: { ...saved()[0].tool_input, runtime_metadata: identity(0) },
+    messages: [{ role: "assistant", type: "text", content: "Old history", seq: 2 }] }))));
+  expect(get).toHaveBeenCalledTimes(2);
+  expect(screen.queryByText("Old history")).toBeNull();
+  expect(screen.queryByText("Back to summary")).toBeNull();
+});
 
 it("keeps expanded command audit rows and selection when a newly linked call precedes the cursor", async () => {
   const store = useSessionStore.getState();
@@ -133,7 +166,7 @@ it("shows a cancelled dispatch without claiming the child stopped when the tool 
     tool_input: { card_id: "call", tool_call_id: "call", task_id: "call", name: "Reader", status: "cancelled" } };
   useSessionStore.getState().setMessages("session", [row]);
   render(<NativeSubagentCard sessionId="session" row={row} />);
-  expect(screen.getByRole("button", { name: /Reader.*Dispatch cancelled.*Child unconfirmed/ })).toBeVisible();
+  expect(screen.getByRole("button", { name: /Reader.*Dispatch cancelled/ })).toBeVisible();
 });
 
 it("does not treat invocation metadata inside a saved card payload as browser provenance", () => {
@@ -142,7 +175,7 @@ it("does not treat invocation metadata inside a saved card payload as browser pr
     tool_input: { card_id: "legacy", tool_call_id: "legacy", task_id: "legacy", name: "Helper",
       status: "unknown", acp_subagent_invocation: true } }]);
   render(<NativeSubagentCard sessionId="session" cardId="legacy" />);
-  fireEvent.click(screen.getByRole("button", { name: /Helper.*unconfirmed/ }));
+  fireEvent.click(screen.getByRole("button", { name: /Helper.*Unconfirmed/ }));
   expect(screen.queryByText(/Local transcript supplement is unavailable/)).not.toBeInTheDocument();
 });
 
@@ -156,8 +189,114 @@ it.each(["same page", "older page"])("does not inherit invocation provenance acr
   useSessionStore.getState().setMessages("session", mode === "same page" ? [first, second] : [second]);
   render(<NativeSubagentCard sessionId="session" row={second} />);
   if (mode === "older page") act(() => useSessionStore.getState().setMessages("session", [first, second]));
-  fireEvent.click(screen.getByRole("button", { name: /Current helper.*unconfirmed/ }));
+  fireEvent.click(screen.getByRole("button", { name: /Current helper.*Unconfirmed/ }));
   expect(screen.queryByText(/Local transcript supplement is unavailable/)).not.toBeInTheDocument();
+});
+
+it.each(["live", "reload"])("checks the ACP sender after replacements and appends, without inferring a final (%s)", mode => {
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "child", root_session_id: "root" },
+    work: { card_id: "inspector" },
+  } };
+  const status = (seq: number, status: string): Message => ({ seq, role: "system", type: "native_subagent",
+    runtime_metadata, tool_input: { task_id: "child", card_id: "inspector", name: "Inspector", status } });
+  const part = (seq: number, message_id: string, content: string, patch?: object): Message => ({
+    seq, role: "system", type: "text", runtime_metadata, content,
+    tool_input: { acp_session_message: { message_id, mode: patch ? "patch" : "append", ...patch } },
+  });
+  const child = { sender_session_id: "child", recipient_session_id: "root", replace_content: true };
+  const rows = [status(1, "running"), part(2, "a", "Replaced", child),
+    part(3, "a", "Checking", { replace_content: true }), part(4, "a", " notes"),
+    part(5, "b", "Parent instruction", { sender_session_id: "root", recipient_session_id: "child", replace_content: true }),
+    part(6, "b", " continued"), part(7, "c", "Unknown", child), part(8, "c", "", { sender_session_id: null }),
+    part(9, "d", "Unattributed"), status(10, "completed")];
+  const store = useSessionStore.getState();
+  store.setMessages("session", mode === "live" ? [rows[0]] : rows);
+  const get = vi.fn();
+  vi.stubGlobal("fetch", get);
+  const { container } = render(<NativeSubagentCard sessionId="session" row={rows[0]} />);
+  if (mode === "live") for (const row of rows.slice(1)) act(() => { store.addMessage("session", row); });
+  expect(screen.getByText("Completed · No confirmed answer yet")).toBeVisible();
+  expect(screen.queryByText("Checking notes")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: /Inspector/ }));
+  expect(screen.getByText("Observed output")).toBeVisible();
+  expect(container.querySelector(".subagent-summary")?.textContent).toBe("Checking notes");
+  expect(screen.queryByText(/^(Answer|Result)$/)).toBeNull();
+  expect(get).not.toHaveBeenCalled();
+});
+
+it.each(["mcp__shop__inspect", "run_command"])("uses command evidence for %s exit codes", tool_name => {
+  const result: Message = { role: "tool", type: "tool_result", seq: 2, tool_name, content: "",
+    tool_input: { acp_output: "raw_output", _acp: { status: "completed" } }, tool_raw_output: { exit_code: 17 },
+    runtime_metadata: { request_id: "request", attempt_id: "attempt", record: { version: 1,
+      source: { kind: "acp", session_id: "child", root_session_id: "root" }, work: { card_id: "work" } } } };
+  expect(toolResultPresentation(result).errored).toBe(tool_name === "run_command");
+  expect(shortToolAction(result).outcome).toBe(tool_name === "run_command" ? "Failed · Exit 17" : undefined);
+});
+
+it("keeps the effective ACP selection across prepend and shows the latest append across messages", () => {
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "child", root_session_id: "root" },
+    work: { card_id: "reader" },
+  } };
+  const part = (seq: number, message_id: string, content: string, append = false): Message => ({
+    seq, role: "system", type: "text", runtime_metadata, content, tool_input: { acp_session_message: {
+      message_id, mode: append ? "append" : "patch", replace_content: !append, sender_session_id: "child" } },
+  });
+  const rows: Message[] = [{ seq: 2, type: "native_subagent", role: "system", runtime_metadata,
+    tool_input: { task_id: "child", card_id: "reader", name: "ACP child session", status: "running" } },
+    part(3, "a", "Selected"), part(4, "b", "Second")];
+  const store = useSessionStore.getState();
+  store.setMessages("session", []);
+  store.installTranscript("session", { messages: rows, high: 4, oldestSeq: 2, hasMore: true });
+  render(<NativeSubagentCard sessionId="session" row={rows[0]} />);
+  const toggle = screen.getByRole("button");
+  fireEvent.click(toggle);
+  const node = screen.getByText("Selected").firstChild!;
+  const selection = document.getSelection()!;
+  selection.setBaseAndExtent(node, 0, node, 8);
+  try {
+    const before = useSessionStore.getState();
+    act(() => { expect(store.prependMessages("session", [part(1, "a", "Superseded")], 1, false,
+      { beforeSeq: 2, window: before.messageWindows.session })).toEqual({ state: "merged", added: 1 }); });
+    const state = useSessionStore.getState();
+    const pending = emptyPausedOutput();
+    recordTranscriptOutput(pending, "session", state, before, matchTranscriptTransfers("session", state, before));
+    expect(pending.helpers.size).toBe(0);
+    expect(selection.toString()).toBe("Selected");
+    expect(screen.getByText("Selected").firstChild).toBe(node);
+  } finally { selection.removeAllRanges(); }
+  fireEvent.click(toggle);
+  act(() => { expect(store.addMessage("session", part(5, "a", " again", true))).toBe(true); });
+  expect(screen.getByText("Selected again")).toBeVisible();
+  expect(toggle).toHaveTextContent("Sub-agent");
+  act(() => { store.addMessage("session", { ...rows[0], seq: 6, tool_input: { ...rows[0].tool_input,
+    status: "failed", stop_reason: "max_tokens" } }); });
+  expect(screen.getByText("Token limit reached")).toBeVisible();
+});
+
+it("measures only new characters of attributed ACP output and drops it when the sender is cleared", () => {
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "child", root_session_id: "root" },
+    work: { card_id: "reader" },
+  } };
+  const store = useSessionStore.getState();
+  store.setMessages("session", [{ seq: 1, type: "native_subagent", role: "system", runtime_metadata,
+    tool_input: { task_id: "child", card_id: "reader", status: "completed" } }]);
+  const pending = emptyPausedOutput();
+  const deliver = (seq: number, content: string, patch: object) => {
+    const before = useSessionStore.getState();
+    store.addMessage("session", { seq, role: "system", type: "text", content, runtime_metadata,
+      tool_input: { acp_session_message: { message_id: "progress", ...patch } } });
+    const state = useSessionStore.getState();
+    recordTranscriptOutput(pending, "session", state, before, matchTranscriptTransfers("session", state, before));
+    return [...pending.helpers.values()];
+  };
+  expect(deliver(2, "Step", { mode: "patch", replace_content: true, sender_session_id: "child" }))
+    .toMatchObject([{ text: "Step", collapsed: { text: "", spans: [] } }]);
+  pending.helpers.clear();
+  expect(deliver(3, " one", { mode: "append" })).toMatchObject([{ text: "Step one", spans: [{ start: 4, end: 8 }] }]);
+  expect(deliver(4, "", { mode: "patch", sender_session_id: null })).toEqual([]);
 });
 
 it("keeps an expanded ACP child, selection and scroll during parent output and detail paging", async () => {
@@ -185,8 +324,10 @@ it("keeps an expanded ACP child, selection and scroll during parent output and d
     owner={nativeOutput.nativeWorkKey(runtime_metadata)} /></div>);
   const disclosure = screen.getByRole("button", { name: /ACP child/ });
   await act(async () => { fireEvent.click(disclosure); });
+  expect(fetchDetails).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "View saved log" }));
   const more = await screen.findByRole("button", { name: "More saved items" });
-  const summary = container.querySelector(".subagent-summary")!;
+  const summary = within(screen.getByRole("region")).getByText(content);
   expect(summary.textContent).toBe(content);
   const range = document.createRange();
   range.selectNodeContents(summary);
@@ -204,7 +345,8 @@ it("keeps an expanded ACP child, selection and scroll during parent output and d
     await act(async () => { fireEvent.click(more); });
     expect(await screen.findByText("Next saved item")).toBeInTheDocument();
     expect(disclosure).toHaveAttribute("aria-expanded", "true");
-    expect(container.querySelector(".subagent-summary")).toBe(summary);
+    expect(container.querySelector(".subagent-summary")).toBeNull();
+    expect(summary).toBeVisible();
     expect(selection.toString()).toBe(content);
     expect(scroll.scrollTop).toBe(180);
     expect(fetchDetails).toHaveBeenCalledTimes(2);
@@ -213,19 +355,72 @@ it("keeps an expanded ACP child, selection and scroll during parent output and d
   }
 });
 
-it("labels only an identified child final, ahead of its commentary and unrelated root reply", () => {
+it("shows only the completed work's ordered final fragments above its observed output", () => {
   const store = useSessionStore.getState();
   const text = (seq: number, content: string, phase: string, thread = "child-0"): Message => ({
     role: "assistant", type: "text", seq, content,
     runtime_metadata: { ...identity(0), native: { ...identity(0, String(seq)).native, thread_id: thread, phase } },
   });
   store.setMessages("session", [...saved(), text(200, "Checking", "commentary"),
-    text(201, "All verified", "final_answer"), text(202, "Parent answer", "final_answer", "root")]);
+    text(201, "All verified", "final_answer"), text(202, "Parent answer", "final_answer", "root"),
+    text(203, "No edits", "final_answer"), { role: "tool", type: "tool_result", seq: 204, tool_name: "wait",
+      runtime_metadata: { ...identity(0), native: { ...identity(0, "receipt").native, thread_id: "root" } },
+      content: "Parent receipt" }, { ...saved()[0], seq: 205,
+      tool_input: { ...saved()[0].tool_input, status: "completed" } }]);
+  store.appendStreamingText("session", "Still streaming", identity(0, "unfinished"));
   useSessionStore.setState({ token: "" });
   const { container } = render(<NativeSubagentCard sessionId="session" cardId="card-0" />);
+  expect(container.querySelector(".subagent-summary")?.textContent).toBe("All verified\n\nNo edits");
   fireEvent.click(screen.getByRole("button"));
-  expect(container.querySelector(".subagent-detail")?.textContent).toMatch(/Result.*All verified\s+Output.*Checking/);
+  expect(container.querySelector(".subagent-detail")?.textContent).toMatch(/Result.*All verified\s+No edits\s+Observed output.*Checking/);
+  expect(screen.getAllByText("All verified")).toHaveLength(1);
+  expect(screen.getByText("Saved child 0")).toBeVisible();
+  expect(screen.getByText("Still streaming")).toBeVisible();
   expect(screen.queryByText("Parent answer")).toBeNull();
+  expect(screen.queryByText("Parent receipt")).toBeNull();
+});
+
+it("shows a newer tool activity instead of stale commentary and keeps early finals on a running work", () => {
+  const store = useSessionStore.getState();
+  const rows: Message[] = [saved()[0], { role: "assistant", type: "text", seq: 1,
+    runtime_metadata: identity(0, "before"), content: "Old commentary" }, {
+    role: "assistant", type: "tool_use", tool_name: "Read", seq: 2,
+    runtime_metadata: { ...identity(0, "read"), tool_call_id: "read" },
+  }];
+  store.setMessages("session", rows);
+  render(<NativeSubagentCard sessionId="session" cardId="card-0" />);
+  expect(screen.getByText("Read")).toBeVisible();
+  expect(screen.queryByText("Old commentary")).toBeNull();
+  act(() => { store.addMessage("session", { seq: 3, type: "text", role: "assistant", content: "Early reply",
+    runtime_metadata: { ...identity(0), native: { ...identity(0, "final").native, phase: "final_answer" } } }); });
+  expect(screen.getByText("Early reply")).toBeVisible();
+  expect(screen.getByRole("button", { name: /Running/ })).toBeVisible();
+});
+
+it("locates the full failed result outside the last three only on request", async () => {
+  const rows: Message[] = [{ ...saved()[0], tool_input: { ...saved()[0].tool_input,
+    status: "completed", steps: ["Old category"], description: "Inspect logs" } }];
+  for (const [i, tool_name] of ["Bash", "Read", "Grep", "Glob"].entries()) {
+    const runtime_metadata = { ...identity(0, String(i)), tool_call_id: "tool-" + i };
+    rows.push({ role: "assistant", type: "tool_use", tool_name, seq: 1 + i * 2, runtime_metadata },
+      { role: "tool", type: "tool_result", seq: 2 + i * 2, runtime_metadata,
+        body_state: "preview", detail_ref: "/api/sessions/session/messages/" + (2 + i * 2),
+        is_error: !i, content: i ? "ok" : "File unavailable" });
+  }
+  useSessionStore.getState().setMessages("session", rows);
+  const get = vi.fn(async () => Response.json({ ...rows[2], body_state: "inline", content: "File unavailable. Missing input file" }));
+  vi.stubGlobal("fetch", get);
+  const { container } = render(<NativeSubagentCard sessionId="session" cardId="card-0" />);
+  const card = screen.getByRole("button", { name: /Child 0.*Inspect logs.*Completed/ });
+  fireEvent.click(card);
+  expect(screen.getAllByRole("listitem").map(row => row.textContent)).toEqual(["Read", "Grep", "Glob"]);
+  fireEvent.click(screen.getByRole("button", { name: "View error" }));
+  expect(screen.getByText(/File unavailable/)).toBeVisible();
+  expect(card).toHaveTextContent("Completed");
+  expect(get).not.toHaveBeenCalled();
+  fireEvent.click(within(container).getByRole("button", { name: /Bash.*Failed.*File unavailable/ }));
+  expect(await screen.findByText(/Missing input file/)).toBeVisible();
+  expect(get).toHaveBeenCalledExactlyOnceWith("/api/sessions/session/messages/2?view=browser", expect.anything());
 });
 
 it("keeps legacy waiting text as output even when the work has a terminal status", () => {
@@ -235,7 +430,7 @@ it("keeps legacy waiting text as output even when the work has a terminal status
   render(<NativeSubagentCard sessionId="session" cardId="card-0" />);
   fireEvent.click(screen.getByRole("button"));
   expect(screen.getByText("Wait returned")).toBeInTheDocument();
-  expect(screen.getByText("Output")).toBeInTheDocument();
+  expect(screen.getByText("Observed output")).toBeInTheDocument();
   expect(screen.queryByText("Result")).toBeNull();
 });
 
@@ -247,7 +442,7 @@ it("reads a long saved window once across mounted historical cards", () => {
       tool_input: { card_id: `card-${index}`, status: "completed", name: `Historical child ${index}`,
         native_thread_id: `child-${index}`, native_turn_id: "turn" } };
     if (seq < 2 * count) return { role: "assistant", type: "text", seq,
-      content: `Historical answer ${index}`, runtime_metadata: identity(index, "saved") };
+      content: `Historical answer ${index}`, runtime_metadata: { ...identity(index), native: { ...identity(index, "saved").native, phase: "final_answer" } } };
     return { role: "assistant", type: "text", seq, content: `Root history ${seq}` };
   });
   let rowReads = 0;
@@ -266,6 +461,7 @@ it("reads a long saved window once across mounted historical cards", () => {
 });
 
 it.each(["direct", "transcript"])("keeps four cards and two open readers stable across unrelated saved appends (%s)", async (entry) => {
+  if (entry === "transcript") useSessionStore.setState({ activeSessionId: "session" });
   const store = useSessionStore.getState();
   const fetch = vi.fn(async (url: string) => {
     const i = Number(new URL(url, document.baseURI).pathname.split("/").at(-1));
@@ -296,6 +492,10 @@ it.each(["direct", "transcript"])("keeps four cards and two open readers stable 
   await act(async () => {
     for (const card of readers) fireEvent.click(within(card).getByRole("button"));
   });
+  expect(fetch).not.toHaveBeenCalled();
+  await act(async () => {
+    for (const card of readers) fireEvent.click(within(card).getByRole("button", { name: "View saved log" }));
+  });
   for (const card of readers) expect(within(card).getByText("Observed helper state: running")).toBeVisible();
   expect(fetch).toHaveBeenCalledTimes(2);
   expect(answers.mock.calls.map(([text]) => text)).toEqual(expect.arrayContaining(
@@ -314,10 +514,10 @@ it.each(["direct", "transcript"])("keeps four cards and two open readers stable 
     tool_input: { ...saved()[0].tool_input, status: "completed" } }));
   // Mounting the newly collected detail has its own React commit.
   if (entry === "direct") expect(new Set(commits)).toEqual(new Set(["0"]));
-  expect(answers.mock.calls.map(([text]) => text)).toContain("Only first work");
+  expect(answers.mock.calls.map(([text]) => text)).not.toContain("Only first work");
   expect(answers.mock.calls.filter(([text]) => /^Saved child [123]$/.test(text))).toHaveLength(0);
   expect(cards[0].isConnected && cards[1].isConnected).toBe(true);
-  expect(cards[0].querySelector(".subagent-summary")).toHaveTextContent("Only first work");
+  expect(cards[0].querySelector(".subagent-summary")).toBeNull();
   expect(within(cards[0]).getByRole("region")).toHaveTextContent("Only first work");
   expect(within(cards[0]).getByRole("region")).toHaveTextContent("Observed helper state: completed");
   expect(within(cards[1]).getByRole("region")).toHaveTextContent("Observed helper state: running");
@@ -353,7 +553,7 @@ it("reuses delta admission and commits only the affected card across twenty live
   for (let index = 1; index < 20; index++) {
     act(() => store.appendStreamingText("session", "x", identity(0)));
   }
-  expect(summaries()).toEqual([`Saved child 0\n\n${"x".repeat(20)}`, "Saved child 1", "Saved child 2", "Saved child 3"]);
+  expect(summaries()).toEqual(["x".repeat(20), "Saved child 1", "Saved child 2", "Saved child 3"]);
   expect(useSessionStore.getState().messages.session).toBe(original);
   expect.soft(rowReads).toBe(0);
   expect(commits.mock.calls.map(([card]) => card)).toEqual(Array(19).fill("card-0"));
@@ -375,12 +575,12 @@ it("updates the owner of an evicted preview at the shared item limit", () => {
     </Profiler>)}
   </>);
   const summaries = () => [...container.querySelectorAll(".subagent-summary")].map((row) => row.textContent);
-  expect(summaries().slice(1)).toEqual(["Saved child 1\n\nOldest preview", "Saved child 2\n\nRetained preview"]);
+  expect(summaries().slice(1)).toEqual(["Oldest preview", "Retained preview"]);
 
   commits.mockClear();
   act(() => store.appendStreamingText("session", "Newest preview", identity(0, "newest")));
   expect(summaries()[0]).toMatch(/Newest preview$/);
-  expect(summaries().slice(1)).toEqual(["Saved child 1", "Saved child 2\n\nRetained preview"]);
+  expect(summaries().slice(1)).toEqual(["Saved child 1", "Retained preview"]);
   expect(commits.mock.calls.map(([card]) => card).sort()).toEqual(["card-0", "card-1"]);
 });
 
@@ -399,13 +599,13 @@ it("updates saved body, terminal status and snapshot facts after retaining the l
   expect(Object.values(useSessionStore.getState().streamingItems.session)).toHaveLength(0);
   act(() => useSessionStore.getState().addMessage("session", { role: "system", type: "native_subagent", seq: 201,
     runtime_metadata: identity(0), tool_input: { card_id: "card-0", status: "completed" } }));
-  expect(screen.getByText("helper finished")).toBeInTheDocument();
+  expect(screen.getByText("Completed · No confirmed answer yet")).toBeInTheDocument();
   act(() => useSessionStore.getState().setSubagents("session", [{ task_id: "child-0", card_id: "card-0", status: "running",
     native_thread_id: "child-0", native_turn_id: "turn", name: "Snapshot child", description: "Updated snapshot", prompt: "", summary: "", steps: [],
     runtime_metadata: identity(0) } as SubagentRun]));
   expect(screen.getByText("Snapshot child")).toBeInTheDocument();
-  expect(screen.getByText("helper finished")).toBeInTheDocument();
-  expect(screen.getByText("Collected answer")).toBeInTheDocument();
+  expect(screen.getByText("Completed · No confirmed answer yet")).toBeInTheDocument();
+  expect(screen.queryByText("Collected answer")).toBeNull();
   expect(project.mock.calls.length).toBe(3);
   expect(anchor.mock.calls.length).toBe(3);
 });
@@ -421,14 +621,14 @@ it("keeps card output session-scoped and rechecks admission after the history wi
   const answer = () => view.container.querySelector(".subagent-summary")?.textContent;
 
   act(() => store.appendStreamingText("session", "Original preview", first));
-  expect(answer()).toBe("Saved child 0\n\nOriginal preview");
+  expect(answer()).toBe("Original preview");
   view.rerender(<NativeSubagentCard sessionId="other-session" cardId="card-0" />);
   act(() => store.appendStreamingText("session", " from the other view", first));
   expect(answer()).toBe("Saved child 0");
   act(() => store.appendStreamingText("other-session", "Other preview", first));
-  expect(answer()).toBe("Saved child 0\n\nOther preview");
+  expect(answer()).toBe("Other preview");
   view.rerender(<NativeSubagentCard sessionId="session" cardId="card-0" />);
-  expect(answer()).toBe("Saved child 0\n\nOriginal preview from the other view");
+  expect(answer()).toBe("Original preview from the other view");
 
   act(() => {
     store.installTranscript("session", { messages: [history[0],
@@ -437,7 +637,7 @@ it("keeps card output session-scoped and rechecks admission after the history wi
     store.appendStreamingText("session", "Late collected item", first);
     store.appendStreamingText("session", "Continuation in a different item", other);
   });
-  expect(answer()).toBe("Complete collected answer\n\nContinuation in a different item");
+  expect(answer()).toBe("Continuation in a different item");
 
   act(() => {
     store.addMessage("session", { role: "assistant", type: "text", seq: 201, content: "Complete continuation", runtime_metadata: other });
@@ -446,8 +646,8 @@ it("keeps card output session-scoped and rechecks admission after the history wi
     store.addMessage("session", { role: "system", type: "result", seq: 203, runtime_metadata: first });
     store.appendStreamingText("session", "Late terminal delta", identity(0, "third-item"));
   });
-  expect(answer()).toBe("Complete collected answer\n\nComplete continuation");
-  expect(screen.getByText("failed")).toBeVisible();
+  expect(answer()).toBe("Complete continuation");
+  expect(screen.getByText("Failed")).toBeVisible();
   expect(screen.getByText("Helper execution was interrupted")).toBeVisible();
 
   const next = { ...first, attempt_id: "next-attempt" };
@@ -458,7 +658,7 @@ it("keeps card output session-scoped and rechecks admission after the history wi
     store.appendStreamingText("session", "Old attempt", first);
     store.appendStreamingText("session", "Current attempt", next);
   });
-  expect(answer()).toBe("Saved child 0\n\nCurrent attempt");
+  expect(answer()).toBe("Current attempt");
   expect(screen.queryByText("Helper execution was interrupted")).not.toBeInTheDocument();
 });
 
@@ -472,6 +672,8 @@ it("keeps an expanded work open and reads its newly paged persisted anchor", asy
   const anchor = vi.spyOn(nativeOutput, "nativeDetailAnchor");
   render(<NativeSubagentCard sessionId="session" cardId="card-0" />);
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: /Child 0/ })); });
+  expect(fetch).not.toHaveBeenCalled();
+  await act(async () => { fireEvent.click(screen.getByText("View saved log")); });
   expect(fetch).toHaveBeenCalledWith(expect.stringContaining("/native-details/400?"), expect.anything());
   project.mockClear(); anchor.mockClear();
   const page = Array.from({ length: 200 }, (_, index): Message => index === 0
@@ -512,6 +714,8 @@ it("reads saved helper details when a complete snapshot supplies the native turn
 
   act(() => { applySessionSnapshot(sessionId, { ...snapshot, subagents: [{ ...run, native_turn_id: "turn" }] }); });
   await act(async () => { toggleCard(); });
+  expect(fetchDetails).not.toHaveBeenCalled();
+  await act(async () => { fireEvent.click(screen.getByText("View saved log")); });
   expect(fetchDetails).toHaveBeenCalledExactlyOnceWith(`/api/sessions/${sessionId}/native-details/7?view=browser`,
     expect.objectContaining({ headers: { Authorization: "Bearer projection-account" } }));
   const savedDetails = screen.getByRole("region", { name: "Saved helper details" });

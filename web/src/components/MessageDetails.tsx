@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { IconArrowsMaximize, IconArrowsMinimize } from "@tabler/icons-react";
 import { shallow } from "zustand/shallow";
 import { accountFetch } from "../lib/accountFetch";
@@ -6,7 +6,8 @@ import { acpMessagePartKey, foldAcpMessage } from "../lib/nativeOutput";
 import { isSelectedChat, sessions } from "../lib/sessionList";
 import { rootSourceMatches } from "../lib/rootText";
 import { normalizeMessage, type MessageInput } from "../lib/turnOutcome";
-import { toolPatchFields } from "../lib/toolPatch";
+import { toolDetailKey, toolFields, type TranscriptDetails } from "./transcriptDetails";
+import type { StepReader } from "./transcriptExpansion";
 import { savedToolRowKey } from "../lib/versionedTool";
 import { toolReadKey } from "../lib/toolIdentity";
 import { useSessionStore, type Message, type ToolHistoryReadScope } from "../stores/sessionStore";
@@ -41,7 +42,9 @@ export function useSavedRead(sessionId: string, url: string | undefined, parse: 
 
 /** One mounted resource owns all its GETs and publishes only a complete result. */
 function useSavedResource<T>(sessionId: string, resolve: (get: SavedGet) => Promise<T>,
-  { publish = false, enabled = true, restartOnReconnect = false, selectedOnly = false, resourceKey }: ReadOptions & { resourceKey?: string }) {
+  { publish = false, enabled = true, restartOnReconnect = false, selectedOnly = false, resourceKey, lifetime }: ReadOptions & {
+    resourceKey?: string; lifetime?: object;
+  }) {
   // An old subscription can still read during the successor's first commit.
   // Share snapshots only within the same selector.
   const getScope = useMemo(() => {
@@ -67,15 +70,15 @@ function useSavedResource<T>(sessionId: string, resolve: (get: SavedGet) => Prom
   // Record each transition so automatic reads also start in the successor scope.
   const [connectionRevision, setConnectionRevision] = useState(0);
   const resource = resourceKey ?? resolve;
-  const identity = useMemo(() => ({ scope, sessionId, resource, connectionRevision }),
-    [scope, sessionId, resource, connectionRevision]);
+  const identity = useMemo(() => ({ scope, sessionId, resource, connectionRevision, lifetime }),
+    [scope, sessionId, resource, connectionRevision, lifetime]);
   const read = useRef<{ owner: typeof identity; controller: AbortController;
     observation?: ReturnType<typeof sessions.capture>; scope?: ToolHistoryReadScope } | null>(null);
   const currentIdentity = useRef(identity);
   currentIdentity.current = identity;
   const [detail, setDetail] = useState<{ owner: typeof identity; body: T | null; error: string; busy: boolean }>(
     { owner: identity, body: null, error: "", busy: false });
-  useEffect(() => {
+  useLayoutEffect(() => {
     setDetail((previous) => previous.owner === identity ? previous : { owner: identity, body: null, error: "", busy: false });
     return () => {
       if (read.current?.owner === identity) { read.current.controller.abort(); read.current = null; }
@@ -161,24 +164,41 @@ export function messageUrl(sessionId: string, seq?: number, ref?: string | null)
 }
 
 /** A reference and a richer preview can describe the same whole-row GET. */
-export function useToolRowDetail(sessionId: string, row?: Message) {
-  const key = row && savedToolRowKey(row);
-  const fields = toolPatchFields.filter(field => row?.tool_patch_omitted?.includes(field) ||
-    Object.hasOwn(row?.tool_patch ?? {}, field));
-  return useSavedResource(sessionId, async get => {
+export function useToolRowDetail(sessionId: string, row?: Message, reuse?: TranscriptDetails) {
+  const key = row && (reuse ? toolReadKey(row) : savedToolRowKey(row));
+  const fields = row ? toolFields(row) : [];
+  const reference = reuse && row && toolDetailKey(row);
+  const detail = useSavedResource(sessionId, async get => {
     const url = messageUrl(sessionId, row?.seq, row?.detail_ref);
     if (!row || !key || !url) throw new Error("No complete saved message reference is available.");
-    const body = normalizeMessage(parseSavedMessage(await get(url), row.seq));
-    if (savedToolRowKey(body) !== key || body.session_id != null && body.session_id !== sessionId ||
+    const saved = parseSavedMessage(await get(url), row.seq);
+    // Normalization supplies an undefined content property even if the
+    // response omitted the field. Verify the wire row before filling it in.
+    if (reuse && (saved.identity_unavailable || saved.runtime_metadata?.receipt ||
+        row.tool_preview_omitted?.some(field => !Object.hasOwn(saved, field)))) {
+      throw new Error("The saved message does not match this call.");
+    }
+    const body = normalizeMessage(saved);
+    if (toolReadKey(body) !== key || body.session_id != null && body.session_id !== sessionId ||
         body.body_state === "preview" || body.detail_ref != null && body.detail_ref !== row.detail_ref ||
         fields.some(field => !Object.hasOwn(body.tool_patch ?? {}, field))) {
       throw new Error("The saved message does not match this call.");
     }
     return { ...body, detail_ref: row.detail_ref };
-  }, { enabled: !!row, restartOnReconnect: true, resourceKey: JSON.stringify([key, row?.detail_ref, fields]) });
+  }, { enabled: !!row, restartOnReconnect: true, lifetime: reuse, selectedOnly: !!reuse,
+    resourceKey: reference ?? JSON.stringify([key, row?.detail_ref, fields]) });
+  // Pin the hit only while this reader is open, even if the view later evicts it.
+  const hit = useMemo(() => reference ? reuse?.peek(reference) : undefined, [reuse, reference]);
+  useLayoutEffect(() => {
+    if (!reuse || !reference) return;
+    if (detail.body) reuse.remember(reference, { kind: "tool", body: detail.body });
+    else if (hit) reuse.touch(reference);
+  }, [reuse, reference, detail.body, hit]);
+  const body = detail.body ?? (hit?.kind === "tool" ? hit.body : null);
+  return { ...detail, body, reload: !body && !!reference && reuse?.needsReload(reference) };
 }
 
-/** Only the mounted message view owns a full saved body. */
+/** Non-step messages keep their original mounted lifetime. */
 export function useMessageDetail(sessionId: string, detailRef?: string | null, seq?: number,
   { toolKey, enabled = true }: { toolKey?: string; enabled?: boolean } = {}) {
   const parse = useCallback((value: unknown) => {
@@ -192,16 +212,42 @@ export function useMessageDetail(sessionId: string, detailRef?: string | null, s
 }
 
 interface MessageDetailsProps {
-  sessionId: string; message: Message; expandWithMessage?: boolean; toolRecord?: MessageInput;
+  step?: StepReader;
+  sessionId: string; message: Message; expandWithMessage?: boolean; toolRecord?: Message;
   onBody?: (body: MessageInput | null) => void;
   children: (message: MessageInput, loadDetail?: () => void) => ReactNode;
 }
 
 export function MessageDetails(props: MessageDetailsProps) {
+  if (props.step) return <StepMessageDetails {...props} step={props.step} />;
   if (props.message.root_text && props.message.body_state === "preview") return <RootMessageDetails {...props} />;
   return props.message.acpMessageParts
     ? <AcpMessageDetails {...props} parts={props.message.acpMessageParts} />
     : <SingleMessageDetails {...props} />;
+}
+
+export function useStepDetail(sessionId: string, row?: Message, reuse?: TranscriptDetails, auto = true) {
+  const detail = useToolRowDetail(sessionId, row, reuse);
+  const { body, busy, error, load, reload } = detail;
+  useEffect(() => {
+    if (!auto || !row || body || busy || error || reload) return;
+    // A mount retired within this commit (including StrictMode's probe)
+    // must not issue a second read or consume a retry.
+    let mounted = true;
+    queueMicrotask(() => { if (mounted) void load(); });
+    return () => { mounted = false; };
+  }, [auto, row, body, busy, error, load, reload]);
+  return detail;
+}
+
+function StepMessageDetails({ step, ...props }: MessageDetailsProps & { step: StepReader }) {
+  const row = step.open && props.message.body_state === "preview" ? props.toolRecord : undefined;
+  const detail = useStepDetail(props.sessionId, row, step.reuse, !!props.expandWithMessage);
+  return <>
+    <MessageDetailView {...props} detail={detail} expandWithMessage={props.expandWithMessage || detail.reload} />
+    {detail.reload && !detail.busy && !detail.error &&
+      <button type="button" className="step-action underline" onClick={detail.load}>Reload full content</button>}
+  </>;
 }
 
 function RootMessageDetails(props: MessageDetailsProps) {
@@ -298,7 +344,7 @@ function PreviewMessageDetails({ showToggle, showingFullMessage, busy, error, on
     {(busy || error) && <div className="text-xs text-muted-foreground space-y-1">
       {busy && <p role="status">Loading full message…</p>}
       {error && <><p role="alert">{error}</p>
-        <button type="button" className="underline" disabled={busy} aria-expanded={showingFullMessage} onClick={onLoad}>Retry full message</button></>}
+        <button type="button" className="step-action underline" disabled={busy} aria-expanded={showingFullMessage} onClick={onLoad}>Retry full message</button></>}
     </div>}
   </>;
 }

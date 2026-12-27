@@ -6,7 +6,7 @@ import { normalizeMessage, type MessageInput } from "../lib/turnOutcome";
 import { useSessionStore } from "../stores/sessionStore";
 import { deferred } from "../test-support/deferred";
 import { MessageBubble } from "./MessageBubble";
-import { chatProjectionIndex, matchTranscriptTransfers, recordTranscriptOutput, type PendingTranscriptOutput } from "./chatOutputVisibility";
+import { chatProjectionIndex, matchTranscriptTransfers, recordTranscriptOutput, emptyPausedOutput } from "./chatOutputVisibility";
 
 const runtime_metadata = { request_id: "r", attempt_id: "a", tool_call_id: "call", record: {
   version: 1, source: { kind: "acp", session_id: "root", root_session_id: "root" },
@@ -278,8 +278,7 @@ it.each(["completed", "failed", "cancelled", "unknown"])("only hides a successfu
 });
 
 it.each(["change", "exit", "independent text"])("rechecks queued output at the opening and counts the first readable %s once", kind => {
-  const pending: PendingTranscriptOutput = { awaitingToolOutput: new Set(), live: new Map(), saved: new Map(),
-    helpers: new Map(), background: new Map() };
+  const pending = emptyPausedOutput();
   const state = useSessionStore.getState();
   const call = kind === "change" ? opening : command;
   const output = kind === "exit" ? { raw_output: { exit_code: 7 } } : kind === "change" ? { content: [diff] } : independentText;
@@ -301,7 +300,7 @@ it.each(["change", "exit", "independent text"])("rechecks queued output at the o
   expect(pending.saved.size).toBe(0);
   const shown = deliver(update(8, output));
   expect([...pending.saved.keys()]).toEqual([4]);
-  expect(shown.toolResults.get(4)?.index).toBe(0);
+  expect(shown.tools.get(4)?.index).toBe(0);
   pending.saved.clear();
   deliver();
   deliver(update(9, output));
@@ -462,4 +461,58 @@ it("keeps saved plain content readable after a file tool replaces its diff", () 
   expand();
   expect(view.container.querySelector(".msg-tool-result .tool-detail")?.textContent).toBe(text);
   expect(screen.queryByText("+ after")).toBeNull();
+});
+
+it.each([
+  ["read", "completed"], ["read", "failed"], ["search", "completed"], ["search", "failed"],
+])("preserves literal escapes and actual newlines in expanded ACP %s output (%s)", (kind, status) => {
+  const is_error = status === "failed";
+  const text = (is_error ? "Permission denied" : "Match found") + "\nMore context: literal \\n\n  indented\n";
+  const meta = { _acp: { version: 1, kind, status }, acp_output: "content" };
+  const plain = { type: "text", text };
+  const block = kind === "read" ? { type: "content", content: plain } : plain;
+  const tool_name = kind === "read" ? "read_file" : "search_files";
+  const view = render(bubble([{ ...opening, tool_name },
+    update(3, { content: [block] }), { ...result, is_error, tool_input: meta }]));
+  const button = screen.getByRole("button", { name: is_error ? /Failed.*Permission denied/ : tool_name });
+  expect(button).not.toHaveTextContent("More context");
+  fireEvent.click(button);
+  const detail = view.container.querySelector(".msg-tool-result .tool-detail")!;
+  const selection = window.getSelection()!;
+  selection.selectAllChildren(detail);
+  expect(selection.toString()).toBe(text);
+  selection.removeAllRanges();
+});
+
+it("keeps structured ACP read blocks intact when showing plain text alongside them", () => {
+  const text = "first\\n\nsecond";
+  const resource = { type: "content", content: { type: "resource_link", uri: "file:///saved.txt" } };
+  const meta = { _acp: { version: 1, kind: "read", status: "completed" }, acp_output: "content" };
+  const view = render(bubble([{ ...opening, tool_name: "read_file" },
+    update(3, { content: [{ type: "text", text }, resource] }), { ...result, tool_input: meta }]));
+  fireEvent.click(screen.getByRole("button", { name: "read_file" }));
+  expect(view.container.querySelector(".msg-tool-result .tool-detail")?.textContent)
+    .toBe(text + "\n\n" + JSON.stringify(resource, null, 2));
+});
+
+it("filters sensitive ACP failure text even when a later block looks safe", () => {
+  const blocks = [{ type: "text", text: "Bearer abc123" }, { type: "text", text: "Next line" }];
+  render(bubble([{ ...opening, tool_name: "read_file" }, update(3, { content: blocks }),
+    { ...result, is_error: true, tool_input: { _acp: { version: 1, kind: "read", status: "failed" }, acp_output: "content" } }]));
+  expect(screen.getByRole("button", { name: "read_file Failed" })).toBeVisible();
+});
+
+it("loads a named read's omitted output only when its single heading opens", async () => {
+  const meta = { _acp: { version: 1, kind: "read", status: "completed" }, acp_output: "content" };
+  const text = "Saved lines\\n\nsecond";
+  const fetch = vi.fn(async () => Response.json(update(3, { content: [{ type: "text", text }] })));
+  vi.stubGlobal("fetch", fetch);
+  const view = render(bubble([{ ...opening, tool_name: "read_file" }, preview(3, "content"),
+    { ...result, tool_input: meta }]));
+  expect(fetch).not.toHaveBeenCalled();
+  expect(screen.queryByRole("button", { name: /^Result/ })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "read_file" }));
+  expect((await screen.findByText(/Saved lines/)).textContent).toBe(text);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(view.container).not.toHaveTextContent("available in the saved update");
 });

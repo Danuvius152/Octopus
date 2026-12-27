@@ -9,6 +9,19 @@
 | 消息身份、全文、呈现与滚动 | [正文与阅读](frontend-transcript-view.md) |
 | 表单、草稿、键盘与查看意图 | [交互状态](frontend-interaction-state.md) |
 
+## 切回前台与重连
+
+[`useWebSocket`](../../web/src/hooks/useWebSocket.ts) 按当前账户代次和凭据维护连接。
+普通断线后安排一次 3 秒重试。页面恢复可见，或可见时浏览器报告联网，可以提前
+执行这次重试。事件和计时器先清掉同一项待办，再核对账户与凭据并尝试连接。
+已有连接、正在握手或尚未确认断线时不另建连接。再次普通断线重新计时。
+卸载或切换身份时移除监听和计时器，旧连接的回调不能修改新账户状态。
+
+页面可见时的焦点和可见性事件仍触发[身份复核](../../web/src/lib/loadIdentity.ts)。
+有效的 HTTP 401 或 WS 4001 令当前登录失效。重连成功后重新确认列表并补读
+当前会话快照，握手成功本身不能证明正文、队列、问题或终态已恢复。
+断线时尚未确认的提交与控制回执进入 `unknown`，恢复连接不会自动重发。
+
 ## WS wire 校验
 
 `wsEvents.decodeWsEvent(unknown)` 是普通事件与 submission/command_receipt 专用回执

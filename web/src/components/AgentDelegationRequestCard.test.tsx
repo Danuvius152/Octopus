@@ -564,6 +564,43 @@ it("keeps repeated provider IDs and an earlier round away from a running continu
   await act(async () => {});
 });
 
+it("keeps the selected receipt through an exact round 404 and recovery", async () => {
+  const rows = [{ ...toolUse(), seq: 1 }, { ...result(), seq: 2, is_error: false }];
+  const store = useSessionStore.getState();
+  store.setMessages("parent", rows);
+  store.setDelegations("parent", [delegation()]);
+  render(<MessageBubble sessionId="parent" message={{ ...rows[0], tool_output_message: rows[1] }} />);
+  const details = screen.getByRole("button", { name: "Tool details" });
+  details.focus();
+  fireEvent.click(details);
+  const body = screen.getByText(rows[1].content!);
+  const selection = document.getSelection()!;
+  selection.setBaseAndExtent(body.firstChild!, 0, body.firstChild!, 8);
+  for (const missing of [true, false]) {
+    vi.mocked(fetch).mockResolvedValueOnce(missing ? Response.json({}, { status: 404 }) : Response.json(delegation()));
+    await act(async () => {
+      const read = refreshDelegations("parent", delegation()).done;
+      if (missing) await expect(read).rejects.toThrow("HTTP 404");
+      else await read;
+    });
+    expect(screen.queryByTitle("Cancel delegation") !== null).toBe(!missing);
+    expect(body).toBeVisible();
+    expect(selection.toString()).toBe("Readable");
+    expect(details).toHaveFocus();
+    expect(details).toHaveAttribute("aria-expanded", "true");
+  }
+});
+
+it("shows the original failure reason even with the startup receipt collapsed", () => {
+  const rows = [{ ...toolUse(), seq: 1 }, { ...result(), seq: 2, is_error: false,
+    content: "Started delegation `child`. work_id=round-current. Work state: `failed`. Agent: Vera. Reason: Worker exited" }];
+  useSessionStore.getState().setMessages("parent", rows);
+  useSessionStore.getState().setDelegations("parent", [delegation({ state: "failed", error: "Worker exited" })]);
+  render(<MessageBubble sessionId="parent" message={{ ...rows[0], tool_output_message: rows[1] }} />);
+  expect(screen.getByRole("button", { name: "Tool details" })).toHaveAttribute("aria-expanded", "false");
+  expect(screen.getByText("Worker exited")).toBeVisible();
+});
+
 it("keeps an interrupted round readable without letting it cancel the new continuation", async () => {
   const previous = toolUse("call-before-restart");
   const continued = { ...toolUse(), tool_input: { delegation_id: "child", request: "review again" } };

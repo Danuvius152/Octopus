@@ -179,13 +179,47 @@ A shortened path keeps both ends within 512 ASCII JSON bytes. The creation
 item retains the original. Detail reads reconcile on reconnect and support
 manual retry. A superseded read cannot replace current details.
 
-Collapsed cards show the known helper, task, status, available metrics and
-up to two lines of output. Failure, interruption and uncertainty remain visible.
-Expand for the result or current output, progress, original task and on-demand
-records. Routine collaboration actions keep their raw names, arguments and
-receipts in the audit view. Codex prefers the role and then the task title.
-A wait, close or parent answer cannot establish a child's final answer.
-The same work keeps its place, expansion and selection as live evidence is saved.
+The compact header keeps the role (`Sub-agent` when absent), available short
+task description and status through completion. It omits multiline prompts,
+compound commands and suspected credentials from the title and tooltip.
+A parent invocation alone
+reports dispatch status. It cannot establish a child result or open a child
+log. Running work shows its latest available activity. Completed work shows
+up to two lines of confirmed answer or `Completed · No confirmed answer yet`.
+Failure, interruption and uncertainty remain visible. Claude uses the launch
+description when available. Codex can recover a short task title from the
+verified prompt for that work. A legacy rollout description supplies
+activity, even when only the current progress event survives in a snapshot.
+Later turns inherit only role and path.
+
+Expanding a helper uses loaded observations only. It shows the answer once,
+separates `Observed output`, and lists up to three recent activities in order.
+Loaded tool calls take precedence over category hints. Earlier recorded
+failures remain accessible through `View error`, which shows the original
+tool record and its on-demand body reader. A tool failure does not settle
+the work. Partial evidence can show `Limited recorded history`. The original
+task, path and usage are secondary details. Routine collaboration actions
+keep their raw names, arguments and receipts in the audit view.
+
+- Claude uses the completed task summary from its live observation.
+- Codex combines saved `final_answer` fragments of the bound child turn in
+  transcript order. Progress, live text previews and legacy summary text
+  are observed output. A wait, close or parent answer cannot supply a final.
+- ACP applies replacements, appends and participant changes to the original
+  message before checking direction. The message keeps its identity across
+  pagination. Its last effective body fragment determines recency.
+  Only attributable child output is shown.
+  Even complete child session text followed by completion remains observed
+  output without independent final-answer evidence.
+
+The card and new-output indicator share fragment identities and positions
+for the current display. Saving live text preserves selection in unchanged
+fragments. Content hidden by the current card view does not signal new output.
+In the saved log, measure only new text that the reader actually joined to
+the displayed history beyond its page cursor. For ACP, resolve direction
+and changed text from the reader's merged message. Its sender may be on
+a saved page outside the chat window. Opening a page, loading older
+records or receiving a preview hidden by that view stays silent.
 
 The visible transcript has one entry per observed child work. A parent call is
 scoped to the session, original request and attempt, and canonical tool call
@@ -219,8 +253,16 @@ cards continue to show their own exit and observation evidence.
 
 ### Saved App Server details
 
-Expanding a native card reads the collected body and tool items through
-`GET /api/sessions/{session_id}/native-details/{anchor_seq}`. The client sends
+Opening a helper shows its summary. `View saved log` opens collected history
+for a verified reference to the current work. `Back to summary` retires the
+read and restores focus and reading position in the expanded card. Returning
+to a virtualized log restores its verified pages without moving focus.
+After eviction, `Reload saved log` starts again at the first page. The
+[transcript view](frontend-transcript-view.md#普通步骤与子历史的视图级复用)
+owns the shared limits, read intent and invalidation rules.
+Independent ACP command cards open their audit on expansion.
+
+Both readers use `GET /api/sessions/{session_id}/native-details/{anchor_seq}`. The client sends
 an original product message sequence, never an arbitrary native thread ID.
 Browser reads explicitly select `view=browser`; message previews and full-item
 GETs follow the [browser representation contract](frontend-transcript-view.md#浏览器有界预览与按需全文).
@@ -239,8 +281,9 @@ turn. The detail follows the binding saved for that work. Conflicting
 identities or duplicate sequences fail the query. A child body or tool row
 can supply its own saved reference. An open reader keeps a verified reference
 while it remains in the same window and identifies the same child work.
-When a snapshot withdraws that identity, the reader immediately retires its
-controls and outstanding reads. Refresh can select a newly available
+When a snapshot withdraws the active reference, even during the first read,
+the reader retires its controls and outstanding reads. A surviving helper
+returns to the summary. Refresh can select a newly available
 reference. Archived sessions use the same reader.
 
 ### ACP session trees

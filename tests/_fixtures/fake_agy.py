@@ -2799,6 +2799,10 @@ def serve(*, offline_ui=False):
                                recipientSessionId="message-child", content=[{"type": "text", "text": "Shared work"}])
                 session_update("message-child", "session_message_chunk", messageId="incoming",
                                content={"type": "text", "text": " instructions"})
+                if (ROOT / "child-progress").exists():
+                    session_update("message-child", "session_message", messageId="progress",
+                                   senderSessionId="message-child", recipientSessionId=SESSION,
+                                   content=[{"type": "text", "text": "Checking notes"}])
                 if (ROOT / "split-session-message").exists():
                     session_update("message-child", "session_message", messageId="incoming",
                                    content=[{"type": "text", "text": "first t"}])

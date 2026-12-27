@@ -1,5 +1,6 @@
 import { expect } from "./test";
 import { mockChatTest as test, mockSignedOut } from "./mock-chat";
+import { deferred } from "../src/test-support/deferred";
 
 test.beforeEach(async ({ page }) => { await mockSignedOut(page); });
 
@@ -37,6 +38,29 @@ test("English and Chinese fonts load locally without Google Fonts", async ({ pag
   expect(fontRequests.length).toBeGreaterThan(0);
   const origin = new URL(page.url()).origin;
   expect(fontRequests.every((url) => new URL(url).origin === origin)).toBe(true);
+  const interfaceFont = fontRequests.filter(url => url.includes("hanken-grotesk-latin-wght-normal"));
+  expect(interfaceFont).toHaveLength(1);
+  expect(await page.evaluate(url => performance.getEntriesByName(url)
+    .map(entry => (entry as PerformanceResourceTiming).initiatorType), interfaceFont[0])).toEqual(["link"]);
+});
+
+test("a delayed interface font leaves sign-in usable", async ({ page }) => {
+  const pending = deferred<void>();
+  const release = deferred<void>();
+  await page.route(/hanken-grotesk-latin-wght-normal.*\.woff2$/, async route => {
+    pending.resolve();
+    await release.promise;
+    await route.fallback();
+  });
+  try {
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await pending.promise;
+    await page.getByLabel("Username").fill("reader");
+  } finally {
+    release.resolve();
+  }
+  await page.evaluate(() => document.fonts.ready);
+  await expect(page.getByLabel("Username")).toHaveValue("reader");
 });
 
 test("offline contexts block remote fonts and other external assets", async ({ page, expectedBlockedHttp }) => {

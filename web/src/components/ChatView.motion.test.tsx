@@ -180,6 +180,23 @@ it("self-verifies Footer growth during reveal layout without another output or r
   expect(motion.pending()).toBe(0);
 });
 
+it("keeps the tail through a history prepend without animating through old text, then follows new output smoothly", () => {
+  const motion = motionViewport();
+  const store = useSessionStore.getState();
+  act(() => {
+    const page = store.prependMessages(session.id, [{ role: "assistant", type: "text", seq: 0, content: "Older text" }],
+      0, false, { window: store.messageWindows[session.id], beforeSeq: 1 });
+    expect(page).toEqual({ state: "merged", added: 1 });
+  });
+  motion.grow(1200);
+  motion.tick(16);
+  expect(motion.viewport.scrollTop).toBe(1800);
+  motion.grow(300);
+  motion.tick(16);
+  expect(motion.viewport.scrollTop).toBeGreaterThan(1800);
+  expect(motion.viewport.scrollTop).toBeLessThan(2100);
+});
+
 it("reaches the physical bottom when a rounded follow step enters the settling range", () => {
   const motion = motionViewport();
   motion.grow(4);

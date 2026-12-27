@@ -4,7 +4,7 @@ import { useSessionStore, type Message } from "../stores/sessionStore";
 import { isVersionedToolOpening, withFullToolRecords } from "../lib/versionedTool";
 import { useToolRowDetail } from "./MessageDetails";
 import {
-  toolResultCardClass, toolResultHeaderClass, toolResultIconClass, toolResultLabelClass,
+  toolDetailClass, toolResultCardClass, toolResultHeaderClass, toolResultIconClass, toolResultLabelClass,
   toolResultPresentation, toolResultPreviewClass, acpToolKind, pendingToolName, usesSavedAcpOutput, conflictingPaths,
 } from "./toolResultPresentation";
 import { effectiveToolInput } from "../lib/messagePresentation";
@@ -31,8 +31,9 @@ function nextToolRead(call: Message) {
   if (kind && result.tool_patch_omitted?.includes(field)) return call.tool_writers?.[field];
 }
 
-export function ToolResultBlock({ message, call, sessionId, onExpand, onExpandedChange }: {
+export function ToolResultBlock({ message, call, sessionId, onExpand, onExpandedChange, receipt }: {
   message: Message; call?: Message; sessionId: string; onExpand?: () => void; onExpandedChange?: (open: boolean) => void;
+  receipt?: boolean;
 }) {
   const [reader, setReader] = useState<ResultReader>();
   const active = useSessionStore(state => reader?.sessionId === sessionId && reader.account === state.accountGeneration &&
@@ -58,12 +59,11 @@ export function ToolResultBlock({ message, call, sessionId, onExpand, onExpanded
   }
   const shown = current?.tool_output_message ?? message;
   const presentation = toolResultPresentation(shown);
-  const { parts, errored, savedPath, label, changes, extra, visibleExit } = presentation;
+  const { errored, savedPath, label, changes, visibleExit } = presentation;
   // Keep locally verified status, but give incoming text the same preview
   // that the transcript uses to decide whether there is new output.
   const shared = !expanded && shown !== message ? toolResultPresentation(message) : presentation;
   const preview = shared.unavailable || !shared.preview ? presentation.preview : shared.preview;
-  const sections = expanded ? parts() : [];
 
   return (
     <div
@@ -96,9 +96,9 @@ export function ToolResultBlock({ message, call, sessionId, onExpand, onExpanded
           data-tool-result-error={errored || undefined}
           data-tool-result-exit={visibleExit}
         >
-          {label}
+          {receipt ? "Tool details" : label}
         </span>
-        {!expanded && (
+        {!expanded && !receipt && (
           <code className={toolResultPreviewClass}>
             {preview}
           </code>
@@ -107,11 +107,11 @@ export function ToolResultBlock({ message, call, sessionId, onExpand, onExpanded
       {savedPath && <div className="px-3 pb-2 space-y-1 text-xs">
         <code className="block select-text break-all" data-tool-result-path>{savedPath}</code>
         <div className="flex gap-3">
-          <button type="button" className="underline" onClick={() => {
+          <button type="button" className="step-action underline" onClick={() => {
             if (!navigator.clipboard) { setCopyStatus("Copy unavailable"); return; }
             navigator.clipboard.writeText(savedPath).then(() => setCopyStatus("Copied"), () => setCopyStatus("Copy failed"));
           }}>{copyStatus}</button>
-          <button type="button" className="underline" onClick={() => useSessionStore.getState().openViewer(sessionId, savedPath)}>
+          <button type="button" className="step-action underline" onClick={() => useSessionStore.getState().openViewer(sessionId, savedPath)}>
             Open in viewer
           </button>
         </div>
@@ -121,9 +121,26 @@ export function ToolResultBlock({ message, call, sessionId, onExpand, onExpanded
       {expanded && error && <p role="alert">{error} <button type="button" onClick={load}>Retry saved changes</button></p>}
       {expanded && changes.length > 0 && <SavedChanges changes={changes}
         conflict={conflictingPaths(shown, current && effectiveToolInput(current), changes)} />}
+      {expanded && <ToolOutput presentation={presentation} />}
+    </div>
+  );
+}
+
+function OutputText({ text }: { text: string }) {
+  // Updating a Text node resets a browser selection in it. Keep the saved
+  // prefix in its own node so only the ellipsis changes on expansion.
+  const [split] = useState(() => text.endsWith("…") ? text.length - 1 : 0);
+  return split ? <>{text.slice(0, split)}{text.slice(split)}</> : text;
+}
+
+export function ToolOutput({ presentation }: { presentation: ReturnType<typeof toolResultPresentation> }) {
+  const { parts, extra, errored } = presentation;
+  const sections = parts();
+  const [open, setOpen] = useState(false);
+  return <>
       {sections.length > 0 && (
         <pre
-          className={`tool-detail border-t px-4 py-2.5 text-xs font-mono whitespace-pre-wrap break-words max-h-80 overflow-y-auto ${
+          className={`${toolDetailClass} ${
             errored
               ? "border-destructive/30 bg-destructive/5 text-destructive"
               : "border-border bg-muted/40 text-foreground"
@@ -131,14 +148,13 @@ export function ToolResultBlock({ message, call, sessionId, onExpand, onExpanded
         >
           {sections.map(({ field, text }, index) => <Fragment key={field ?? index}>
             {index > 0 && "\n\n"}
-            {field ? <span data-tool-field={field}>{text}</span> : text}
+            {field ? <span data-tool-field={field}><OutputText text={text} /></span> : text}
           </Fragment>)}
         </pre>
       )}
-      {expanded && extra && Object.keys(extra).length > 0 && <details className="px-4 py-2 text-xs">
-        <summary>Command details</summary>
-        <pre className="whitespace-pre-wrap break-words">{JSON.stringify(extra, null, 2)}</pre>
-      </details>}
-    </div>
-  );
+      {extra && Object.keys(extra).length > 0 && <div className="px-4 py-2 text-xs">
+        <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>Command details</button>
+        {open && <pre className="whitespace-pre-wrap break-words">{JSON.stringify(extra, null, 2)}</pre>}
+      </div>}
+    </>;
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { Virtuoso, type ListProps, type VirtuosoHandle } from "react-virtuoso";
 import { useShallow } from "zustand/react/shallow";
 import { shallow } from "zustand/shallow";
@@ -8,28 +8,34 @@ import { observeOlderMessages } from "../lib/transcript";
 import { observeSession } from "../lib/hydrateSession";
 import type { ConversationHandoffSelection } from "../lib/conversationHandoff";
 import { matchesPendingQuestion } from "../lib/questionPresentation";
-import { nativeCardMountKey, nativeRootPreviews, retainNativeHelperMounts } from "../lib/nativeOutput";
+import { nativeCardMountKey, nativeRootPreviews, nativeWorkRows, retainNativeHelperMounts } from "../lib/nativeOutput";
 import { projectBgTaskId } from "../lib/toolIdentity";
+import { roundKey } from "../lib/delegationState";
+import { flattenTranscriptRows, groupOrdinarySteps, ordinaryEngine, stepKey, type TranscriptRow } from "../lib/ordinarySteps";
+import { TranscriptExpansion } from "./transcriptExpansion";
+import { TranscriptDetails } from "./transcriptDetails";
+import { IconChevronDown, IconChevronRight } from "@tabler/icons-react";
 import type { QuestionCommandTarget, SubmissionReply } from "../lib/submission";
 import { Button } from "./ui/button";
 import { MessageBubble } from "./MessageBubble";
 import { MessageDetails, SavedMessageRecord } from "./MessageDetails";
-import { versionedToolOrigin } from "../lib/versionedTool";
 import { MessageTime } from "./MessageTime";
+import { shortToolAction, taskReceipt, taskRecordMode } from "./toolResultPresentation";
 import { QuestionPrompt, type QuestionAnswerPayload } from "./QuestionPrompt";
 import { isAcpForm } from "../lib/acpForms";
 import { TranscriptIntegrityNotice } from "./TranscriptIntegrityNotice";
-import { TranscriptOutputLayout, backgroundOutputOutside, chatProjection, chatProjectionIndex, collapsedBackgroundHasChangedText,
-  collapsedHelperHasChangedText, groupAssistantActivity, matchTranscriptTransfers,
-  readableChangeOutside, readableSpansOutside, recordTranscriptOutput,
-  savedOutputHasBody, savedOutputOutside, scrollportBounds,
+import { RestoreTranscriptPosition, TranscriptOutputLayout, backgroundOutputOutside, chatProjection, chatProjectionIndex, collapsedBackgroundHasChangedText,
+  collapsedHelperHasChangedText, groupAssistantActivity, historyOutputOutside, matchTranscriptTransfers,
+  emptyPausedOutput, readableChangeOutside, readableSpansOutside, recordTranscriptOutput,
+  measureStepOutput, savedOutputHasBody, savedOutputOutside, scrollportBounds, virtualDiagnosticHasText, virtualHistoryChanged,
   type PendingTranscriptOutput } from "./chatOutputVisibility";
 import { projectMarkdownOutput } from "./chatMarkdown";
 
 const EMPTY_MESSAGES: Message[] = [];
+// Measuring an expanded member can publish several virtual ranges. Keep
+// other saved rows on their own subscriptions until their inputs change.
+const SavedMessageBubble = memo(MessageBubble);
 const EMPTY_SUBAGENTS: Record<string, SubagentRun> = {};
-const emptyPausedOutput = (): PendingTranscriptOutput =>
-  ({ saved: new Map(), awaitingToolOutput: new Set(), live: new Map(), helpers: new Map(), background: new Map() });
 // An avatar-height row and its list spacing are a better unknown than the
 // height of whichever conversation card Virtuoso happens to probe first.
 const DEFAULT_CHAT_ROW_HEIGHT = 48;
@@ -97,6 +103,7 @@ function atLoadedStart(viewport: HTMLElement, first: Message | undefined): boole
 
 interface ReadingAnchor {
   key: string;
+  sourceSeq?: number;
   offset: number;
   activitySeq?: string;
   cardSelection?: { range: Range; offset: number };
@@ -121,7 +128,7 @@ function selectedWork(selection?: Selection | null) {
   const node = selection?.anchorNode;
   const element = node instanceof Element ? node : node?.parentElement;
   return element?.closest<HTMLElement>(".subagent-card, [data-activity-seq]") ??
-    element?.closest<HTMLElement>(".msg-tool-result");
+    element?.closest<HTMLElement>(".msg-tool-result, [data-step-key]");
 }
 
 function captureReadingAnchor(viewport: HTMLElement, selection?: Selection | null, firstVisible?: HTMLElement) {
@@ -145,8 +152,9 @@ function captureReadingAnchor(viewport: HTMLElement, selection?: Selection | nul
   const range = preferred && selection?.getRangeAt(0);
   const top = range && preferred?.contains(range.commonAncestorContainer) ? range.getClientRects()[0]?.top : undefined;
   const cardSelection = range && top !== undefined ? { range, offset: top - bounds.top } : undefined;
+  const message = renderedMessages.get(row);
   return { key: row.dataset.messageKey!, activitySeq, cardSelection,
-    sourceSeq: activitySeq === undefined ? renderedMessages.get(row)?.seq : Number(activitySeq),
+    sourceSeq: activitySeq === undefined ? message?.seq ?? message?.group?.members[0].seq : Number(activitySeq),
     offset: target.getBoundingClientRect().top - bounds.top };
 }
 
@@ -154,8 +162,24 @@ function captureReadingAnchor(viewport: HTMLElement, selection?: Selection | nul
 // selected work mounted until the normal range has reached its position.
 function keepReadingRows(viewport: HTMLElement, selection: Selection | null): true | undefined {
   return selectedWork(selection) || viewport.querySelector(
-    ".subagent-summary-row[aria-expanded='true'], .assistant-activity-toggle[aria-expanded='true'], .tool-header[aria-expanded='true']"
+    ".step-heading:focus, [data-step-key]:focus-within, .subagent-summary-row[aria-expanded='true'], .assistant-activity-toggle[aria-expanded='true'], .tool-header[aria-expanded='true']"
   ) ? true : undefined;
+}
+
+// Capture focus and selection before a member can move into a closed group.
+function activeSteps(viewport: HTMLElement) {
+  const focus = viewport.ownerDocument.activeElement;
+  const range = transcriptSelection(viewport)?.getRangeAt(0);
+  const active: { seq: number; expanded: boolean }[] = [];
+  if (!range && !focus?.closest("[data-step-key]")) return active;
+  for (const step of viewport.querySelectorAll<HTMLElement>("[data-step-key]")) {
+    if (!step.contains(focus) && !range?.intersectsNode(step)) continue;
+    const row = step.closest<HTMLElement>("[data-message-key]")!;
+    const message = renderedMessages.get(row);
+    if (message?.seq !== undefined) active.push({ seq: message.seq,
+      expanded: !!step.querySelector(".step-heading[aria-expanded=true]") });
+  }
+  return active;
 }
 
 function captureTransferredSelection(body: HTMLElement, selection: Selection, viewportTop: number) {
@@ -204,7 +228,7 @@ function transcriptTextTop(row: HTMLElement): number {
 
 // A saved row can keep its key while the accepted content changes. Associate
 // the rendered node with the content React actually committed.
-const renderedMessages = new WeakMap<HTMLElement, Message>();
+const renderedMessages = new WeakMap<HTMLElement, TranscriptRow>();
 const renderedFooters = new WeakMap<HTMLElement, {
   sessionId: string | null | undefined;
   running: boolean | undefined;
@@ -319,17 +343,18 @@ function ChatFooter({ context }: { context?: ChatFooterContext }) {
 const localMessageKeys = new WeakMap<Message, string>();
 let localMessageSerial = 0;
 
-function chatMessageKey(message: Message): string {
+function chatMessageKey(message: TranscriptRow): string {
+  if (message.group) return `steps:${message.group.id}`;
   if (message.compactionView) return `compaction:${message.compactionView.key}`;
   if (message.type === "native_subagent") {
     const key = nativeCardMountKey(message);
     if (key) return `child:${key}`;
   }
-  if (message.type === "tool_use" || message.type === "tool_result") {
-    const call = versionedToolOrigin(message.runtime_metadata);
-    if (call) return `tool:${call}`;
+  if (message.helper_activity_anchor !== undefined) return `message:${message.helper_activity_anchor}`;
+  if (message.seq !== undefined) {
+    if (message.type === "tool_use" || message.type === "tool_result") return stepKey(message);
+    return `message:${message.seq}`;
   }
-  if (message.seq !== undefined) return `message:${message.helper_activity_anchor ?? message.tool_result_anchor ?? message.seq}`;
   let key = localMessageKeys.get(message);
   if (!key) { key = `local-message:${++localMessageSerial}`; localMessageKeys.set(message, key); }
   return key;
@@ -508,7 +533,6 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
   const isRunning = activeSession?.status === "running";
   const staging = useRef(preparation);
   useLayoutEffect(() => { staging.current = preparation; }, [preparation]);
-  const committed = useRef({ messages, subagentSnapshots, activeRequestId, pendingQuestions });
   // A prepend can also move or regroup child cards. Preserve the actual
   // visible identity and offset, independently of total row counts.
   const virtuoso = useRef<VirtuosoHandle>(null);
@@ -519,14 +543,78 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     const state = useSessionStore.getState();
     return { sessionId: activeSessionId, account: state.accountGeneration, window: state.messageWindows[activeSessionId] };
   });
-  const [mounts, setMounts] = useState(() => ({ input: projectedRows, view: viewportView, rows: groupAssistantActivity(projectedRows) }));
-  let chatMessages = mounts.rows;
+  const [mounts, setMounts] = useState(() => {
+    const rows = groupAssistantActivity(projectedRows);
+    return { input: projectedRows, view: viewportView, rows, grouped: groupOrdinarySteps(rows, messages) };
+  });
+  const grouped = mounts.grouped;
+  const identity = useSessionStore(s => s.identity?.user_id);
+  const service = useSessionStore(s => s.dispatchGeneration);
+  const opening = useMemo(() => ({ activeSessionId, identity, service, window: viewportView.window, account: viewportView.account }),
+    [activeSessionId, identity, service, viewportView.window, viewportView.account]);
+  const [expansion, setExpansion] = useState(() => ({ opening, reuse: new TranscriptDetails(), members: new Set<string>(), details: new Set<string>() }));
+  const [active, setActive] = useState<ReturnType<typeof activeSteps>>([]);
+  const expandedGroups = useMemo(() => {
+    const ids = new Set<string>();
+    for (const { group } of grouped.rows) {
+      if (group?.members.some(member => expansion.members.has(stepKey(member)))) ids.add(group.id);
+    }
+    return ids;
+  }, [grouped, expansion.members]);
+  if (expansion.opening !== opening) setExpansion({ opening, reuse: new TranscriptDetails(), members: new Set(), details: new Set() });
   if (mounts.input !== projectedRows || mounts.view !== viewportView) {
     const previous = mounts.view === viewportView ? mounts.rows : EMPTY_MESSAGES;
-    chatMessages = groupAssistantActivity(retainNativeHelperMounts(projectedRows, previous), previous);
-    setMounts({ input: projectedRows, view: viewportView, rows: chatMessages });
+    const rows = groupAssistantActivity(retainNativeHelperMounts(projectedRows, previous), previous);
+    const next = groupOrdinarySteps(rows, messages, mounts.view === viewportView ? grouped : undefined);
+    setMounts({ input: projectedRows, view: viewportView, rows, grouped: next });
+    if (expansion.opening === opening && (active.length || expansion.details.size)) {
+      // Carry readers from the previous visible list, including members of
+      // automatically opened groups. A manual collapse hides retained details.
+      const protect = new Set<string>();
+      const details = new Set(expansion.details);
+      for (const { seq, expanded } of active) {
+        const position = next.positions.get(seq);
+        if (!position) continue;
+        const prior = grouped.positions.get(seq);
+        if (prior && position.group.members.some(member => expansion.members.has(stepKey(member)))) continue;
+        const key = stepKey(position.group.members[position.offset]);
+        protect.add(key);
+        // Previously open details are already carried by their own intent.
+        // Focus may reveal a closed step, but cannot resurrect a retired read.
+        if (!expanded) details.add(key);
+      }
+      for (const { group } of next.rows) {
+        if (!group) continue;
+        for (const member of group.members) {
+          const key = stepKey(member);
+          if (expansion.members.has(key) || !expansion.details.has(key)) continue;
+          const prior = grouped.positions.get(member.seq!);
+          if (!prior || expandedGroups.has(prior.group.id)) protect.add(key);
+        }
+      }
+      if (protect.size) setExpansion({ ...expansion,
+        members: new Set([...expansion.members, ...protect]), details });
+    }
   }
+  if (active.length) setActive([]);
+  const chatMessages = useMemo(() => flattenTranscriptRows(grouped, expandedGroups), [grouped, expandedGroups]);
+  const reading = useSessionStore(s => s.mainView === "chat" && s.activeSessionId === activeSessionId);
+  const reader = useMemo(() => ({
+    active: reading,
+    reuse: expansion.reuse,
+    details: expansion.details,
+    toggle(key: string, open: boolean) {
+      setExpansion(previous => {
+        if (previous.opening !== opening) return previous;
+        const details = new Set(previous.details);
+        if (open) details.add(key);
+        else details.delete(key);
+        return { ...previous, details };
+      });
+    },
+  }), [opening, expansion.details, expansion.reuse, reading]);
   const currentView = useRef<ChatViewportView | null>(null);
+  const committed = useRef({ messages, subagentSnapshots, activeRequestId, pendingQuestions, grouped, expansion });
   // The opening owns reading intent; a window/node replacement only hands off
   // its optional position. A native scrollbar contact can outlive the commit.
   const readingHandoff = useRef<ReadingHandoff | null>(null);
@@ -548,7 +636,10 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
       pending.saved.clear();
       pending.awaitingToolOutput.clear();
       pending.helpers.clear();
+      pending.history.clear();
       pending.background.clear();
+      pending.delegations.clear();
+      pending.missingDiagnostics.clear();
     } else if (!keepOffer) {
       pausedOutput.current = emptyPausedOutput();
       setOutputOutside(false);
@@ -577,7 +668,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
   const [transferOverscan, setTransferOverscan] = useState(0);
   const [pageOverscan, setPageOverscan] = useState(0);
   const projectedMessages = useRef(chatMessages);
-  const followFrame = useRef<(ViewportScope & { frame: number; time: number }) | null>(null);
+  const followFrame = useRef<(ViewportScope & { frame: number; time: number; prepend: boolean }) | null>(null);
   const reducedMotion = useRef<MediaQueryList | null>(null);
   const viewportObserver = useRef<ResizeObserver | null>(null);
   const contentObserver = useRef<MutationObserver | null>(null);
@@ -645,7 +736,8 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     const view = currentView.current;
     const viewport = scroller.current;
     if (pausedOutputFrame.current !== null || !pending ||
-      (!pending.live.size && !pending.saved.size && !pending.helpers.size && !pending.background.size) || !view?.sessionId ||
+      (!pending.live.size && !pending.saved.size && !pending.helpers.size && !pending.history.size &&
+        !pending.background.size && !pending.delegations.size) || !view?.sessionId ||
       !viewport?.clientHeight || document.hidden || (position.current && position.current.kind !== "initial") ||
       !currentViewportView(view) || (following.current && !selectionPaused(viewport))) return;
     const port = scrollportBounds(viewport);
@@ -666,9 +758,19 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     if (pending.helpers.size) {
       for (const card of viewport.querySelectorAll<HTMLElement>("[data-helper-work]")) {
         const work = card.dataset.helperWork!;
-        const change = pending.helpers.get(work);
-        const body = change && card.querySelector<HTMLElement>(".subagent-summary");
-        if (!change || !body) continue;
+        const queued = pending.helpers.get(work);
+        if (!queued) continue;
+        if (card.dataset.helperView === "history") {
+          pending.helpers.delete(work);
+          continue;
+        }
+        const change = card.dataset.helperView === "expanded" ? queued : queued.collapsed;
+        if (!change.spans.length) {
+          pending.helpers.delete(work);
+          continue;
+        }
+        const body = card.querySelector<HTMLElement>(".subagent-summary");
+        if (!body) continue;
         const text = Array.from(body.childNodes, node =>
           node instanceof Element && node.hasAttribute("data-output-heading") ? "" : node.textContent).join("");
         if (text !== change.text) continue;
@@ -686,7 +788,22 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
         if (backgroundOutputOutside(body, change, port)) { offerReturn(); return; }
       }
     }
-    if (!pending.saved.size && !pending.helpers.size && !pending.background.size) return;
+    if (pending.delegations.size) {
+      for (const card of viewport.querySelectorAll<HTMLElement>("[data-delegation-round]")) {
+        const key = card.dataset.delegationRound!;
+        const changes = pending.delegations.get(key);
+        if (!changes) continue;
+        for (const [field, change] of changes) {
+          const body = card.querySelector<HTMLElement>(`[data-diagnostic="${field}"]`);
+          if (body?.textContent !== change.text) continue;
+          if (readableChangeOutside(body, change.previous, port)) { offerReturn(); return; }
+          changes.delete(field);
+        }
+        if (!changes.size) pending.delegations.delete(key);
+      }
+    }
+    if (!pending.saved.size && !pending.helpers.size && !pending.background.size &&
+        !pending.history.size && !pending.delegations.size) return;
     const state = useSessionStore.getState();
     const sid = view.sessionId;
     if (committed.current.messages !== (state.messages[sid] ?? EMPTY_MESSAGES) ||
@@ -698,7 +815,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     const last = mounted.at(-1);
     const firstMessage = first && renderedMessages.get(first);
     const lastMessage = last && renderedMessages.get(last);
-    const { positions, helpers, toolResults } = chatProjectionIndex(rows);
+    const { positions, helpers, tools } = chatProjectionIndex(rows);
     const firstIndex = firstMessage ? positions.get(firstMessage) ?? -1 : -1;
     const lastIndex = lastMessage ? positions.get(lastMessage) ?? -1 : -1;
     // The mounted range must cover the scrollport edge before it can certify
@@ -706,17 +823,47 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     const outsideMountedRange = (index: number) =>
       (first && index < firstIndex && first.getBoundingClientRect().top <= port.top) ||
       (last && lastIndex >= 0 && index > lastIndex && last.getBoundingClientRect().bottom >= port.bottom);
+    const { details, reuse } = committed.current.expansion;
+    // A virtualized log still hides the summary. Only text joined to the
+    // verified pages can offer a return, even when a live preview arrives.
+    if (pending.history.size && historyOutputOutside(viewport, pending.history, port)) { offerReturn(); return; }
+    if (pending.history.size || pending.helpers.size) {
+      for (const work of reuse.viewing.keys()) {
+        const helper = helpers.get(work);
+        if (!helper || !outsideMountedRange(helper.index) || reuse.needsReload(work)) continue;
+        pending.helpers.delete(helper.key);
+        const history = reuse.peek(work);
+        if (history?.kind === "history" && pending.history.size &&
+            virtualHistoryChanged(pending.history, nativeWorkRows(committed.current.messages, work), history)) {
+          offerReturn();
+          return;
+        }
+      }
+      pending.history.clear();
+    }
     for (const [seq, change] of pending.saved) {
-      const folded = toolResults.get(seq);
+      const folded = tools.get(seq);
       const index = folded?.index ?? rows.findIndex((message) => message.seq === seq);
-      if (index < 0 || (folded?.result ?? rows[index]).content !== change.message.content) { pending.saved.delete(seq); continue; }
-      const shown = folded ? { ...change, message: folded.result } : change;
+      const result = folded?.row.tool_output_message;
+      if (index < 0 || !change.step && (result ?? rows[index]).content !== change.message.content) {
+        pending.saved.delete(seq);
+        continue;
+      }
+      const shown = result ? { ...change, message: result } : change;
       const row = mounted.find((element) => renderedMessages.get(element) === rows[index]);
-      if (row) {
+      if (change.step && ordinaryEngine(rows[index])) {
+        if (!first || !row && !outsideMountedRange(index)) continue;
+        if (measureStepOutput(rows[index], change.step, details, row, port, first, committed.current.grouped.positions.has(seq))) {
+          offerReturn();
+          return;
+        }
+        if (!change.step.deferred.size) pending.saved.delete(seq);
+      } else if (row) {
         pending.saved.delete(seq);
         if (savedOutputOutside(row, shown, port)) { offerReturn(); return; }
       } else if (first && outsideMountedRange(index)) {
         pending.saved.delete(seq);
+        if (shown.message.type === "tool_result" && taskRecordMode(rows[index], sid, state) !== "original") continue;
         if (savedOutputHasBody(shown, viewport, first)) { offerReturn(); return; }
       }
     }
@@ -724,7 +871,24 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
       const helper = helpers.get(work);
       if (!helper || !outsideMountedRange(helper.index)) continue;
       pending.helpers.delete(work);
-      if (first && collapsedHelperHasChangedText(change, first)) { offerReturn(); return; }
+      const key = nativeCardMountKey(helper.row);
+      if (key && details.has(`child:${key}`)
+        ? change.spans.length > 0
+        : first && collapsedHelperHasChangedText(change.collapsed, first)) { offerReturn(); return; }
+    }
+    if (first && pending.delegations.size) {
+      // A diagnostic wraps in full. Only a receipt in this transcript can
+      // establish that the changed round has a card outside the mounted range.
+      for (let index = 0; index < rows.length; index++) {
+        if (!outsideMountedRange(index)) continue;
+        const receipt = taskReceipt(rows[index], committed.current.messages);
+        const changes = receipt?.kind === "delegation" && pending.delegations.get(roundKey(receipt));
+        if (changes && virtualDiagnosticHasText(changes, first)) {
+          offerReturn();
+          return;
+        }
+      }
+      pending.delegations.clear();
     }
     if (first && pending.background.size) {
       for (let index = 0; index < rows.length; index++) {
@@ -740,10 +904,15 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
       }
     }
   }, [currentViewportView, selectionPaused]);
-  const followMeasuredOutput = useCallback(() => {
+  const followMeasuredOutput = useCallback((prepend = false) => {
     const viewport = scroller.current;
     const view = currentView.current;
-    if (!view?.sessionId || !viewport || followFrame.current) return;
+    if (!view?.sessionId || !viewport) return;
+    const pending = followFrame.current;
+    if (pending) {
+      if (prepend && pending.view === view && pending.viewport === viewport) pending.prepend = true;
+      return;
+    }
     const sessionId = view.sessionId;
     const canAdvance = () => scroller.current === viewport && following.current && !viewportInputHeld() &&
       !position.current && !document.hidden && viewport.clientHeight > 0 && currentViewportView(view) &&
@@ -752,7 +921,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     if (!reducedMotion.current && typeof window.matchMedia === "function") {
       reducedMotion.current = window.matchMedia("(prefers-reduced-motion: reduce)");
     }
-    const work = { view, viewport, frame: 0, time: performance.now() };
+    const work = { view, viewport, frame: 0, time: performance.now(), prepend };
     followFrame.current = work;
     const current = () => followFrame.current === work && canAdvance();
     const stop = () => { if (followFrame.current === work) followFrame.current = null; };
@@ -771,7 +940,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
         const scale = window.devicePixelRatio * (viewport.currentCSSZoom ?? 1);
         const step = Math.max(1, 1 / scale, gap * (1 - Math.exp(-dt / 60)));
         const target = Math.ceil(before.top + step);
-        if (reducedMotion.current?.matches || before.maximum - target <= 2) scrollToTail(viewport);
+        if (work.prepend || reducedMotion.current?.matches || before.maximum - target <= 2) scrollToTail(viewport);
         else {
           viewport.scrollTo({ top: target, behavior: "instant" });
           // A rounded intermediate step can leave a reachable tail. Test the
@@ -911,7 +1080,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
   }, [cancelFollow, retirePosition, currentViewportView, publishPresentation, retireRecovery, retireWheel]);
   const pauseForReading = useCallback((event: MouseEvent<HTMLElement>) => {
     const target = event.target instanceof Element ? event.target : null;
-    if (target?.closest("button[aria-expanded], summary")) pauseFollowing("details");
+    if (target?.closest("button[aria-expanded], button[data-helper-history], summary")) pauseFollowing("details");
   }, [pauseFollowing]);
   const pauseForScrollbar = useCallback((contact: NavigationContact) => {
     const navigation = scrollNavigation.current;
@@ -1156,6 +1325,18 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     readingHandoff.current = { view, anchor: null, physical: { viewport, top: viewport.scrollTop, restored: true } };
     return true;
   }, [writePosition]);
+  const restoreDetailPosition = useCallback((target: HTMLElement, top: number) => {
+    const viewport = scroller.current;
+    const view = currentView.current;
+    if (!viewport?.contains(target) || !view || !currentViewportView(view) || viewportInputHeld()) return;
+    const delta = scrollDeltaForClientOffset(viewport, target.getBoundingClientRect().top - top);
+    if (!restorePhysicalReading(view, viewport, viewport.scrollTop + delta)) return;
+    // Preserve the restored passage through the virtual list's subsequent
+    // compensation for the shrinking history, including a bottom clamp.
+    const { top: restored, maximum } = sampleScroll(viewport);
+    readingHandoff.current = { view, anchor: captureReadingAnchor(viewport),
+      physical: { viewport, top: restored, restored: true }, clampedTop: maximum - restored <= 1 ? restored : undefined };
+  }, [currentViewportView, restorePhysicalReading, viewportInputHeld]);
   const positionMeasuredOutput = useCallback(function schedulePosition() {
     preparationBudget();
     const operation = position.current;
@@ -1245,7 +1426,14 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
         return false;
       };
       if (!canCorrect()) return;
-      const index = rows.findIndex((message) => chatMessageKey(message) === operation.key);
+      let index = rows.findIndex((message) => chatMessageKey(message) === operation.key);
+      if (index < 0 && operation.sourceSeq !== undefined) {
+        // A collapsed group replaces its member, or a split removes the old
+        // header. Resolve the old sequence against the new display only.
+        const { group } = committed.current.grouped.positions.get(operation.sourceSeq) ?? {};
+        index = rows.findIndex((message: TranscriptRow) => group ? message.group === group : message.seq === operation.sourceSeq);
+        if (index >= 0) operation.key = chatMessageKey(rows[index]);
+      }
       if (index < 0) {
         const top = Math.max(0, Math.min(operation.physicalTop, viewport.scrollHeight - viewport.clientHeight));
         if (!writePosition(viewport, operation.view, () => { viewport.scrollTop = top; })) return;
@@ -1705,18 +1893,39 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     const wasChat = before.mainView === "chat";
     const view = currentView.current;
     const viewport = scroller.current;
+    // Even a batched departure and return retires the old reader keys.
+    if (state.connected !== before.connected) expansion.reuse.disconnect();
+    if (!sameOpening || windowChanged || state.identity?.user_id !== before.identity?.user_id || state.token !== before.token ||
+        state.dispatchGeneration !== before.dispatchGeneration) {
+      setExpansion(previous => ({ ...previous, reuse: new TranscriptDetails(), members: new Set(), details: new Set() }));
+      setActive([]);
+    } else if (sid && expansion.reuse.hasReferences && (state.messages[sid] !== before.messages[sid] ||
+        state.subagents[sid] !== before.subagents[sid] ||
+        state.dispatchStates[sid]?.active_request_id !== before.dispatchStates[sid]?.active_request_id)) {
+      const rows = state.messages[sid] ?? EMPTY_MESSAGES;
+      const { retired, historyChanged } = expansion.reuse.reconcile(rows, chatProjection(rows, state.subagents[sid], state.dispatchStates[sid]?.active_request_id));
+      if (retired.size || historyChanged) setExpansion(previous => {
+        const details = new Set(previous.details);
+        for (const member of retired) details.delete(member);
+        return { ...previous, details };
+      });
+    }
     if (sameOpening && wasChat === (state.mainView === "chat") && !windowChanged) {
       const messagesChanged = sid && state.messages[sid] !== before.messages[sid];
+      if (messagesChanged && viewport && view && currentViewportView(view)) {
+        const active = activeSteps(viewport);
+        if (active.length) setActive(active);
+      }
       // The old DOM can still certify movement during publication, including
       // for cards that subscribe directly to the store.
       if (view && viewport) settleContactBeforeLayout(viewport, view);
       const outputChanged = sid && (messagesChanged || state.streamingText[sid] !== before.streamingText[sid] ||
         state.streamingItems[sid] !== before.streamingItems[sid] || state.subagents[sid] !== before.subagents[sid] ||
-        state.bgTasks[sid] !== before.bgTasks[sid]);
+        state.bgTasks[sid] !== before.bgTasks[sid] || state.delegations[sid] !== before.delegations[sid]);
       if (!sid || !outputChanged || !view || !viewport || !currentViewportView(view) ||
         (following.current && !selectionPaused(viewport))) return;
       const transfers = matchTranscriptTransfers(sid, state, before);
-      if (pausedOutput.current && recordTranscriptOutput(pausedOutput.current, sid, state, before, transfers) &&
+      if (pausedOutput.current && recordTranscriptOutput(pausedOutput.current, sid, state, before, transfers, viewport) &&
         !messagesChanged && state.subagents[sid] === before.subagents[sid] &&
         pausedOutputFrame.current === null && !document.hidden) {
         // Unmounted cards have no layout effect. Wait for this publication's
@@ -1760,11 +1969,20 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
           const seq = anchor?.sourceSeq;
           const index = seq === undefined ? -1 : oldRows.findIndex((row) => row.seq === seq);
           const nextIndex = seq === undefined ? -1 : rows.findIndex((row) => row.seq === seq);
-          if (anchor && index >= 0 && nextIndex > index) {
+          // Settling an adjacent call can insert a header or collapse rows
+          // without changing the saved index of the selected passage.
+          const regroup = rows.some((row, i) => {
+            if (row === oldRows[i] || row.seq === undefined ||
+                row.type !== "tool_result" && row.type !== "tool_patch") return false;
+            const projected = chatProjection(rows, state.subagents[sid], state.dispatchStates[sid]?.active_request_id);
+            const call = chatProjectionIndex(projected).tools.get(row.seq)?.row;
+            return call && ordinaryEngine(call);
+          });
+          if (anchor && index >= 0 && (nextIndex > index || nextIndex === index && regroup)) {
             const retainPageRows = keepReadingRows(viewport, selected);
             position.current = { kind: "history", view, viewport, frame: null, ...anchor,
               physicalTop: viewport.scrollTop, alignOnMount: true, retainPageRows };
-            if (retainPageRows) setPageOverscan(nextIndex - index);
+            if (retainPageRows) setPageOverscan(nextIndex - index + 1);
           }
         }
       }
@@ -1804,7 +2022,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     olderRead.current?.cancel(); olderRead.current = null;
     setViewportView({ sessionId: sid, account: state.accountGeneration, window: messageWindow });
   }), [activeSessionId, cancelFollow, currentViewportView, retirePosition, publishPresentation, retireRecovery, retireWheel, saveReadingHandoff,
-    measurePausedOutput, resetPausedOutput, retireSelection, selectionPaused, settleContactBeforeLayout]);
+    measurePausedOutput, resetPausedOutput, retireSelection, selectionPaused, settleContactBeforeLayout, expansion.reuse]);
   useLayoutEffect(() => {
     currentView.current = viewportView;
     cancelFollow();
@@ -1879,12 +2097,20 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
   }, [activeSessionId, pauseFollowing, retirePosition, currentViewportView, selectionPaused, settleContactBeforeLayout]);
 
   useLayoutEffect(() => {
-    committed.current = { messages, subagentSnapshots, activeRequestId, pendingQuestions };
+    const previous = committed.current;
+    committed.current = { messages, subagentSnapshots, activeRequestId, pendingQuestions, grouped, expansion };
     projectedMessages.current = chatMessages;
     positionMeasuredOutput();
     measurePausedOutput();
-  }, [messages, subagentSnapshots, activeRequestId, pendingQuestions, chatMessages, loadingOlder, transcriptBaseline,
-    positionMeasuredOutput, measurePausedOutput]);
+    // Older rows shift the existing tail. Animating that displacement would
+    // mount intervening history just to get back to the same output.
+    const added = messages.length - previous.messages.length;
+    if (previous.expansion.opening === expansion.opening && added > 0 && previous.messages.length &&
+        messages[added] === previous.messages[0] && messages.at(-1) === previous.messages.at(-1)) {
+      followMeasuredOutput(true);
+    }
+  }, [messages, subagentSnapshots, activeRequestId, pendingQuestions, chatMessages, grouped, expansion, loadingOlder, transcriptBaseline,
+    positionMeasuredOutput, measurePausedOutput, followMeasuredOutput]);
 
   useLayoutEffect(() => {
     const request = focusReading.current;
@@ -1964,7 +2190,43 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
   // where the hover-revealed timestamp is attached — one place, so every shape
   // gets it rather than each branch of MessageBubble growing its own.
   const renderMessageBody = useCallback(
-    (_index: number, msg: Message) => {
+    (_index: number, msg: TranscriptRow) => {
+      const group = msg.group;
+      if (group) {
+        const open = expandedGroups.has(group.id);
+        const last = group.members.at(-1)!;
+        const activeTail = isRunning && grouped.rows.at(-1) === msg &&
+          last.runtime_metadata?.request_id === activeRequestId;
+        return <button type="button" className="step-heading" aria-label={group.summary} aria-expanded={open} onClick={event => {
+          if (open) {
+            event.currentTarget.focus({ preventScroll: true });
+            const viewport = scroller.current;
+            const view = currentView.current;
+            const header = event.currentTarget.closest<HTMLElement>("[data-message-key]");
+            if (header && viewport && view && currentViewportView(view)) {
+              const offset = header.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
+              position.current = { kind: "history", view, viewport, key: chatMessageKey(msg), offset,
+                frame: null, physicalTop: viewport.scrollTop, alignOnMount: true };
+            }
+          }
+          setExpansion(previous => {
+            if (previous.opening !== opening) return previous;
+            const members = new Set(previous.members);
+            for (const member of group.members) {
+              if (open) members.delete(stepKey(member));
+              else members.add(stepKey(member));
+            }
+            return { ...previous, members };
+          });
+        }}>
+          {open ? <IconChevronDown size={14} /> : <IconChevronRight size={14} />}
+          {group.summary.includes(" · ") ? <>
+            <span className="step-summary">{group.summary}</span>
+            <span className="step-total">{group.members.length} tool calls</span>
+          </> : group.summary}
+          {activeTail && <span className="step-latest truncate"> · {shortToolAction(last).action}</span>}
+        </button>;
+      }
       if (msg.type === "question_request") {
         const pending = pendingQuestions.find(
           (q) => matchesPendingQuestion(msg, q)
@@ -2012,7 +2274,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
         );
       }
       return (
-        <MessageBubble
+        <SavedMessageBubble
           message={msg}
           sessionId={activeSessionId ?? ""}
           agentName={activeAgent?.name}
@@ -2038,6 +2300,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
       activeAgent?.name,
       activeAgent?.avatar,
       agentLabel,
+      opening, expandedGroups, grouped, isRunning, activeRequestId, currentViewportView,
     ]
   );
 
@@ -2050,22 +2313,29 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
         : renderMessageBody(index, msg);
       if (body === null) return body;
       return (
-        <div className="msg-row group/msg relative" data-message-key={chatMessageKey(msg)} ref={(row) => {
+        <div className="msg-row group/msg relative" data-message-key={chatMessageKey(msg)}
+          data-step-member={msg.seq !== undefined && grouped.positions.has(msg.seq) || undefined} ref={(row) => {
           if (!row) return;
           renderedMessages.set(row, msg);
           alignCommittedReadingRow(row);
           // The virtual list can commit an equal-height replacement after
           // the projection effect, without triggering a resize.
           const settlement = msg.tool_output_message?.seq;
-          if (settlement !== undefined && pausedOutput.current?.saved.has(settlement)) measurePausedOutput();
-          if (msg === projectedMessages.current.at(-1) && position.current?.kind === "initial") positionMeasuredOutput();
+          if (settlement !== undefined && pausedOutput.current?.saved.has(settlement) ||
+              msg.seq !== undefined && pausedOutput.current?.saved.has(msg.seq)) measurePausedOutput();
+          // A queued initial frame measures the newly committed tail. Avoid
+          // forcing layout again here unless the revealed tail needs an
+          // immediate correction before paint.
+          const operation = position.current;
+          if (msg === projectedMessages.current.at(-1) && operation?.kind === "initial" &&
+              (operation.frame === null || initialPresentation.current.phase === "ready")) positionMeasuredOutput();
         }}>
           {body}
           <MessageTime iso={msg.created_at} />
         </div>
       );
     },
-    [renderMessageBody, pendingQuestions, activeSessionId, alignCommittedReadingRow, positionMeasuredOutput, measurePausedOutput]
+    [renderMessageBody, pendingQuestions, activeSessionId, alignCommittedReadingRow, positionMeasuredOutput, measurePausedOutput, grouped]
   );
 
   // While a turn runs: the text the model is producing right now, or the
@@ -2257,7 +2527,9 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
           if (contact.source === "touch") considerContactNavigation(contact, event.target, up);
         }}
       >
+      <TranscriptExpansion.Provider value={reader}>
       <TranscriptOutputLayout.Provider value={measurePausedOutput}>
+      <RestoreTranscriptPosition.Provider value={restoreDetailPosition}>
       <Virtuoso
         // Apply the first row measurements within their layout cycle. A
         // deferred range update can otherwise move the tail after reveal.
@@ -2335,7 +2607,9 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
         components={{ Header: olderHeader, List: ChatRows, Footer: ChatFooter }}
         context={footerContext}
       />
+      </RestoreTranscriptPosition.Provider>
       </TranscriptOutputLayout.Provider>
+      </TranscriptExpansion.Provider>
 
       {(presentation.phase === "preparing" || presentation.phase === "incomplete") && <div data-chat-initial-surface
         data-chat-preparation={!transcriptBaseline || presentation.phase === "incomplete" || undefined}

@@ -195,6 +195,19 @@ Source: `users.py`, `agent_manager.py`, `sessions/configuration.py`, `connector_
 <a id="frontend-websrc"></a>
 ### Frontend projections
 
+The production HTML preloads the two modules imported directly by
+[`main.tsx`](../web/src/main.tsx), App and the session store. Browser login
+initialization must finish before React renders the account UI. A startup
+module failure offers a connection check and reload. A storage failure
+points the user to site storage settings.
+
+[`App.tsx`](../web/src/App.tsx) includes the management pages and creation
+forms so the first visit can render controls and start authorized reads
+without fetching another script. The monitor requests health data only
+when an administrator opens it. The sidebar still reads the data it needs
+for warnings. Chat stays mounted across page changes to preserve drafts,
+attachments and reading position.
+
 React views consume one Zustand display state. Domain list/read modules own HTTP
 observations, sparse WS events, write receipts and order reconciliation. They bind
 results to account, session, connection, service generation and read lifetime;

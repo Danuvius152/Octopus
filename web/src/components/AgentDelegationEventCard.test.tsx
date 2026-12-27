@@ -143,6 +143,20 @@ describe("AgentDelegationEventCard", () => {
     expect(screen.getByText(/Looks good to me\./)).toBeInTheDocument();
   });
 
+  it("formats replies without loading remote media or nesting actions in the toggle", () => {
+    const body = "**Reviewed** `abc` [note](https://example.org/)\n\n![report](https://example.org/report.png)";
+    const { container } = render(<AgentDelegationEventCard event={{
+      kind: "reply", agentName: "Vera", delegationId: "child", body,
+    }} />);
+    const toggle = screen.getByRole("button", { name: /Vera replied/ });
+    expect(toggle.querySelector("strong")).toHaveTextContent("Reviewed");
+    expect(toggle.querySelector("code")).toHaveTextContent("abc");
+    expect(toggle.querySelector("a,button,img")).toBeNull();
+    fireEvent.click(toggle);
+    expect(container.querySelector(".agent-delegation-body")).toHaveTextContent("report.png");
+    expect(container.querySelector("img")).toBeNull();
+  });
+
   it("renders the question variant with options as TEXT (not buttons)", () => {
     const body =
       "Question 1: Which file?\n  - Dashboard.tsx\n  - Sidebar.tsx\n  (single-choice; pass the chosen label as `choice`.)";

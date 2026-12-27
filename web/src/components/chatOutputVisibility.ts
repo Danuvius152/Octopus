@@ -1,18 +1,22 @@
 import { createContext } from "react";
 import katex from "katex";
 import { bgTaskOutputLine } from "../lib/bgTaskOutput";
+import { roundKey } from "../lib/delegationState";
 import { isConfirmingBackgroundCompletion } from "../lib/hydrateSession";
 import { backgroundResultMessage } from "../lib/injectedTurns";
-import { isNativeChild, nativeAnswer, nativeCardId, nativeCardKey, nativeCardState, nativeChatMessages, nativeItemKey, nativeWorkKey, nativeWorkPreviews, parentHelperKey, unnamedReceipt } from "../lib/nativeOutput";
+import { acpMessagePartKey, classicHelper, isNativeChild, nativeAnswer, nativeCardId, nativeCardKey, nativeCardState, nativeChatMessages, nativeItemKey, nativeWorkKey, nativeWorkPreviews, parentHelperKey, projectAcpSessionMessages, unnamedReceipt } from "../lib/nativeOutput";
 import { readAttemptIdentity, sameAttempt, toolReadKey } from "../lib/toolIdentity";
+import { ordinaryEngine, stepKey } from "../lib/ordinarySteps";
+import { joinDetail, liveDetailSeq, prepareDetail, type DisplayPage } from "../lib/nativeDetailRows";
 import { sameBlock } from "../lib/rootText";
 import { streamingTranscriptSource, type BgTask, type Message, type SubagentRun, type useSessionStore } from "../stores/sessionStore";
 import type { RuntimeMetadata } from "../api";
 import { clippedMathmlSelector, formulaBodySelector, formulaProbeOptions, projectMarkdownOutput } from "./chatMarkdown";
 import { bgTaskCardClass, bgTaskOutputClass, bgTaskSummaryClass, bgTaskSummaryDetails } from "./bgTaskSummary";
 import {
+  shortFailure, shortTarget, toolDetailClass, type ToolOutputPart,
   toolResultCardClass, toolResultHeaderClass, toolResultIconClass, toolResultLabelClass,
-  collaborationLabel, toolResultPresentation, toolResultPreviewClass, usesSavedAcpOutput,
+  collaborationLabel, shortToolAction, stepOutput, toolResultPresentation, toolResultPreviewClass, usesSavedAcpOutput,
 } from "./toolResultPresentation";
 
 type SessionState = ReturnType<typeof useSessionStore.getState>;
@@ -22,9 +26,17 @@ export interface LiveOutputChange {
   text: string;
 }
 
+interface StepChange {
+  // Undefined after measuring the immediate update. Only the omitted fields
+  // of this live publication can still contribute output after that point.
+  previous?: Message | null;
+  deferred: Map<"content" | "raw_output", { seq: number; previous?: string }>;
+}
+
 export interface SavedOutputChange {
   previous: string;
   message: Message;
+  step?: StepChange;
 }
 
 interface TranscriptTransfer extends SavedOutputChange { displayed: string }
@@ -33,6 +45,7 @@ interface TextSpan { start: number; end: number }
 
 interface HelperOutputChange {
   text: string;
+  collapsed: { text: string; spans: TextSpan[] };
   previousByPart: Map<string, string>;
   spans: TextSpan[];
 }
@@ -42,10 +55,19 @@ export interface PendingTranscriptOutput {
   saved: Map<number, SavedOutputChange>;
   awaitingToolOutput: Set<number>;
   helpers: Map<string, HelperOutputChange>;
+  history: Map<number, string>;
   background: Map<string, LiveOutputChange>;
+  delegations: Map<string, Map<string, LiveOutputChange>>;
+  missingDiagnostics: Map<string, { error: string; terminal_delivery_error: string }>;
 }
 
+export const emptyPausedOutput = (): PendingTranscriptOutput => ({
+  saved: new Map(), awaitingToolOutput: new Set(), live: new Map(), helpers: new Map(),
+  history: new Map(), background: new Map(), delegations: new Map(), missingDiagnostics: new Map(),
+});
+
 export const TranscriptOutputLayout = createContext<(() => void) | undefined>(undefined);
+export const RestoreTranscriptPosition = createContext<((target: HTMLElement, top: number) => void) | undefined>(undefined);
 export const helperAnswerCardWidthClass = "box-border border-[0.7px] px-3";
 export const collapsedHelperAnswerClass = "subagent-summary mt-1.5 line-clamp-2 text-[12px] text-gray-800";
 
@@ -60,7 +82,7 @@ interface ChatProjection {
 interface ChatProjectionIndex {
   positions: Map<Message, number>;
   helpers: Map<string, { row: Message; index: number; key: string }>;
-  toolResults: Map<number, { index: number; result: Message }>;
+  tools: Map<number, { index: number; row: Message; record: Message }>;
 }
 
 // Rendering and paused-output tracking share the projection for the same
@@ -174,7 +196,7 @@ export function chatProjectionIndex(rows: Message[]): ChatProjectionIndex {
   if (cached) return cached;
   const positions = new Map<Message, number>();
   const helpers: ChatProjectionIndex["helpers"] = new Map();
-  const toolResults: ChatProjectionIndex["toolResults"] = new Map();
+  const tools: ChatProjectionIndex["tools"] = new Map();
   rows.forEach((row, index) => {
     if (!positions.has(row)) positions.set(row, index);
     const indexHelper = (card: Message) => {
@@ -188,21 +210,31 @@ export function chatProjectionIndex(rows: Message[]): ChatProjectionIndex {
     };
     if (row.type === "native_subagent") indexHelper(row);
     row.helper_cards?.forEach(indexHelper);
-    const result = row.tool_output_message;
-    if (result?.seq !== undefined) toolResults.set(result.seq, { index, result });
+    if (row.type === "tool_use" || row.type === "tool_result") {
+      for (const record of row.tool_records ?? [row, row.tool_output_message]) {
+        if (record?.seq !== undefined) tools.set(record.seq, { index, row, record });
+      }
+    }
   });
-  const indexed = { positions, helpers, toolResults };
+  const indexed = { positions, helpers, tools };
   projectionIndexes.set(rows, indexed);
   return indexed;
 }
 
-function backgroundOutputHasBody(change: LiveOutputChange) {
+function hasTextToMeasure(change: LiveOutputChange) {
   const { start, end } = changedCharacters(change.text, change.previous);
-  return Boolean(change.text.slice(start, end).trim());
+  const added = change.text.slice(start, end);
+  if (toolPreviewHasText(added)) return true;
+  if (!/\p{Default_Ignorable_Code_Point}/u.test(added)) return false;
+  // Only graphemes crossing the edges of a blank or format-only change can
+  // include visible text, e.g. a letter shaped by an inserted joiner.
+  const graphemes = new Intl.Segmenter().segment(change.text);
+  return toolPreviewHasText(graphemes.containing(start)?.segment ?? "") ||
+    toolPreviewHasText(graphemes.containing(end - 1)?.segment ?? "");
 }
 
 export function backgroundOutputOutside(body: HTMLElement, change: LiveOutputChange, port?: ReturnType<typeof scrollportBounds>) {
-  return singleLinePreviewOutside(body, change.text, changedCharacters(change.text, change.previous), port);
+  return singleLinePreviewOutside(body, change.text, changedCharacters(change.text, change.previous), port, toolPreviewHasText);
 }
 
 function singleLinePreviewOutside(body: HTMLElement, value: string, changed: TextSpan, port?: ReturnType<typeof scrollportBounds>,
@@ -303,7 +335,7 @@ function recordBackgroundOutput(pending: PendingTranscriptOutput["background"], 
     const last = bgTaskOutputLine(old?.output_preview);
     if (text === last) continue;
     const change = { text, previous: pending.get(task.id)?.previous ?? last };
-    if (backgroundOutputHasBody(change)) {
+    if (hasTextToMeasure(change)) {
       pending.set(task.id, change);
       changed = true;
     } else pending.delete(task.id);
@@ -312,8 +344,61 @@ function recordBackgroundOutput(pending: PendingTranscriptOutput["background"], 
   return changed;
 }
 
+// Round status can change without producing text. Coalesce each diagnostic
+// from its last measured value until the next committed layout.
+function recordDelegationOutput({ delegations: pending, missingDiagnostics }: PendingTranscriptOutput, sid: string,
+  state: SessionState, before: SessionState) {
+  const old = before.delegations[sid];
+  const rounds = state.delegations[sid];
+  if (old === rounds) return false;
+  const previous = new Map(old?.map(round => [roundKey(round), round]));
+  for (const round of rounds ?? []) {
+    const key = roundKey(round);
+    const last = previous.get(key) ?? missingDiagnostics.get(key);
+    previous.delete(key);
+    missingDiagnostics.delete(key);
+    if (last === round) continue;
+    const changes = pending.get(key) ?? new Map<string, LiveOutputChange>();
+    for (const field of ["error", "terminal_delivery_error"] as const) {
+      const text = round[field] ?? "";
+      if (text === (last?.[field] ?? "")) continue;
+      const change = { text, previous: changes.get(field)?.previous ?? last?.[field] ?? "" };
+      if (hasTextToMeasure(change)) changes.set(field, change);
+      else changes.delete(field);
+    }
+    if (changes.size) pending.set(key, changes);
+    else pending.delete(key);
+  }
+  // Losing a summary (e.g. an exact 404) cancels measurement, but does not
+  // make the same diagnostic new when this round returns during the pause.
+  for (const [key, last] of previous) {
+    const changes = pending.get(key);
+    const error = changes?.get("error")?.previous ?? last.error ?? "";
+    const terminal_delivery_error = changes?.get("terminal_delivery_error")?.previous ?? last.terminal_delivery_error ?? "";
+    if (error || terminal_delivery_error) missingDiagnostics.set(key, { error, terminal_delivery_error });
+    pending.delete(key);
+  }
+  return pending.size > 0;
+}
+
+// Only a mounted reader knows which omitted fields have been fetched locally.
+// Snapshot its committed projection before the store publication replaces it.
+const renderedSteps = new WeakMap<HTMLElement, Message>();
+
+export function bindStepBody(node: HTMLElement, shown: Message) {
+  renderedSteps.set(node, shown);
+}
+
+function displayedStep(viewport: HTMLElement | undefined, step: Message) {
+  if (!viewport) return;
+  const key = stepKey(step);
+  for (const node of viewport.querySelectorAll<HTMLElement>("[data-step-key]")) {
+    if (node.dataset.stepKey === key) return renderedSteps.get(node);
+  }
+}
+
 export function recordTranscriptOutput(pending: PendingTranscriptOutput, sid: string, state: SessionState, before: SessionState,
-  transfers: ReturnType<typeof matchTranscriptTransfers>): boolean {
+  transfers: ReturnType<typeof matchTranscriptTransfers>, viewport?: HTMLElement): boolean {
   const oldRows = before.messages[sid];
   const rows = state.messages[sid];
   const oldRoot = before.streamingText[sid];
@@ -323,7 +408,8 @@ export function recordTranscriptOutput(pending: PendingTranscriptOutput, sid: st
   const oldCards = before.subagents[sid];
   const cards = state.subagents[sid];
   const backgroundChanged = recordBackgroundOutput(pending.background, sid, state, before);
-  if (oldRows === rows && oldRoot === root && oldItems === items && oldCards === cards) return backgroundChanged;
+  const delegationChanged = recordDelegationOutput(pending, sid, state, before);
+  if (oldRows === rows && oldRoot === root && oldItems === items && oldCards === cards) return backgroundChanged || delegationChanged;
   const affectedHelpers = new Set(oldRows !== rows || oldCards !== cards ? pending.helpers.keys() : undefined);
   const newHelperRows = new Set<number>();
   const noteHelper = (metadata: RuntimeMetadata | null | undefined) => {
@@ -338,19 +424,42 @@ export function recordTranscriptOutput(pending: PendingTranscriptOutput, sid: st
     const known = new Set(oldRows?.map((message) => message.seq));
     const oldest = before.oldestSeq[sid] ?? ((before.lastAppliedSeq[sid] ?? -1) + 1);
     let projection: ChatProjectionIndex | undefined;
+    let prior: ChatProjectionIndex | undefined;
     const awaiting = new Set<number>();
     for (const message of rows) {
       const seq = message.seq;
       if (seq === undefined || seq < oldest) continue;
       const queuedTool = message.type === "tool_result" && pending.saved.has(seq) && usesSavedAcpOutput(message);
       if (known.has(seq) && !pending.awaitingToolOutput.has(seq) && !queuedTool) continue;
-      if (message.type === "tool_result") {
+      if (message.type === "tool_result" || message.type === "tool_patch") {
         if (isNativeChild(message.runtime_metadata) || isAssistantActivity(message)) continue;
         const patchBacked = usesSavedAcpOutput(message);
-        if (patchBacked && !known.has(seq) && seq <= (before.lastAppliedSeq[sid] ?? -1)) continue;
-        const result = patchBacked ? (projection ??= chatProjectionIndex(
-          chatProjection(rows, cards, state.dispatchStates[sid]?.active_request_id),
-        )).toolResults.get(seq)?.result ?? message : message;
+        if (!known.has(seq) && seq <= (before.lastAppliedSeq[sid] ?? -1)) continue;
+        projection ??= chatProjectionIndex(chatProjection(rows, cards, state.dispatchStates[sid]?.active_request_id));
+        const call = projection.tools.get(seq)?.row;
+        // A step exposes its outcome in the heading and output only inside
+        // the opened reader. Defer inspecting that body to the final list.
+        if (call?.seq !== undefined && ordinaryEngine(call)) {
+          prior ??= chatProjectionIndex(chatProjection(oldRows, oldCards, before.dispatchStates[sid]?.active_request_id));
+          // Coalesce patches and settlement against the last measured body.
+          const step: StepChange = pending.saved.get(call.seq)?.step ?? { deferred: new Map() };
+          if (step.previous === undefined) {
+            step.previous = displayedStep(viewport, call) ?? prior.tools.get(call.seq)?.row ?? null;
+          }
+          for (const field of ["content", "raw_output"] as const) {
+            if (call.tool_writers?.[field]?.seq !== seq) continue;
+            // A later writer supersedes an outstanding GET, but the last
+            // readable text is still the baseline for its replacement.
+            const pendingField = step.deferred.get(field);
+            if (pendingField || message.tool_patch_omitted?.includes(field)) {
+              step.deferred.set(field, { seq, previous: pendingField?.previous });
+            }
+          }
+          pending.saved.set(call.seq, { message: call, previous: "", step });
+          continue;
+        }
+        if (message.type === "tool_patch") continue;
+        const result = call?.tool_output_message ?? message;
         const { preview, unavailable, errored, savedPath, visibleExit } = toolResultPresentation(result);
         if ((!unavailable && toolPreviewHasText(preview)) || errored || visibleExit !== undefined || savedPath?.trim()) {
           pending.saved.set(seq, { message: result, previous: "" });
@@ -360,6 +469,13 @@ export function recordTranscriptOutput(pending: PendingTranscriptOutput, sid: st
           // output may arrive at the same sequence through saved context.
           awaiting.add(seq);
         }
+        continue;
+      }
+      if (isNativeChild(message.runtime_metadata) && acpMessagePartKey(message)) {
+        // A sender may be known only to the saved log. Queue the observation
+        // independently of whether the chat window can attribute its text.
+        if (!message.identity_unavailable) pending.history.set(seq, "");
+        noteHelper(message.runtime_metadata);
         continue;
       }
       if (!message.content?.trim()) continue;
@@ -398,7 +514,8 @@ export function recordTranscriptOutput(pending: PendingTranscriptOutput, sid: st
     }
   }
   if (!affectedHelpers.size) return backgroundChanged;
-  const { helpers } = chatProjectionIndex(chatProjection(rows, cards, state.dispatchStates[sid]?.active_request_id));
+  const projected = chatProjection(rows, cards, state.dispatchStates[sid]?.active_request_id);
+  const { helpers } = chatProjectionIndex(projected);
   const changedOwners: ChatProjectionIndex["helpers"] = new Map();
   for (const identity of affectedHelpers) {
     const owner = helpers.get(identity);
@@ -409,11 +526,15 @@ export function recordTranscriptOutput(pending: PendingTranscriptOutput, sid: st
   for (const [work, owner] of changedOwners) {
     const id = nativeCardId(owner.row);
     const card = id ? nativeCardState(rows ?? EMPTY_ROWS, id, cards?.[work], work) : cards?.[work];
+    const parent = projected[owner.index] === owner.row ? owner.row.helper_parent : projected[owner.index];
     const answer = card && nativeAnswer(card, nativeWorkPreviews(items,
-      nativeWorkKey(card.runtime_metadata, card.native_thread_id, card.native_turn_id)), rows ?? EMPTY_ROWS);
+      nativeWorkKey(card.runtime_metadata, card.native_thread_id, card.native_turn_id)), rows ?? EMPTY_ROWS,
+      classicHelper(card, parent?.tool_name));
     const awaiting = pending.helpers.get(work)?.previousByPart;
     const previousByPart = new Map<string, string>();
-    const spans: TextSpan[] = [];
+    const changes = new Map<string, TextSpan>();
+    const previousAcp = card?.runtime_metadata?.record?.source.kind === "acp" && rows !== oldRows
+      ? new Map(nativeAnswer(card, undefined, oldRows).parts.map(part => [part.id, part.text])) : undefined;
     for (const part of answer?.parts ?? []) {
       let key: string | undefined;
       let previous: string | undefined;
@@ -421,9 +542,11 @@ export function recordTranscriptOutput(pending: PendingTranscriptOutput, sid: st
         key = `preview:${part.key}`;
         previous = awaiting?.get(key) ?? oldItems?.[part.key]?.content ?? "";
       } else if (part.source === "saved" && part.message.seq !== undefined) {
-        key = `saved:${part.message.seq}`;
+        key = part.id;
         previous = awaiting?.get(key);
-        if (newHelperRows.has(part.message.seq)) {
+        if (previousAcp && part.message.acpMessageParts) {
+          previous ??= previousAcp.get(part.id) ?? "";
+        } else if (newHelperRows.has(part.message.seq)) {
           const item = nativeItemKey(part.message.runtime_metadata);
           const preview = item && oldItems?.[item];
           previous ??= item ? awaiting?.get(`preview:${item}`) ?? (preview ? streamingTranscriptSource(preview).text : "") : "";
@@ -436,16 +559,71 @@ export function recordTranscriptOutput(pending: PendingTranscriptOutput, sid: st
         const { start, end } = changedCharacters(part.text, previous);
         if (part.text.slice(start, end).trim()) {
           previousByPart.set(key, previous);
-          spans.push({ start: part.start + start, end: part.start + end });
+          changes.set(part.id, { start, end });
+          if (part.source === "saved" && !part.message.acpMessageParts && part.message.seq !== undefined) {
+            pending.history.set(part.message.seq, previous);
+          }
         }
       }
     }
-    if (answer && spans.length) {
-      pending.helpers.set(work, { previousByPart, spans, text: answer.text });
+    if (answer && changes.size) {
+      const visible = (body: typeof answer.collapsed) => ({ text: body.text, spans: body.parts.flatMap(part => {
+        const span = changes.get(part.id);
+        return span ? [{ start: part.start + span.start, end: part.start + span.end }] : [];
+      }) });
+      pending.helpers.set(work, { previousByPart, ...visible(answer), collapsed: visible(answer.collapsed) });
       helperOutputChanged = true;
     } else pending.helpers.delete(work);
   }
-  return helperOutputChanged || backgroundChanged;
+  return helperOutputChanged || backgroundChanged || delegationChanged || pending.history.size > 0;
+}
+
+// The mounted reader owns the verified page and any expanded full bodies.
+// Keep their lifetime tied to the rendered node, outside the chat store.
+const renderedAcpBodies = new WeakMap<HTMLElement, { shown: Message; input: Message[] }>();
+
+export function bindAcpHistoryBody(node: HTMLElement, shown: Message, input: Message[]) {
+  renderedAcpBodies.set(node, { shown, input });
+  return () => { renderedAcpBodies.delete(node); };
+}
+
+function previousHistoryText(pending: PendingTranscriptOutput["history"], seq: number,
+  acp?: { shown: Message; input: Message[] }) {
+  const previous = pending.get(seq);
+  if (previous === undefined || !acp) return previous;
+  const { shown, input } = acp;
+  const parts = shown.acpMessageParts!;
+  const added = (row: Message) => row.seq !== undefined && pending.has(row.seq);
+  // Preserve the actual displayed prefix, including expanded previews.
+  if (!added(parts[0])) return parts.filter(part => !added(part)).map(part => part.content).join("");
+  if (added(shown)) return previous;
+  // A replacement discarded the old parts but kept the original anchor.
+  const prior = projectAcpSessionMessages(input.filter(row => !added(row)));
+  return prior.find(row => row.seq === shown.seq)?.content ?? "";
+}
+
+export function virtualHistoryChanged(pending: PendingTranscriptOutput["history"], live: Message[],
+  history: { page: DisplayPage; latestNativeSeq: number; lastSavedSeq: number }) {
+  if (!live.some(row => row.seq !== undefined && pending.has(row.seq))) return false;
+  const input = joinDetail(prepareDetail(history.page), live, { ...history, requireNativeReference: true });
+  return projectAcpSessionMessages(input).some(shown => {
+    const seq = liveDetailSeq(shown, history.page);
+    if (seq === undefined || !shown.content) return false;
+    const previous = previousHistoryText(pending, seq, shown.acpMessageParts ? { shown, input } : undefined);
+    if (previous === undefined) return false;
+    const { start, end } = changedCharacters(shown.content, previous);
+    return toolPreviewHasText(shown.content.slice(start, end));
+  });
+}
+
+export function historyOutputOutside(viewport: HTMLElement, pending: PendingTranscriptOutput["history"],
+  port: ReturnType<typeof scrollportBounds>) {
+  for (const body of viewport.querySelectorAll<HTMLElement>("[data-helper-output-seq]")) {
+    const previous = previousHistoryText(pending, Number(body.dataset.helperOutputSeq), renderedAcpBodies.get(body));
+    if (previous === undefined) continue;
+    if (readableChangeOutside(body, previous, port)) return true;
+  }
+  return false;
 }
 
 export function scrollportBounds(viewport: HTMLElement) {
@@ -527,8 +705,8 @@ export function readableSpansOutside(body: HTMLElement, spans: TextSpan[], port?
     (images === true || images.includes(index)) && outside(img.getBoundingClientRect()));
 }
 
-export function collapsedHelperHasChangedText(change: HelperOutputChange, row: HTMLElement) {
-  if (!row.clientWidth) return false;
+export function collapsedHelperHasChangedText(change: HelperOutputChange["collapsed"], row: HTMLElement) {
+  if (!row.clientWidth || !change.spans.length) return false;
   const probe = document.createElement("div");
   probe.className = helperAnswerCardWidthClass;
   // Measure wrapping under the same width and CSS used by a newly mounted
@@ -566,14 +744,10 @@ function toolPreviewOutside(body: HTMLElement, port?: ReturnType<typeof scrollpo
   return toolPreviewHasText(text) && singleLinePreviewOutside(body, text, { start: 0, end: text.length }, port, toolPreviewHasText);
 }
 
-function collapsedToolResultHasBody(message: Message, row: HTMLElement) {
-  const { preview, errored, savedPath, label, unavailable, visibleExit } = toolResultPresentation(message);
-  if (errored || visibleExit !== undefined || savedPath?.trim()) return true;
-  if (unavailable || !row.clientWidth || !toolPreviewHasText(preview)) return false;
-
+function toolProbe(row: HTMLElement, className: string) {
   const doc = row.ownerDocument;
   const card = doc.createElement("div");
-  card.className = toolResultCardClass;
+  card.className = className;
   card.setAttribute("aria-hidden", "true");
   // A probe outside the transcript cannot publish a layout mutation to its scroll observer.
   const { fontFamily, direction } = getComputedStyle(row);
@@ -581,6 +755,31 @@ function collapsedToolResultHasBody(message: Message, row: HTMLElement) {
   Object.assign(card.style, { position: "fixed", inset: "0 auto auto -10000px", visibility: "hidden",
     width: `${row.getBoundingClientRect().width / zoom}px`, fontFamily, direction,
     zoom: String(zoom / (doc.body.currentCSSZoom ?? 1)) });
+  return card;
+}
+
+export function virtualDiagnosticHasText(changes: Map<string, LiveOutputChange>, row: HTMLElement) {
+  const body = toolProbe(row, "text-xs [overflow-wrap:anywhere]");
+  row.ownerDocument.body.append(body);
+  try {
+    for (const [field, change] of changes) {
+      body.classList.toggle("whitespace-pre-wrap", field === "error");
+      body.textContent = change.text;
+      if (readableSpansOutside(body, [changedCharacters(change.text, change.previous)])) return true;
+    }
+    return false;
+  } finally {
+    body.remove();
+  }
+}
+
+function collapsedToolResultHasBody(message: Message, row: HTMLElement) {
+  const { preview, errored, savedPath, label, unavailable, visibleExit } = toolResultPresentation(message);
+  if (errored || visibleExit !== undefined || savedPath?.trim()) return true;
+  if (unavailable || !row.clientWidth || !toolPreviewHasText(preview)) return false;
+
+  const doc = row.ownerDocument;
+  const card = toolProbe(row, toolResultCardClass);
   const header = doc.createElement("button");
   header.type = "button";
   header.className = toolResultHeaderClass;
@@ -625,6 +824,124 @@ export function savedOutputHasBody(change: SavedOutputChange, viewport: HTMLElem
     });
   } finally {
     probe.remove();
+  }
+}
+
+// Reproduce only the layout that clips the changed text. A remounted log
+// starts at the top, with the same field separators and notices as ToolOutput.
+function probeLog(probe: HTMLElement, sections: ToolOutputPart[]) {
+  const body = probe.ownerDocument.createElement("pre");
+  body.className = toolDetailClass;
+  for (const [index, { field, text }] of sections.entries()) {
+    if (index) body.append("\n\n");
+    if (!field) body.append(text);
+    else {
+      const part = probe.ownerDocument.createElement("span");
+      part.dataset.toolField = field;
+      part.textContent = text;
+      body.append(part);
+    }
+  }
+  probe.append(body);
+  return body;
+}
+
+function probeFailure(probe: HTMLElement, step: Message, action: string, outcome: string, failure: string) {
+  const doc = probe.ownerDocument;
+  const header = doc.createElement("button");
+  header.className = "step-heading tool-header";
+  const icon = doc.createElementNS("http://www.w3.org/2000/svg", "svg");
+  icon.setAttribute("width", "14");
+  icon.setAttribute("height", "14");
+  header.append(icon);
+  const append = (text: string, className: string, tag = "span") => {
+    const part = doc.createElement(tag);
+    part.className = className;
+    part.textContent = text;
+    header.append(part);
+    return part;
+  };
+  append(action, "tool-name truncate");
+  const target = shortTarget(step);
+  if (target) append(target, "truncate", "code");
+  append(outcome, "step-state text-destructive");
+  probe.append(header);
+  return append(failure, "truncate");
+}
+
+// A reader can commit individual fields without publishing to the store.
+// Keep the old text only until its live writer resolves or is superseded.
+function consumeStepFields(step: Message, previous: StepChange["previous"], deferred: StepChange["deferred"]) {
+  const before = previous && stepOutput(previous);
+  const baseline = new Map<ToolOutputPart["field"], string>();
+  if (before) {
+    for (const { field, text } of toolResultPresentation(before).parts()) {
+      if (field) baseline.set(field, text);
+    }
+  }
+  for (const [field, pending] of deferred) {
+    const writer = step.tool_writers?.[field];
+    if (writer?.seq === pending.seq && writer.tool_patch_omitted?.includes(field)) {
+      pending.previous ??= baseline.get(field) ?? "";
+      continue;
+    }
+    deferred.delete(field);
+    if (writer?.seq === pending.seq && pending.previous !== undefined) baseline.set(field, pending.previous);
+  }
+  return baseline;
+}
+
+// For an unmounted row the virtual range already proves its position.
+// Both paths still have to measure clipping inside the step itself.
+export function measureStepOutput(message: Message, change: StepChange, details: ReadonlySet<string>, row: HTMLElement | undefined,
+  port: ReturnType<typeof scrollportBounds>, reference: HTMLElement, member: boolean) {
+  const step = displayedStep(row, message) ?? message;
+  const { previous, deferred } = change;
+  change.previous = undefined;
+  const { action, outcome, result } = shortToolAction(step);
+  const old = previous && shortToolAction(previous);
+  if (previous !== undefined && outcome && old?.outcome !== outcome) {
+    if (!row) return true;
+    const label = row.querySelector<HTMLElement>("[data-tool-result-error]");
+    if (label && readableSpansOutside(label, [{ start: 0, end: outcome.length }], port)) return true;
+  }
+  const expanded = details.has(stepKey(step));
+  if (!expanded) deferred.clear();
+  const failure = previous !== undefined && !expanded && outcome && result && shortFailure(result);
+  const output = expanded && stepOutput(step);
+  const baseline = expanded && consumeStepFields(step, previous, deferred);
+  if (!failure && !output) return false;
+  const probe = row ? undefined : toolProbe(reference, "msg-row");
+  if (probe) {
+    if (member) probe.dataset.stepMember = "";
+    probe.ownerDocument.body.append(probe);
+  }
+  try {
+    if (failure && outcome) {
+      const span = changedCharacters(failure, old?.result ? shortFailure(old.result) ?? "" : "");
+      if (span.start === span.end) return false;
+      const part = probe ? probeFailure(probe, step, action, outcome, failure) :
+        row?.querySelector<HTMLElement>("[data-step-failure]");
+      return part?.textContent === failure && singleLinePreviewOutside(part, failure, span, row ? port : undefined);
+    }
+    if (!output || !baseline || previous === undefined && !baseline.size) return false;
+    const sections = toolResultPresentation(output).parts();
+    let body: HTMLElement | null | undefined;
+    let clip: DOMRect | undefined;
+    for (const { field, text } of sections) {
+      if (!field) continue;
+      if (previous === undefined && !baseline.has(field)) continue;
+      const span = changedCharacters(text, baseline.get(field) ?? "");
+      if (!toolPreviewHasText(text.slice(span.start, span.end))) continue;
+      body ??= probe ? probeLog(probe, sections) : row?.querySelector<HTMLElement>(".msg-tool-result pre.tool-detail");
+      if (!body) return false;
+      clip ??= body.getBoundingClientRect();
+      const part = body.querySelector<HTMLElement>(`[data-tool-field="${field}"]`);
+      if (part?.textContent === text && readableSpansOutside(part, [span], row ? port : undefined, clip)) return true;
+    }
+    return false;
+  } finally {
+    probe?.remove();
   }
 }
 

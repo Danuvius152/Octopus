@@ -17,7 +17,9 @@ import { observeSession } from "../lib/hydrateSession";
  * answer a delegated agent's question; the parent agent's model is.
  */
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { memo, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import Markdown, { type Components } from "react-markdown";
+import remarkGfm from "remark-gfm";
 import {
   IconArrowBackUp,
   IconChevronDown,
@@ -117,6 +119,20 @@ const KIND_BORDER: Record<DelegationEventKind, string> = {
   error: "border-destructive/40 bg-destructive/5",
 };
 
+// Replies are forwarded text. Keep destinations readable without adding
+// nested actions to the toggle or requesting media from a child's message.
+const replyComponents: Components = {
+  a: ({ children, href }) => <>{children}{href && href !== children && ` (${href})`}</>,
+  img: ({ alt, src }) => <>{alt || "Image"}{src && ` (${src})`}</>,
+};
+
+const ReplyText = memo(function ReplyText({ text, preview = false }: { text: string; preview?: boolean }) {
+  return <Markdown remarkPlugins={[remarkGfm]} components={replyComponents}
+    allowedElements={preview ? ["strong", "em", "del", "code", "img"] : undefined} unwrapDisallowed>
+    {text}
+  </Markdown>;
+});
+
 export function AgentDelegationEventCard({
   event,
   status,
@@ -125,6 +141,7 @@ export function AgentDelegationEventCard({
   status?: ReactNode;
 }) {
   const [expanded, setExpanded] = useState(event.kind !== "reply");
+  const previewId = useId();
   const childSession = useSessionStore((s) =>
     s.sessions.find((sess) => sess.id === event.delegationId) ??
     s.archivedSessions.find((sess) => sess.id === event.delegationId)
@@ -175,16 +192,17 @@ export function AgentDelegationEventCard({
     </>
   );
 
-  const firstLine = event.body.split("\n", 1)[0];
+  // Bound the work done for a folded reply even when it has no line break.
+  const firstLine = event.body.slice(0, 512).trimStart().split("\n", 1)[0];
 
   return (
     <div className="msg msg-agent-delegation-event flex justify-end">
-      <div className="max-w-[85%] space-y-1">
+      <div className="min-w-0 max-w-full space-y-1 [overflow-wrap:anywhere] sm:max-w-[85%]">
         <div
-          className="msg-label text-xs font-semibold text-muted-foreground text-right flex items-center justify-end gap-1.5"
+          className="msg-label flex items-center justify-end gap-1.5 pr-28 text-right text-xs font-semibold text-muted-foreground"
           data-delegation-kind={event.kind}
         >
-          <IconArrowBackUp size={12} className="text-muted-foreground" />
+          <IconArrowBackUp size={12} className="shrink-0 text-muted-foreground" />
           <span>From delegation · {event.delegationId.slice(0, 8)}</span>
         </div>
         {status}
@@ -194,7 +212,9 @@ export function AgentDelegationEventCard({
           <button
             type="button"
             onClick={() => setExpanded((e) => !e)}
-            className="w-full flex items-start gap-2 text-left"
+            className="flex w-full items-start gap-2 text-left [&>svg]:shrink-0"
+            aria-label={`${event.agentName} ${KIND_LABEL[event.kind]}${event.reason ? " — " + event.reason : ""}`}
+            aria-describedby={expanded ? undefined : previewId}
             aria-expanded={expanded}
           >
             <span className="text-muted-foreground shrink-0 mt-0.5">
@@ -205,20 +225,24 @@ export function AgentDelegationEventCard({
               )}
             </span>
             <KindIcon kind={event.kind} />
-            <span className="flex-1 leading-snug">
+            <span className="min-w-0 flex-1 leading-snug">
               {headerText}
               {!expanded && (
-                <span className="block text-xs text-muted-foreground truncate mt-0.5">
-                  {firstLine}
+                <span id={previewId} className="block text-xs text-muted-foreground truncate mt-0.5">
+                  {event.kind === "reply" ? <ReplyText text={firstLine} preview /> : firstLine}
                 </span>
               )}
             </span>
           </button>
-          {expanded && (
-            <pre className="agent-delegation-body mt-2 ml-6 whitespace-pre-wrap break-words text-xs text-foreground font-sans leading-relaxed">
+          {expanded && (event.kind === "reply" ? (
+            <div className="agent-delegation-body markdown mt-2 text-[13px] leading-relaxed text-foreground sm:ml-6">
+              <ReplyText text={event.body} />
+            </div>
+          ) : (
+            <pre className="agent-delegation-body mt-2 ml-6 whitespace-pre-wrap text-xs text-foreground font-sans leading-relaxed">
               {event.body}
             </pre>
-          )}
+          ))}
           {event.kind === "question" && expanded && (
             <div className="mt-2 ml-6 text-[11px] italic text-muted-foreground">
               The other agent is waiting. Decide whether to answer
@@ -228,14 +252,14 @@ export function AgentDelegationEventCard({
               <code>mcp__ask_agent__cancel</code>.
             </div>
           )}
-          <div className="mt-2 ml-6 flex items-center gap-3 text-[11px]">
+          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] sm:ml-6">
             {childSession && (
               <button
                 type="button"
                 onClick={openChild}
-                className="btn-open-delegation inline-flex items-center gap-1 text-primary hover:underline"
+                className="btn-open-delegation inline-flex min-w-0 items-center gap-1 text-left text-primary hover:underline"
               >
-                <IconExternalLink size={11} />
+                <IconExternalLink size={11} className="shrink-0" />
                 Open {event.agentName}&apos;s session
               </button>
             )}

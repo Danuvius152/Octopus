@@ -34,6 +34,19 @@ export default defineConfig({
   // error so a mock browser test cannot mistake the SPA shell for an asset.
   ...(mockE2E && { appType: 'mpa' }),
   plugins: [
+    {
+      name: 'preload-startup',
+      apply: 'build',
+      // main imports both modules immediately but must catch import errors
+      // before rendering.
+      transformIndexHtml(_html, { chunk }) {
+        return chunk?.dynamicImports.map(file => ({
+          tag: 'link',
+          attrs: { rel: 'modulepreload', crossorigin: true, href: '/' + file },
+          injectTo: 'head' as const,
+        }))
+      },
+    },
     // The checkout cache also serves already optimized dependencies.
     react({ exclude: [/\/node_modules\//, webCachePattern] }),
     tailwindcss(),

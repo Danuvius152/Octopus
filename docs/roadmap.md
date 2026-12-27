@@ -13,6 +13,7 @@
 | [Connector 完整结果与权限](plans/connector-capabilities.md) | 超长结果取回和写入权限政策的待决范围。 |
 | [数据保留与清理范围](plans/data-retention.md) | 尚无统一按龄清理全部账户资料的政策。 |
 | [DeepSeek 后端支持缺口](plans/deepseek-harness-backend.md) | DeepSeek 尚未注册为独立 Harness backend。 |
+| [Octopus 手机弱网加载优化](plans/mobile-loading.md) | 待真机对照蜂窝 Peer Relay 和同 Wi-Fi 直连，核对锁屏恢复、首屏可读时间与首次打开功能的代价。 |
 | [账户隔离的未支持性质](plans/multi-tenancy-gaps.md) | OAuth 浏览器绑定、宿主隔离和产品政策的待决范围。 |
 | [执行诊断与告警需求](plans/observability-and-diagnostics.md) | 跨领域诊断入口和可行动告警尚未形成统一产品合同。 |
 | [通用资源 CLI 缺口](plans/octo-cli.md) | 当前 octopus CLI 尚不是通用 octo 资源管理接口。 |

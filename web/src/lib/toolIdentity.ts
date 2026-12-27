@@ -65,7 +65,9 @@ function record(value: unknown): Record<string, unknown> | undefined {
 }
 
 export function nativeToolItem(message: Message) {
-  const source = readRuntimeMetadata(message.runtime_metadata)?.native;
+  const meta = readRuntimeMetadata(message.runtime_metadata);
+  const savedSource = meta?.record?.source;
+  const source = meta?.native ?? (savedSource?.kind === "codex" && versionedToolOrigin(meta) ? savedSource : undefined);
   if (!source?.item_id) return;
   const input = message.tool_input;
   let item = record(input?.native_item);
@@ -112,18 +114,22 @@ export function projectToolRows(messages: Message[]): Message[] {
   return paired.size ? rows.flatMap(row => hidden.has(row) ? [] : [paired.get(row) ?? row]) : rows;
 }
 
-const toolResultsByTranscript = new WeakMap<Message[], Map<string, Message>>();
+const toolResultsByTranscript = new WeakMap<Message[], Map<string, Message | null>>();
 
 function toolResults(messages: Message[]) {
   let results = toolResultsByTranscript.get(messages);
   if (!results) {
     results = new Map();
+    const openings = new Set<string>();
     for (const row of messages) {
-      if (row.type !== "tool_result") continue;
+      if (row.type !== "tool_result" && row.type !== "tool_use") continue;
       const identity = readRuntimeMetadata(row.runtime_metadata);
       if (!identity?.tool_call_id || identity.record !== undefined) continue;
       const key = legacyToolKey(identity);
-      if (!results.has(key)) results.set(key, row);
+      if (results.has(key) || row.identity_unavailable) results.set(key, null);
+      else if (row.type === "tool_result") results.set(key, row);
+      else if (openings.has(key)) results.set(key, null);
+      else openings.add(key);
     }
     toolResultsByTranscript.set(messages, results);
   }
@@ -140,12 +146,13 @@ export function projectToolCall(message: Message, messages: Message[] | undefine
     ? (origin && settled?.type === "tool_result" && validVersionedTool(settled) &&
         versionedToolOrigin(settled.runtime_metadata) === origin ? settled : undefined)
     : identity?.tool_call_id && messages ? toolResults(messages).get(legacyToolKey(identity)) : undefined;
-  const receipt = result?.runtime_metadata?.receipt ?? (!versioned ? identity?.receipt : undefined);
+  const receipt = result?.runtime_metadata?.receipt ?? (!versioned && result !== null ? identity?.receipt : undefined);
   return {
     toolCallId: identity?.tool_call_id,
-    result,
+    result: result ?? undefined,
     failed: Boolean(result?.is_error),
-    receipt: !result?.is_error && isUsableReceipt(receipt) ? receipt : undefined,
+    receipt: !message.identity_unavailable && !result?.tool_receipt_deferred &&
+      !result?.is_error && isUsableReceipt(receipt) ? receipt : undefined,
   };
 }
 

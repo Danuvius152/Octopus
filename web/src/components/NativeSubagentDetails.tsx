@@ -1,4 +1,7 @@
-import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { TranscriptExpansion } from "./transcriptExpansion";
+import { SavedHistoryContext } from "./transcriptDetails";
+import { detailRows, joinDetail, liveDetailSeq, prepareDetail, type DisplayPage } from "../lib/nativeDetailRows";
 import { useShallow } from "zustand/react/shallow";
 import type { NativeDetailPage, RuntimeMetadata } from "../api";
 import { accountFetch } from "../lib/accountFetch";
@@ -8,12 +11,11 @@ import { MessageDetails, SAVED_DETAIL_TIMEOUT_MS, SavedMessageRecord } from "./M
 import { AcpCompactionSummary } from "./AcpCompactionSummary";
 import { displayToolInput } from "../lib/messagePresentation";
 import { ToolRecord } from "./ToolRecord";
-import { acpSessionPatch, nativeTerminalAfter, nativeWorkKey, nativeWorkRows, projectAcpSessionMessages, subagentCacheKey } from "../lib/nativeOutput";
-import { normalizeMessage } from "../lib/turnOutcome";
-import { consistentVersionedTools, mergeSavedToolRows, validVersionedTool, versionedToolOrigin } from "../lib/versionedTool";
-import { projectToolRows, sameAttempt } from "../lib/toolIdentity";
-
-const detailTypes = new Set(["text", "thinking", "tool_use", "tool_result", "tool_patch", "native_compaction"]);
+import { nativeTerminalAfter, nativeWorkKey, nativeWorkRows, projectAcpSessionMessages, subagentCacheKey } from "../lib/nativeOutput";
+import { bindAcpHistoryBody } from "./chatOutputVisibility";
+import { normalizeMessage, type MessageInput } from "../lib/turnOutcome";
+import { consistentVersionedTools, validVersionedTool, versionedToolOrigin } from "../lib/versionedTool";
+import { sameAttempt } from "../lib/toolIdentity";
 
 function commandAuditSource(row: RuntimeMetadata | null | undefined, card: RuntimeMetadata): boolean {
   const source = row?.record?.source;
@@ -24,14 +26,6 @@ function commandAuditSource(row: RuntimeMetadata | null | undefined, card: Runti
     (source.connection_generation ?? null) === (subject.connection_generation ?? null) &&
     (source.child_work_segment ?? null) === (subject.child_work_segment ?? null) &&
     (row?.record?.work?.card_id ?? null) === (card.record?.work?.parent_card_id ?? null));
-}
-
-function detailRows(page: NativeDetailPage["messages"]) {
-  return page.map((row) => ({
-    ...row, seq: row.seq ?? undefined, created_at: row.created_at ?? undefined,
-    session_id: row.session_id ?? undefined, tool_input: row.tool_input ?? undefined, tool_name: row.tool_name ?? undefined,
-    tool_use_id: row.tool_use_id ?? undefined, is_error: row.is_error ?? undefined, cost: row.cost ?? undefined,
-  }));
 }
 
 function detailPageScope(sessionId: string, anchorSeq: number | undefined, owner: string | undefined,
@@ -48,20 +42,20 @@ function detailPageScope(sessionId: string, anchorSeq: number | undefined, owner
 type DetailReader = ReturnType<typeof detailPageScope> & {
   connected: boolean; connection: number; retired: boolean; generation: number;
 };
-// Only the server's next_after_seq advances pagination. A shorter reconnect
-// page can still have previously visible live rows past that cursor.
-type DisplayPage = NativeDetailPage & { shownThrough?: number };
+
+function ownsReference(sessionId: string, anchorSeq: number, owner: string | undefined, state = useSessionStore.getState()) {
+  const reference = nativeWorkRows(state.messages[sessionId], owner).find(row => row.seq === anchorSeq);
+  const native = reference?.runtime_metadata?.native;
+  const record = reference?.runtime_metadata?.record;
+  const child = record?.source.kind === "acp" && record.work && !record.work.kind;
+  return Boolean(reference && !reference.identity_unavailable && (native || child));
+}
 
 function ownsDetailPage(reader: DetailReader, state = useSessionStore.getState()) {
   if (state.accountGeneration !== reader.account || state.token !== reader.token ||
       state.dispatchGeneration !== reader.service || state.messageWindows[reader.sessionId] !== reader.window) return false;
-  if (!reader.requireNativeReference || reader.anchorSeq === undefined) return true;
-  const reference = state.messages[reader.sessionId]?.find((row) => row.seq === reader.anchorSeq);
-  const native = reference?.runtime_metadata?.native;
-  const record = reference?.runtime_metadata?.record;
-  const child = record?.source.kind === "acp" && record.work && !record.work.kind;
-  return Boolean(reader.owner && reference && !reference.identity_unavailable && (native || child) &&
-    nativeWorkKey(reference.runtime_metadata, native?.thread_id, native?.turn_id) === reader.owner);
+  return !reader.requireNativeReference || reader.anchorSeq === undefined ||
+    ownsReference(reader.sessionId, reader.anchorSeq, reader.owner, state);
 }
 
 function ownsDetailScope(reader: DetailReader, state = useSessionStore.getState()) {
@@ -77,19 +71,33 @@ export function NativeSubagentDetails({ sessionId, anchorSeq: preferredAnchor, c
   owner?: string;
   requireNativeReference?: boolean;
 }) {
-  const [scope, setScope] = useState({ refresh: 0, generation: 0 });
-  const [detail, setDetail] = useState<{ owner: DetailReader; page: DisplayPage | null; error: string; busy: boolean } | null>(null);
+  const view = useContext(TranscriptExpansion);
+  const reuse = requireNativeReference && !command && owner && preferredAnchor !== undefined ? view?.reuse : undefined;
+  const [scope, setScope] = useState(() => {
+    const hit = owner && reuse?.peek(owner);
+    const state = useSessionStore.getState();
+    if (hit && hit.kind === "history" && hit.connection === sessions.connectionGeneration && hit.connected === state.connected &&
+        ownsReference(sessionId, hit.page.anchor_seq, owner, state)) {
+      return { refresh: hit.refresh, generation: 0, restored: {
+        anchor: hit.page.anchor_seq, latestNativeSeq: hit.latestNativeSeq, lastSavedSeq: hit.lastSavedSeq,
+      } };
+    }
+    return { refresh: 0, generation: 0, restored: undefined };
+  });
+  const [detail, setDetail] = useState<{ owner: DetailReader; page: DisplayPage | null; error: string; busy: boolean;
+    verified?: boolean } | null>(null);
   const reader = detail?.owner;
   // An older page can offer another saved reference to the same collection.
   // Keep the open reader while its verified child reference is still in scope.
   const anchorSeq = preferredAnchor !== undefined && requireNativeReference && reader?.requireNativeReference &&
     reader.sessionId === sessionId && reader.owner === owner && reader.anchorSeq !== undefined &&
     reader.refresh === scope.refresh && (detail?.page || detail?.busy) && ownsDetailPage(reader)
-    ? reader.anchorSeq : preferredAnchor;
+    ? reader.anchorSeq : scope.restored?.anchor ?? (owner ? reuse?.viewing.get(owner)?.anchor : undefined) ?? preferredAnchor;
   // Keep the page's original sequence boundary while connected readers
   // change. Otherwise a live addition disappears until the next GET returns.
-  const pageScope = useMemo(() => detailPageScope(sessionId, anchorSeq, owner, requireNativeReference, scope.refresh),
-    [sessionId, anchorSeq, owner, requireNativeReference, scope.refresh]);
+  const pageScope = useMemo(() => ({
+    ...detailPageScope(sessionId, anchorSeq, owner, requireNativeReference, scope.refresh), ...scope.restored,
+  }), [sessionId, anchorSeq, owner, requireNativeReference, scope.refresh, scope.restored]);
   const identity = useMemo(() => ({ ...pageScope, generation: scope.generation,
     connected: useSessionStore.getState().connected, connection: sessions.connectionGeneration,
     retired: false }), [pageScope, scope.generation]);
@@ -97,7 +105,36 @@ export function NativeSubagentDetails({ sessionId, anchorSeq: preferredAnchor, c
   currentIdentity.current = identity;
   const read = useRef<{ owner: typeof identity; controller: AbortController } | null>(null);
   const currentResource = useCallback(() => currentIdentity.current === identity && ownsDetailScope(identity), [identity]);
+  if (!detail && scope.restored && owner && currentResource()) {
+    const hit = reuse?.peek(owner);
+    if (hit?.kind === "history") setDetail({ owner: identity, page: hit.page, error: "", busy: false, verified: true });
+  }
   const visible = detail?.owner === identity && currentResource() ? detail : null;
+  const verified = visible?.verified ? visible.page : null;
+  useLayoutEffect(() => {
+    if (!reuse || !identity.owner || identity.anchorSeq === undefined || !currentResource()) return;
+    reuse.bindHistory(identity.owner, identity.anchorSeq, verified);
+    if (!verified) return;
+    const hit = reuse.peek(identity.owner);
+    if (hit?.kind === "history" && hit.page === verified) reuse.touch(identity.owner);
+    else {
+      const { latestNativeSeq, lastSavedSeq, refresh, connection, connected } = identity;
+      reuse.remember(identity.owner, { kind: "history", page: verified, latestNativeSeq, lastSavedSeq,
+        refresh, connection, connected });
+    }
+  }, [reuse, identity, verified, currentResource]);
+  // A deferred page anchor can be outside the chat window. Its verified
+  // predecessors belong to this reader, with the same cursor and budget.
+  const saveContext = useCallback((body: MessageInput) => {
+    const seq = body.seq;
+    if (seq === undefined || !currentResource()) return;
+    setDetail(previous => {
+      const page = previous?.page;
+      if (!page || previous.owner !== identity || !previous.verified || page.contexts?.[seq] === body ||
+          !page.messages.some(row => row.seq === seq)) return previous;
+      return { ...previous, page: { ...page, contexts: { ...page.contexts, [seq]: body } } };
+    });
+  }, [currentResource, identity]);
   // An unchanged saved reference can keep its text nodes across a connection
   // change. A retired reader never supplies controls or accepts responses.
   const retained = !visible && requireNativeReference && owner && reader?.requireNativeReference &&
@@ -105,11 +142,8 @@ export function NativeSubagentDetails({ sessionId, anchorSeq: preferredAnchor, c
     reader.refresh === scope.refresh && ownsDetailPage(reader) ? detail?.page : undefined;
   const page = visible?.page ?? retained ?? null;
   const savedCard = page?.child.runtime_metadata;
-  const workKey = nativeWorkKey(savedCard, page?.child.native_thread_id, page?.child.native_turn_id);
-  const saved = useMemo(() => page ? detailRows(page.messages).map(normalizeMessage) : [], [page]);
-  const calls = useMemo(() => new Set(saved.filter((row) =>
-    row.type === "tool_use" || row.type === "tool_result" || row.type === "tool_patch")
-    .map((row) => versionedToolOrigin(row.runtime_metadata)).filter((call) => call !== undefined)), [saved]);
+  const prepared = useMemo(() => prepareDetail(page), [page]);
+  const { workKey, calls } = prepared;
   const live = useSessionStore(useShallow((state) => {
     const messages = state.messages[sessionId];
     if (!command || !workKey) return nativeWorkRows(messages, workKey);
@@ -133,32 +167,8 @@ export function NativeSubagentDetails({ sessionId, anchorSeq: preferredAnchor, c
     ? nativeTerminalAfter(live, page.child, identity.latestNativeSeq, cached) : undefined;
   const status = observation?.status ?? terminal?.status ?? page?.child.status;
   const stopReason = observation ? observation.stop_reason : terminal ? terminal.stop_reason : page?.child.stop_reason;
-  const rows = useMemo(() => {
-    if (!page) return [];
-    const card = page.child.runtime_metadata;
-    if (!card?.record?.work) {
-      if (!identity.requireNativeReference || !workKey) return projectAcpSessionMessages(projectToolRows(saved));
-      // History prepends cannot fill gaps in a detail page. Only append
-      // later collected items of this exact turn beyond both read cursors.
-      const through = Math.max(identity.latestNativeSeq, page.next_after_seq ?? -1, saved.at(-1)?.seq ?? -1);
-      const appended = live.filter(row => detailTypes.has(row.type) && row.seq !== undefined && row.seq > through &&
-        (!page.has_more || row.seq <= (page.shownThrough ?? -1)));
-      return projectAcpSessionMessages(projectToolRows([...saved, ...appended]));
-    }
-    const work = nativeWorkKey(card);
-    const known = live.filter((row) => detailTypes.has(row.type) && row.seq !== undefined &&
-      (command ? calls.has(versionedToolOrigin(row.runtime_metadata)!) :
-        nativeWorkKey(row.runtime_metadata) === work));
-    const sequences = new Set(saved.map((row) => row.seq));
-    // An unread saved page may contain a newer replacement of this message.
-    const updates = known.filter((row) => !sequences.has(row.seq) &&
-      !(page.has_more && (acpSessionPatch(row)?.mode === "append" || row.compaction?.mode === "append")) &&
-      (row.seq! > identity.lastSavedSeq || row.seq! > (page.next_after_seq ?? -1) &&
-        (row.type === "tool_result" || row.type === "tool_patch") && calls.has(versionedToolOrigin(row.runtime_metadata)!)));
-    const merged = [...mergeSavedToolRows(known, saved).map(normalizeMessage), ...updates]
-      .sort((a, b) => (a.seq ?? -1) - (b.seq ?? -1));
-    return projectAcpSessionMessages(projectToolRows(consistentVersionedTools(merged) ? merged : saved));
-  }, [page, live, identity, command, saved, calls, workKey]);
+  const historyInput = useMemo(() => joinDetail(prepared, live, identity, command), [prepared, live, identity, command]);
+  const rows = useMemo(() => projectAcpSessionMessages(historyInput), [historyInput]);
   // Live output can still be displayed while the replacement GET is in flight.
   const shownThrough = useRef<number | undefined>(undefined);
   useLayoutEffect(() => {
@@ -174,10 +184,16 @@ export function NativeSubagentDetails({ sessionId, anchorSeq: preferredAnchor, c
   const busy = visible?.busy ?? Boolean(retained);
 
   const retireReader = useCallback((keepPage = false) => {
+    if (owner && reuse) {
+      if (!keepPage || !reuse.needsReload(owner)) reuse.forget(owner);
+      const intent = reuse.viewing.get(owner);
+      if (intent && !keepPage) reuse.viewing.set(owner, { top: intent.top });
+    }
     currentIdentity.current.retired = true;
     read.current?.controller.abort();
-    setScope(({ refresh, generation }) => ({ refresh: keepPage ? refresh : refresh + 1, generation: generation + 1 }));
-  }, []);
+    setScope(({ refresh, generation, restored }) => ({ refresh: keepPage ? refresh : refresh + 1,
+      generation: generation + 1, restored: keepPage ? restored : undefined }));
+  }, [reuse, owner]);
 
   useEffect(() => {
     type State = ReturnType<typeof useSessionStore.getState>;
@@ -211,7 +227,7 @@ export function NativeSubagentDetails({ sessionId, anchorSeq: preferredAnchor, c
     const operation = { owner: identity, controller };
     read.current = operation;
     const current = () => read.current === operation && !controller.signal.aborted && currentResource();
-    setDetail({ owner: identity, page: previous ?? null, error: "", busy: true });
+    setDetail({ owner: identity, page: previous ?? null, error: "", busy: true, verified: afterSeq !== undefined });
     let deadline: AbortSignal | undefined;
     let nextPage = previous ?? null;
     let failureMessage = "";
@@ -248,6 +264,13 @@ export function NativeSubagentDetails({ sessionId, anchorSeq: preferredAnchor, c
             (value.has_more && (value.next_after_seq == null || value.next_after_seq <= (cursor ?? -1))))) {
           throw new Error("Invalid saved command cursor.");
         }
+        if (identity.requireNativeReference && (!Array.isArray(value.messages) ||
+            value.has_more && (value.next_after_seq == null || !Number.isSafeInteger(value.next_after_seq) ||
+              value.next_after_seq <= (cursor ?? -1) || value.next_after_seq !== value.messages.at(-1)?.seq) ||
+            !value.messages.every((row, index, all) => row.seq != null && Number.isSafeInteger(row.seq) &&
+              row.seq > (index === 0 ? cursor ?? -1 : all[index - 1].seq ?? -1)))) {
+          throw new Error("Invalid saved details page.");
+        }
         if (metadata?.record?.work) {
           const parent = previous?.child.runtime_metadata;
           if (!work || (parent && nativeWorkKey(parent) !== work) || !Array.isArray(value.messages) ||
@@ -264,8 +287,11 @@ export function NativeSubagentDetails({ sessionId, anchorSeq: preferredAnchor, c
       let value = await loadPage(afterSeq, rebase ? undefined : previous?.audit_through_seq);
       if (!value) return;
       const reconnect = !command && afterSeq === undefined && previous !== undefined;
-      const bySeq = new Map(previous?.messages.map((row) => [row.seq, row]));
-      const seenThrough = rebase ? previous?.next_after_seq ?? -1 : -1;
+      // A retained selection is display evidence only. Replay the previously
+      // read range from the new connection's cursor before publishing More.
+      const bySeq = new Map(reconnect ? [] : previous?.messages.map((row) => [row.seq, row]));
+      const target = identity.owner && afterSeq === undefined ? reuse?.viewing.get(identity.owner)?.through : undefined;
+      const seenThrough = target ?? (rebase || reconnect ? previous.next_after_seq ?? -1 : -1);
       while (true) {
         for (const row of value.messages) if (reconnect || !bySeq.has(row.seq)) bySeq.set(row.seq, row);
         const cursor = value.next_after_seq;
@@ -282,19 +308,20 @@ export function NativeSubagentDetails({ sessionId, anchorSeq: preferredAnchor, c
       if (value.has_more && identity.requireNativeReference) {
         nextPage.shownThrough = reconnect && !previous.has_more ? shownThrough.current : previous?.shownThrough;
       }
-      if (reconnect && value.has_more && (previous.next_after_seq ?? -1) > (value.next_after_seq ?? -1)) {
-        nextPage.next_after_seq = previous.next_after_seq;
-      }
     } catch (failure) {
       if (deadline?.aborted) failureMessage = "Saved detail read timed out.";
       else failureMessage = failure instanceof Error ? failure.message : "Could not load saved details.";
     } finally {
       if (current()) {
         read.current = null;
-        setDetail({ owner: identity, page: nextPage, error: failureMessage, busy: false });
+        setDetail(current => {
+          const contexts = afterSeq !== undefined && current?.owner === identity && current.page?.contexts;
+          return { owner: identity, page: contexts && nextPage ? { ...nextPage, contexts } : nextPage,
+            error: failureMessage, busy: false, verified: !failureMessage || afterSeq !== undefined };
+        });
       }
     }
-  }, [sessionId, anchorSeq, identity, currentResource, command]);
+  }, [sessionId, anchorSeq, identity, currentResource, command, reuse]);
 
   const attemptedAudit = useRef<{ owner: typeof identity; seq: number } | null>(null);
   useEffect(() => {
@@ -309,7 +336,9 @@ export function NativeSubagentDetails({ sessionId, anchorSeq: preferredAnchor, c
     void load(undefined, page);
   }, [busy, command, identity, live, load, page, workKey]);
 
-  const initialPage = useEffectEvent(() => retained ?? undefined);
+  const start = useEffectEvent(() => {
+    if (!visible?.page) void load(undefined, retained ?? undefined);
+  });
   useLayoutEffect(() => () => {
     const operation = read.current;
     if (operation?.owner === identity) {
@@ -317,7 +346,14 @@ export function NativeSubagentDetails({ sessionId, anchorSeq: preferredAnchor, c
       operation.controller.abort();
     }
   }, [identity]);
-  useEffect(() => { void load(undefined, initialPage()); }, [load]);
+  useEffect(() => {
+    if (!reuse) return start();
+    // A StrictMode probe can retire this mount in the same commit. Only
+    // the surviving reader may start the first page or a reconnect pass.
+    let mounted = true;
+    queueMicrotask(() => { if (mounted) start(); });
+    return () => { mounted = false; };
+  }, [load, reuse]);
 
   const label = command ? "Saved command calls" : "Saved helper details";
   return <section aria-label={label} className="space-y-2 border-t border-gray-300 pt-2 text-xs">
@@ -345,6 +381,7 @@ export function NativeSubagentDetails({ sessionId, anchorSeq: preferredAnchor, c
     {page && !command && <p>Detail coverage: {truncated ? "truncated" : partialHistory ? "partial" :
       observation?.coverage ?? (page.availability === "not_collected" && !rows.length ? "not collected" : "saved records")}</p>}
     {page && !command && <p className="text-gray-700">Helper completion does not confirm that its parent has consumed the result.</p>}
+    <SavedHistoryContext.Provider value={reuse ? saveContext : undefined}>
     {rows.map((message) => <div key={JSON.stringify([sessionId, anchorSeq, scope.refresh,
       message.compactionView?.key ?? (message.tool_records ? versionedToolOrigin(message.runtime_metadata) : message.seq)])}
       className="rounded border border-gray-300 p-2">
@@ -356,16 +393,24 @@ export function NativeSubagentDetails({ sessionId, anchorSeq: preferredAnchor, c
             return <SavedMessageRecord message={body} label="Full saved helper record" />;
           }
           const shown = body === message ? message : normalizeMessage(body);
+          // A detail page can already contain a row when its WS event arrives.
+          // Only bodies joined beyond the page cursor can be new output.
+          const liveSeq = command ? undefined : liveDetailSeq(message, page);
           return <>
             <p className="font-mono text-[10px] text-gray-600">{shown.type}</p>
             {shown.tool_input && <pre className="whitespace-pre-wrap break-words">
               {JSON.stringify(displayToolInput(shown.tool_input, shown.content), null, 2)}
             </pre>}
-            {shown.content != null && <pre className="whitespace-pre-wrap break-words">{shown.content}</pre>}
+            {shown.content != null && <pre data-helper-output-seq={liveSeq}
+              ref={node => {
+                if (node && liveSeq !== undefined && shown.acpMessageParts) return bindAcpHistoryBody(node, shown, historyInput);
+              }}
+              className="whitespace-pre-wrap break-words">{shown.content}</pre>}
           </>;
         }}</MessageDetails>}
     </div>)}
-    {visible && page?.has_more && page.next_after_seq !== null && <button key={identity.generation} type="button" disabled={busy}
+    </SavedHistoryContext.Provider>
+    {visible && (command || visible.verified) && page?.has_more && page.next_after_seq !== null && <button key={identity.generation} type="button" disabled={busy}
       onClick={() => void load(page.next_after_seq!, page)}>More saved items</button>}
   </section>;
 }

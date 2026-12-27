@@ -1,6 +1,6 @@
 import { selectSession } from "../lib/selectSession";
 import { sessions } from "../lib/sessionList";
-import { phaseLabel } from "../lib/delegationState";
+import { phaseLabel, roundKey } from "../lib/delegationState";
 import { delegationControlFinished, refreshDelegations, watchDelegation } from "../lib/delegationReads";
 /**
  * Inline card rendered next to a `mcp__ask_agent__ask` tool_use. The
@@ -85,6 +85,7 @@ export function AgentDelegationRequestCard({
 }) {
   const projection = useSessionStore(useShallow((s) => projectToolCall(message, s.messages[sessionId])));
   const receipt = projection.receipt?.kind === "delegation" ? projection.receipt : undefined;
+  if (!receipt && !request) return null;
   return <DelegationRoundCard sessionId={sessionId} identity={receipt} agentName={agentName}
     request={request} files={files} continued={continued} failed={projection.failed} hasResult={!!projection.result} />;
 }
@@ -198,6 +199,7 @@ export function DelegationRoundCard({
           : "border-destructive/40 bg-destructive/5"
       }`}
       data-delegation-state={state ?? (failed ? "failed" : identity ? "unavailable" : "pending")}
+      data-delegation-round={match && !listed ? roundKey(match) : undefined}
     >
       <IconSubtask size={14} className="text-primary mt-0.5 shrink-0" />
       <div className="flex-1 min-w-0 space-y-0.5">
@@ -215,13 +217,14 @@ export function DelegationRoundCard({
         </div>}
         {listed && <div className="font-mono text-[11px]">Delegation {delegationId} · Work {workId}</div>}
         {match?.phase && match.phase !== "executing" && <div>{phaseLabel[match.phase]}</div>}
+        {match?.error && <div data-diagnostic="error" className="whitespace-pre-wrap text-destructive">{match.error}</div>}
         {!match && identity && !listed && <div>Accepted delegation {delegationId}, work {workId}. Round details unavailable.</div>}
         <TaskControlFeedback control={control} />
         {warning && warning !== control.readError && <div role="alert">{warning}</div>}
-        {returnLabel && (
+        {(returnLabel || match?.terminal_delivery_error) && (
           <div className="text-muted-foreground">
-            <div>{returnLabel}</div>
-            {match?.terminal_delivery_error && <div>{match.terminal_delivery_error}</div>}
+            {returnLabel && <div>{returnLabel}</div>}
+            {match?.terminal_delivery_error && <div data-diagnostic="terminal_delivery_error">{match.terminal_delivery_error}</div>}
           </div>
         )}
         {files && files.length > 0 && (

@@ -13,7 +13,12 @@ async function start() {
     import('./App.tsx'),
     import('./stores/sessionStore'),
   ])
-  await initializeBrowserLogin()
+  try {
+    await initializeBrowserLogin()
+  } catch {
+    startupError(true)
+    return
+  }
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
       <App />
@@ -21,8 +26,18 @@ async function start() {
   )
 }
 
-void start().catch(() => {
+function startupError(storage: boolean) {
   const message = document.getElementById('root')!
   message.setAttribute('role', 'alert')
-  message.textContent = 'Octopus could not open browser storage for sign-in. Enable site storage and reload.'
-})
+  message.textContent = storage
+    ? 'Octopus could not open browser storage for sign-in. Enable site storage and reload. '
+    : 'Could not load Octopus. Check your connection and reload for the latest version. '
+  const reload = document.createElement('button')
+  reload.textContent = 'Reload Octopus'
+  reload.className = 'underline'
+  reload.onclick = () => window.location.reload()
+  message.append(reload)
+}
+
+// The store also reads localStorage when its module is first evaluated.
+void start().catch(error => startupError(error instanceof DOMException && error.name === 'SecurityError'))

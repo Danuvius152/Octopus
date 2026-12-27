@@ -1,7 +1,7 @@
 /**
  * Live status chip for a cross-turn background task.
  *
- * Rendered inside ToolUseBlock when the tool is `mcp__bg__run`. The
+ * Rendered beside the verified background task record. The
  * tool_use itself shows the model's request (command + description);
  * the chip shows the LIVE state (running spinner, completed/failed
  * badge, exit code, last-line output preview) and exposes a Cancel
@@ -29,6 +29,7 @@ import { bgTaskOutputLine, cachedBgTaskOutput } from "../lib/bgTaskOutput";
 import { useTaskControl } from "../hooks/useTaskControl";
 import { TranscriptOutputLayout } from "./chatOutputVisibility";
 import { TaskControlFeedback, TaskRefreshButton } from "./TaskControlFeedback";
+import { shortTaskTitle } from "./toolResultPresentation";
 import { bgTaskCardClass, bgTaskOutputClass, bgTaskStopDescription, bgTaskSummaryClass, bgTaskSummaryDetails } from "./bgTaskSummary";
 
 interface Props {
@@ -79,19 +80,16 @@ export function BgTaskChip({ sessionId, taskId }: Props) {
 
   useEffect(() => observeBgTaskCard(sessionId, taskId), [sessionId, taskId, token, account, generation]);
 
-  if (!task) {
-    return (
-      <div className={cn(bgTaskCardClass, "border-border bg-muted/40 text-muted-foreground")}>
-        <div className="flex h-8 items-center gap-2 px-2.5 text-xs">
-          {failure ? <IconExclamationCircle size={12} /> : <IconLoader2 size={12} className="animate-spin" />}
-          <span className="flex-1 truncate">{failure ? "Background task" : `Loading bg task ${taskId}…`}</span>
-          {refresh}
-        </div>
-        <SummaryLine taskId={taskId} failure={failure} />
+  return !task ? (
+    <div className={cn(bgTaskCardClass, "border-border bg-muted/40 text-muted-foreground")}>
+      <div className="flex h-8 items-center gap-2 px-2.5 text-xs">
+        {failure ? <IconExclamationCircle size={12} /> : <IconLoader2 size={12} className="animate-spin" />}
+        <span className="flex-1 truncate">{failure ? "Background task" : `Loading bg task ${taskId}…`}</span>
+        {refresh}
       </div>
-    );
-  }
-  return <BgTaskCard key={JSON.stringify([account, generation, sessionId, taskId, task.started_at])}
+      <SummaryLine taskId={taskId} failure={failure} />
+    </div>
+  ) : <BgTaskCard key={JSON.stringify([account, generation, sessionId, taskId, task.started_at])}
     task={task} failure={failure} control={control} refresh={refresh} />;
 }
 
@@ -145,6 +143,7 @@ function BgTaskCard({ task, failure, control, refresh }: {
   };
 
   const stopReason = bgTaskStopDescription(task);
+  const title = shortTaskTitle(task.description);
   const idleLimit = task.idle_timeout_seconds == null
     ? "unknown" : task.idle_timeout_seconds === 0 ? "disabled" : `${task.idle_timeout_seconds}s`;
   const totalLimit = task.timeout_seconds == null ? "unknown" : `${task.timeout_seconds}s`;
@@ -174,14 +173,7 @@ function BgTaskCard({ task, failure, control, refresh }: {
           <span className="font-semibold uppercase tracking-wider text-[10px] shrink-0">
             bg · {STATUS_LABEL[task.status]}
           </span>
-          {task.description && (
-            <span className="truncate text-foreground">{task.description}</span>
-          )}
-          {!task.description && (
-            <code className="truncate font-mono text-muted-foreground">
-              {task.command}
-            </code>
-          )}
+          {title && <span className="truncate text-foreground">{title}</span>}
         </button>
         {task.exit_code != null && task.exit_code !== 0 && (
           <span className="shrink-0 rounded bg-destructive/10 px-1.5 py-0.5 text-[10px] font-mono text-destructive">

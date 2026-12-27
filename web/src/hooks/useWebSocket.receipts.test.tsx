@@ -162,14 +162,56 @@ it.each([
   }
 });
 
-it("marks an unconfirmed Stop unknown and never replays it on reconnect", async () => {
+it.each(["timer", "online"])("marks an unconfirmed Stop unknown and never replays it on %s reconnect", async (trigger) => {
   const { result } = renderHook(useWebSocket);
   const socket = Socket.instances[0];
   const pending = result.current.interrupt("s", useSessionStore.getState().dispatchStates.s, useSessionStore.getState().accountGeneration);
-  act(() => { socket.readyState = 3; socket.onclose?.({ code: 1006 }); vi.advanceTimersByTime(3000); });
+  act(() => {
+    socket.close();
+    socket.onclose?.({ code: 1006 });
+    if (trigger === "timer") vi.advanceTimersByTime(3000);
+    else window.dispatchEvent(new Event("online"));
+  });
+  expect(Socket.instances).toHaveLength(2);
   expect((await pending).state).toBe("unknown");
   expect(Object.values(useSessionStore.getState().controlCommands)[0].state).toBe("unknown");
   expect(Socket.instances[1].send).not.toHaveBeenCalled();
+});
+
+it("retires the foreground retry before a second failure, revocation or unmount", () => {
+  const hook = renderHook(useWebSocket);
+  function disconnect(code = 1006) {
+    const socket = Socket.instances.at(-1)!;
+    socket.close();
+    socket.onclose?.({ code });
+  }
+  act(() => {
+    disconnect();
+    vi.advanceTimersByTime(1000);
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new Event("online"));
+  });
+  expect(Socket.instances).toHaveLength(2);
+  act(() => {
+    disconnect();
+    vi.advanceTimersByTime(2999);
+  });
+  expect(Socket.instances).toHaveLength(2);
+  act(() => vi.advanceTimersByTime(1));
+  expect(Socket.instances).toHaveLength(3);
+  act(() => {
+    disconnect(4001);
+    window.dispatchEvent(new Event("online"));
+    vi.advanceTimersByTime(3000);
+  });
+  expect(Socket.instances).toHaveLength(3);
+  expect(useSessionStore.getState().token).toBeFalsy();
+  act(() => useSessionStore.getState().setToken("new-account"));
+  act(() => disconnect());
+  hook.unmount();
+  window.dispatchEvent(new Event("online"));
+  vi.advanceTimersByTime(3000);
+  expect(Socket.instances).toHaveLength(4);
 });
 
 it("clears a confirmed answer without leaving a dismissible notice", async () => {
