@@ -143,6 +143,7 @@ from .client_submissions import (
     ACP_INLINE_TERMINAL_STATE,
     INDEPENDENT_HUMAN_INPUT,
     ClientSubmissionsMixin,
+    TicketInstructionConflict,
     _withdraw_unsent_handoff,
     consume_confirmed_conversation_openings,
     ticket_review_stage,
@@ -180,6 +181,37 @@ class DuplicateMessageSequences(ValueError):
 
 class SessionImportContentError(ValueError):
     """A prepared transcript cannot be represented as stored JSON and numbers."""
+
+
+@dataclass(frozen=True)
+class SavedTerminal:
+    outcome: dict[str, Any]
+    created_at: str
+    seq: int
+
+    @classmethod
+    def from_row(cls, row: Any) -> SavedTerminal | None:
+        outcome = saved_terminal_outcome(row[:8], row[8])
+        return cls(outcome, row[9], row[0]) if outcome is not None else None
+
+
+class TerminalInsertRejected(aiosqlite.IntegrityError):
+    """No prior terminal existed and SQLite rejected the provisional insert."""
+
+
+class TerminalConflict(ValueError):
+    """Keep the prior decision observed before any provisional writes."""
+
+    def __init__(self, row: Any, request_id: str):
+        super().__init__("terminal record conflict")
+        self.existing: SavedTerminal | None = None
+        if row is not None and row[1:3] == ("system", "result"):
+            try:
+                saved = SavedTerminal.from_row(row)
+                if saved is not None and TurnOutcome.model_validate(saved.outcome).request_id == request_id:
+                    self.existing = saved
+            except (ValueError, TypeError, RecursionError):
+                return
 
 
 @dataclass(frozen=True)
@@ -2316,8 +2348,9 @@ class SessionsMixin(DatabaseBase):
             session_id = message["session_id"]
             restored_history = None
             cursor = await tx.execute(
-                "SELECT seq, role, type, content, created_at, is_error, session_id_ref, cost, tool_input, runtime_metadata "
-                "FROM messages WHERE session_id = ? AND terminal_request_id = ?",
+                f"SELECT {FACT_COLUMNS},m.cost,s.backend,m.created_at,m.is_error,m.session_id_ref "
+                "FROM messages m JOIN sessions s ON s.id=m.session_id "
+                "WHERE m.session_id = ? AND m.terminal_request_id = ?",
                 (session_id, request_id),
             )
             row = await cursor.fetchone()
@@ -2332,24 +2365,27 @@ class SessionsMixin(DatabaseBase):
                     # the original terminal certifies the complete group.
                     promoted_seqs = tuple(answer.message_seqs)
             if set(promotions) != set(promoted_seqs):
-                raise ValueError("terminal record conflict")
+                raise TerminalConflict(row, request_id)
             if any(original.get("record", {}).get("text_purpose") != "progress" for original in promotions.values()):
-                raise ValueError("terminal record conflict")
-            instruction = await cast(ClientSubmissionsMixin, self).settle_ticket_instruction(
-                tx, session_id, request_id, status=content.get("status") if isinstance(content, dict) else None,
-                attempt_id=attempt_id, generation=execution_generation, committed=row is not None,
-            )
+                raise TerminalConflict(row, request_id)
+            try:
+                instruction = await cast(ClientSubmissionsMixin, self).settle_ticket_instruction(
+                    tx, session_id, request_id, status=content.get("status") if isinstance(content, dict) else None,
+                    attempt_id=attempt_id, generation=execution_generation, committed=row is not None,
+                )
+            except TicketInstructionConflict as error:
+                raise TerminalConflict(row, request_id) from error
             if instruction is not None and instruction.supplement is not None:
                 status = instruction.supplement.status
                 if not isinstance(content, dict) or content.get("ticket_supplement") not in (None, status):
-                    raise ValueError("terminal record conflict")
+                    raise TerminalConflict(row, request_id)
                 content = message["content"] = {**content, "ticket_supplement": status}
                 message["tool_input"] = {
                     **(message.get("tool_input") or {}),
                     "ticket_supplement_receipt": instruction.supplement.model_dump(),
                 }
             elif isinstance(content, dict) and content.get("ticket_supplement") is not None:
-                raise ValueError("terminal record conflict")
+                raise TerminalConflict(row, request_id)
             expected = (
                 message["seq"], message["role"], message["type"],
                 message.get("content"), message["created_at"],
@@ -2357,19 +2393,22 @@ class SessionsMixin(DatabaseBase):
                 message.get("runtime_metadata"),
             )
             def matches(record: Any) -> bool:
-                actual = (*record[:3], json.loads(record[3]) if record[3] else None,
-                          record[4], bool(record[5]) if record[5] is not None else None,
-                          record[6], record[7], json.loads(record[8]) if record[8] else None,
-                          json.loads(record[9]) if record[9] else None)
+                seq, role, kind, raw, metadata, inputs, _, cost, _, created, error_flag, ref = record
+                actual = (seq, role, kind, json.loads(raw) if raw else None, created,
+                          bool(error_flag) if error_flag is not None else None, ref, cost,
+                          json.loads(inputs) if inputs else None, json.loads(metadata) if metadata else None)
                 return actual == expected
             if row is not None:
                 if not matches(row):
-                    raise ValueError("terminal record conflict")
+                    raise TerminalConflict(row, request_id)
             else:
                 if restore_unsent_handoff:
                     reason = message["content"].get("code") or "withdrawn"
                     restored_history = await _withdraw_unsent_handoff(tx, session_id, request_id, reason)
-                await self._append_message(tx, **message, terminal_request_id=request_id)
+                try:
+                    await self._append_message(tx, **message, terminal_request_id=request_id)
+                except aiosqlite.IntegrityError as error:
+                    raise TerminalInsertRejected(*error.args) from error
                 for seq, original in promotions.items():
                     promoted = await tx.execute(
                         "UPDATE messages SET runtime_metadata=json_set(runtime_metadata, '$.record.text_purpose', 'final_answer') "
@@ -2377,7 +2416,7 @@ class SessionsMixin(DatabaseBase):
                         (session_id, seq, json.dumps(original)),
                     )
                     if promoted.rowcount != 1:
-                        raise ValueError("terminal record conflict")
+                        raise TerminalConflict(row, request_id)
             if promoted_seqs:
                 # Verify the prefix from the same transaction that owns the
                 # acknowledgment, including on a retry after the commit.
@@ -2388,13 +2427,13 @@ class SessionsMixin(DatabaseBase):
                     bodies = [runtime_fact_row(raw) for raw in await tx.fetch_all(*answer_bodies_query(session_id, promoted_seqs))]
                     answer_fragments(selected.fact, bodies)
                 except RuntimeRecordError:
-                    raise ValueError("terminal record conflict") from None
+                    raise TerminalConflict(row, request_id) from None
                 if row is not None:
                     for body in bodies:
                         metadata = body["runtime_metadata"]
                         original = promotions[body["seq"]]
                         if {**metadata, "record": {**metadata["record"], "text_purpose": "progress"}} != original:
-                            raise ValueError("terminal record conflict")
+                            raise TerminalConflict(row, request_id)
             # This request's ordinary input and terminal are one committed
             # fact. Notification and resource retirement cannot split them.
             if conversation_opening_unsent:
@@ -2447,14 +2486,22 @@ class SessionsMixin(DatabaseBase):
     async def get_committed_terminal(
         self, session_id: str, request_id: str, *, lock_timeout: float | None = None,
     ) -> dict[str, Any] | None:
+        saved = await self.get_terminal_record(session_id, request_id, lock_timeout=lock_timeout)
+        return saved.outcome if saved is not None else None
+
+    async def get_terminal_record(
+        self, session_id: str, request_id: str, *, lock_timeout: float | None = None,
+    ) -> SavedTerminal | None:
         """Read the outcome after earlier operations have committed or rolled back."""
         async with self.transaction(write=False, lock_timeout=lock_timeout) as tx:
             row = await tx.fetch_one(
-                f"SELECT {FACT_COLUMNS},m.cost,s.backend FROM messages m JOIN sessions s ON s.id=m.session_id "
+                f"SELECT {FACT_COLUMNS},m.cost,s.backend,m.created_at FROM messages m JOIN sessions s ON s.id=m.session_id "
                 "WHERE m.session_id=? AND m.terminal_request_id=? AND m.type='result'",
                 (session_id, request_id),
             )
-        return await asyncio.to_thread(saved_terminal_outcome, row[:-1], row[-1]) if row is not None else None
+        if row is None:
+            return None
+        return await asyncio.to_thread(SavedTerminal.from_row, row)
 
     async def load_committed_request_messages(self, session_id: str, request_id: str) -> list[dict[str, Any]]:
         """Read one request's outcome and text in one committed snapshot."""

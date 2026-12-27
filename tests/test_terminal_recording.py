@@ -55,6 +55,26 @@ async def test_terminal_ack_also_confirms_the_recoverable_input(database):
     assert (await database.load_messages("s"))[0]["tool_input"] == recovery
 
 
+@pytest.mark.parametrize("broken_binding", [False, True])
+async def test_conflict_validates_original_binding_independently_of_output_integrity(database, broken_binding):
+    from server.db.sessions import TerminalConflict
+
+    scope = {"request_id": "request", "attempt_id": "attempt"}
+    source = {"kind": "claude", "session_id": "native", "message_id": "original"}
+    context = {**scope, "attempt_id": "other"} if broken_binding else scope
+    await database.record_terminal(**terminal(runtime_metadata={**scope, "record": {"version": 1, "source": source}},
+        tool_input={"attempt_context": context},
+        content={"kind": "outcome", "request_id": "request", "status": "success", "recording_integrity": "incomplete"}))
+    with pytest.raises(TerminalConflict) as refused:
+        await database.record_terminal(**terminal(content={"status": "failed"}))
+    saved = refused.value.existing
+    if broken_binding:
+        assert saved is None
+    else:
+        assert saved is not None and saved.outcome["status"] == "success"
+        assert saved.outcome == await database.get_committed_terminal("s", "request")
+
+
 @pytest.mark.parametrize("conflict", [{"session_id": "other"}, {"message_id": "other"}], ids=["session", "message"])
 async def test_retry_of_terminal_with_promoted_body_confirms_only_its_original_sources(database, conflict):
     scope = {"request_id": "request", "attempt_id": "attempt"}
@@ -384,7 +404,7 @@ async def test_committed_outcome_survives_failure_and_duplicate_input_observatio
     else:
         monkeypatch.setattr(manager, "_broadcast", fail_publication)
     if failure == "projection_and_confirmation":
-        monkeypatch.setattr(database, "get_committed_terminal", fail_confirmation)
+        monkeypatch.setattr(database, "get_terminal_record", fail_confirmation)
     try:
         accepted = await submit_client_message(manager, session.id, "Execute once", [], "original", wiki_mode=None)
         # Observe the original receipt even if its Owner has failed after commit.

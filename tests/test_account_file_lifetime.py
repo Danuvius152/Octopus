@@ -143,7 +143,7 @@ async def test_authorized_download_can_open_its_original_path_after_parent_delet
                                  files={"file": ("download.txt", original, "text/plain")})
     assert uploaded.status_code == 201
     entered, release = asyncio.Event(), asyncio.Event()
-    response_type = attachment_routes.FileResponse
+    response_type = attachment_routes.CheckedFileResponse
 
     class HeldResponse(response_type):
         async def __call__(self, scope, receive, send):
@@ -151,7 +151,7 @@ async def test_authorized_download_can_open_its_original_path_after_parent_delet
             await release.wait()
             await super().__call__(scope, receive, send)
 
-    monkeypatch.setattr(attachment_routes, "FileResponse", HeldResponse)
+    monkeypatch.setattr(attachment_routes, "CheckedFileResponse", HeldResponse)
     downloading = asyncio.create_task(client.get(
         f"/api/sessions/{parent.id}/attachments/{uploaded.json()['id']}"))
     try:

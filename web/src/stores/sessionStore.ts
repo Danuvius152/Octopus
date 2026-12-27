@@ -355,6 +355,7 @@ export type MainView =
   | "connectors"
   | "harness"
   | "monitor"
+  | "usage"
   | "account";
 
 export type PageTab = "all" | "form";
@@ -440,6 +441,7 @@ interface SessionStore {
   // `setActiveSessionId` flips it back to "chat" so every existing call site
   // that selects a session gets the behavior for free.
   mainView: MainView;
+  usageGeneration: number;
   activeApplicationId: string | null;
   // Which agent the agent form is editing; null = the new-agent draft.
   editingAgentId: string | null;
@@ -459,7 +461,7 @@ interface SessionStore {
   unseenFailedApplications: string[];
   noteApplicationFailed: (id: string) => void;
   openManage: (
-    view: "schedules" | "connectors" | "harness" | "monitor" | "account"
+    view: "schedules" | "connectors" | "harness" | "monitor" | "usage" | "account"
   ) => void;
   showChat: () => void;
 
@@ -521,6 +523,7 @@ interface SessionStore {
   scheduleRead: ListReadState;
 
   credentials: CredentialInfo[];
+  credentialGeneration: number;
   credentialRead: ListReadState;
 
   // Connector catalog and installations (connectors.md). AgentFormPage owns
@@ -1219,6 +1222,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   applicationOrdering: false,
 
   mainView: "chat",
+  usageGeneration: 0,
   activeApplicationId: null,
   editingAgentId: null,
   agentFormGeneration: 0,
@@ -1261,7 +1265,11 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         : { unseenFailedApplications: [...s.unseenFailedApplications, id] }
     ),
   openManage: (view) =>
-    set((s) => ({ mainView: view, viewer: viewerForForeground(s, view), activeApplicationId: null, sidebarOpen: false })),
+    set((s) => ({
+      mainView: view, viewer: viewerForForeground(s, view), activeApplicationId: null, sidebarOpen: false,
+      // Closing and reopening in one React batch need not unmount the previous page.
+      usageGeneration: s.usageGeneration + (view === "usage" ? 1 : 0),
+    })),
   showChat: () =>
     set((s) => ({ mainView: "chat", viewer: viewerForForeground(s, "chat"), activeApplicationId: null, sidebarOpen: false })),
 
@@ -1724,6 +1732,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   scheduleRead: unreadList(),
 
   credentials: [],
+  credentialGeneration: 0,
   credentialRead: unreadList(),
 
   connectorCatalog: [],

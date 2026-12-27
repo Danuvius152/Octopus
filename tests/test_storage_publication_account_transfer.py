@@ -1,6 +1,7 @@
 """Account export and import preserve selected storage and respect host path ownership."""
 
 import json
+import shutil
 import sqlite3
 import zipfile
 from contextlib import closing, contextmanager
@@ -14,11 +15,286 @@ from server.db.portability import snapshot_account
 from server.db.schema import CURRENT_VERSION
 from server.db.tool_grants import ToolGrant
 from server.portability import export_account, import_account
-from server.service_installation import InstallationError
+from server.service_installation import InstallationError, InstallationOwner
 from server.storage_verification import verify_main, verify_storage
 from tests.accounts import create_account
 from tests.storage_publication_support import admit_periodic_schedule
 from tests.storage_publication_support import installation as installation
+
+
+@pytest.mark.parametrize("late", [False, True])
+async def test_export_checks_other_accounts_registered_metrics_overlap(installation, tmp_path, late):
+    from server.monitor.files import installed_metrics_path
+
+    database = Database(installation.db_path)
+    await database.initialize()
+    home = Path(installation.db_path).parent
+    reserved = installation.metrics_db_path + "-wal"
+    try:
+        owner, = await database.list_users()
+        neighbor, _ = await create_account(database, username="neighbor")
+        await database.save_application(app_id="neighbor-app", name="Neighbor", app_dir=(
+            str(home / "separate") if late else reserved
+        ), status="ready", created_at="time", updated_at="time", user_id=neighbor["id"])
+    finally:
+        await database.close()
+
+    @contextmanager
+    def pause():
+        assert late
+        with closing(sqlite3.connect(installation.db_path)) as db, db:
+            db.execute("UPDATE applications SET app_dir=? WHERE id='neighbor-app'", (reserved,))
+        yield
+
+    archive = tmp_path / "refused.zip"
+    with pytest.raises(ValueError, match="metrics"):
+        export_account(installation, owner["id"], archive, home=home, pause=pause())
+    with pytest.raises(ValueError, match="metrics"):
+        installed_metrics_path(installation)
+    assert not archive.exists()
+    assert not Path(reserved).exists()
+
+
+def test_account_transfer_keeps_metrics_local_and_refuses_aliases(installation, tmp_path):
+    home = Path(installation.db_path).parent
+    with closing(sqlite3.connect(installation.db_path)) as db:
+        user, = db.execute("SELECT id FROM users").fetchone()
+    account = Path(installation.users_root) / user
+    (account / "keep.txt").write_text("ordinary")
+    archive = tmp_path / "account.zip"
+    metrics = Path(installation.metrics_db_path)
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        file = home / (metrics.name + suffix)
+        file.write_bytes(b"instance only")
+        alias = account / "alias"
+        alias.hardlink_to(file)
+        with pytest.raises(ValueError, match="metrics"):
+            export_account(installation, user, archive, home=home)
+        assert not archive.exists()
+        alias.unlink()
+
+    alias.symlink_to(metrics)
+    with pytest.raises(ValueError, match="metrics"):
+        export_account(installation, user, archive, home=home)
+    assert not archive.exists()
+    alias.unlink()
+
+    export_account(installation, user, archive, home=home)
+    restored = import_account(archive, home=tmp_path / "target")
+    assert (Path(restored.users_root) / user / "keep.txt").read_text() == "ordinary"
+    assert not list((tmp_path / "target").rglob(metrics.name + "*"))
+    assert metrics.read_bytes() == b"instance only"
+
+
+@pytest.mark.parametrize("location", ["account", "other", "master_key_file", "db_path"])
+def test_export_refuses_mixed_metrics_layout(installation, tmp_path, location):
+    home = Path(installation.db_path).parent
+    with closing(sqlite3.connect(installation.db_path)) as db:
+        user, = db.execute("SELECT id FROM users").fetchone()
+    if location in {"account", "other"}:
+        root = Path(installation.users_root) / user if location == "account" else home / "other"
+        installation.metrics_db_path = str(root / "metrics.db")
+    else:
+        installation.metrics_db_path = getattr(installation, location)
+    archive = tmp_path / "mixed.zip"
+    with pytest.raises(ValueError, match="metrics"):
+        export_account(installation, user, archive, home=home)
+    assert not archive.exists()
+
+
+@pytest.mark.parametrize("setting", ["db_path", "metrics_db_path"])
+def test_export_refuses_database_path_through_file(installation, tmp_path, setting):
+    home = Path(installation.db_path).parent
+    with closing(sqlite3.connect(installation.db_path)) as db:
+        user, = db.execute("SELECT id FROM users").fetchone()
+    blocker = home / "ordinary"
+    blocker.write_text("ordinary")
+    path = blocker / ".." / Path(getattr(installation, setting)).name
+    setattr(installation, setting, str(path))
+    archive = tmp_path / "account.zip"
+
+    @contextmanager
+    def pause():
+        pytest.fail("Invalid database paths must be rejected before pausing")
+        yield
+
+    with pytest.raises(NotADirectoryError):
+        export_account(installation, user, archive, home=home, pause=pause())
+    assert not archive.exists() and blocker.read_text() == "ordinary"
+
+
+def test_export_rejects_broken_metrics_sidecar_without_following_it(installation, tmp_path):
+    home = Path(installation.db_path).parent
+    with closing(sqlite3.connect(installation.db_path)) as db:
+        user, = db.execute("SELECT id FROM users").fetchone()
+    account = Path(installation.users_root) / user
+    (account / "keep.txt").write_text("ordinary")
+    metrics = Path(installation.metrics_db_path)
+    metrics.write_bytes(b"instance only")
+    wal = metrics.with_name("metrics.db-wal")
+    wal.symlink_to(metrics / "not-a-directory")
+    with pytest.raises(NotADirectoryError):
+        wal.stat()
+
+    archive = tmp_path / "account.zip"
+    with pytest.raises(ValueError, match="metrics"):
+        export_account(installation, user, archive, home=home)
+    assert not archive.exists()
+    assert wal.is_symlink() and metrics.read_bytes() == b"instance only"
+    wal.unlink()
+    export_account(installation, user, archive, home=home)
+    restored = import_account(archive, home=tmp_path / "target")
+    assert (Path(restored.users_root) / user / "keep.txt").read_text() == "ordinary"
+    assert not Path(restored.metrics_db_path).exists()
+
+
+def test_export_refuses_unverifiable_external_metrics_sidecar(installation, tmp_path, monkeypatch):
+    home = Path(installation.db_path).parent
+    with closing(sqlite3.connect(installation.db_path)) as db:
+        user, = db.execute("SELECT id FROM users").fetchone()
+    wal = Path(installation.metrics_db_path + "-wal")
+    wal.write_bytes(b"instance only")
+    original = Path.lstat
+
+    def deny_sidecar(path, *args, **kwargs):
+        if path == wal:
+            raise PermissionError("metrics sidecar inaccessible")
+        return original(path, *args, **kwargs)
+
+    archive = tmp_path / "account.zip"
+    monkeypatch.setattr(Path, "lstat", deny_sidecar)
+    with pytest.raises(PermissionError, match="metrics sidecar inaccessible"):
+        export_account(installation, user, archive, home=home)
+    assert not archive.exists() and wal.read_bytes() == b"instance only"
+
+
+@pytest.mark.parametrize("timing", ["preflight", "after-lock"])
+def test_import_checks_external_metrics_target_before_publication(installation, tmp_path, monkeypatch, timing):
+    home = Path(installation.db_path).parent
+    with closing(sqlite3.connect(installation.db_path)) as db:
+        user, = db.execute("SELECT id FROM users").fetchone()
+    archive = tmp_path / "account.zip"
+    export_account(installation, user, archive, home=home)
+    acquire = InstallationOwner.acquire_offline
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        target = tmp_path / ("target" + suffix)
+        occupied = target / ("metrics.db" + suffix)
+        occupied.parent.mkdir(parents=True)
+
+        def enter(owner, path=occupied):
+            if timing == "preflight":
+                pytest.fail("preflight must reject before taking the installation lock")
+            acquire(owner)
+            path.write_bytes(b"old instance")
+
+        if timing == "preflight":
+            occupied.write_bytes(b"old instance")
+        with monkeypatch.context() as patch:
+            patch.setattr(InstallationOwner, "acquire_offline", enter)
+            with pytest.raises(ValueError, match="metrics"):
+                import_account(archive, home=target)
+        assert occupied.read_bytes() == b"old instance"
+        assert not (target / "users").exists() and not (target / "main.db.import.env").exists()
+        assert not (target / "main.db").exists()
+    fresh = import_account(archive, home=tmp_path / "fresh")
+    assert not Path(fresh.metrics_db_path).exists()
+
+
+def test_import_rechecks_home_against_offline_owner(installation, tmp_path, monkeypatch):
+    home = Path(installation.db_path).parent
+    with closing(sqlite3.connect(installation.db_path)) as db:
+        user, = db.execute("SELECT id FROM users").fetchone()
+    archive = tmp_path / "account.zip"
+    export_account(installation, user, archive, home=home)
+    left, right, route = (tmp_path / name for name in ("left", "right", "route"))
+    (left / "target").mkdir(parents=True)
+    (right / "target").mkdir(parents=True)
+    route.symlink_to(left)
+    usage = shutil.disk_usage
+
+    def redirect(path):
+        route.unlink()
+        route.symlink_to(right)
+        return usage(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "disk_usage", redirect)
+        with pytest.raises(ValueError, match="Target home"):
+            import_account(archive, home=route / "target")
+    for root in (left, right):
+        for name in ("main.db", "main.db.import.env", "users"):
+            assert not (root / "target" / name).exists()
+    restored = import_account(archive, home=route / "target")
+    assert Path(restored.db_path).samefile(right / "target/main.db")
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_import_stays_on_physical_home_after_final_check(installation, tmp_path, monkeypatch, rollback):
+    from server import portability
+
+    home = Path(installation.db_path).parent
+    with closing(sqlite3.connect(installation.db_path)) as db:
+        user, = db.execute("SELECT id FROM users").fetchone()
+    archive = tmp_path / "account.zip"
+    export_account(installation, user, archive, home=home)
+    left, right, route = (tmp_path / name for name in ("left", "right", "route"))
+    target = left / "target"
+    other = right / "target"
+    target.mkdir(parents=True)
+    other.mkdir(parents=True)
+    (other / "main.db").write_bytes(b"unrelated")
+    route.symlink_to(left)
+    sync = portability._sync_directory
+
+    def redirect(path):
+        sync(path)
+        if (target / "main.db.importing").exists() and route.resolve() == left:
+            if rollback and not (target / "main.db").exists():
+                return
+            route.unlink()
+            route.symlink_to(right)
+            if rollback:
+                raise OSError("publication interrupted")
+
+    monkeypatch.setattr(portability, "_sync_directory", redirect)
+    if rollback:
+        with pytest.raises(OSError, match="publication interrupted"):
+            import_account(archive, home=route / "target")
+        assert not (target / "main.db").exists()
+        assert not (target / "users").exists()
+    else:
+        restored = import_account(archive, home=route / "target")
+        assert Path(restored.db_path).samefile(target / "main.db")
+        assert Path(restored.metrics_db_path).is_relative_to(target)
+    assert route.resolve() == right
+    assert not (target / "main.db.importing").exists()
+    assert not list(target.glob(".octopus-import-*"))
+    assert list(other.iterdir()) == [other / "main.db"]
+    assert (other / "main.db").read_bytes() == b"unrelated"
+
+
+def test_import_rejects_mixed_metrics_or_control_paths(installation, tmp_path):
+    home = Path(installation.db_path).parent
+    with closing(sqlite3.connect(installation.db_path)) as db:
+        user, = db.execute("SELECT id FROM users").fetchone()
+    account = Path(installation.users_root) / user
+    archive = tmp_path / "account.zip"
+    export_account(installation, user, archive, home=home)
+    with zipfile.ZipFile(archive) as original:
+        for directory in ("workspace", ".owner", ".importing", ".import.env", ".installation", ".service.json"):
+            manifest = json.loads(original.read("manifest.json"))
+            manifest["config"]["metrics_db_path"] = (
+                installation.db_path + directory if directory.startswith(".") else str(account / directory / "metrics.db")
+            )
+            altered = tmp_path / f"{directory}.zip"
+            with zipfile.ZipFile(altered, "w") as package:
+                package.writestr("manifest.json", json.dumps(manifest))
+                for name in original.namelist():
+                    if name != "manifest.json":
+                        package.writestr(name, original.read(name))
+            with pytest.raises(ValueError, match="metrics"):
+                import_account(altered, home=tmp_path / directory)
+            assert not (tmp_path / directory).exists()
 
 
 @pytest.mark.parametrize(("field", "assignment"), [
@@ -161,6 +437,19 @@ async def test_account_transfer_preserves_retired_reports_and_restricted_agents(
         await database.close()
 
 
+def test_publication_guard_precedes_conflicting_metrics_configuration(installation, tmp_path):
+    source = Path(installation.db_path)
+    with closing(sqlite3.connect(source)) as stored:
+        owner, = stored.execute("SELECT id FROM users").fetchone()
+    receipt = Path(installation.db_path + ".publication-start")
+    receipt.write_bytes(b"reserved")
+    installation.metrics_db_path = str(receipt)
+    with pytest.raises(InstallationError, match="original release"):
+        export_account(installation, owner, tmp_path / "refused.zip", home=source.parent)
+    assert receipt.read_bytes() == b"reserved"
+    assert not (tmp_path / "refused.zip").exists()
+
+
 @pytest.mark.parametrize("during_pause", [False, True])
 def test_account_export_preserves_an_unfinished_publication(installation, tmp_path, during_pause):
     source = Path(installation.db_path)
@@ -241,7 +530,7 @@ def test_account_archive_skips_the_host_antigravity_home_even_inside_account_fil
 
 def test_account_import_rejects_rebound_settings_inside_the_target_host_antigravity_home(installation, tmp_path):
     home = Path(installation.db_path).parent
-    installation.metrics_db_path = str(home / "model-support" / "metrics.db")
+    installation.attachments_dir = str(home / "model-support" / "attachments")
     with closing(sqlite3.connect(installation.db_path)) as stored:
         owner, = stored.execute("SELECT id FROM users").fetchone()
     archive = tmp_path / "account.zip"

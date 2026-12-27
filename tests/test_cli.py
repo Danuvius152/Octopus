@@ -254,6 +254,18 @@ class TestDoPull:
 
 
 class TestDoMonitor:
+    def test_refuses_metrics_outside_installation(self, tmp_path, monkeypatch, capsys):
+        from server.cli import do_monitor
+        from server.config import settings
+
+        path = tmp_path / "private.db"
+        path.write_bytes(b"unrelated")
+        monkeypatch.setattr(settings, "metrics_db_path", str(path))
+        with pytest.raises(SystemExit) as exc:
+            do_monitor(build_parser().parse_args(["monitor"]))
+        assert exc.value.code == 1
+        assert "installation" in capsys.readouterr().out
+
     def test_opens_metrics_db_path_containing_uri_special_chars(self, tmp_path, monkeypatch, capsys):
         import sqlite3
 
@@ -272,6 +284,7 @@ class TestDoMonitor:
             conn.close()
 
         monkeypatch.setattr(settings, "metrics_db_path", str(db_path))
+        monkeypatch.setattr(settings, "db_path", str(special_dir / "main.db"))
         args = build_parser().parse_args(["monitor", "overview"])
         with pytest.raises(SystemExit) as exc:
             do_monitor(args)

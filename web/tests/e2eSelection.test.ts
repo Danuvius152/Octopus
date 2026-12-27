@@ -29,7 +29,8 @@ it("collects UI regressions offline and native-provider checks only in the live 
       // servers or model probes. Its titles include inherited suite tags.
       const child = spawnSync("node_modules/.bin/playwright", ["test", "--list", "--reporter=json"], {
         encoding: "utf8",
-        env: { ...process.env, OCTOPUS_E2E_MODE: mode, OCTOPUS_E2E_AUDIT_DIR: root, TMPDIR: root },
+        env: { ...process.env, OCTOPUS_E2E_MODE: mode, OCTOPUS_E2E_AUDIT_DIR: root, TMPDIR: root,
+          OCTOPUS_E2E_USAGE_PROVIDER: "" },
       });
       expect(child.status, child.stderr || child.stdout).toBe(0);
       const report = JSON.parse(child.stdout) as { suites: Suite[]; errors: unknown[] };
@@ -51,6 +52,7 @@ it("collects UI regressions offline and native-provider checks only in the live 
     }
     expect(offline.every((title) => !title.includes("@llm"))).toBe(true);
     expect(real.every((title) => title.includes("@llm"))).toBe(true);
+    expect(real.some((title) => title.includes("provider-usage.spec.ts"))).toBe(false);
     for (const title of [
       "App Server preserves native history and original submissions across reload @llm",
       "sends a message and receives response @llm",
@@ -66,4 +68,17 @@ it("collects UI regressions offline and native-provider checks only in the live 
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+}, 15_000);
+
+it.each(["claude-code", "antigravity-cli"])("collects only the selected %s Usage story", (provider) => {
+  const child = spawnSync("node_modules/.bin/playwright", [
+    "test", "provider-usage.spec.ts", "--list", "--reporter=json",
+  ], {
+    encoding: "utf8",
+    env: { ...process.env, OCTOPUS_E2E_MODE: "real", OCTOPUS_E2E_USAGE_PROVIDER: provider },
+  });
+  expect(child.status, child.stderr || child.stdout).toBe(0);
+  const report = JSON.parse(child.stdout) as { suites: Suite[]; errors: unknown[] };
+  expect(report.errors).toEqual([]);
+  expect(titles(report.suites)).toEqual([expect.stringContaining(provider + " reports personal usage")]);
 }, 15_000);

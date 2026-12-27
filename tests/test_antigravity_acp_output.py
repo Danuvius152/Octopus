@@ -25,6 +25,7 @@ from tests.accounts import create_account
 from tests.agy_acp_support import (
     BACKEND,
     NATIVE_SESSION,
+    _attempt_metrics,
     _conversation,
     _events,
     _rewind_at_latest_user,
@@ -44,6 +45,7 @@ async def test_antigravity_session_only_usage_stays_unattributed_across_cold_res
     metrics = []
     monkeypatch.setattr(monitor, "record", metrics.append)
     boot, db, work, agent_id = acp_installation
+    (work / "fixture-agent-version").write_text("1.5.28")
     (work / "replay-context-usage").touch()
     async with boot(mcp=False) as (client, address):
         sid = await _conversation(client, work, agent_id, model="fixture")
@@ -68,8 +70,22 @@ async def test_antigravity_session_only_usage_stays_unattributed_across_cold_res
 
     calls = _wire(work)
     assert sum(frame.get("method") == "session/resume" for frame in calls) == 1
-    assert [frame["model"] for frame in calls if "prompt" in frame] == ["fixture", "fixture-next"]
-    session_metrics = [event for event in metrics if event.session_id == sid]
+    prompts = [frame for frame in calls if "prompt" in frame]
+    assert [frame["model"] for frame in prompts] == ["fixture", "fixture-next"]
+    session_metrics = [event for event in metrics if isinstance(event, monitor.Event) and event.session_id == sid]
+    # This version has no verified prompt increments. Only the two real
+    # prompts may report gaps, never the replayed session or child updates.
+    gaps = [row for row in metrics if isinstance(row, monitor.UsageObservation) and row.session_id == sid]
+    attempts = _attempt_metrics(metrics, sid)
+    assert len(gaps) == len(attempts) == 2
+    owner = (await db.get_agent(agent_id))["user_id"]
+    for gap, attempt, prompt, frames in zip(gaps, attempts, prompts, (first, resumed), strict=True):
+        assert json.loads(gap.source_identity)[2] == prompt["rpc"]
+        assert gap == monitor.UsageObservation(
+            source_identity=gap.source_identity, completed_at=gap.completed_at, backend=BACKEND,
+            user_id=owner, agent_id=agent_id, session_id=sid, request_id=frames[-1]["request_id"],
+            attempt_id=attempt.detail["attempt_id"], unit="gap", scope="unverified_version",
+        )
     turns = [event for event in session_metrics if event.kind == "turn"]
     assert len(turns) == 2 and all(event.detail["cost"] is None for event in turns)
     request_ids = {first[-1]["request_id"], resumed[-1]["request_id"]}
@@ -171,7 +187,7 @@ async def test_versioned_agy_answer_uses_the_input_group_across_updates(
         assert source["kind"] == "acp" and source["session_id"] == NATIVE_SESSION and "turn_id" not in source
         request_id = terminal["request_id"]
         await managers[0].await_session_execution(sid)
-        sample, = [event for event in metrics if event.kind == "antigravity_attempt"]
+        sample, = _attempt_metrics(metrics)
         assert sample.detail["native_stop_reason"] == terminal["content"]["native_stop_reason"]
     async with boot(mcp=False) as (client, _):
         status = await client.get(f"/api/sessions/{sid}/submissions/versioned-answer")

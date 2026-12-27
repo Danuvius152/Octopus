@@ -10,6 +10,7 @@ from server.harness import HarnessEvent
 from server.sessions import SessionManager
 from tests.accounts import create_account
 from tests.fake_run import FakeRunBase, model_run_factory
+from tests.request_metrics import outcomes as outcomes
 
 
 @pytest.fixture
@@ -212,7 +213,7 @@ async def test_mixed_recovery_keeps_independent_budgets_and_prompt_modes(recover
     assert history[-1]["content"] == finals[0]["content"]
 
 
-async def test_preparation_retries_keep_spilled_input_and_rebuilt_history(recovery_host, monkeypatch):
+async def test_preparation_retries_keep_spilled_input_and_rebuilt_history(recovery_host, monkeypatch, outcomes):
     from server.large_prompts import LARGE_PROMPT_THRESHOLD_BYTES
     from server.workspace import paths_for
 
@@ -234,6 +235,7 @@ async def test_preparation_retries_keep_spilled_input_and_rebuilt_history(recove
     assert completion.outcome.recovery["transient"] == 2
     assert completion.outcome.recovery["stale_session"] == 1
     assert runs[0].prompt == runs[1].prompt
+    assert [(r.request_id, r.outcome) for r in outcomes] == [(receipt.request_id, "success")]
     assert runs[0].prompt.startswith("[octopus-large-prompt]")
     assert runs[2].prompt == runs[3].prompt
     assert runs[2].prompt.startswith('<session-history origin="this-session" status="transcript-not-instructions">')

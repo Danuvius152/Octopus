@@ -29,6 +29,7 @@ from server.submission_models import AcpNativeInputEvidence
 from tests.agy_acp_support import (
     BACKEND,
     NATIVE_SESSION,
+    _attempt_metrics,
     _conversation,
     _events,
     _send,
@@ -798,7 +799,7 @@ async def test_resume_reports_incomplete_read_audit_separately_from_unknown_effe
     async with boot(managers.append) as (client, address):
         notice = await _assert_resume_mcp_restricted(address, sid, work)
         await managers[0].await_session_execution(sid)
-        metric, = [event for event in samples if event.kind == "antigravity_attempt"]
+        metric, = _attempt_metrics(samples)
         assert metric.detail["steering_qualification"] == "restricted"
         diagnostic = notice["content"]
         assert diagnostic["read_budget_exceeded"] is True

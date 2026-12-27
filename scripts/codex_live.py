@@ -17,7 +17,7 @@ import sys
 import tempfile
 import threading
 import tomllib
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import date, datetime, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -170,7 +170,16 @@ def executable_revisions(proofs: dict[str, Any]) -> dict[str, list[int]]:
     return revisions
 
 
-def live_inputs(home: Path, config: str, cache: bytes | None) -> tuple[str, dict[str, dict[str, str]], dict[str, str]]:
+def dispatch_status(owner: GateChildren | None) -> dict[str, Any]:
+    # A wait or retirement error can bypass normal return. Only the supervisor's
+    # process handle proves dispatch, exit and retirement.
+    if owner is None or owner.process is None:
+        return {"dispatched": False}
+    return {"dispatched": True, "retired": owner.retirement_confirmed, "exit_code": owner.process.returncode}
+
+
+def live_inputs(home: Path, config: str, cache: bytes | None, *,
+                probes: list[dict] | None = None) -> tuple[str, dict[str, dict[str, str]], dict[str, str]]:
     # Both transports can occur in one matrix. An absent optional CLI must
     # not erase the identities of the selected login or the other transport.
     binaries: dict[str, dict[str, str]] = {}
@@ -188,11 +197,16 @@ def live_inputs(home: Path, config: str, cache: bytes | None) -> tuple[str, dict
             continue
         # Only probe failures are local to a role. Supervision and retirement
         # failures escape this block and invalidate the entire invocation.
-        with GateChildren() as owner:
-            try:
-                binaries[role] = executable(Path(resolved), home, owner)
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
-                unavailable[role] = str(error)
+        owner = GateChildren()
+        try:
+            with owner:
+                try:
+                    binaries[role] = executable(Path(resolved), home, owner)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    unavailable[role] = str(error)
+        finally:
+            if probes is not None:
+                probes.append({"role": role, **dispatch_status(owner)})
     # The native collection owns the CLI scope. Keep shared inputs separate
     # so a targeted supplement can be compared under the original scope.
     digest = json_digest([selected_login(home / "auth.json"), config, catalog_identity(cache)])
@@ -617,6 +631,13 @@ def proxy_server(upstream: str | None, audit: Path, max_bytes: int | None = None
         server.server_close()
 
 
+def set_proxy_environment(environment: dict[str, str], proxy: AuditProxy) -> None:
+    address = f"http://127.0.0.1:{proxy.server_port}"
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        environment[key] = address
+    environment["NO_PROXY"] = environment["no_proxy"] = "127.0.0.1,localhost,::1"
+
+
 def browser_summary(path: Path) -> dict:
     return browser_counts(path.read_bytes())
 
@@ -627,7 +648,14 @@ def accepted(summary: dict) -> bool:
 
 def execute(argv: list[str], *, env: dict, log: Path, cwd: Path, proxy: AuditProxy | None = None) -> int | None:
     started = monotonic()
-    with log.open("w") as stream, GateChildren() as owner:
+    with log.open("w") as stream, ExitStack() as launch, GateChildren() as owner:
+        # A provider selector also works for collection. Execution additionally
+        # requires the temporary handoff owned by this audited browser run.
+        if proxy and (provider := env.get("OCTOPUS_E2E_USAGE_PROVIDER")):
+            prepared = launch.enter_context(tempfile.NamedTemporaryFile(mode="w", dir=log.parent))
+            json.dump({"provider": provider, "proxy": f"http://127.0.0.1:{proxy.server_port}"}, prepared)
+            prepared.flush()
+            env = {**env, "OCTOPUS_E2E_USAGE_LAUNCH": prepared.name}
         options: dict[str, Any] = dict(cwd=cwd, env=env, stdout=stream, stderr=subprocess.STDOUT)
         process = owner.spawn(argv, **options) if proxy is None else proxy.start_process(owner, argv, **options)
         if process is None:
@@ -652,6 +680,34 @@ def traffic_line(scope: str, uploaded: int, downloaded: int) -> str:
     return f"Codex tunnel usage ({scope}): {total_mib:.2f} MiB ({uploaded:,} bytes up, {downloaded:,} bytes down)"
 
 
+@contextmanager
+def live_runtime(result: dict):
+    """Keep the shared suite home until every dispatched process tree has retired."""
+    cache = Path.home() / ".cache" / "octopus-tests"
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Chromium creates Unix sockets below the browser partition's TMPDIR.
+    runtime = Path(tempfile.mkdtemp(prefix="live-", dir=cache))
+    try:
+        yield runtime
+    finally:
+        result["temporary_directory"] = str(runtime)
+        runs = (*result["execution"].values(), *result.get("probes", ()))
+        if all(row.get("dispatched") is False or row.get("retired") is True for row in runs):
+            shutil.rmtree(runtime)
+            del result["temporary_directory"]
+    if "temporary_directory" in result:
+        raise RuntimeError("Live suite descendants did not retire")
+
+
+@contextmanager
+def observe_dispatch(proxy: AuditProxy, observation: dict):
+    proxy.owner = None
+    try:
+        yield
+    finally:
+        observation.update(dispatch_status(proxy.owner))
+
+
 def run(args, *, max_bytes: int | None = None, output: Path | None = None) -> int:
     source = Path(args.codex_home).expanduser().resolve(strict=True)
     auth = source / "auth.json"
@@ -661,8 +717,6 @@ def run(args, *, max_bytes: int | None = None, output: Path | None = None) -> in
     if output is None:
         output = Path(args.output).resolve()
         output.mkdir(mode=0o700, parents=True, exist_ok=False)
-    cache = Path.home() / ".cache" / "octopus-tests"
-    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     targets = list(dict.fromkeys(args.pytest_target or ()))
     selection = {}
     if args.suite in ("pytest", "all"):
@@ -679,9 +733,9 @@ def run(args, *, max_bytes: int | None = None, output: Path | None = None) -> in
         result["execution"][name] = observation
         started = monotonic()
         before_up, before_down = proxy.byte_counts()
-        proxy.owner = None
         try:
-            code = execute(argv, env=environment, log=log, cwd=cwd, proxy=proxy)
+            with observe_dispatch(proxy, observation):
+                code = execute(argv, env=environment, log=log, cwd=cwd, proxy=proxy)
             if code is None:
                 observation["stop_reason"] = proxy.stop_reason
                 return None
@@ -698,12 +752,6 @@ def run(args, *, max_bytes: int | None = None, output: Path | None = None) -> in
             raise
         finally:
             observation["duration_seconds"] = monotonic() - started
-            owner = proxy.owner
-            # A wait or retirement error can bypass execute's normal return.
-            # Only the supervisor's process handle proves dispatch and exit.
-            observation["dispatched"] = owner is not None and owner.process is not None
-            if owner is not None and owner.process is not None:
-                observation.update(retired=owner.retirement_confirmed, exit_code=owner.process.returncode)
 
     proxy = None
     try:
@@ -711,8 +759,7 @@ def run(args, *, max_bytes: int | None = None, output: Path | None = None) -> in
             selection_overrides = [key for key in PYTEST_SELECTION_ENVIRONMENT if os.environ.get(key)]
             if selection_overrides:
                 raise ValueError(f"Unset {', '.join(selection_overrides)} to certify the requested pytest selection")
-        with tempfile.TemporaryDirectory(prefix="codex-acceptance-", dir=cache) as temporary:
-            runtime = Path(temporary)
+        with live_runtime(result) as runtime:
             home = runtime / "selected"
             home.mkdir(mode=0o700)
             (home / "auth.json").symlink_to(auth.resolve(strict=True))
@@ -727,12 +774,11 @@ def run(args, *, max_bytes: int | None = None, output: Path | None = None) -> in
             environment = {**os.environ, "TMPDIR": str(runtime / "tmp"),
                            "OCTOPUS_CODEX_HOME_DIR": str(credentials), "PYTHONUNBUFFERED": "1"}
             environment["PATH"] = live_path()
+            usage_provider = environment.pop("OCTOPUS_E2E_USAGE_PROVIDER", None)
+            environment.pop("OCTOPUS_E2E_USAGE_LAUNCH", None)
             select_home(environment, str(home))
             with proxy_server(args.upstream_proxy, output / "network.jsonl", max_bytes) as proxy:
-                address = f"http://127.0.0.1:{proxy.server_port}"
-                for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
-                    environment[key] = address
-                environment["NO_PROXY"] = environment["no_proxy"] = "127.0.0.1,localhost,::1"
+                set_proxy_environment(environment, proxy)
                 if args.suite in ("pytest", "all"):
                     report = output / "pytest.xml"
                     selection_report = output / "pytest-selection.json"
@@ -743,7 +789,9 @@ def run(args, *, max_bytes: int | None = None, output: Path | None = None) -> in
                     context = output / "pytest-execution.json"
                     config = home / "config.toml"
                     seed = model_cache(home)
-                    inputs, available, unavailable = live_inputs(home, config.read_text(), seed)
+                    probes: list[dict] = []
+                    result["probes"] = probes
+                    inputs, available, unavailable = live_inputs(home, config.read_text(), seed, probes=probes)
                     result["unavailable_clis"] = unavailable
                     selection_args.extend(f"--codex-unverified-cli={role}" for role in unavailable)
                     pytest_env = live_pytest_environment(ROOT, environment)
@@ -772,7 +820,7 @@ def run(args, *, max_bytes: int | None = None, output: Path | None = None) -> in
                         # stay fixed even when the source refreshes its cache.
                         if model_cache(home) != seed:
                             result["live_inputs_changed"] = True
-                        final, after, _ = live_inputs(home, config.read_text(), model_cache(source))
+                        final, after, _ = live_inputs(home, config.read_text(), model_cache(source), probes=probes)
                         stable = stable_executables(available, after)
                         if inputs != final or not required <= stable.keys():
                             result["live_inputs_changed"] = True
@@ -795,6 +843,14 @@ def run(args, *, max_bytes: int | None = None, output: Path | None = None) -> in
                 if args.suite in ("browser", "all"):
                     report = output / "browser.json"
                     environment["PLAYWRIGHT_JSON_OUTPUT_FILE"] = str(report)
+                    environment["OCTOPUS_E2E_LIVE_RUNTIME"] = str(runtime)
+                    # This suite opens Usage. Never import another provider's
+                    # login or inherit a different live story's selection.
+                    if usage_provider == "codex":
+                        environment["OCTOPUS_E2E_USAGE_PROVIDER"] = "codex"
+                    environment["CLAUDE_CONFIG_DIR"] = str(runtime / "unconfigured-claude")
+                    for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"):
+                        environment.pop(key, None)
                     code = run_suite("browser", ["bun", "run", "test:e2e:llm", "codex-app-server.spec.ts", "--reporter=line,json"],
                                      environment, ROOT / "web", report, proxy)
                     if code is None:

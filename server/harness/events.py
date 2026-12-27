@@ -22,6 +22,8 @@ from ..runtime_records import (
     NativeWorkRef,
     RecordSource,
 )
+from ..usage import UsageGroup
+from ..usage.measurement import Measurement
 
 # Bound both retained object overhead and serialized output payload.
 EVENT_BUFFER_COUNT = 256
@@ -250,6 +252,9 @@ class _EventProvenance:
     """Keep internal source evidence outside the serialized event dictionary."""
 
     frame_position: NativeFramePosition | None = field(default=None, repr=False, compare=False)
+    measurement: Measurement | None = field(default=None, repr=False)
+    # A result and its breakdown must win or lose replay admission together.
+    result_measurements: UsageGroup[Measurement] | None = field(default=None, repr=False)
     # Override display content for classification. Empty means raw evidence alone.
     classification_text: str | None = field(default=None, repr=False)
 

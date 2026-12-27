@@ -276,7 +276,28 @@ skip 的零退出码不能计为验收通过。
 网络审计仅记录 method/host/port/转发结果，不解密 TLS；它证明经过本轮代理的
 请求，不是操作系统级网络隔离。
 
+[Usage 专项](testing.md#usage-live-verification)显式选择 `codex` 时，
+浏览器运行器用 `bwrap` 将所选 `auth.json` 只读绑定到最终 `CODEX_HOME`。
+额度读取要求普通文件。临时状态目录仍需可写。例行发布保持 Codex 单后端范围。
+
+通过 `.venv/bin/python -m scripts.usage_live` 运行 Claude Code 和 AGY 专项，
+各用独立临时 HOME、测试账户和受审计的网络环境。仅设置供应商变量可收集用例，
+执行前还要核验启动器交接文件、代理设置与最终只读挂载。
+只暴露本次获准的登录，排除其他供应商密钥、项目覆盖和主机服务配置。
+Claude Code 只读挂载 `CLAUDE_CONFIG_DIR` 指定目录的 `settings.json`，
+适用于通过该配置登录的网关。AGY 在临时 HOME 的
+`.gemini/antigravity-cli/antigravity-oauth-token` 只读挂载所选文件。
+受控共享服务如需原子替换令牌，只允许它在独立临时目录内写入。
+核对产品实际看到的挂载、登录文件版本和探测前后对照服务的可达性。
+不切换主机登录或改动已保存的 Agent。
+
 输出目录必须尚不存在，保留 `result.json`、网络审计及已执行套件的原始报告/日志。
+逐字段核验须在启动前[安排原生取证](testing.md#capture-native-evidence-before-cleanup)，
+在外层协调器清理前导出脱敏读数。
+直接执行时，浏览器数据库、账户和 CLI 目录归启动器统一清理。通过
+`targeted_check` 启动时，浏览器目录由外层协调器保留至退役。
+启动器只在未派发或已确认所有后代退出后清理临时目录，Codex 版本探测也在核对范围内。
+若回执含 `temporary_directory`，本次验收失败。保留该目录，确认相关进程全部退出后再清理。
 任一套件无实际通过项、有 skip/失败、认证域尝试、代理错误、缺失网络证据，
 未结算的代理处理器，或源 auth/config 改变，入口均非零退出。CONNECT 的
 200 响应发送并 flush 成功后才计入 `tunnels`；此后仅从客户端读取时的连接

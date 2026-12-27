@@ -50,6 +50,48 @@ asyncio.run(main())
     assert "ordinary cleanup entered" not in result.stdout
 
 
+def test_metrics_coverage_starts_only_after_successful_startup_cleanup(tmp_path):
+    config, config_file = installation_settings(tmp_path)
+    with closing(sqlite3.connect(config.metrics_db_path)) as db, db:
+        db.execute("CREATE TABLE samples(ts REAL, metric TEXT, value REAL, labels TEXT)")
+        db.execute("INSERT INTO samples VALUES (0, 'old', 0, NULL)")
+        db.execute("CREATE TRIGGER keep_samples BEFORE DELETE ON samples "
+                   "BEGIN SELECT RAISE(ABORT, 'cleanup failed'); END")
+    program = """
+import asyncio, json, sys
+from pathlib import Path
+from server.config import settings
+for name, value in json.loads(Path(sys.argv[1]).read_text()).items():
+    setattr(settings, name, value)
+from server import monitor
+from server.main import app
+
+async def main():
+    async with app.router.lifespan_context(app):
+        async with monitor.read_snapshot(settings.metrics_db_path, 30) as snapshot:
+            Path(sys.argv[2]).write_text(json.dumps([monitor.monitor.available, snapshot.enabled_at]))
+
+asyncio.run(main())
+"""
+    observed = tmp_path / "observed.json"
+
+    def start():
+        result = subprocess.run(
+            [sys.executable, "-c", program, config_file, observed], capture_output=True, text=True, timeout=20,
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(observed.read_text())
+
+    assert start() == [False, None]
+    with closing(sqlite3.connect(config.metrics_db_path)) as db, db:
+        assert db.execute("SELECT metric FROM samples").fetchall() == [("old",)]
+        db.execute("DROP TRIGGER keep_samples")
+    retry_at = time.time()
+    available, enabled_at = start()
+    assert available and enabled_at >= retry_at
+    assert start() == [True, enabled_at]
+
+
 @pytest.mark.parametrize("failed_sync", ["file", "directory", "ancestor"])
 def test_startup_cannot_admit_work_with_an_unconfirmed_master_key(tmp_path, failed_sync):
     config, config_file = installation_settings(tmp_path)

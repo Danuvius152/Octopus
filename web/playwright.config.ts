@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { defineConfig } from "@playwright/test";
+import { requireUsageIsolation } from "./e2e/usage-isolation";
 
 const mode = process.env.OCTOPUS_E2E_MODE;
 if (mode !== "offline" && mode !== "real") {
@@ -10,6 +11,10 @@ if (mode !== "offline" && mode !== "real") {
 }
 const offline = mode === "offline";
 const scope = process.env.OCTOPUS_E2E_SCOPE;
+const liveUsage = !offline && !!process.env.OCTOPUS_E2E_USAGE_PROVIDER;
+const end = process.argv.indexOf("--");
+const listingUsage = liveUsage && process.argv.slice(0, end < 0 ? undefined : end).includes("--list");
+if (liveUsage && !listingUsage) requireUsageIsolation(process.env, true);
 if (scope && scope !== "main" && scope !== "accounts" && scope !== "mock") throw new Error("Unknown E2E state scope");
 const mock = scope === "mock";
 if (mock && !offline) throw new Error("The mock project requires offline E2E");
@@ -34,14 +39,6 @@ export const E2E_APPLICATIONS_DIR = path.join(
   "octopus-e2e-applications",
 );
 
-// And for the metrics database. The session DB is `:memory:` per run, but the
-// metrics one defaulted to `octopus-metrics.db` in the repo root — so the suite
-// wrote into the developer's own metrics file and, worse, inherited the last
-// run's rows: "an empty section says so rather than rendering blank" can only be
-// asserted against a database that is actually empty. Removed in
-// global-teardown.
-export const E2E_METRICS_DB = path.join(os.tmpdir(), "octopus-e2e-metrics.db");
-
 // And for everything accounts brought with them (multi-tenancy.md §6): the
 // master key the server creates on first use and the per-account directory
 // tree. Both default into
@@ -59,11 +56,9 @@ export const E2E_ACCOUNTS_STATE_DIR = path.join(
   "octopus-e2e-accounts",
 );
 
-// Made here, at config load, because uvicorn opens its metrics database before
-// anything else runs and sqlite will not create the directory around it — the
-// server exits "unable to open database file" and the run dies waiting for a
-// port. The shared backend avoids this only by keeping its metrics DB loose in
-// the temp directory.
+// Each backend owns an isolated pair of sibling databases. SQLite needs the
+// parent directory before the server takes the installation lock.
+if (scope === "main") mkdirSync(E2E_STATE_DIR, { recursive: true });
 if (scope === "accounts") mkdirSync(E2E_ACCOUNTS_STATE_DIR, { recursive: true });
 
 // OAuth/setup and the database-wide agent-memory mutation guard are install
@@ -120,7 +115,7 @@ export default defineConfig({
       use: { browserName: "chromium" as const },
     }] : []),
   ].filter((project) => !process.env.OCTOPUS_E2E_UI_PROJECT || project.name === process.env.OCTOPUS_E2E_UI_PROJECT),
-  webServer: mock ? [{
+  webServer: listingUsage ? [] : mock ? [{
     command: `${leasedService} web -- bun dev --port 5174`,
     port: 5174,
     reuseExistingServer: false,
@@ -135,6 +130,10 @@ export default defineConfig({
       env: {
         ...process.env,
         OCTOPUS_E2E_AUDIT_FILE: path.join(auditDir ?? "", "main.jsonl"),
+        // The other CLIs already have private config roots. Keep the host
+        // AGY login out of real browser services unless explicitly selected.
+        ...(!offline && process.env.OCTOPUS_E2E_USAGE_PROVIDER !== "antigravity-cli"
+          ? { HOME: os.tmpdir() } : {}),
         // The backend spawns the `claude` CLI directly via PATH lookup.
         // Preserve the caller's selected test CLI, with the typical install
         // location as a fallback for non-interactive shells.
@@ -147,9 +146,8 @@ export default defineConfig({
         // default 8000 would have its callback POSTs hit a dead socket
         // and leave the BgTaskChip stuck in "Waiting for bg task…".
         OCTOPUS_PORT: "8765",
-        OCTOPUS_DB_PATH: ":memory:",
-        // Not the repo's octopus-metrics.db: see E2E_METRICS_DB above.
-        OCTOPUS_METRICS_DB_PATH: E2E_METRICS_DB,
+        OCTOPUS_DB_PATH: path.join(E2E_STATE_DIR, "main.db"),
+        OCTOPUS_METRICS_DB_PATH: path.join(E2E_STATE_DIR, "metrics.db"),
         // Per-agent memory dirs (docs/implemented/memory.md) live under here; keep
         // them out of the developer's real ~/.octopus/agents. Cleaned in
         // e2e/global-teardown.ts.
@@ -195,7 +193,7 @@ export default defineConfig({
         OCTOPUS_AUTH_TOKEN: "changeme",
         OCTOPUS_DEFAULT_BACKEND: "claude-code",
         OCTOPUS_PORT: `${E2E_ACCOUNTS_PORT}`,
-        OCTOPUS_DB_PATH: ":memory:",
+        OCTOPUS_DB_PATH: path.join(E2E_ACCOUNTS_STATE_DIR, "main.db"),
         OCTOPUS_METRICS_DB_PATH: path.join(
           E2E_ACCOUNTS_STATE_DIR,
           "metrics.db",

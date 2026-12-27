@@ -2,7 +2,7 @@ import { beforeAll, expect, it, vi } from "vitest";
 import { collectExecutionPlan, executionPlan, playwrightArgs } from "../e2e/execution-plan";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -22,6 +22,75 @@ function collectedSpecs(suites: Suite[]): Spec[] {
 }
 
 const files = ["app.spec.ts", "connectors.spec.ts"];
+function checkUsageEntry(provider: string, login: "fixture" | "missing" | "dangling") {
+  const root = mkdtempSync(path.join(os.tmpdir(), "usage-entry-"));
+  try {
+    const bin = path.join(root, "node_modules/.bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(path.join(bin, "playwright"), `#!/usr/bin/env node
+if (process.argv.includes("--list")) {
+  console.log(JSON.stringify({ errors: [], suites: [{ specs: [
+    { file: "usage.spec.ts", tests: [{ projectName: "chromium" }] }
+  ] }] }));
+} else require("node:fs").writeFileSync("started", "unexpected");
+`, { mode: 0o700 });
+    const auth = path.join(root, "auth.json");
+    if (login === "fixture") writeFileSync(auth, "fixture");
+    if (login === "dangling") symlinkSync("missing", auth);
+    const child = spawnSync("bun", [path.resolve("e2e/run.ts"), "real"], {
+      cwd: root, encoding: "utf8",
+      env: { PATH: process.env.PATH, HOME: root, CODEX_HOME: root, OCTOPUS_E2E_USAGE_PROVIDER: provider },
+    });
+    expect(child.status).toBe(1);
+    expect(child.stderr).toContain(login === "fixture" ? "Usage isolation" : "auth.json");
+    expect(existsSync(path.join(root, "started"))).toBe(false);
+    expect(readdirSync(path.join(root, ".cache/octopus-tests"))).toEqual([]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
+it.each(["codex", "claude-code", "antigravity-cli"])("rejects a bare %s Usage selection before dispatch", provider => {
+  checkUsageEntry(provider, "fixture");
+});
+
+it.each(["missing", "dangling"] as const)("cleans up a %s Codex mount source", kind => {
+  checkUsageEntry("codex", kind);
+});
+
+it("leaves live service state and CLI homes to the launcher after Playwright closes", () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "live-owner-"));
+  try {
+    const bin = path.join(root, "node_modules/.bin");
+    mkdirSync(bin, { recursive: true });
+    const teardown = JSON.stringify(path.resolve("e2e/global-teardown.ts"));
+    writeFileSync(path.join(bin, "playwright"), `#!/usr/bin/env bun
+import { mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
+if (process.argv.includes("--list")) {
+  console.log(JSON.stringify({ errors: [], suites: [{ specs: [
+    { file: "codex-app-server.spec.ts", tests: [{ projectName: "chromium" }] }
+  ] }] }));
+} else {
+  const state = path.join(process.env.TMPDIR, "octopus-e2e-state");
+  mkdirSync(state, { recursive: true });
+  const database = path.join(state, "main.db");
+  writeFileSync(database, "in use");
+  writeFileSync("paths", JSON.stringify([database, process.env.CODEX_HOME, process.env.CLAUDE_CONFIG_DIR]));
+  (await import(${teardown})).default();
+}
+`, { mode: 0o700 });
+    const runtime = path.join(root, "launcher");
+    const child = spawnSync("bun", [path.resolve("e2e/run.ts"), "real"], {
+      cwd: root, encoding: "utf8", env: { PATH: process.env.PATH, HOME: root, OCTOPUS_E2E_LIVE_RUNTIME: runtime },
+    });
+    expect(child.status, child.stderr).toBe(0);
+    const paths = JSON.parse(readFileSync(path.join(root, "paths"), "utf8")) as string[];
+    for (const file of paths) {
+      expect(file.startsWith(runtime + path.sep)).toBe(true);
+      expect(existsSync(file)).toBe(true);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 it.each([false, true])("keeps a failed release partition and still records the independent partitions (cleanup error: %s)", (cleanupError) => {
   const root = mkdtempSync(path.join(os.tmpdir(), "octopus-e2e-evidence-"));
   try {

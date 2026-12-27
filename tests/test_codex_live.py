@@ -20,7 +20,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from scripts import codex_live
+from scripts import codex_live, usage_live
+from scripts.check_runner import subreaper
 from scripts.codex_live_evidence import coverage as read_coverage
 from scripts.codex_live_evidence import receipt_digest
 
@@ -102,6 +103,104 @@ def test_execute_reaps_the_child_when_the_start_message_cannot_be_written(tmp_pa
             if child.poll() is None:
                 child.kill()
                 child.wait(timeout=2)
+
+
+@pytest.mark.parametrize("provider", ["codex", "claude-code", "antigravity-cli"])
+@pytest.mark.parametrize("outcome", ["unconfirmed", "retired", "not-started", "interrupted"])
+def test_live_home_cleanup_requires_retirement(tmp_path, monkeypatch, provider, outcome):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("OCTOPUS_E2E_USAGE_PROVIDER", provider)
+    for name in ["auth.json", "settings.json", ".gemini/antigravity-cli/antigravity-oauth-token"]:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}")
+    output = tmp_path / "evidence"
+    execute = codex_live.execute
+    retire = codex_live.GateChildren.retire
+    homes = []
+
+    def controlled(argv, **kwargs):
+        env = kwargs["env"]
+        homes.append(Path(env["CODEX_HOME" if provider == "codex" else "HOME"]))
+        assert Path(env["OCTOPUS_E2E_LIVE_RUNTIME"]) == homes[-1].parent
+        if outcome == "not-started":
+            raise OSError("before dispatch")
+        return execute([sys.executable, "-c", "pass"], **kwargs)
+
+    def simulate_retirement_failure(owner):
+        retire(owner)  # Actually reap the test child before withholding confirmation.
+        assert owner.process.returncode == 0
+        owner.retirement_confirmed = False
+        raise OSError("unconfirmed retirement")
+
+    def interrupt_wait(*args):
+        raise codex_live.Interrupted(15)
+
+    monkeypatch.setattr(codex_live, "execute", controlled)
+    if outcome == "unconfirmed":
+        monkeypatch.setattr(codex_live.GateChildren, "retire", simulate_retirement_failure)
+    if outcome == "interrupted":
+        monkeypatch.setattr(codex_live.GateChildren, "wait", interrupt_wait)
+    previous = subreaper()
+    try:
+        if provider == "codex":
+            args = SimpleNamespace(codex_home=tmp_path, output=output, model=None,
+                                   service_tier=None, upstream_proxy=None, suite="browser", pytest_target=None)
+            if outcome == "interrupted":
+                with pytest.raises(codex_live.Interrupted) as stopped:
+                    codex_live.run(args)
+                status = 128 + stopped.value.signum
+            else:
+                status = codex_live.run(args)
+        else:
+            status = usage_live.run(provider, output)
+    finally:
+        subreaper(previous)
+    # No provider traffic was generated, including on a clean child exit.
+    assert status == (143 if outcome == "interrupted" else 1)
+    result = json.loads((output / "result.json").read_bytes())
+    assert result["passed"] is False
+    browser = result["execution"]["browser"]
+    assert browser["dispatched"] is (outcome != "not-started")
+    if browser["dispatched"]:
+        assert browser["retired"] is (outcome != "unconfirmed")
+    home, = homes
+    if outcome == "unconfirmed":
+        assert home.is_dir()
+        assert result["temporary_directory"] == str(home.parent)
+    else:
+        assert not home.parent.exists()
+        assert "temporary_directory" not in result
+
+
+@pytest.mark.usefixtures("clean_pytest_selection")
+def test_codex_version_probe_retirement_protects_the_same_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "auth.json").write_text("{}")
+    monkeypatch.setattr(codex_live, "executable_paths", lambda: {"codex": sys.executable})
+    monkeypatch.setattr(codex_live, "execute", lambda *a, **kw: pytest.fail("Suite must not start"))
+    retire = codex_live.GateChildren.retire
+
+    def fail_after_probe(owner):
+        retire(owner)
+        assert owner.process.args == [sys.executable, "--version"]
+        owner.retirement_confirmed = False
+        raise OSError("unconfirmed probe retirement")
+
+    monkeypatch.setattr(codex_live.GateChildren, "retire", fail_after_probe)
+    output = tmp_path / "evidence"
+    args = SimpleNamespace(codex_home=tmp_path, output=output, model=None,
+                           service_tier=None, upstream_proxy=None, suite="pytest", pytest_target=None)
+    previous = subreaper()
+    try:
+        assert codex_live.run(args) == 1
+    finally:
+        subreaper(previous)
+    result = json.loads((output / "result.json").read_bytes())
+    assert not result["execution"] and not result["passed"]
+    assert (Path(result["temporary_directory"]) / "selected").is_dir()
+    assert result["probes"][0]["retired"] is False
 
 
 @pytest.mark.parametrize("interrupt", [False, True])
@@ -653,6 +752,32 @@ def test_browser_report_rejects_hidden_failures(tmp_path):
     browser.write_text(json.dumps({"stats": {"expected": 1, "unexpected": 0, "skipped": 0, "flaky": 0},
                                    "errors": [{"message": "teardown failed"}]}))
     assert not codex_live.accepted(codex_live.browser_summary(browser))
+
+
+@pytest.mark.parametrize("provider", ["antigravity-cli", "claude-code", "codex"])
+def test_codex_browser_isolates_usage_providers(tmp_path, monkeypatch, provider):
+    login = tmp_path / "login"
+    login.mkdir()
+    (login / "auth.json").write_text("selected")
+    monkeypatch.setenv("OCTOPUS_E2E_USAGE_PROVIDER", provider)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(login))
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "other-provider")
+    observed = []
+
+    def browser(argv, *, env, log, cwd, proxy):
+        observed.append((env.get("OCTOPUS_E2E_USAGE_PROVIDER"), Path(env["CLAUDE_CONFIG_DIR"]).exists(),
+                         "ANTHROPIC_AUTH_TOKEN" in env, "codex-app-server.spec.ts" in argv))
+        proxy.record("models.example", 443, "forwarded")
+        Path(env["PLAYWRIGHT_JSON_OUTPUT_FILE"]).write_text(json.dumps({
+            "stats": {"expected": 1, "unexpected": 0, "skipped": 0, "flaky": 0}, "errors": [],
+        }))
+        return 0
+
+    monkeypatch.setattr(codex_live, "execute", browser)
+    args = SimpleNamespace(codex_home=str(login), output=str(tmp_path / "evidence"), model=None,
+                           service_tier=None, upstream_proxy=None, suite="browser", pytest_target=None)
+    assert codex_live.run(args) == 0
+    assert observed == [("codex" if provider == "codex" else None, False, False, True)]
 
 
 @pytest.mark.parametrize("failure", [

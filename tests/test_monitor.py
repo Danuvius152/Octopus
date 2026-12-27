@@ -13,6 +13,8 @@ import asyncio
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import aiosqlite
@@ -59,6 +61,7 @@ class TestSinkCannotBreakTheApp:
             store.record(Event(kind="turn", detail={"i": i}))
         assert len(store._events) == cap
         assert store.dropped == 50
+        assert store.health.last_drop_at >= store.health.started_at
         # Newest survived: recent data is what answers "what is happening now".
         assert store._events[-1].detail == {"i": cap + 49}
 
@@ -73,6 +76,311 @@ class TestSinkCannotBreakTheApp:
 
 
 class TestPersistence:
+    async def test_upgrade_request_categories_preserves_previous_observations(self, tmp_path):
+        from server.monitor import RequestOutcome
+
+        path = tmp_path / "previous.db"
+        async with aiosqlite.connect(path) as db:
+            await db.execute("CREATE TABLE request_outcomes(session_id TEXT NOT NULL,request_id TEXT NOT NULL,"
+                             "backend TEXT,completed_at REAL NOT NULL,outcome TEXT NOT NULL,duration_ms REAL,"
+                             "time_basis TEXT NOT NULL,UNIQUE(session_id,request_id)) STRICT")
+            await db.execute("INSERT INTO request_outcomes VALUES ('s','old',NULL,?,'failure',NULL,'selected')",
+                             (time.time(),))
+            await db.commit()
+        store = MetricsStore(str(path))
+        await store.initialize()
+        try:
+            store.record(RequestOutcome(session_id="s", request_id="new", backend="codex", completed_at=time.time(),
+                                        outcome="failure", failure_kind="timeout"))
+            store.record(Event(kind="turn", backend="codex"))
+            await store.drain()
+            assert list(await store.conn.execute_fetchall(
+                "SELECT request_id,failure_kind FROM request_outcomes ORDER BY rowid"
+            )) == [("old", None), ("new", "timeout")]
+            assert (await query.turns(store.conn))[0]["n"] == 1
+        finally:
+            await store.stop()
+
+    async def test_shutdown_drains_remaining_batches_after_rollback(self, store, conn):
+        store.sample(Sample("broken", 1, labels={"invalid": object()}))
+        for _ in range(256):
+            store.record(Event("rolled-back"))
+        store.record(Event("next"))
+        await store.stop()
+        assert store.health.failed_batches == 1
+        assert list(await conn.execute_fetchall("SELECT kind FROM events")) == [("next",)]
+
+    @pytest.mark.parametrize("operation", ["COMMIT", "ROLLBACK"])
+    async def test_cancel_during_transaction_completion_retains_writer_ownership(
+        self, store, conn, operation,
+    ):
+        loop = asyncio.get_running_loop()
+        entered, release = asyncio.Event(), threading.Event()
+
+        def block_completion(statement):
+            if statement == operation and not release.is_set():
+                loop.call_soon_threadsafe(entered.set)
+                release.wait(5)
+
+        await store.conn.set_trace_callback(block_completion)
+        store.record(Event("first"))
+        if operation == "ROLLBACK":
+            store.sample(Sample("broken", 1, labels={"invalid": object()}))
+        batch = asyncio.create_task(store.drain())
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            batch.cancel()
+            sweep = asyncio.create_task(store.prune())
+            await asyncio.sleep(0)
+            batch.cancel()
+            assert not await conn.execute_fetchall("SELECT kind FROM events")
+            assert not batch.done() and not sweep.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await batch
+        await sweep
+        assert store.available and store.health.uncertain_commits == 0
+        assert store.health.failed_batches == int(operation == "ROLLBACK")
+        store.record(Event("second"))
+        await store.stop()
+        assert list(await conn.execute_fetchall("SELECT kind FROM events ORDER BY rowid")) == (
+            [("first",), ("second",)] if operation == "COMMIT" else [("second",)]
+        )
+
+    @pytest.mark.parametrize("fault", ["commit", "rollback"])
+    async def test_uncertain_writer_is_retired_without_replaying(self, store, conn, monkeypatch, fault):
+        commit = store.conn.commit
+
+        async def lose_ack():
+            if fault == "commit":
+                await commit()
+            raise OSError("lost transaction acknowledgement")
+
+        monkeypatch.setattr(store.conn, fault, lose_ack)
+        store.record(Event("first"))
+        if fault == "rollback":
+            store.sample(Sample("broken", 1, labels={"invalid": object()}))
+        assert await store.drain() == 0
+        assert not store.available
+        for _ in range(5000):
+            store.record(Event("later"))
+        assert await store.drain() == await store.prune() == 0
+        assert store.health.dropped == 0
+        assert store.health.failed_batches == int(fault == "rollback")
+        assert (store.health.last_failure_at is None) == (fault == "commit")
+        assert store.health.uncertain_commits == int(fault == "commit")
+        assert list(await conn.execute_fetchall("SELECT kind FROM events")) == (
+            [("first",)] if fault == "commit" else []
+        )
+
+    async def test_failed_prune_preserves_events_and_cutoff_on_next_commit(self, store, conn):
+        before = list(await conn.execute_fetchall("SELECT pruned_before FROM store_meta"))
+        expired = time.time() - 40 * 86400
+        store.record(Event("expired", ts=expired))
+        store.sample(Sample("expired", 1, ts=expired))
+        await store.drain()
+        await conn.execute("CREATE TRIGGER deny_delete BEFORE DELETE ON samples "
+                           "BEGIN SELECT RAISE(ABORT, 'incomplete sweep'); END")
+        with pytest.raises(aiosqlite.IntegrityError, match="incomplete sweep"):
+            await store.prune()
+        store.record(Event("next"))
+        await store.drain()
+        assert list(await conn.execute_fetchall("SELECT kind FROM events ORDER BY rowid")) == [
+            ("expired",), ("next",),
+        ]
+        assert list(await conn.execute_fetchall("SELECT pruned_before FROM store_meta")) == before
+        assert store.health.failed_batches == 0
+
+    async def test_interrupted_upgrade_does_not_enable_metrics_until_retry(self, tmp_path):
+        from server.monitor import read_snapshot
+
+        path = tmp_path / "legacy.db"
+        async with aiosqlite.connect(path) as db:
+            await db.execute("CREATE TABLE samples(ts REAL, metric TEXT, value REAL, labels TEXT)")
+            await db.execute("INSERT INTO samples VALUES (?, 'held_process_count', 3, NULL)", (time.time(),))
+            await db.execute("CREATE TABLE request_outcomes(incompatible TEXT)")
+            await db.commit()
+        store = MetricsStore(str(path))
+        try:
+            with pytest.raises(aiosqlite.OperationalError):
+                await store.initialize()
+            assert not store.available
+            async with read_snapshot(path, 30) as snapshot:
+                assert snapshot.enabled_at is None
+                assert not await snapshot.conn.execute_fetchall(
+                    "SELECT name FROM sqlite_schema WHERE name IN ('store_meta', 'usage_observations')"
+                )
+                assert (await query.resources(snapshot.conn))[0]["latest"] == 3
+            async with aiosqlite.connect(path) as db:
+                await db.execute("DROP TABLE request_outcomes")
+            retry_at = time.time()
+            await store.initialize()
+            async with read_snapshot(path, 30) as snapshot:
+                assert snapshot.enabled_at >= retry_at
+                assert (await query.resources(snapshot.conn))[0]["latest"] == 3
+        finally:
+            await store.stop()
+
+    async def test_legacy_upgrade_retention_and_stable_read_snapshot(self, tmp_path, monkeypatch):
+        from server.monitor import RequestOutcome, UsageObservation, read_snapshot
+
+        path = tmp_path / "legacy?#.db"
+        day = 86400
+        start = time.time()
+        async with aiosqlite.connect(path) as old:
+            await old.execute("CREATE TABLE events(ts REAL, kind TEXT, session_id TEXT, agent_id TEXT, "
+                              "backend TEXT, duration_ms REAL, ok INTEGER, error_code TEXT, detail TEXT)")
+            await old.execute("INSERT INTO events(ts, kind) VALUES (?, 'old')", (start - 1,))
+            await old.commit()
+        monkeypatch.setattr(time, "time", lambda: start)
+        store = MetricsStore(str(path), retention_days=3)
+        await store.initialize()
+        try:
+            async with read_snapshot(path, 3) as snapshot:
+                assert snapshot.enabled_at == start
+                assert list(await snapshot.conn.execute_fetchall("SELECT kind FROM events")) == [("old",)]
+                assert not await snapshot.conn.execute_fetchall("SELECT * FROM usage_observations")
+                store.record(UsageObservation(source_identity="x", user_id="a", agent_id=None,
+                                              session_id="s", request_id="r", attempt_id="1",
+                                              backend="codex", unit="response", completed_at=start))
+                store.record(RequestOutcome(session_id="s", request_id="r", backend=None,
+                                            outcome="unconfirmed", completed_at=start, time_basis="observed"))
+                store.sample(Sample("x", 1, ts=start))
+                await store.drain()
+                assert not await snapshot.conn.execute_fetchall("SELECT * FROM request_outcomes")
+            monkeypatch.setattr(time, "time", lambda: start + 4 * day)
+            async with read_snapshot(path, 3) as snapshot:
+                assert snapshot.available_from == start + day
+                assert not await snapshot.conn.execute_fetchall("SELECT * FROM usage_observations")
+                assert not await snapshot.conn.execute_fetchall("SELECT * FROM request_outcomes")
+                assert not await snapshot.conn.execute_fetchall("SELECT * FROM events")
+            assert await store.prune() == 4
+        finally:
+            await store.stop()
+        for reset in (False, True):
+            if reset:
+                path.unlink()
+            store = MetricsStore(str(path))
+            await store.initialize()
+            try:
+                if not reset:
+                    store.record(RequestOutcome(session_id="s", request_id="late", backend="codex",
+                                                outcome="success", completed_at=start))
+                    await store.drain()
+                async with read_snapshot(path, 30) as snapshot:
+                    assert not await snapshot.conn.execute_fetchall("SELECT * FROM request_outcomes")
+                    assert snapshot.enabled_at == (start + 4 * day if reset else start)
+                    assert snapshot.available_from == (start + 4 * day if reset else start + day)
+                if not reset:
+                    assert await store.prune() == 1  # a late row below the persisted cutoff
+            finally:
+                await store.stop()
+
+    async def test_replay_does_not_reassign_usage_or_discard_other_rows(self, store, conn):
+        from server.monitor import RequestOutcome, UsageObservation
+
+        now = time.time()
+        original = UsageObservation(
+            source_identity="native", user_id="alice", agent_id="alpha", backend="codex",
+            session_id="s", request_id="r", attempt_id="a", completed_at=now, unit="response",
+            total_tokens=20, pricing_status="exact", cost_nanousd=9_007_199_254_740_993,
+            catalog_version="v1", price_source="https://example.org",
+        )
+        outcome = RequestOutcome(session_id="s", request_id="r", backend="codex",
+                                 completed_at=now, outcome="success", duration_ms=42)
+        store.record(original)
+        store.record(outcome)
+        await store.drain()
+        store.record(replace(original, user_id="bob", agent_id="beta", completed_at=now+1,
+                             catalog_version="v2", cost_nanousd=8))
+        for i in range(255):
+            store.record(replace(original, source_identity=str(i), cost_nanousd=1))
+        await store.drain()
+        store.record(replace(outcome, outcome="failure"))
+        await store.drain()
+        assert list(await conn.execute_fetchall(
+            "SELECT user_id, agent_id, completed_at, catalog_version, COUNT(*), SUM(cost_nanousd) "
+            "FROM usage_observations GROUP BY user_id, agent_id, completed_at, catalog_version"
+        )) == [("alice", "alpha", now, "v1", 256, 9_007_199_254_741_248)]
+        assert list(await conn.execute_fetchall("SELECT outcome FROM request_outcomes")) == [("success",)]
+        assert not await conn.execute_fetchall("SELECT * FROM events")
+        assert store.health.failed_batches == 0
+
+    async def test_cancel_after_first_group_row_rolls_back_and_releases_identity(self, store, conn, monkeypatch):
+        from server.monitor import UsageGroup, UsageObservation
+
+        item = UsageObservation(source_identity="first", user_id="alice", agent_id="a", backend="claude-code",
+                                session_id="s", request_id="r", attempt_id="a", completed_at=time.time(),
+                                unit="result", model="first", output_tokens=8)
+        key = ("claude-code", "native", "result")
+        group = UsageGroup(key, (item, replace(item, source_identity="second", model="second")))
+        inserted = asyncio.Event()
+        write = store.conn.executemany
+
+        async def hold_after_one(sql, rows):
+            await write(sql, rows[:1])
+            inserted.set()
+            await asyncio.Event().wait()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store.conn, "executemany", hold_after_one)
+            store.record(group)
+            batch = asyncio.create_task(store.drain())
+            await asyncio.wait_for(inserted.wait(), 2)
+            assert list(await store.conn.execute_fetchall("SELECT model FROM usage_observations")) == [("first",)]
+            assert not await conn.execute_fetchall("SELECT model FROM usage_observations")
+            batch.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await batch
+        assert not await conn.execute_fetchall("SELECT model FROM usage_observations")
+        assert store.health.failed_batches == 1
+        store.record(group)
+        store.record(UsageGroup(key, (replace(item, request_id="conflict", source_identity="extra"),)))
+        store.record(UsageGroup((*key, "nested"), (replace(item, request_id="next"),)))
+        await store.drain()
+        assert list(await conn.execute_fetchall(
+            "SELECT request_id, model FROM usage_observations ORDER BY request_id, model"
+        )) == [("next", "first"), ("r", "first"), ("r", "second")]
+
+    @pytest.mark.parametrize("cancel", [False, True])
+    async def test_prune_cannot_commit_part_of_a_failed_batch(self, store, conn, monkeypatch, cancel):
+        store.record(Event("old", ts=time.time() - 40 * 86400))
+        await store.drain()
+        store.record(Event("partial"))
+        store.sample(Sample("partial", 1))
+        inserted, resume = asyncio.Event(), asyncio.Event()
+        write = store.conn.executemany
+
+        async def interrupted_write(*args, **kwargs):
+            await write(*args, **kwargs)
+            inserted.set()
+            await resume.wait()
+            raise OSError("interrupted batch")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store.conn, "executemany", interrupted_write)
+            batch = asyncio.create_task(store.drain())
+            await asyncio.wait_for(inserted.wait(), 2)
+            sweep = asyncio.create_task(store.prune())
+            await asyncio.sleep(0)  # let the sweep try to acquire the writer
+            if cancel:
+                batch.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await batch
+            else:
+                resume.set()
+                assert await batch == 0
+            assert await sweep == 1
+        assert not await conn.execute_fetchall("SELECT kind FROM events")
+        store.record(Event("complete"))
+        store.sample(Sample("complete", 2))
+        await store.drain()
+        assert list(await conn.execute_fetchall("SELECT kind FROM events")) == [("complete",)]
+        assert list(await conn.execute_fetchall("SELECT metric FROM samples")) == [("complete",)]
+        assert store.health.failed_batches == 1
+        assert store.health.last_failure_at >= store.health.started_at
+
     async def test_events_round_trip(self, store, conn):
         store.record(Event(kind="turn", session_id="s1", backend="codex",
                            duration_ms=12.5, ok=True, detail={"cost": 0.02}))
@@ -383,6 +691,29 @@ class TestSampler:
         assert "engine_process_count" in metrics
         assert "server_pss_mb" in metrics
 
+    async def test_current_gauges_distinguish_empty_incomplete_and_stale(self, store, conn, tmp_path, monkeypatch):
+        proc = tmp_path / "proc"
+        proc.mkdir()
+        monkeypatch.setattr(sampler, "_PROC", proc)
+        for reading in collect():
+            store.sample(reading)
+        await store.drain()
+        current = await query.current_resources(conn, time.time())
+        assert current["engine_process_count"].value == current["engine_pss_mb"].value == 0
+        assert not current["engine_pss_mb"].limited
+        proc.rmdir()
+        for reading in collect():
+            store.sample(reading)
+        await store.drain()
+        current = await query.current_resources(conn, time.time())
+        for name in ("engine_process_count", "engine_pss_mb"):
+            assert current[name].limited and current[name].value is None
+            assert not current[name].stale
+        last = current["engine_pss_mb"].sampled_at
+        assert not (await query.current_resources(conn, last + 120))["engine_pss_mb"].stale
+        stale = (await query.current_resources(conn, last + 121))["engine_pss_mb"]
+        assert stale.stale and stale.sampled_at == last and stale.value is None
+
     def test_counts_only_this_processes_own_children(self):
         """A browser E2E run caught this: an isolated instance that had spawned
         nothing still reported 12 sidecars, because the gauge counted every
@@ -432,6 +763,193 @@ async def administrator_token():
         await database.close()
 
 
+@pytest.mark.parametrize("setting", ["db_path", "metrics_db_path"])
+def test_missing_database_files_allow_parent_alias_but_require_filenames(tmp_path, monkeypatch, setting):
+    from server.config import settings
+    from server.monitor.files import installed_metrics_path
+
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path)
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "main.db"))
+    monkeypatch.setattr(settings, "metrics_db_path", str(alias / "metrics.db"))
+    assert installed_metrics_path(settings) == tmp_path / "metrics.db"
+    original = getattr(settings, setting)
+    for suffix in ("/", "/.", "/.."):
+        monkeypatch.setattr(settings, setting, original + suffix)
+        with pytest.raises(ValueError):
+            installed_metrics_path(settings)
+
+
+@pytest.mark.parametrize("reader", ["cli", "http"])
+@pytest.mark.parametrize("conflict", [
+    "application", "Wiki registration", "unreadable main database", "looping-app", "db_path", "metrics_db_path",
+])
+async def test_reports_refuse_unsafe_metrics_layout(
+    store, tmp_path, monkeypatch, administrator_token, reader, capsys, conflict,
+):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from server.cli import do_monitor
+    from server.config import settings
+    from server.routers.monitor import router
+
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "main.db"))
+    monkeypatch.setattr(settings, "metrics_db_path", store._db_path)
+    async with aiosqlite.connect(settings.db_path) as conn:
+        await conn.execute("CREATE TABLE applications(app_dir TEXT)")
+        if conflict == "application":
+            await conn.execute("INSERT INTO applications VALUES (?)", (str(tmp_path),))
+        elif conflict == "looping-app":
+            loop = tmp_path / conflict
+            loop.symlink_to(loop)
+            await conn.execute("INSERT INTO applications VALUES (?)", (str(loop),))
+        await conn.commit()
+    if conflict == "Wiki registration":
+        state = tmp_path / "wiki"
+        state.mkdir()
+        monkeypatch.setattr(settings, "wiki_dir", str(state))
+        (state / "config.json").symlink_to(state / "missing")
+    if conflict == "unreadable main database":
+        original = Path.stat
+
+        def restricted(path, **kwargs):
+            if path == Path(settings.db_path):
+                raise PermissionError(conflict)
+            return original(path, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", restricted)
+    if conflict in {"db_path", "metrics_db_path"}:
+        blocker = tmp_path / conflict
+        blocker.touch()
+        monkeypatch.setattr(settings, conflict, str(blocker / ".." / Path(getattr(settings, conflict)).name))
+    if reader == "cli":
+        with pytest.raises(SystemExit) as result:
+            await asyncio.to_thread(do_monitor, SimpleNamespace(report="overview", since="1h"))
+        assert result.value.code == 1
+        assert conflict in capsys.readouterr().out
+    else:
+        app = FastAPI()
+        app.include_router(router)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test",
+                               headers={"Authorization": "Bearer " + administrator_token}) as client:
+            assert (await client.get("/api/monitor/overview")).status_code == 503
+
+
+async def test_health_reads_only_requested_metrics_and_survives_missing_store(store, monkeypatch, administrator_token):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from server import deps, monitor
+    from server.config import settings
+    from server.routers.monitor import router
+    from server.service_health import ServiceHealth
+    from server.users import token_digest
+
+    app = FastAPI()
+    app.include_router(router)
+    app.state.service_health = ServiceHealth()
+    app.state.service_health.open_admission()
+    monkeypatch.setattr(settings, "db_path", str(Path(store._db_path).with_name("main.db")))
+    monkeypatch.setattr(settings, "metrics_db_path", store._db_path)
+    monkeypatch.setattr(monitor, "monitor", store)
+    now = time.time()
+    for i, result in enumerate(("interrupted", "unconfirmed", "failure", "success")):
+        store.record(monitor.RequestOutcome(session_id="private", request_id=str(i), backend="codex",
+                     completed_at=now, outcome=result, failure_kind="preparation" if result == "failure" else None))
+    for i, ms in enumerate((1000, 2000, 3000, 10000, None)):
+        store.record(monitor.RequestOutcome(session_id="private2", request_id=str(i), backend="claude-code",
+                     completed_at=now, outcome="success", duration_ms=ms))
+    for i, (name, unit, ok) in enumerate((("one", True, True), ("one", True, False),
+                                           ("one", False, False), ("old", False, False))):
+        store.record(Event(kind="connector_call", ts=now - 5 + i, ok=ok, duration_ms=5 if unit else 999,
+                           detail={"installation_id": name, "unit": "logical_resource_v1" if unit else None}))
+    store.sample(Sample("server_pss_mb", 14, ts=now - 130))
+    store.sample(Sample("engine_pss_mb", 5, ts=now - 100))
+    store.sample(Sample("engine_pss_mb", 0, ts=now, labels={"available": False}))
+    await store.drain()
+    trace = []
+    execute = aiosqlite.Connection.execute
+
+    def traced(conn, sql, *args, **kwargs):
+        trace.append(sql)
+        return execute(conn, sql, *args, **kwargs)
+
+    monkeypatch.setattr(aiosqlite.Connection, "execute", traced)
+    database = deps.get_user_manager().db
+    digest = token_digest(administrator_token)
+    await database.touch_token(digest, at="2026-01-01T00:00:00+00:00")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test",
+                           headers={"Authorization": "Bearer " + administrator_token}) as client:
+        url = "/api/monitor/health"
+        from server.applications import app_scope_token
+        from server.mcp_identity import mint
+
+        for token in (app_scope_token("example"), mint("session"), mint("session", run_lease_id="lease")):
+            assert (await client.get(url, headers={"Authorization": "Bearer " + token})).status_code == 401
+        response = await client.get(url)
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        assert "private" not in response.text
+        assert (await database.get_token(digest))["last_seen_at"] == "2026-01-01T00:00:00+00:00"
+        body = response.json()
+        assert body["window"] == "24h" and body["admission"] == "ready"
+        assert body["connectors"] is None and body["failures"] is None
+        assert not any("FROM events" in sql or "failure_kind" in sql for sql in trace)
+        rows = {row["backend"]: row for row in body["requests"]}
+        first, second = rows["codex"], rows["claude-code"]
+        assert (first["decided"], first["failed"], first["failure_pct"], first["interrupted"],
+                first["unconfirmed"]) == (2, 1, 50, 1, 1)
+        assert (second["success"], second["timed"], second["p50_ms"], second["p95_ms"]) == (5, 4, 2000, 10000)
+        gauges = body["resources"]
+        assert gauges["server_pss_mb"]["status"] == "stale"
+        assert gauges["engine_pss_mb"]["value"] is None
+        assert "db_size_mb" not in gauges
+        details = (await client.get(url + "?failures=true&connectors=true&resources=true")).json()
+        assert details["failures"][0]["kind"] == "preparation"
+        mixed, old = details["connectors"]
+        assert (mixed["n"], mixed["success_pct"], mixed["avg_ms"], mixed["last_seen"]) == (2, 50, 5, now - 4)
+        assert old["legacy_failure_samples"] == 1 and old["success_pct"] is old["avg_ms"] is old["last_seen"] is None
+        assert "db_size_mb" in details["resources"]
+
+        async def unavailable(*args):
+            raise aiosqlite.OperationalError("isolated failure")
+
+        for area, field, fallback in (("connector_window", "connectors", None), ("request_failures", "failures", None),
+                                      ("request_summary", "requests", []), ("current_resources", "resources", None)):
+            with monkeypatch.context() as patch:
+                patch.setattr(query, area, unavailable)
+                partial = (await client.get(url + "?failures=true&connectors=true&resources=true")).json()
+                for key in ("requests", "connectors", "failures", "resources"):
+                    if key != field:
+                        assert partial[key] == details[key]
+                if field == "resources":
+                    assert partial["resources"]["server_pss_mb"]["status"] == "unavailable"
+                else:
+                    assert partial[field] == fallback
+                assert partial["status"] == ("unavailable" if field == "requests" else details["status"])
+        assert store.latest_samples is None
+        async with aiosqlite.connect(store._db_path) as damaged:
+            await damaged.execute("INSERT INTO samples VALUES (?, 'db_size_mb', 4, '{}')", (now - 60,))
+            await damaged.execute("INSERT INTO samples VALUES (?, 'db_size_mb', 5, 'broken')", (now,))
+            await damaged.commit()
+        expanded = (await client.get(url + "?resources=true")).json()["resources"]
+        assert expanded["server_pss_mb"] == gauges["server_pss_mb"]
+        assert expanded["db_size_mb"]["status"] == "unavailable" and expanded["db_size_mb"]["value"] is None
+        assert expanded["db_wal_mb"]["status"] == "missing"
+        for param in ("window=3h", "user_id=other", "since=0"):
+            assert (await client.get(url + "?" + param)).status_code == 422
+        with monkeypatch.context() as patch:
+            patch.setattr(settings, "metrics_retention_days", 3)
+            patch.setattr(time, "time", lambda: now + 4 * 86400)
+            empty = (await client.get(url + "?window=7d")).json()
+            assert empty["requests"] == [] and empty["status"] == "partial"
+            assert empty["available_from"] == now + 86400
+        monkeypatch.setattr(settings, "metrics_db_path", str(Path(store._db_path).with_name("missing.db")))
+        degraded = (await client.get(url)).json()
+        assert degraded["status"] == "unavailable" and degraded["admission"] == "ready"
+        assert degraded["dispatch"]["active"] == 0 and degraded["collection"]["dropped"] == 0
+
+
 async def test_codex_http_report_weights_response_time_and_exposes_missing_samples(store, monkeypatch, administrator_token):
     """300 output / 12 response seconds = 25 TPS, not mean(50, 20)=35."""
     from fastapi import FastAPI
@@ -442,6 +960,7 @@ async def test_codex_http_report_weights_response_time_and_exposes_missing_sampl
 
     app = FastAPI()
     app.include_router(router)
+    monkeypatch.setattr(settings, "db_path", str(Path(store._db_path).with_name("main.db")))
     monkeypatch.setattr(settings, "metrics_db_path", store._db_path)
     now = time.time()
     for index, (seconds, output, reasoning) in enumerate(((2, 100, 60), (10, 200, 150), (None, 50, 30))):
@@ -453,6 +972,9 @@ async def test_codex_http_report_weights_response_time_and_exposes_missing_sampl
         store.record(event)  # duplicate delivery must not change throughput or coverage
     store.record(Event(kind="codex_response", ts=now - 7200, duration_ms=1000,
                        detail={"model": "old", "output_tokens": 900}))
+    store.record(Event(kind="codex_response", ts=now - 4 * 86400, duration_ms=1000,
+                       detail={"model": "expired", "output_tokens": 42}))
+    monkeypatch.setattr(settings, "metrics_retention_days", 3)
     store.record(Event(kind="codex_response", ts=now - 1, duration_ms=0,
                        detail={"model": "missing", "output_tokens": 25}))
     store.record(Event(kind="codex_turn_latency", ts=now, duration_ms=2000,
@@ -480,6 +1002,8 @@ async def test_codex_http_report_weights_response_time_and_exposes_missing_sampl
         assert turn["responses"] == 3 and turn["output_tokens"] == 350
         overview = (await client.get("/api/monitor/overview?window=1h")).json()
         assert overview["codex"] == response.json()["rows"]
+        week = (await client.get("/api/monitor/codex?window=7d")).json()
+        assert {row["model"] for row in week["rows"]} == {"old", "missing", "gpt-test"}
 
 
 async def test_cli_keeps_native_diagnostics_on_demand(store, monkeypatch, capsys):
@@ -492,6 +1016,7 @@ async def test_cli_keeps_native_diagnostics_on_demand(store, monkeypatch, capsys
         "native_turn_id": "turn", "total_tokens": 990}))
     store.record(Event(kind="codex_steer", detail={"input_id": "diagnostic-input", "state": "accepted"}))
     await store.drain()
+    monkeypatch.setattr(settings, "db_path", str(Path(store._db_path).with_name("main.db")))
     monkeypatch.setattr(settings, "metrics_db_path", store._db_path)
     for report, value in (("codex_runs", "diagnostic-request"), ("codex_retirement", "graceful_exit"),
                           ("codex_native_usage", "diagnostic-thread"), ("codex_steers", "diagnostic-input"),
@@ -564,7 +1089,34 @@ async def test_sampler_does_not_start_queued_collection_after_shutdown(sampling,
     assert not started.is_set() and not sampling.readings
 
 
-async def test_sampler_consumes_a_slow_reading_before_collecting_again(sampling, monkeypatch):
+async def test_sampler_keeps_latest_complete_reading_without_sqlite(sampling, monkeypatch, tmp_path):
+    from server import monitor
+
+    store = MetricsStore(str(tmp_path / "unavailable.db"))
+    monkeypatch.setattr(monitor, "monitor", store)
+    readings = iter([
+        [Sample("engine_pss_mb", 12, ts=100), Sample("engine_process_count", 1, ts=100)],
+        [Sample("engine_pss_mb", 0, ts=160, labels={"available": False, "limited": True})],
+    ])
+    monkeypatch.setattr(sampler, "collect", lambda: next(readings))
+    monkeypatch.setattr(sampler, "SAMPLE_TIMEOUT_SECONDS", 2)
+    (await sampling.interval()).set_result(None)
+    resume = await sampling.interval()
+    first = await query.current_resources(None, 110)
+    assert first["engine_pss_mb"].value == 12 and first["held_process_count"].value == 7
+    resume.set_result(None)
+    await sampling.interval()
+    latest = await query.current_resources(None, 281)
+    assert "engine_process_count" not in latest
+    gauge = latest["engine_pss_mb"]
+    assert gauge.value is None and gauge.sampled_at == 160 and gauge.limited and gauge.stale
+    assert not store.available and not (tmp_path / "unavailable.db").exists()
+
+
+async def test_sampler_consumes_a_slow_reading_before_collecting_again(sampling, monkeypatch, store):
+    from server import monitor
+
+    monkeypatch.setattr(monitor, "monitor", store)
     entered = asyncio.Event()
     release = threading.Event()
     loop = asyncio.get_running_loop()
@@ -585,6 +1137,8 @@ async def test_sampler_consumes_a_slow_reading_before_collecting_again(sampling,
         (await sampling.interval()).set_result(None)
         resume = await sampling.interval()
         assert len(sampling.workers) == 1 and not sampling.readings
+        assert store.health.sample_timeouts == 2
+        assert store.health.last_timeout_at >= store.health.started_at
         release.set()
         # Finish between polls, including delivery of the result to the loop.
         await asyncio.wait(sampling.workers, timeout=2)
@@ -598,6 +1152,7 @@ async def test_sampler_consumes_a_slow_reading_before_collecting_again(sampling,
         await sampling.interval()
         assert starts == [[], first]
         assert sampling.readings == first + [("server_pss_mb", 84.0), ("held_process_count", 7.0)]
+        assert store.health.sample_timeouts == 2
     finally:
         release.set()
 

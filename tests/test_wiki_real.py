@@ -169,9 +169,9 @@ async def test_codex_explicit_wiki_and_native_helper(
         raw, contexts = [], []
         stream, bind = backend.stream, backend.bind_tool_context
 
-        def bind_context(request_id, attempt_id):
+        def bind_context(request_id, attempt_id, *, usage=None):
             contexts.append((request_id, attempt_id))
-            return bind(request_id, attempt_id)
+            return bind(request_id, attempt_id, usage=usage)
 
         async def collect():
             async for event in stream():

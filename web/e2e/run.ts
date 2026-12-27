@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 import { verifyOfflineAudit } from "./offline-audit";
+import { liveRuntime, requireUsageIsolation } from "./usage-isolation";
 import { collectExecutionPlan, playwrightArgs, uiModeArgs, type Partition } from "./execution-plan";
 
 const [mode, ...args] = process.argv.slice(2);
@@ -14,6 +15,8 @@ const evidenceRoot = process.env.OCTOPUS_E2E_EVIDENCE_DIR && path.resolve(proces
 const sourceRoot = fileURLToPath(new URL("../../", import.meta.url));
 const python = path.join(sourceRoot, ".venv/bin/python");
 const targetedRun = process.env.OCTOPUS_TARGETED_CHECK_DIR;
+const launcherRoot = liveRuntime(mode);
+const supervised = targetedRun || launcherRoot;
 const cancellation = new AbortController();
 let stoppedCode = 143;
 const stopRequested = () => cancellation.signal.aborted || Boolean(targetedRun && existsSync(path.join(targetedRun, "stop")));
@@ -46,7 +49,7 @@ function saveResult(root: string, state: "complete" | "running" | "interrupted" 
   renameSync(temporary, destination);
 }
 
-let testRoot = path.join(os.homedir(), ".cache", "octopus-tests");
+let testRoot = launcherRoot || path.join(os.homedir(), ".cache", "octopus-tests");
 if (targetedRun) {
   const reservation = spawnSync(python, ["-m", "scripts.targeted_check", "reserve-playwright", targetedRun],
     { cwd: sourceRoot, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] });
@@ -86,7 +89,7 @@ const { partitions: plan, configFile } = (() => {
     }
     throw error;
   } finally {
-    if (!targetedRun) rmSync(selectionRoot, { recursive: true, force: true });
+    if (!supervised) rmSync(selectionRoot, { recursive: true, force: true });
   }
 })();
 const collectionSeconds = (performance.now() - collectionStarted) / 1000;
@@ -143,25 +146,11 @@ function partitionCommand(project: string, args: string[], directory?: string): 
   return ["./node_modules/.bin/playwright", "test", ...playwrightArgs(args, options)];
 }
 
-type PartitionExit = number | "not-run" | "interrupted";
-
-async function run(project: string, scope: Partition["scope"], command: string[], sharedVite: boolean,
-  evidence?: PartitionEvidence): Promise<PartitionExit> {
-  const { interactive } = uiModeArgs(command.slice(2));
-  const mock = scope === "mock";
-  if (mock && mode !== "offline") throw new Error("The mock project requires offline E2E");
-  // Stay outside managed installation roots and CLI-restricted system temp dirs.
-  // Each run owns fresh mutable state, even after an interrupted prior run.
-  // Keep audit evidence outside runtime cleanup so late violations still count.
-  const evidenceDir = evidence && path.dirname(evidence.report);
-  const auditDir = mock ? undefined : evidenceDir ?? mkdtempSync(path.join(targetedRun || testRoot, "e2e-audit-"));
-  if (evidenceDir) {
-    mkdirSync(evidenceDir, { mode: 0o700 });
-    writeFileSync(path.join(evidenceDir, "argv.json"), JSON.stringify(command) + "\n", { mode: 0o600 });
-  }
-  const runtimeDir = mkdtempSync(path.join(testRoot, targetedRun ? "r-" : "e2e-runtime-"));
+function prepareRuntime(runtimeDir: string, mock: boolean) {
   const environment = { ...process.env };
-  environment.TMPDIR = path.join(runtimeDir, targetedRun ? "t" : "tmp");
+  const provider = mode === "real" ? environment.OCTOPUS_E2E_USAGE_PROVIDER : undefined;
+  const mounts: string[] = [];
+  environment.TMPDIR = path.join(runtimeDir, supervised ? "t" : "tmp");
   mkdirSync(environment.TMPDIR);
   if (!mock) {
     // Codex refuses helper installation when CODEX_HOME is inside TMPDIR.
@@ -174,8 +163,15 @@ async function run(project: string, scope: Partition["scope"], command: string[]
       const destination = path.join(runtimeDir, directory);
       mkdirSync(destination);
       // Reuse live login references without writing CLI output into the host installation.
-      if (mode === "real") {
+      const selected = !provider || provider === (variable === "CODEX_HOME" ? "codex" : "claude-code");
+      if (mode === "real" && selected) {
         for (const file of files) {
+          if (provider === "codex" && file === "auth.json") {
+            // Quota ownership rejects linked auth files. Mount the selected
+            // file read-only inside this run without copying its contents.
+            mounts.push("--ro-bind", realpathSync(path.join(source, file)), path.join(destination, file));
+            continue;
+          }
           if (existsSync(path.join(source, file))) symlinkSync(path.join(source, file), path.join(destination, file));
         }
       }
@@ -183,22 +179,51 @@ async function run(project: string, scope: Partition["scope"], command: string[]
     }
     environment.OCTOPUS_CODEX_HOME_DIR = path.join(runtimeDir, "credentials");
     environment.OCTOPUS_LARGE_PROMPTS_DIR = path.join(runtimeDir, "large-prompts");
+    // Opening Usage may query host quotas. Only the explicit AGY story
+    // may reach that CLI, even if the developer is signed in.
+    if (mode === "real" && provider !== "antigravity-cli")
+      environment.OCTOPUS_ANTIGRAVITY_CLI_BINARY = path.join(runtimeDir, "unavailable-agy");
   }
-  const services = mock ? "vite" : `backend+${sharedVite ? "shared-vite" : "vite"}; audit=${auditDir}`;
-  console.log(`E2E mode=${mode}; project=${project}; scope=${scope}; services=${services}`);
-  if (evidence) {
-    environment.PLAYWRIGHT_JSON_OUTPUT_FILE = evidence.report;
-    environment.PW_TEST_REPORTER = evidenceReporter;
-    environment.OCTOPUS_E2E_EVENTS_FILE = evidence.events;
-    environment.OCTOPUS_E2E_EVIDENCE_PHASE = "execution";
+  if (provider) requireUsageIsolation(environment, false);
+  return { environment, mounts };
+}
+
+type PartitionExit = number | "not-run" | "interrupted";
+
+async function run(project: string, scope: Partition["scope"], command: string[], sharedVite: boolean,
+  evidence?: PartitionEvidence): Promise<PartitionExit> {
+  const { interactive } = uiModeArgs(command.slice(2));
+  const mock = scope === "mock";
+  if (mock && mode !== "offline") throw new Error("The mock project requires offline E2E");
+  // Stay outside managed installation roots and CLI-restricted system temp dirs.
+  // Each run owns fresh mutable state, even after an interrupted prior run.
+  // Keep audit evidence outside runtime cleanup so late violations still count.
+  const evidenceDir = evidence && path.dirname(evidence.report);
+  const auditDir = mock || mode === "real" ? undefined : evidenceDir ?? mkdtempSync(path.join(targetedRun || testRoot, "e2e-audit-"));
+  if (evidenceDir) {
+    mkdirSync(evidenceDir, { mode: 0o700 });
+    writeFileSync(path.join(evidenceDir, "argv.json"), JSON.stringify(command) + "\n", { mode: 0o600 });
   }
+  const runtimeDir = mkdtempSync(path.join(testRoot, supervised ? "r-" : "e2e-runtime-"));
   let status: number;
   try {
     if (stopRequested()) return "not-run";
+    const { environment, mounts } = prepareRuntime(runtimeDir, mock);
+    const services = mock ? "vite" : `backend+${sharedVite ? "shared-vite" : "vite"}; audit=${auditDir}`;
+    console.log(`E2E mode=${mode}; project=${project}; scope=${scope}; services=${services}`);
+    if (evidence) {
+      environment.PLAYWRIGHT_JSON_OUTPUT_FILE = evidence.report;
+      environment.PW_TEST_REPORTER = evidenceReporter;
+      environment.OCTOPUS_E2E_EVENTS_FILE = evidence.events;
+      environment.OCTOPUS_E2E_EVIDENCE_PHASE = "execution";
+    }
     const started = path.join(runtimeDir, "playwright-started");
+    // The root bind is nodev. Workers and CLI subprocesses open /dev/null.
+    const launch = mounts.length
+      ? ["bwrap", "--die-with-parent", "--bind", "/", "/", "--dev", "/dev", ...mounts, "--", ...command] : command;
     const argv = targetedRun
-      ? [python, "-m", "scripts.targeted_check", "dispatch-playwright", targetedRun, process.cwd(), started, "--", ...command]
-      : command;
+      ? [python, "-m", "scripts.targeted_check", "dispatch-playwright", targetedRun, process.cwd(), started, "--", ...launch]
+      : launch;
     const child = spawn(argv[0], argv.slice(1), {
       cwd: targetedRun ? sourceRoot : undefined,
       stdio: "inherit",
@@ -221,7 +246,7 @@ async function run(project: string, scope: Partition["scope"], command: string[]
     if (stopRequested() && (code === null || code >= 128)) return "interrupted";
     status = code ?? 1;
   } finally {
-    if (!targetedRun) rmSync(runtimeDir, { recursive: true, force: true });
+    if (!supervised) rmSync(runtimeDir, { recursive: true, force: true });
   }
   // The child closes after Playwright's webServer teardown: late, swallowed
   // startup/cleanup violations count too. Missing/unreadable audits fail closed.

@@ -57,7 +57,7 @@ from .schedules import (
     ScheduleFireOutstanding,
     ScheduleOriginChanged,
 )
-from .transaction import Transaction
+from .transaction import CommitReceipt, Transaction
 from .users import owner_is_available
 
 if TYPE_CHECKING:
@@ -131,6 +131,12 @@ _SELECT = (
 
 _SOURCE_INPUT = ("i.client_id=? AND json_extract(i.payload,'$.source')=? "
                  "AND json_extract(i.payload,'$.delivery_id')=?")
+
+
+class TicketInstructionConflict(ValueError):
+    pass
+
+
 @dataclass(frozen=True)
 class TicketInstructionSettlement:
     supplement: TicketSupplementReceipt | None
@@ -596,7 +602,7 @@ class ClientSubmissionsMixin(DatabaseBase):
         if (intent.source.request_id != request_id or attempt_id is None or not generation or row[2] != generation
                 or committed and intent.terminal_attempt_id != attempt_id
                 or committed != (intent.state != "pending_confirmation")):
-            raise ValueError("terminal record conflict")
+            raise TicketInstructionConflict("terminal record conflict")
         if not committed:
             reason = await self._apply_pending_ticket_instruction(
                 tx, session_id, payload, intent, status=status,
@@ -1276,15 +1282,31 @@ class ClientSubmissionsMixin(DatabaseBase):
             )
         return dict(rows)
 
-    async def unsettled_submission_ids(self, session_id: str, request_ids: tuple[str, ...]) -> set[str]:
-        """Confirm the failed Owner's queue against its original inputs."""
+    async def ended_queue_inputs(self, session_id: str, request_ids: tuple[str, ...]) -> tuple[set[str], set[str]]:
+        """Return retained IDs and confirmed unsent withdrawals in one read."""
         async with self.transaction(write=False, lock_timeout=5.0) as tx:
             rows = await tx.fetch_all(
-                "SELECT request_id FROM client_submissions WHERE session_id=? "
-                "AND request_id IN (SELECT value FROM json_each(?)) AND execution_state IN ('pending','running')",
+                "SELECT request_id,execution_state,CASE WHEN execution_state='withdrawn' THEN native_inputs END "
+                "FROM client_submissions WHERE session_id=? "
+                "AND request_id IN (SELECT value FROM json_each(?)) AND (execution_state IN ('pending','running') "
+                "OR (execution_state='withdrawn' AND delivery_state='none' "
+                "AND (execution_owner IS NULL OR execution_owner=request_id)))",
                 (session_id, json.dumps(request_ids)),
             )
-        return {row[0] for row in rows}
+        retained: set[str] = set()
+        unsent: set[str] = set()
+        for key, state, raw in rows:
+            if state != "withdrawn":
+                retained.add(key)
+                continue
+            # Requeued steers retain their original rejection evidence.
+            try:
+                inputs = [decode_native_input(item) for item in json.loads(raw)]
+            except (ValueError, TypeError, RecursionError):
+                continue
+            if all(item.input_id == key and native_input_allows_requeue(item) for item in inputs):
+                unsent.add(key)
+        return retained, unsent
 
     async def settle_ended_queued_steers(
         self, session_id: str, request_ids: tuple[str, ...],
@@ -1396,6 +1418,7 @@ class ClientSubmissionsMixin(DatabaseBase):
                                       recovery_of: str | None = None,
                                       schedule: ScheduleAdmission | None = None, new_session: dict | None = None,
                                       superseded_handoff: tuple[str, str] | None = None,
+                                      handoff_withdrawal: CommitReceipt | None = None,
                                       reason_code: str | None = None,
                                       require_live: Callable[[], None] | None = None,
                                       check_handoff: Callable[[Transaction], Awaitable[None]] | None = None,
@@ -1476,6 +1499,7 @@ class ClientSubmissionsMixin(DatabaseBase):
                 handoff_id, batch_id = superseded_handoff
                 restored_handoff_history = await _withdraw_unsent_handoff(tx, session_id, handoff_id, "withdrawn")
                 if restored_handoff_history is not None:
+                    tx.receipt = handoff_withdrawal
                     payload = {**payload, "ticket_batch_candidate_for": batch_id}
             cursor = await tx.execute(
                 "INSERT INTO client_submissions "
@@ -1633,6 +1657,7 @@ class ClientSubmissionsMixin(DatabaseBase):
 
     async def complete_client_submission(self, session_id: str, request_id: str, *, owner: str,
                                          state: str, reason: str | None = None,
+                                         withdrawal: CommitReceipt | None = None,
                                          transaction: Transaction | None = None) -> str | None:
         async with (self.transaction(write=True) if transaction is None else nullcontext(transaction)) as tx:
             row = await tx.fetch_one(
@@ -1649,19 +1674,23 @@ class ClientSubmissionsMixin(DatabaseBase):
                 "state_version=state_version+1,updated_at=:now WHERE session_id=:session AND request_id=:request "
                 "AND (execution_owner IS NULL OR execution_owner=:owner) "
                 f"AND (execution_state IN ('pending','running') OR (execution_state='unknown' AND {ACP_INLINE_STEER})) "
-                "RETURNING execution_state",
+                "RETURNING execution_state,delivery_state",
                 {"state": state, "owner": owner, "reason": reason, "now": datetime.now(UTC).isoformat(),
                  "session": session_id, "request": request_id},
             )
             if row is None:
                 row = await tx.fetch_one(
-                    "SELECT execution_state FROM client_submissions WHERE session_id=? AND request_id=? AND execution_owner=?",
+                    "SELECT execution_state,delivery_state FROM client_submissions "
+                    "WHERE session_id=? AND request_id=? AND execution_owner=?",
                     (session_id, request_id, owner),
                 )
+            if withdrawal is not None and row is not None and row[0] == "withdrawn" and row[1] == "none":
+                tx.receipt = withdrawal
             return row[0] if row is not None else None
 
     async def withdraw_unsent_schedule_input(
         self, session_id: str, request_id: str, *, reason: str, before_first_attempt: bool,
+        withdrawal: CommitReceipt | None = None,
     ) -> bool:
         """Close the original input before a native send reservation can win."""
         async with self.transaction(write=True) as tx:
@@ -1676,11 +1705,18 @@ class ClientSubmissionsMixin(DatabaseBase):
                 "SELECT 1 FROM json_each(native_inputs) WHERE json_extract(value,'$.state') IS NOT 'not_sent')",
                 (reason, now, now, session_id, request_id, before_first_attempt),
             )
-            return cursor.rowcount == 1
+            if cursor.rowcount != 1:
+                return False
+            tx.receipt = withdrawal
+            return True
 
-    async def withdraw_unsent_handoff(self, session_id: str, request_id: str, reason: str) -> str | None:
+    async def withdraw_unsent_handoff(self, session_id: str, request_id: str, reason: str, *,
+                                      withdrawal: CommitReceipt | None = None) -> str | None:
         async with self.transaction(write=True) as tx:
-            return await _withdraw_unsent_handoff(tx, session_id, request_id, reason)
+            previous = await _withdraw_unsent_handoff(tx, session_id, request_id, reason)
+            if previous is not None:
+                tx.receipt = withdrawal
+            return previous
 
     async def recover_client_submissions(self, *, previous_writers_retired: bool = False) -> frozenset[str]:
         """Classify inputs and identify earlier generations needed for recovery.

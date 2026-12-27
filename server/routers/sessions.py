@@ -60,6 +60,7 @@ from ..models import (
     SessionUpdate,
     SubagentRun,
 )
+from ..monitor.files import check_public_file
 from ..runtime_record_reads import (
     MessageRelationsUnconfirmed,
     RuntimeRecordError,
@@ -418,9 +419,9 @@ async def recover_submission_attachment(session_manager: SessionMgr, session_id:
     assert saved is not None
 
     def read():
-        if path.stat().st_size != saved["size"]:
-            raise ValueError("Attachment size changed")
         with path.open("rb") as stream:
+            if check_public_file(path, stream.fileno()).st_size != saved["size"]:
+                raise ValueError("Attachment size changed")
             data = stream.read(saved["size"] + 1)
         if len(data) != saved["size"] or hashlib.sha256(data).hexdigest() != saved["sha256"]:
             raise ValueError("Attachment content changed")

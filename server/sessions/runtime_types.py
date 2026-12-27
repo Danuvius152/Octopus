@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ..config import settings
 from ..context_models import ContextBinding
+from ..db.transaction import CommitReceipt
 from ..harness import Harness, HarnessCredential, HarnessEvent, HarnessRun
 from ..models import (
     AttemptActivity,
@@ -45,6 +46,10 @@ class _Settlement:
     protocol_locations: list[dict[str, Any]] = field(default_factory=list)
     native_responses: dict[str, list[NativeResponseFact]] = field(default_factory=dict)
     started_at: float | None = None
+    request_backend: str | None = None
+    outcome_offered: bool = False
+    terminal_insert_rejected: bool = False
+    withdrawal: CommitReceipt = field(default_factory=CommitReceipt)
     overall_limit: int = 0
     # Per-logical-turn retry budgets, also captured in the terminal outcome.
     recovery: dict[str, int] = field(default_factory=lambda: {

@@ -35,8 +35,15 @@ def peer_binary(suffix, script):
 
 
 agy_binary = peer_binary(".agy", f"sys.path.insert(0, {str(fixtures)!r})\nfrom fake_agy import main\nmain(offline_ui=True)")
-codex_binary = peer_binary(".codex", "import os, runpy\nsys.argv[1:] = [os.getcwd(), 'offline_ui']\n"
-                           f"runpy.run_path({str(fixtures / 'fake_app_server.py')!r}, run_name='__main__')")
+quota_peer = peer_binary(".quota", (fixtures / "quota_cli.py").read_text())
+codex_binary = peer_binary(".codex", f"""
+import os, runpy
+if os.getcwd() == "/" and sys.argv[1:] == ["app-server", "-c", 'cli_auth_credentials_store="file"']:
+    runpy.run_path({str(quota_peer)!r}, run_name="__main__")
+else:
+    sys.argv[1:] = [os.getcwd(), 'offline_ui']
+    runpy.run_path({str(fixtures / 'fake_app_server.py')!r}, run_name="__main__")
+""")
 app_binary = peer_binary(".app", """
 import os
 import time

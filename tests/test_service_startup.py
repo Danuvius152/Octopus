@@ -30,6 +30,171 @@ from tests.test_service_shutdown import synthetic_cli
 client = api.client
 
 
+@pytest.mark.parametrize("collision", ["dotenv", "renamed-dotenv", "directory", "sidecar"])
+async def test_metrics_cannot_take_configuration_or_future_directories(service, tmp_path, monkeypatch, collision):
+    from server import monitor
+    from server.config import Settings
+
+    metrics = Path(settings.metrics_db_path)
+    if collision.endswith("dotenv"):
+        env = tmp_path / "selected.env"
+        env.touch()
+        config = Settings(_env_file=env, **settings.model_dump())
+        monkeypatch.setattr(settings, "_dotenv_sources", config.dotenv_sources)
+        if collision == "dotenv":
+            monkeypatch.setattr(settings, "metrics_db_path", str(env))
+        else:
+            env.rename(metrics)
+    else:
+        parent = metrics if collision == "directory" else Path(str(metrics) + "-wal")
+        monkeypatch.setattr(settings, "attachments_dir", str(parent / "uploads"))
+    async with main.app.router.lifespan_context(main.app):
+        assert monitor.monitor is not None and not monitor.monitor.available
+        if collision.endswith("dotenv"):
+            assert Path(settings.metrics_db_path).read_bytes() == b""
+        else:
+            Path(settings.attachments_dir).mkdir(parents=True, exist_ok=True)
+            assert not metrics.is_file()
+
+
+async def test_looping_metrics_path_does_not_block_ordinary_files(service, tmp_path, monkeypatch):
+    from server import monitor
+    from server.monitor.files import is_metrics_file
+
+    metrics = Path(settings.metrics_db_path)
+    metrics.symlink_to(metrics)
+    ordinary = tmp_path / "ordinary"
+    ordinary.write_text("ordinary")
+    resolve = Path.resolve
+
+    def resolve_on_python312(path, *args, **kwargs):
+        if path == metrics:
+            raise RuntimeError("Symlink loop")
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve_on_python312)
+    async with main.app.router.lifespan_context(main.app):
+        assert monitor.monitor is not None and not monitor.monitor.available
+        assert not is_metrics_file(ordinary)
+        assert is_metrics_file(metrics)
+        assert metrics.is_symlink()
+
+
+async def test_spa_protects_metrics_and_aliases(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    metrics = dist / "old.db"
+    metrics.write_bytes(b"private bytes")
+    monkeypatch.setattr(settings, "metrics_db_path", str(metrics))
+    (dist / "index.html").write_text("ordinary")
+    (dist / "alias.js").hardlink_to(metrics)
+    (dist / "404.html").hardlink_to(metrics)
+    application = FastAPI()
+    application.mount("/", main.CheckedStaticFiles(directory=str(dist), html=True))
+    async with AsyncClient(transport=ASGITransport(app=application), base_url="http://test") as client:
+        index = await client.get("/")
+        assert index.text == "ordinary"
+        cached = await client.get("/", headers={"If-None-Match": index.headers["etag"]})
+        assert cached.status_code == 304 and cached.headers["etag"] == index.headers["etag"]
+        for url in ("/old.db", "/alias.js", "/missing"):
+            response = await client.get(url, headers={"Range": "bytes=0-6"})
+            assert response.status_code == 404 and b"private" not in response.content
+            conditional = await client.get(url, headers={"If-None-Match": "*"})
+            assert conditional.status_code == 404 and "etag" not in conditional.headers
+        metrics.unlink()
+        metrics.symlink_to(metrics)
+        assert (await client.get("/")).text == "ordinary"
+
+
+@pytest.mark.parametrize("fault", ["corrupt", "prune", "mixed", "app", "wiki", "not-directory"])
+async def test_unavailable_metrics_preserve_login_and_chat(service, tmp_path, monkeypatch, fault):
+    from server import monitor
+
+    path = Path(settings.metrics_db_path)
+    if fault in {"mixed", "app", "wiki"}:
+        database = Database(settings.db_path)
+        await database.initialize()
+        try:
+            owner, _ = await create_account(database, extra_roots=[tmp_path])
+            if fault == "wiki":
+                registration = registry.state(owner["id"]) / "config.json"
+                registration.parent.mkdir(parents=True, exist_ok=True)
+                registration.write_text('{"root":')
+            if fault == "app":
+                await database.save_application(app_id="legacy", name="App", app_dir=str(tmp_path),
+                                                status="ready", created_at="time", updated_at="time",
+                                                user_id=owner["id"])
+        finally:
+            await database.close()
+        path = (Path(settings.users_root) / owner["id"] if fault == "mixed" else tmp_path) / "legacy.db"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(settings, "metrics_db_path", str(path))
+        with sqlite3.connect(path) as legacy:
+            legacy.execute("CREATE TABLE legacy(value TEXT)")
+        legacy.close()
+        original = path.read_bytes()
+    elif fault == "not-directory":
+        blocker = path.parent / "ordinary"
+        blocker.write_text("ordinary")
+        monkeypatch.setattr(settings, "metrics_db_path", str(blocker / ".." / path.name))
+    elif fault == "corrupt":
+        path.write_bytes(b"unreadable metrics")
+    else:
+        with sqlite3.connect(path) as db:
+            db.execute("CREATE TABLE samples(ts REAL, metric TEXT, value REAL, labels TEXT)")
+            db.execute("INSERT INTO samples VALUES (0, 'old', 0, NULL)")
+            db.execute("CREATE TRIGGER keep_samples BEFORE DELETE ON samples "
+                       "BEGIN SELECT RAISE(ABORT, 'cleanup failed'); END")
+        db.close()
+    synthetic_cli(monkeypatch, [], (
+        "print('{\"type\":\"thread.started\",\"thread_id\":\"test-thread\"}', flush=True)\n"
+        "print('{\"type\":\"turn.completed\",\"usage\":{}}', flush=True)\n"
+        "for line in sys.stdin: pass\n"
+    ))
+    main.app.include_router(main.auth_router.router)
+    async with main.app.router.lifespan_context(main.app):
+        assert monitor.monitor is not None and not monitor.monitor.available
+        if fault in {"mixed", "app", "wiki"}:
+            user = owner
+        else:
+            user, _ = await create_account(service.db, extra_roots=[tmp_path])
+        async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as client:
+            login = await client.post("/api/auth/login", json={
+                "username": user["username"], "password": "owned-test-password",
+            })
+            assert login.status_code == 200, login.text
+        agent = await service.db.get_system_agent()
+        session = await service.create_session(agent["id"], "chat", str(tmp_path), backend="codex")
+        receipt = await service.start_message(session.id, "finish")
+        assert (await asyncio.wait_for(receipt.wait(), 5)).outcome.status == "success"
+        assert main.app.state.service_health.state == "ready"
+        assert monitor.monitor.health.started_at > 0
+    assert monitor.monitor is None
+    if fault == "wiki":
+        assert registration.read_text() == '{"root":'
+    if fault == "not-directory":
+        assert not path.exists() and blocker.read_text() == "ordinary"
+    if fault == "corrupt":
+        assert path.read_bytes() == b"unreadable metrics"
+    elif fault in {"mixed", "app", "wiki"}:
+        assert path.read_bytes() == original
+        assert not list(path.parent.glob("legacy.db-*"))
+
+
+async def test_default_working_directory_does_not_exclude_instance_metrics(service, tmp_path, monkeypatch):
+    from server import monitor
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(settings, "default_working_dir", ".")
+    monkeypatch.setattr(settings, "db_path", "octopus.db")
+    monkeypatch.setattr(settings, "metrics_db_path", "octopus-metrics.db")
+    async with main.app.router.lifespan_context(main.app):
+        assert monitor.monitor is not None and monitor.monitor.available
+        assert (tmp_path / "octopus-metrics.db").is_file()
+
+
 async def test_startup_logs_effective_watchdogs_and_global_override(service, monkeypatch, caplog):
     monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 300)
     monkeypatch.setattr(settings, "turn_idle_timeout_by_backend", {})
@@ -65,6 +230,7 @@ async def test_readiness_exposes_recovery_and_shutdown_without_claiming_a_dead_p
     ready = await client.get("/ready")
     assert ready.status_code == 200 and ready.json()["status"] == "ready"
     health.begin_shutdown()
+    assert (await client.get("/api/monitor/health")).status_code == 503
     stopped = await client.get("/ready")
     assert stopped.status_code == 503 and stopped.json()["status"] == "stopping"
     assert (await client.get("/health")).status_code == 200
@@ -202,8 +368,15 @@ async def test_due_schedules_wait_for_the_service_recovery_gate(service, tmp_pat
         await owner
 
 
-@pytest.mark.parametrize("config", ['{"invalid":', '{"root":"/unavailable-test-vault","curator_agent_id":"curator","vault_id":"00000000-0000-0000-0000-000000000001"}'])
-async def test_invalid_wiki_registration_keeps_the_workbench_and_diagnostic_endpoint_available(service, config):
+@pytest.mark.parametrize(("config", "verified_binding"), [
+    ('{"invalid":', False),
+    ('{"root":"/unavailable-test-vault","curator_agent_id":"curator","vault_id":"00000000-0000-0000-0000-000000000001"}', True),
+])
+async def test_invalid_wiki_registration_keeps_the_workbench_and_diagnostic_endpoint_available(
+    service, config, verified_binding,
+):
+    from server import monitor
+
     db = Database(settings.db_path)
     await db.initialize()
     user, bearer = await create_account(db)
@@ -215,6 +388,7 @@ async def test_invalid_wiki_registration_keeps_the_workbench_and_diagnostic_endp
     main.app.include_router(main.wiki_router.router)
     main.app.add_exception_handler(main.WikiError, main._wiki_error)
     async with main.app.router.lifespan_context(main.app):
+        assert monitor.monitor is not None and monitor.monitor.available == verified_binding
         async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as client:
             assert (await client.get("/ready")).status_code == 200
             diagnostic = await client.get("/api/wiki/config", headers={"Authorization": f"Bearer {bearer}"})

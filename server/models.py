@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from enum import Enum
+from enum import Enum, StrEnum
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
@@ -85,6 +85,16 @@ class SessionRestoreStatus(BaseModel):
     state: Literal["idle", "not_registered", "running", "finished", "sealed", "generation_retired", "generation_unknown"]
     status_code: int | None = None
     message: str | None = None
+
+
+class MeasurementStatus(StrEnum):
+    measured = "measured"
+    partial = "partial"
+    missing = "missing"
+    unavailable = "unavailable"
+    unsupported = "unsupported"
+    stale = "stale"
+    expired = "expired"
 
 
 class BackendKind(str, Enum):

@@ -20,6 +20,7 @@ import { SidebarApplications } from "./components/SidebarApplications";
 import { SidebarEdgeToggle } from "./components/SidebarEdgeToggle";
 import { SidebarManage } from "./components/SidebarManage";
 import { SignIn } from "./components/SignIn";
+import { UsagePage } from "./components/UsagePage";
 import { useViewportHeight } from "./hooks/useViewportHeight";
 import { loadIdentity } from "./lib/loadIdentity";
 import { RequestDeadline } from "./lib/requestDeadline";
@@ -181,6 +182,9 @@ function AuthenticatedApp() {
         )}
         {mainView === "harness" && (
           <HarnessPage onToggleSidebar={toggleSidebar} />
+        )}
+        {mainView === "usage" && (
+          <UsagePage onToggleSidebar={toggleSidebar} />
         )}
         {mainView === "monitor" && (
           <MonitorPage onToggleSidebar={toggleSidebar} />

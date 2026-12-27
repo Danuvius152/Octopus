@@ -222,6 +222,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/monitor/health": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Health */
+        get: operations["health_api_monitor_health_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/monitor/{report}": {
         parameters: {
             query?: never;
@@ -231,6 +248,57 @@ export interface paths {
         };
         /** Report */
         get: operations["report_api_monitor__report__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/usage/quotas": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Quotas */
+        get: operations["quotas_api_usage_quotas_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/usage/quotas/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Refresh Quotas */
+        post: operations["refresh_quotas_api_usage_quotas_refresh_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/usage/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Summary */
+        get: operations["summary_api_usage_summary_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -5034,6 +5102,37 @@ export interface components {
             /** Phase */
             phase?: string | null;
         };
+        /** CollectionHealth */
+        CollectionHealth: {
+            /** Started At */
+            started_at?: number;
+            /**
+             * Dropped
+             * @default 0
+             */
+            dropped: number;
+            /** Last Drop At */
+            last_drop_at?: number | null;
+            /**
+             * Failed Batches
+             * @default 0
+             */
+            failed_batches: number;
+            /** Last Failure At */
+            last_failure_at?: number | null;
+            /**
+             * Uncertain Commits
+             * @default 0
+             */
+            uncertain_commits: number;
+            /**
+             * Sample Timeouts
+             * @default 0
+             */
+            sample_timeouts: number;
+            /** Last Timeout At */
+            last_timeout_at?: number | null;
+        };
         /** CompactOperation */
         CompactOperation: {
             /**
@@ -5198,6 +5297,25 @@ export interface components {
              * @default []
              */
             setup_steps: string[];
+        };
+        /** ConnectorHealth */
+        ConnectorHealth: {
+            /** Installation */
+            installation: string | null;
+            /** N */
+            n: number;
+            /** Ok N */
+            ok_n: number;
+            /** Success Pct */
+            success_pct: number | null;
+            /** Avg Ms */
+            avg_ms: number | null;
+            /** Max Ms */
+            max_ms: number | null;
+            /** Last Seen */
+            last_seen: number | null;
+            /** Legacy Failure Samples */
+            legacy_failure_samples: number;
         };
         /** ConnectorInstallationInfo */
         ConnectorInstallationInfo: {
@@ -5420,6 +5538,36 @@ export interface components {
             attempt_id?: string | null;
             /** Revision */
             revision: string;
+        };
+        /** Coverage */
+        Coverage: {
+            unit: components["schemas"]["Unit"];
+            /** Parts */
+            parts: {
+                [key: string]: number;
+            };
+            /**
+             * Observed
+             * @default 0
+             */
+            observed: number;
+            /**
+             * Totals
+             * @default 0
+             */
+            totals: number;
+            /**
+             * Cached
+             * @default 0
+             */
+            cached: number;
+            /** Timed */
+            timed?: number | null;
+            /**
+             * Priced
+             * @default 0
+             */
+            priced: number;
         };
         /** CreateAgentScheduleRequest */
         CreateAgentScheduleRequest: {
@@ -5654,6 +5802,17 @@ export interface components {
             /** Phase */
             phase?: ("queued" | "queued_quota" | "queued_paused" | "queued_busy" | "starting" | "executing" | "waiting_answer" | "finishing") | ("waiting_children" | "return_pending" | "unconfirmed") | null;
         };
+        /** DispatchHealth */
+        DispatchHealth: {
+            /** Active */
+            active: number;
+            /** Waiting */
+            waiting: number;
+            /** Paused */
+            paused: number;
+            /** Unconfirmed */
+            unconfirmed: number;
+        };
         /** DispatchQueueItem */
         DispatchQueueItem: {
             /** Request Id */
@@ -5750,6 +5909,8 @@ export interface components {
             /** Extra Roots */
             extra_roots: string[];
         };
+        /** @enum {string} */
+        FailureKind: "timeout" | "preparation" | "authentication" | "unclassified";
         /** FileHeadingPosition */
         FileHeadingPosition: {
             /**
@@ -5915,11 +6076,15 @@ export interface components {
             /** Operation Id */
             operation_id?: string | null;
         };
+        /** @enum {string} */
+        Group: "backend" | "model" | "agent";
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
         };
+        /** @enum {string} */
+        HealthWindow: "1h" | "24h" | "7d" | "30d";
         /**
          * IdentityResponse
          * @description Who the account row says you are — a label, deliberately not the token.
@@ -6249,6 +6414,8 @@ export interface components {
             failed: number;
         };
         JsonValue: unknown;
+        /** @enum {string} */
+        LabelStatus: "named" | "unknown" | "deleted";
         /** LegacyMessageContent */
         LegacyMessageContent: {
             role: components["schemas"]["MessageRole"];
@@ -6397,6 +6564,11 @@ export interface components {
             /** Limit */
             limit?: number | null;
         };
+        /**
+         * MeasurementStatus
+         * @enum {string}
+         */
+        MeasurementStatus: "measured" | "partial" | "missing" | "unavailable" | "unsupported" | "stale" | "expired";
         /** MessageContent */
         MessageContent: {
             role: components["schemas"]["MessageRole"];
@@ -6499,6 +6671,8 @@ export interface components {
          * @enum {string}
          */
         MessageRole: "user" | "assistant" | "system" | "tool";
+        /** @enum {string} */
+        Mode: "open" | "manual";
         /** ModelOption */
         ModelOption: {
             /** Id */
@@ -6565,6 +6739,34 @@ export interface components {
             /** Selected Model Verified */
             selected_model_verified?: boolean | null;
             effective_configuration?: components["schemas"]["ConfigurationPreview"] | null;
+        };
+        /** MonitorHealth */
+        MonitorHealth: {
+            /**
+             * Admission
+             * @enum {string}
+             */
+            admission: "ready" | "starting" | "stopping" | "fatal";
+            dispatch: components["schemas"]["DispatchHealth"];
+            collection: components["schemas"]["CollectionHealth"] | null;
+            /** Collecting */
+            collecting: boolean;
+            window: components["schemas"]["HealthWindow"];
+            /** As Of */
+            as_of: number;
+            /** Available From */
+            available_from: number | null;
+            status: components["schemas"]["MeasurementStatus"];
+            /** Requests */
+            requests: components["schemas"]["RequestSummary"][];
+            /** Failures */
+            failures: components["schemas"]["RequestFailures"][] | null;
+            /** Connectors */
+            connectors: components["schemas"]["ConnectorHealth"][] | null;
+            /** Resources */
+            resources: {
+                [key: string]: components["schemas"]["ResourceReading"];
+            };
         };
         /**
          * NativeCompactCommand
@@ -6810,6 +7012,8 @@ export interface components {
             /** Item Doc */
             item_doc?: string | null;
         };
+        /** @enum {string} */
+        Outcome: "complete" | "failed" | "cooldown" | "busy" | "exit_failed" | "pending";
         /** PasswordChangeRequest */
         PasswordChangeRequest: {
             /** Current Password */
@@ -6878,6 +7082,8 @@ export interface components {
             /** Ids */
             ids: string[];
         };
+        /** @enum {string} */
+        Provider: "codex" | "antigravity-cli";
         /** Publish */
         Publish: {
             /** Path */
@@ -6904,6 +7110,93 @@ export interface components {
             item_doc?: string | null;
             /** Reservation Id */
             reservation_id?: string | null;
+        };
+        /** QuotaOperation */
+        QuotaOperation: {
+            status: components["schemas"]["Outcome"];
+            /**
+             * Retry After
+             * @default 0
+             */
+            retry_after: number;
+        };
+        /** QuotaRefresh */
+        QuotaRefresh: {
+            /** Operations */
+            operations: components["schemas"]["QuotaOperation"][];
+        };
+        /** QuotaRequest */
+        QuotaRequest: {
+            mode: components["schemas"]["Mode"];
+        };
+        /** QuotaSnapshot */
+        QuotaSnapshot: {
+            /** Now */
+            now: number;
+            /** Sources */
+            sources: components["schemas"]["QuotaSource"][];
+        };
+        /** QuotaSource */
+        QuotaSource: {
+            backend: components["schemas"]["Provider"];
+            /** Shared */
+            shared: boolean;
+            /** Label */
+            label?: string | null;
+            /** @default unavailable */
+            status: components["schemas"]["MeasurementStatus"];
+            /** @default unverified */
+            reason: components["schemas"]["Reason"] | null;
+            /** Ordinary Allowed */
+            ordinary_allowed?: boolean | null;
+            /**
+             * Needs Refresh
+             * @default false
+             */
+            needs_refresh: boolean;
+            /**
+             * Retry After
+             * @default 0
+             */
+            retry_after: number;
+            /**
+             * Busy
+             * @default false
+             */
+            busy: boolean;
+            /**
+             * Exit Failed
+             * @default false
+             */
+            exit_failed: boolean;
+            /**
+             * Can Refresh
+             * @default false
+             */
+            can_refresh: boolean;
+            /** Sampled At */
+            sampled_at?: number | null;
+            /**
+             * Windows
+             * @default []
+             */
+            windows: components["schemas"]["QuotaWindow"][];
+        };
+        /** QuotaWindow */
+        QuotaWindow: {
+            /** Pool */
+            pool: string;
+            /** Window */
+            window: string;
+            /** Remaining Pct */
+            remaining_pct: number | null;
+            /** Reset At */
+            reset_at: number | null;
+            /**
+             * Limited
+             * @default false
+             */
+            limited: boolean;
         };
         /** RawEdit */
         RawEdit: {
@@ -6967,6 +7260,8 @@ export interface components {
             /** Location */
             location?: string | null;
         };
+        /** @enum {string} */
+        Reason: "unverified" | "api_key" | "not_provided" | "failed";
         /** RecoveryApproval */
         RecoveryApproval: {
             /** Plan Hash */
@@ -7006,6 +7301,43 @@ export interface components {
             /** Explanation */
             explanation: string;
         };
+        /** RequestFailures */
+        RequestFailures: {
+            backend: components["schemas"]["BackendKind"] | null;
+            kind: components["schemas"]["FailureKind"];
+            /** N */
+            n: number;
+            /** Last Seen */
+            last_seen: number;
+        };
+        /** RequestSummary */
+        RequestSummary: {
+            backend: components["schemas"]["BackendKind"] | null;
+            /** Decided */
+            decided: number;
+            /** Success */
+            success: number;
+            /** Failed */
+            failed: number;
+            /** Failure Pct */
+            failure_pct: number | null;
+            /** Interrupted */
+            interrupted: number;
+            /** Not Executed */
+            not_executed: number;
+            /** Record Failed */
+            record_failed: number;
+            /** Unconfirmed */
+            unconfirmed: number;
+            /** Observed Time */
+            observed_time: number;
+            /** Timed */
+            timed: number;
+            /** P50 Ms */
+            p50_ms: number | null;
+            /** P95 Ms */
+            p95_ms: number | null;
+        };
         /** ReserveAgentConnectorRequest */
         ReserveAgentConnectorRequest: {
             /** Enabled */
@@ -7022,6 +7354,16 @@ export interface components {
             path: string;
             /** Path Id */
             path_id: string;
+        };
+        /** ResourceReading */
+        ResourceReading: {
+            status: components["schemas"]["MeasurementStatus"];
+            /** Value */
+            value: number | null;
+            /** Sampled At */
+            sampled_at: number | null;
+            /** Limited */
+            limited: boolean;
         };
         /** Restore */
         Restore: {
@@ -8330,6 +8672,18 @@ export interface components {
             /** Text Revision */
             text_revision?: string | null;
         };
+        /** Speed */
+        Speed: {
+            backend: components["schemas"]["BackendKind"];
+            /** Weighted */
+            weighted: number | null;
+            /** Latest */
+            latest: number | null;
+            /** Latest At */
+            latest_at: number | null;
+            /** Latest Ambiguous */
+            latest_ambiguous: boolean;
+        };
         /** StartBgTaskRequest */
         StartBgTaskRequest: {
             /**
@@ -8775,6 +9129,8 @@ export interface components {
              */
             retirement?: ("proven" | "failed" | "unconfirmed") | null;
         };
+        /** @enum {string} */
+        Unit: "response" | "result" | "model_item" | "prompt";
         /** UpdateConnectorRequest */
         UpdateConnectorRequest: {
             /** Label */
@@ -8824,6 +9180,93 @@ export interface components {
             timezone?: string | null;
             /** Enabled */
             enabled?: boolean | null;
+        };
+        /** UsageBucket */
+        UsageBucket: {
+            /** Start Utc */
+            start_utc: number;
+            /** End Utc */
+            end_utc: number;
+            /** Offset Seconds */
+            offset_seconds: number;
+            /** Partial */
+            partial: boolean;
+            /** Total Tokens */
+            total_tokens: number | null;
+            /** Usd */
+            usd: string | null;
+            /** Standard Usd */
+            standard_usd: string | null;
+            /** Coverage */
+            coverage: components["schemas"]["Coverage"][];
+        };
+        /** UsageError */
+        UsageError: {
+            /** Detail */
+            detail: string;
+        };
+        /** @enum {string} */
+        UsagePart: "input" | "output" | "read" | "write" | "reasoning";
+        /** UsageRow */
+        UsageRow: {
+            backend: components["schemas"]["BackendKind"] | null;
+            /** Label */
+            label: string | null;
+            label_status: components["schemas"]["LabelStatus"] | null;
+            status: components["schemas"]["MeasurementStatus"];
+            /** Total Tokens */
+            total_tokens: number | null;
+            /** Input Tokens */
+            input_tokens: number | null;
+            /** Output Tokens */
+            output_tokens: number | null;
+            /** Reasoning Tokens */
+            reasoning_tokens: number | null;
+            /** Cache Read Tokens */
+            cache_read_tokens: number | null;
+            /** Cache Write Tokens */
+            cache_write_tokens: number | null;
+            /** Cache Pct */
+            cache_pct: number | null;
+            /** Usd */
+            usd: string | null;
+            /** Standard Usd */
+            standard_usd: string | null;
+            /** Coverage */
+            coverage: components["schemas"]["Coverage"][];
+            /** Speeds */
+            speeds: components["schemas"]["Speed"][];
+            /** Scopes */
+            scopes: string[];
+            /** Collection Issues */
+            collection_issues: string[];
+            /** Unpriced Reasons */
+            unpriced_reasons: string[];
+            /** Turn Ms */
+            turn_ms: number | null;
+            /** First Output Ms */
+            first_output_ms: number | null;
+        };
+        /** UsageSummary */
+        UsageSummary: {
+            window: components["schemas"]["Window"];
+            group: components["schemas"]["Group"];
+            /** Collection Limited */
+            collection_limited: boolean;
+            /** Tz */
+            tz: string;
+            /** Start Utc */
+            start_utc: number;
+            /** End Utc */
+            end_utc: number;
+            /** Truncated By */
+            truncated_by: ("enabled" | "retention") | null;
+            /** Overview */
+            overview: components["schemas"]["UsageRow"][];
+            /** Groups */
+            groups: components["schemas"]["UsageRow"][];
+            /** Buckets */
+            buckets: components["schemas"]["UsageBucket"][];
         };
         /**
          * UserDisabledRequest
@@ -8945,6 +9388,8 @@ export interface components {
             /** App Id */
             app_id?: string | null;
         };
+        /** @enum {string} */
+        Window: "today" | "24h" | "7d" | "30d";
         /** WorkspaceEditReceipt */
         WorkspaceEditReceipt: {
             /** Flow Id */
@@ -9552,6 +9997,40 @@ export interface operations {
             };
         };
     };
+    health_api_monitor_health_get: {
+        parameters: {
+            query?: {
+                window?: components["schemas"]["HealthWindow"];
+                failures?: boolean;
+                resources?: boolean;
+                connectors?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MonitorHealth"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     report_api_monitor__report__get: {
         parameters: {
             query?: {
@@ -9582,6 +10061,156 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    quotas_api_usage_quotas_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QuotaSnapshot"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageError"];
+                };
+            };
+            /** @description Unprocessable Content */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageError"];
+                };
+            };
+        };
+    };
+    refresh_quotas_api_usage_quotas_refresh_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["QuotaRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QuotaRefresh"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageError"];
+                };
+            };
+            /** @description Unprocessable Content */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageError"];
+                };
+            };
+        };
+    };
+    summary_api_usage_summary_get: {
+        parameters: {
+            query: {
+                tz: string;
+                window?: "today" | "24h" | "7d" | "30d";
+                group?: "backend" | "model" | "agent";
+                backend?: components["schemas"]["BackendKind"] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageSummary"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageError"];
+                };
+            };
+            /** @description Unprocessable Content */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageError"];
                 };
             };
         };

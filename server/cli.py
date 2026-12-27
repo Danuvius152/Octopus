@@ -451,22 +451,24 @@ def do_monitor(args) -> None:
     functions serve the API without carrying presentation with them.
     """
     import asyncio
-
-    import aiosqlite
+    import sqlite3
 
     from .config import settings
-    from .monitor import query
+    from .monitor import query, read_snapshot
+    from .monitor.files import installed_metrics_path
 
     async def run() -> int:
-        metrics_path = Path(settings.metrics_db_path).expanduser().resolve()
+        try:
+            metrics_path = installed_metrics_path(settings)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            print(f"Metrics unavailable: {error}")
+            return 1
         if not metrics_path.exists():
             print(f"No metrics file yet at {settings.metrics_db_path}.")
             print("It is created when the server starts; give it a few minutes of traffic.")
             return 1
-        conn = await aiosqlite.connect(
-            f"{metrics_path.as_uri()}?mode=ro", uri=True
-        )
-        try:
+        async with read_snapshot(metrics_path, settings.metrics_retention_days) as snapshot:
+            conn = snapshot.conn
             if args.report == "overview":
                 data = await query.overview(conn, args.since)
                 print(f"Octopus — last {data['window']}\n")
@@ -486,8 +488,6 @@ def do_monitor(args) -> None:
             print(f"{args.report} — last {args.since}\n")
             _table("connectors — logical resource requests" if args.report == "connectors" else args.report, rows)
             return 0
-        finally:
-            await conn.close()
 
     raise SystemExit(asyncio.run(run()))
 

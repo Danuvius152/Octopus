@@ -32,7 +32,8 @@ class InstallationAdmission:
                 await send({"type": "websocket.close", "code": 1013})
             else:
                 detail = "Installation is starting" if phase == "starting" else "Installation is stopping"
-                await JSONResponse({"detail": detail}, status_code=503)(scope, receive, send)
+                response = JSONResponse({"detail": detail}, status_code=503, headers={"Cache-Control": "no-store"})
+                await response(scope, receive, send)
             return
         if scope["type"] == "http":
             passive = scope.get("method") == "GET" and scope.get("path", "").startswith("/mcp/")

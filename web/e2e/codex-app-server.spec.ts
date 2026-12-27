@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { test, expect } from "./test";
-import { PROVISIONING_ACCOUNT, accountToken, enterAccountCredentials } from "./current-account";
+import { liveUsage } from "./live-usage";
+import { accountToken, enterAccountCredentials } from "./current-account";
 import type { components } from "../src/api/contracts";
 
 type Submission = components["schemas"]["ClientSubmissionStatus"];
@@ -8,8 +9,9 @@ type Input = components["schemas"]["ClientSubmissionRequest"];
 const API = "http://localhost:8765/api";
 const headers = { get Authorization() { return `Bearer ${accountToken()}`; } };
 
-test("App Server preserves native history and original submissions across reload @llm", async ({ page, request, browser }) => {
-  test.setTimeout(180_000);
+test("App Server preserves native history and original submissions across reload @llm", async ({ page, request }) => {
+  test.setTimeout(process.env.OCTOPUS_E2E_USAGE_PROVIDER === "codex" ? 240_000 : 180_000);
+  const usage = await liveUsage(request, "codex");
   const backends = await request.get(`${API}/backends`, { headers });
   expect(backends.ok()).toBeTruthy();
   expect((await backends.json()).available).toContain("codex");
@@ -88,6 +90,7 @@ test("App Server preserves native history and original submissions across reload
     if (!sample || sample.output_tokens <= 0) return 0;
     return sample.weighted_tps ?? 0;
   }, { timeout: 15_000 }).toBeGreaterThan(0);
+  expect(model.trim()).not.toBe("");
   await expect.poll(async () => {
     const report = await request.get(`${API}/monitor/codex_runs?window=1h`, { headers: monitorHeaders });
     expect(report.ok()).toBeTruthy();
@@ -102,6 +105,7 @@ test("App Server preserves native history and original submissions across reload
   }, { timeout: 15_000 }).toEqual([{
     root_turns: 1, metrics_unavailable: 0, metrics_collection_complete: 1, resource_state: "proven",
   }]);
+  await usage.afterTurn(1);
   const firstNative = first.nativeInput;
   const observed = await (await request.get(`${API}/sessions/${sessionId}`, { headers })).json() as components["schemas"]["SessionDetail"];
   expect(observed.context_state).toMatchObject({ validity: "valid", sample: {
@@ -138,6 +142,7 @@ test("App Server preserves native history and original submissions across reload
     ...input, target_turn_id: input.target_turn_id ?? null,
   }))).toEqual(first.final.execution.native_inputs);
 
+  await usage.unchanged();
   const second = await send("Reply only with the phrase I asked you to remember. Do not use any tools or helpers.");
   const secondNative = second.nativeInput;
   expect(secondNative.thread_id).toBeTruthy();
@@ -152,15 +157,8 @@ test("App Server preserves native history and original submissions across reload
   const saved = await (await request.get(`${API}/sessions/${sessionId}`, { headers })).json();
   expect(saved.claude_session_id).toBe(firstNative.thread_id);
 
-  // The first turn's actual model is also visible in Monitor after reopening.
-  const monitor = await browser.newPage();
-  try {
-    await monitor.goto("http://localhost:5174");
-    await enterAccountCredentials(monitor, PROVISIONING_ACCOUNT);
-    await monitor.locator("button.btn-manage-monitor").click();
-    await expect(monitor.getByRole("row").filter({ has: monitor.getByRole("cell", { name: model, exact: true }) }).first())
-      .toContainText("tok/s");
-  } finally { await monitor.close(); }
+  await usage.afterTurn(2);
+  await usage.verify(page);
   expect((await request.delete(`${API}/sessions/${sessionId}`, { headers })).status()).toBe(204);
   expect((await request.get(`${API}/sessions/${sessionId}`, { headers })).status()).toBe(404);
 });

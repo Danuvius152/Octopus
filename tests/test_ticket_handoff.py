@@ -69,6 +69,7 @@ from tests.native_app_server import (
     wire_frames,
 )
 from tests.native_app_server import native_runtime as native_runtime
+from tests.request_metrics import outcomes as outcomes
 from tests.session_runtime import wait_dispatch_idle
 
 POINTERS = HandoffPointers(spec="spec.md", accepted_ticket="issues/A.md", candidate="fixed-A",
@@ -2158,7 +2159,11 @@ async def test_claude_unsent_handoff_retires_before_running_the_scope_instructio
 
 
 @pytest.mark.parametrize("control", ["finish-ticket", "stop"])
-async def test_confirmed_unsent_handoff_keeps_the_original_history(native_runtime, tmp_path, monkeypatch, control):
+@pytest.mark.parametrize("lost_ack", [False, True])
+async def test_confirmed_unsent_handoff_keeps_the_original_history(
+    native_runtime, tmp_path, monkeypatch, control, lost_ack, outcomes,
+):
+    from server.sessions.owner import SessionOwnerUnavailable
     from server.sessions.owner_runtime import OwnerRuntime
 
     manager, database, chat, mode, _, _ = native_runtime
@@ -2192,14 +2197,36 @@ async def test_confirmed_unsent_handoff_keeps_the_original_history(native_runtim
         await asyncio.wait_for(preparing.wait(), 5)
         busy = await manager.admit_return(target, prepare=material)
         assert isinstance(busy, ReturnRefused) and busy.reason == "busy"
-        if control == "stop":
+        if lost_ack:
+            method = "withdraw_unsent_handoff" if control == "stop" else "admit_client_submission"
+            write = getattr(database, method)
+
+            async def lose_confirmation(*args, **kwargs):
+                await write(*args, **kwargs)
+                raise RuntimeError("Owner lost the committed handoff withdrawal")
+
+            monkeypatch.setattr(database, method, lose_confirmation)
+            with pytest.raises(SessionOwnerUnavailable):
+                if control == "stop":
+                    await manager.interrupt(chat.id)
+                else:
+                    await manager.start_message(chat.id, text)
+        elif control == "stop":
             assert await manager.interrupt(chat.id)
         else:
             directive = await manager.start_message(chat.id, text)
     finally:
         release.set()
+    if lost_ack:
+        await manager.drain_turns()
+        row = await database.get_submission_for_request(chat.id, handoff["request_id"])
+        assert (row["execution_state"], row["delivery_state"]) == ("withdrawn", "none")
+        assert len([f for f in wire_frames(tmp_path) if f.get("method") == "turn/start"]) == 1
+        assert [r.outcome for r in outcomes if r.request_id == handoff["request_id"]] == ["not_executed"]
+        return
     if control == "stop":
         await wait_dispatch_idle(manager, chat.id)
+        assert [r.outcome for r in outcomes if r.request_id == handoff["request_id"]] == ["not_executed"]
         assert "batch-A: withdrawn" in (await handoff_state(manager, chat))["message"]
         assert chat.claude_session_id == ROOT
         assert await database.ticket_batch_state(chat.id, root.request_id) == "stopped"
@@ -2207,6 +2234,7 @@ async def test_confirmed_unsent_handoff_keeps_the_original_history(native_runtim
         return
     await until(lambda: chat._steer_open and chat._run.settlement.request_id == directive.request_id)
     assert chat.claude_session_id == ROOT
+    assert [r.outcome for r in outcomes if r.request_id == handoff["request_id"]] == ["not_executed"]
     assert "batch-A: withdrawn" in (await handoff_state(manager, chat))["message"]
     assert (await limit_ticket_batch(manager, live_scope(chat), text))["original_request_id"] == root.request_id
     mode[0] = "normal"

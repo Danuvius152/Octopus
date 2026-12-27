@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .fs_sync import sync_directory
+from .monitor.files import check_public_file, is_metrics_file
 from .workspace import paths_for
 
 MAX_FILE_BYTES = 25 * 1024 * 1024  # 25 MB / file
@@ -194,7 +195,8 @@ def get_path(session_id: str, attachment_id: str, *, user_id: str) -> Path | Non
     matches = list(d.glob(f"{attachment_id}__*"))
     if len(matches) != 1 or matches[0].is_symlink() or not matches[0].is_file():
         return None
-    return matches[0].resolve()
+    path = matches[0].resolve()
+    return None if is_metrics_file(path) else path
 
 
 def validate_message_attachments(session_id: str, identifiers: list[str], *, user_id: str) -> list[AttachmentRecord]:
@@ -246,6 +248,7 @@ def blit_attachment(dest_session_id: str, src_path: Path, *, user_id: str) -> No
 
     def digest(path: Path) -> bytes:
         with path.open("rb") as source:
+            check_public_file(path, source.fileno())
             return hashlib.file_digest(source, "sha256").digest()
 
     expected = digest(src_path)
@@ -258,8 +261,9 @@ def blit_attachment(dest_session_id: str, src_path: Path, *, user_id: str) -> No
         descriptor, temporary_name = tempfile.mkstemp(prefix=f".{src_path.name}.", suffix=".tmp", dir=dest.parent)
         temporary = Path(temporary_name)
         try:
-            with os.fdopen(descriptor, "rb") as output:
-                shutil.copy2(src_path, temporary)
+            with os.fdopen(descriptor, "rb") as output, src_path.open("rb") as source:
+                check_public_file(src_path, source.fileno())
+                shutil.copy2(f"/proc/self/fd/{source.fileno()}", temporary)
                 if digest(temporary) != expected or digest(src_path) != expected:
                     raise AttachmentError("The attachment changed while preserving its descendant")
                 os.fsync(output.fileno())

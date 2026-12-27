@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import secrets
 import time
 import uuid
@@ -59,6 +60,8 @@ from ..runtime_records import (
 )
 from ..session_operations import CompactResult
 from ..submission_models import AcpHistoryInstallation, AcpNativeInputEvidence
+from ..usage import count
+from ..usage.measurement import Measurement
 from ._agy_acp_children import (
     AcpChild,
     AcpChildCapacityExceeded,
@@ -897,6 +900,74 @@ class _PromptResponse:
     answer_groups: tuple[int, int] | None = None
 
 
+@dataclass
+class _PromptUsage:
+    """The first matching response remains provisional until the reader drains."""
+    source_identity: str
+    model: str | None
+    issue: str | None
+    completed_at: float | None = None
+    evidence: tuple[bool, str | None, dict[str, int]] | None = None
+    stream_complete: bool = False
+    sample: Measurement | None = None
+
+    def observe(self, frame: dict[str, Any], *, main: bool) -> None:
+        if main:
+            self.completed_at = time.time()
+        # A reply without a total still has to agree with later replies.
+        if self.issue not in (None, "missing_usage") or (not main and self.evidence is None):
+            return
+        result = object_fields(frame.get("result"))
+        reason = result.get("stopReason")
+        if "result" in frame and acp_prompt_stop(reason) is None:
+            self.issue = "invalid_usage"
+            return
+        # Keep only semantic evidence. Validate before comparison so booleans
+        # and floats cannot match integers, and absent fields stay absent.
+        usage = object_fields(result.get("usage"))
+        parts: dict[str, int] = {}
+        for key in ("totalTokens", "inputTokens", "cachedReadTokens", "cachedWriteTokens",
+                    "outputTokens", "thoughtTokens"):
+            if key in usage:
+                value = count(usage[key])
+                if value is None:
+                    self.issue = "invalid_usage"
+                    return
+                parts[key] = value
+        evidence = ("result" in frame, reason, parts)
+        if not main:
+            if self.evidence != evidence:
+                self.issue = "invalid_usage"
+            return
+        self.evidence = evidence
+        if "totalTokens" not in parts:
+            self.issue = "missing_usage"
+            return
+        self.sample = self._counts(parts)
+        if self.sample is None:
+            self.issue = "invalid_usage"
+
+    def _counts(self, parts: dict[str, int]) -> Measurement | None:
+        # AGY 1.6.4 reports disjoint input categories per prompt. Thought
+        # tokens are a subset of output, never another summand.
+        total = parts["totalTokens"]
+        ordinary, reads, writes = parts.get("inputTokens"), parts.get("cachedReadTokens"), parts.get("cachedWriteTokens")
+        output, thought = parts.get("outputTokens"), parts.get("thoughtTokens")
+        if output is not None and thought is not None and thought > output:
+            return None
+        minimum_output = output if output is not None else thought
+        if sum(n for n in (ordinary, reads, writes, minimum_output) if n is not None) > total:
+            return None
+        sample = Measurement(source_identity=self.source_identity, unit="prompt", model=self.model, total_tokens=total)
+        if ordinary is not None and reads is not None and writes is not None and output is not None:
+            if ordinary + reads + writes + output != total:
+                return None
+            sample = replace(sample, input_tokens=ordinary + reads + writes, output_tokens=output,
+                             cache_read_tokens=reads, cache_write_tokens=writes,
+                             reasoning_tokens=thought)
+        return sample
+
+
 @dataclass(frozen=True)
 class _SessionTarget:
     session_id: str
@@ -995,6 +1066,7 @@ class AntigravityDriver(RunDriver):
         self._forced_before_close = False
         self._stdout_eof_clean = False
         self._prompt_id: str | None = None
+        self._prompt_usage: _PromptUsage | None = None
         self._tail_response: _PromptResponse | None = None
         self._main_stop_reason: str | None = None
         self._terminal_stop_reason: str | None = None
@@ -1383,10 +1455,14 @@ class AntigravityDriver(RunDriver):
 
     def _replace_config(self, result: dict[str, Any]) -> None:
         self._config_options = _config_option_list(result)
+        current = self._configuration_values()
+        if self._prompt_id is not None and self._prompt_usage is not None:
+            if current is None or current["model"] != self._prompt_usage.model:
+                self._prompt_usage.model = None
         if self._steer_closed:
             return
         previous = self._steer_configuration
-        current = self._steer_configuration = self._configuration_values()
+        self._steer_configuration = current
         if current is None:
             self.invalidate_steering()
         elif previous is not None and current != previous:
@@ -1522,6 +1598,9 @@ class AntigravityDriver(RunDriver):
                 io.record_steering_failure("capability_missing")
                 raise
             agent = object_fields(response.get("agentInfo"))
+            # Only this peer version has been verified across successive
+            # prompts. Older peers can return a context snapshot in usage.
+            incremental_usage = agent.get("version") == "1.6.4"
             for field, attribute in (("name", "_agent_name"), ("version", "_agent_version")):
                 if isinstance(value := agent.get(field), str):
                     label = " ".join((safe_diagnostic(self._mask(value), limit=96) or "").split())
@@ -1699,6 +1778,15 @@ class AntigravityDriver(RunDriver):
 
         def mark_write() -> None:
             self._prompt_id = rpc_id
+            if not compact:
+                # Publish only simple model keys, never a peer-supplied
+                # address, free-form label or masked credential.
+                model_key = re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", model)
+                safe_model = model if model_key and self._mask(model) == model else None
+                # Native session IDs are opaque peer input. Keep only the
+                # stable digest needed to disambiguate the local RPC.
+                source = json.dumps(["antigravity-cli", _text_digest(identifier).hex(), rpc_id])
+                self._prompt_usage = _PromptUsage(source, safe_model, None if incremental_usage else "unverified_version")
             self._compact_may_have_written = compact
             self._resume_root_text_gap = False
             if io.needs_input_history_proof or io.verifies_handoff_input_group:
@@ -2316,6 +2404,8 @@ class AntigravityDriver(RunDriver):
         if self._session_id is None:
             return ParseOutput()
         if kind in COMPACTION_UPDATES:
+            if root and not replayed and self._prompt_usage is not None:
+                self._prompt_usage.issue = "ambiguous_prompt"
             if child is not None:
                 owner = self._compactions.bind_work(session, update, child.work, self._mask)
                 if owner is not None:
@@ -3556,6 +3646,12 @@ class AntigravityDriver(RunDriver):
             correlation = (self._connection.generation, obj["id"])
             steer = self._steers.get(correlation)
             main = obj["id"] == self._prompt_id
+            # The pending RPC is released on its first reply. The original
+            # input still identifies late replies through close and reader EOF.
+            opening = self._input
+            if (self._prompt_usage is not None and opening is not None
+                    and correlation == (opening.connection_generation, opening.rpc_id)):
+                self._prompt_usage.observe(obj, main=main)
             order = 0 if main else steer.evidence.write_order if steer is not None and steer.may_have_written else None
             if previous := self._steer_replies.get(correlation):
                 if previous.digest == _text_digest(json.dumps(obj, sort_keys=True)):
@@ -3729,10 +3825,23 @@ class AntigravityDriver(RunDriver):
         if self._replay_validation is not None and self._verified_history is None:
             self._replay_validation.cancel()
 
+    def _input_close_confirmed(self) -> bool:
+        if self._retirement_close_confirmed:
+            return True
+        replay = self._replay
+        if replay is None:
+            return False
+        # A private load starts only after the original close ACK. Its
+        # failure cannot undo that ACK for a single prompt. A joined group
+        # still needs replay verification to rule out a disputed refusal.
+        if replay.joined_inputs:
+            return replay.phase == "verified"
+        return replay.phase in ("closed", "loading", "verified")
+
     def retirement_escalated(self) -> None:
         # A signal handler can exit with code zero or reply after escalation.
         # Keep only a close already witnessed on the original connection.
-        if not self._retirement_close_confirmed and not (self._replay and self._replay.phase == "verified"):
+        if not self._input_close_confirmed():
             self._forced_before_close = True
 
     async def interrupt(self, io: DriverHost) -> None:
@@ -3780,6 +3889,14 @@ class AntigravityDriver(RunDriver):
         return events
 
     def connection_eof(self, io: DriverHost, *, clean: bool) -> ParseOutput:
+        output = self._finish_connection(io, clean=clean)
+        # Later resource cleanup can fail and add protocol diagnostics.
+        # Seal the observation only after the original parser finished.
+        if self._prompt_usage is not None:
+            self._prompt_usage.stream_complete = clean and io.protocol_stream_intact
+        return output
+
+    def _finish_connection(self, io: DriverHost, *, clean: bool) -> ParseOutput:
         self._stdout_eof_clean = clean
         io.restrict_mcp_input()
         if not self._steer_responses_sealed:
@@ -3843,8 +3960,34 @@ class AntigravityDriver(RunDriver):
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
 
+    def _record_prompt_usage(self) -> None:
+        # Consume once even on failed retirement. A failed private load can
+        # call finish_observations before the original reader reaches EOF.
+        usage, self._prompt_usage = self._prompt_usage, None
+        prompt, io = self._input, self._steer_host
+        if usage is None or prompt is None or io is None or self._written_steers:
+            return
+        # Without close capability only an unforced clean exit can seal observations.
+        closed = self._input_close_confirmed()
+        if self._capabilities is not None and not self._capabilities.close:
+            closed = io.process_exit_code == 0
+        if usage.issue != "invalid_usage" and (
+            not usage.stream_complete or not closed or self._forced_before_close
+            or not self._terminal_received or self._group_response_incomplete
+            or self._child_work_pending()
+        ):
+            usage.issue = "incomplete_prompt"
+        sample = usage.sample
+        if usage.issue is not None or sample is None:
+            sample = Measurement(unit="gap", source_identity=usage.source_identity,
+                                 scope=usage.issue or "incomplete_prompt")
+        event = HarnessEvent(type="model_measurement", raw={"completed_at": usage.completed_at or time.time()},
+                             measurement=sample)
+        io.record_measurement(event, request_id=prompt.input_id, attempt_id=prompt.attempt_id)
+
     async def close_observations(self, *, retired: bool) -> None:
         await self._finish_pending_responses()
+        self._record_prompt_usage()
         if not retired and self._input_proofs:
             await asyncio.wait(tuple(self._input_proofs))
 

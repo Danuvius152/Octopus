@@ -35,6 +35,7 @@ from server.storage_verification import verify_main
 from tests.agy_acp_support import (
     BACKEND,
     NATIVE_SESSION,
+    _attempt_metrics,
     _conversation,
     _events,
     _send,
@@ -965,7 +966,7 @@ async def test_acp_failed_retirement_closes_cards_before_waiting_on_publication(
                 force_failure.set()
                 await asyncio.wait_for(cleanup_failed.wait(), 4)
                 assert not release_publication.is_set()
-                assert not [event for event in metrics if event.kind == "antigravity_attempt"]
+                assert not _attempt_metrics(metrics)
                 detail, = diagnostics
                 assert detail["owner_failed"] and detail["resource_state"] == "failed"
                 assert detail["request_id"] == started["request_id"]
@@ -1048,7 +1049,7 @@ async def test_acp_retirement_preserves_deadline_at_close(
         acp_deadline_clock.offset = execution.attempt.clock.idle_deadline + 1 - time.monotonic()
         owner.wake()
         def attempts():
-            return [event for event in samples if event.kind == "antigravity_attempt" and event.session_id == sid]
+            return _attempt_metrics(samples, sid)
 
         if retirement_fails:
             await asyncio.wait_for(failed.wait(), 4)
@@ -1243,7 +1244,7 @@ async def test_acp_deadline_reason_survives_late_eof_and_retirement(
             assert (detail["error_code"], detail["end_reason"], detail["timeout_limit_seconds"]) == expected
         elif stop_on_open_attempt:
             await asyncio.wait_for(asyncio.shield(owner.resource_cleanup), 4)
-            sample, = [event for event in samples if event.kind == "antigravity_attempt" and event.session_id == sid]
+            sample, = _attempt_metrics(samples, sid)
             assert sample.error_code == sample.detail["end_reason"] == "session_owner_failed"
             assert sample.detail["resource_state"] == "proven" and sample.detail["timeout_limit_seconds"] is None
         else:
@@ -1296,7 +1297,7 @@ async def test_acp_owner_failure_reports_original_resource_retirement(acp_instal
         owner.task.cancel()
         try:
             await asyncio.wait_for(working.wait(), 3)
-            assert not [event for event in metrics if event.kind == "antigravity_attempt"]
+            assert not _attempt_metrics(metrics)
             if resource_state == "proven":
                 paused = (await client.get(f"/api/sessions/{sid}")).json()["dispatch_state"]
                 assert paused["paused"]
@@ -1306,7 +1307,7 @@ async def test_acp_owner_failure_reports_original_resource_retirement(acp_instal
         finally:
             release.set()
             await asyncio.wait_for(asyncio.shield(owner.resource_cleanup), 3)
-        samples = [event.detail for event in metrics if event.kind == "antigravity_attempt"]
+        samples = [event.detail for event in _attempt_metrics(metrics)]
         if resource_state == "proven":
             assert not diagnostics
             detail, = samples

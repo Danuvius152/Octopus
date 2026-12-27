@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from ..backend_metadata import CredentialStyle
 from ..submission_models import NativeInputTransport, ResumeInputProof
+from ..usage.measurement import UsageBinding
 from .events import HarnessCredential, HarnessEvent
 from .fork import ForkCleanup, ForkCopy
 from .login import LoginDriver
@@ -183,6 +184,7 @@ class ExecutionBinding:
     identity: Hashable
     verify: Callable[[str, str], None]
     executable: PreparedExecutable
+    usage: UsageBinding | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass

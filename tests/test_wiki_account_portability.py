@@ -4,7 +4,7 @@ import hashlib
 import os
 import sqlite3
 import zipfile
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pytest
@@ -296,6 +296,139 @@ async def transferable_wiki(tmp_path, monkeypatch):
     return await _make_transferable_wiki(tmp_path, monkeypatch)
 
 
+@pytest.mark.parametrize("late", [False, True])
+async def test_export_needs_readable_registrations_across_accounts(transferable_wiki, tmp_path, monkeypatch, late):
+    home, config, _, _, state, _ = transferable_wiki
+    db = Database(config.db_path)
+    await db.initialize()
+    try:
+        neighbor, _ = await create_account(db, username="neighbor")
+    finally:
+        await db.close()
+    registration = state / "config.json"
+    original = registration.read_bytes()
+    read = Path.read_text
+    paused = False
+
+    def restricted(path, *args, **kwargs):
+        if path == registration and (not late or paused):
+            raise PermissionError("registration unreadable")
+        return read(path, *args, **kwargs)
+
+    @contextmanager
+    def pause():
+        nonlocal paused
+        paused = True
+        yield
+
+    archive = tmp_path / "neighbor.zip"
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", restricted)
+        with pytest.raises(ValueError, match="Wiki registration"):
+            export_account(config, neighbor["id"], archive, home=home, pause=pause())
+    assert paused == late
+    assert not archive.exists() and registration.read_bytes() == original
+    export_account(config, neighbor["id"], archive, home=home)
+
+
+async def test_metrics_require_resolvable_vault_even_for_another_account(transferable_wiki, tmp_path, monkeypatch):
+    from server.monitor.files import installed_metrics_path
+
+    home, config, _, vault, _, _ = transferable_wiki
+    database = Database(config.db_path)
+    await database.initialize()
+    try:
+        neighbor, _ = await create_account(database, username="neighbor")
+    finally:
+        await database.close()
+    vault.rename(home / "offline")
+    assert installed_metrics_path(config) == Path(config.metrics_db_path)
+    original = Path.lstat
+
+    def deny(path):
+        if path == vault:
+            raise PermissionError("Cannot inspect registered root")
+        return original(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "lstat", deny)
+        with pytest.raises(PermissionError, match="registered root"):
+            installed_metrics_path(config)
+    vault.symlink_to(vault)
+    archive = tmp_path / "neighbor.zip"
+    with pytest.raises(OSError):
+        installed_metrics_path(config)
+    with pytest.raises(OSError):
+        export_account(config, neighbor["id"], archive, home=home)
+    assert not archive.exists() and vault.is_symlink()
+    vault.unlink()
+    export_account(config, neighbor["id"], archive, home=home)
+
+
+async def test_wiki_reopens_despite_unrelated_loop_in_accounts(transferable_wiki):
+    from server.monitor.files import installed_metrics_path
+
+    _, config, owner, vault, _, _ = transferable_wiki
+    loop = Path(config.users_root) / "unrelated"
+    loop.symlink_to(loop)
+    with pytest.raises(OSError):
+        installed_metrics_path(config)
+    registry = WikiRegistry()
+    try:
+        store = registry.store(owner["id"])
+        assert store.root == vault
+        assert store.read("original.md")["revision"]
+    finally:
+        registry.close()
+    assert loop.is_symlink()
+
+
+async def test_export_respects_other_accounts_missing_registered_vault(transferable_wiki, tmp_path):
+    home, config, owner, _, _, _ = transferable_wiki
+    database = Database(config.db_path)
+    await database.initialize()
+    try:
+        neighbor, _ = await create_account(database, username="neighbor")
+        agent = await database.get_system_agent(neighbor["id"])
+    finally:
+        await database.close()
+    vault = home / "past.db-wal"
+    vault.mkdir()
+    registry = WikiRegistry()
+    try:
+        registry.configure(neighbor["id"], vault, agent["id"])
+    finally:
+        registry.close()
+    vault.rename(home / "offline")
+    config.metrics_db_path = str(home / "past.db")
+    archive = tmp_path / "refused.zip"
+    with pytest.raises(ValueError, match="registered Wiki"):
+        export_account(config, owner["id"], archive, home=home)
+    assert not archive.exists() and not vault.exists()
+
+
+@pytest.mark.parametrize("location", ["application", "wiki"])
+async def test_export_rejects_metrics_in_registered_roots(transferable_wiki, tmp_path, location):
+    home, config, owner, vault, _, _ = transferable_wiki
+    app = home / "external-app"
+    app.mkdir()
+    (app / "index.html").write_text("portable")
+    database = Database(config.db_path)
+    await database.initialize()
+    try:
+        await database.save_application(app_id="app", name="App", app_dir=str(app), status="ready",
+                                        created_at="time", updated_at="time", user_id=owner["id"])
+    finally:
+        await database.close()
+    root = app if location == "application" else vault
+    config.metrics_db_path = str(root / "metrics.db")
+    archive = tmp_path / "account.zip"
+    with pytest.raises(ValueError, match="metrics"):
+        export_account(config, owner["id"], archive, home=home)
+    assert not archive.exists()
+    assert (app / "index.html").read_text() == "portable"
+
+
 async def test_html_receipt_survives_transfer_but_continuation_and_old_reader_do_not(
     transferable_wiki, tmp_path, monkeypatch,
 ):
@@ -560,6 +693,20 @@ async def test_rejected_proposal_survives_collection_and_transfer(transferable_w
                                     (change["id"],)).fetchone()) == (0, 0)
     finally:
         registry.close()
+
+
+async def test_export_rejects_metrics_alias_in_retained_wiki_history(transferable_wiki, tmp_path):
+    home, config, owner, _, state, receipt = transferable_wiki
+    blob = state / "blobs" / receipt["revision"]
+    original = blob.read_bytes()
+    metrics = Path(config.metrics_db_path)
+    blob.rename(metrics)
+    blob.symlink_to(metrics)
+    archive = tmp_path / "refused.zip"
+    with pytest.raises(ValueError, match="metrics"):
+        export_account(config, owner["id"], archive, home=home)
+    assert not archive.exists()
+    assert blob.is_symlink() and metrics.read_bytes() == original
 
 
 async def test_export_rejects_corrupt_retained_wiki_history(transferable_wiki, tmp_path):
@@ -1472,6 +1619,7 @@ async def test_account_round_trip_allows_custom_layout_and_default_equals_accoun
     config = base.model_copy(update={
         "users_root": str(users_root),
         "db_path": str(db_path),
+        "metrics_db_path": str(db_path.with_name("main.db.metrics")),
         "master_key_file": str(key_file),
     })
     for name, value in config.model_dump().items():
@@ -1500,6 +1648,8 @@ async def test_account_round_trip_allows_custom_layout_and_default_equals_accoun
     target = tmp_path / "target"
     restored = import_account(archive, home=target)
     assert Path(restored.wiki_dir) == target / account_wiki.relative_to(home)
+    assert Path(restored.metrics_db_path) == target / "custom-data" / "main.db.metrics"
+    assert not Path(restored.metrics_db_path).exists()
     assert (target / "custom-vault" / "doc.md").read_text() == "# Custom layout\n"
 
 

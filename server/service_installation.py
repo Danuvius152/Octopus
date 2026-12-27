@@ -66,8 +66,11 @@ class AntigravityHomePaths:
                 or any(path in component.parents for component in self.components))
 
 
-def _trace_antigravity_path(path: Path, components: set[Path]) -> Path:
-    """Keep names visited before `..`, including components reserved by dangling links."""
+def _trace_storage_path(path: Path, components: set[Path] | None = None) -> Path:
+    """Resolve through missing names, propagating every other lookup error.
+
+    Host login protection also needs every component visited before `..`.
+    """
     active: set[Path] = set()
 
     def walk(target: str, parent: Path) -> tuple[Path, bool]:
@@ -85,7 +88,8 @@ def _trace_antigravity_path(path: Path, components: set[Path]) -> Path:
                 parent = parent.parent
                 continue
             component = parent / part
-            components.add(component)
+            if components is not None:
+                components.add(component)
             try:
                 mode = component.lstat().st_mode
             except FileNotFoundError:
@@ -95,7 +99,7 @@ def _trace_antigravity_path(path: Path, components: set[Path]) -> Path:
                 continue
             if stat.S_ISLNK(mode):
                 if component in active:
-                    raise RuntimeError(f"Symlink loop at {component}")
+                    raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), component)
                 active.add(component)
                 parent, can_traverse = walk(os.readlink(component), parent)
                 active.remove(component)
@@ -103,7 +107,7 @@ def _trace_antigravity_path(path: Path, components: set[Path]) -> Path:
                 parent, can_traverse = component, stat.S_ISDIR(mode)
         return parent, can_traverse
 
-    resolved, _ = walk(str(path), Path("/"))
+    resolved, _ = walk(str(path.absolute()), Path("/"))
     return resolved
 
 
@@ -115,7 +119,7 @@ def antigravity_home_paths(home: Path | None = None) -> AntigravityHomePaths:
     components: set[Path] = set()
     for path in paths:
         try:
-            roots.add(_trace_antigravity_path(path, components))
+            roots.add(_trace_storage_path(path, components))
         except (OSError, RuntimeError) as error:
             raise InstallationError(f"Cannot resolve the host Antigravity home: {path}") from error
     return AntigravityHomePaths(frozenset(roots), frozenset(components))
@@ -136,8 +140,12 @@ def _paths(config: Settings) -> dict[str, str]:
     paths = {
         name: str(Path(getattr(config, name)).expanduser().resolve())
         for name in (*_DIRECTORIES, *_FILES)
-        if name not in _FILES or getattr(config, name) != ":memory:"
+        if name != "metrics_db_path" and (name not in _FILES or getattr(config, name) != ":memory:")
     }
+    if config.metrics_db_path != ":memory:":
+        # Keep checking ownership even on Python 3.12, where Path.resolve()
+        # raises on a loop before the optional metrics store can reject it.
+        paths["metrics_db_path"] = os.path.realpath(Path(config.metrics_db_path).expanduser())
     paths.update({name: str(Path(os.environ.get(variable) or Path.home() / default).expanduser().resolve())
                   for name, (variable, default) in _PROVIDER_HOMES.items()})
     return paths
@@ -444,32 +452,50 @@ def _claim_vault(config: Settings, root: Path, state: Path, target: Path | None,
 
 
 
-def _wiki_registration_candidates(config: Settings) -> Iterator[Path]:
+def _wiki_registration_candidates(config: Settings, *, require_verified: bool = False) -> Iterator[Path]:
     yield Path(config.wiki_dir).expanduser()
     users = Path(config.users_root).expanduser()
-    if users.is_dir():
-        yield from (path / "wiki" for path in users.iterdir() if path.is_dir())
+    if not require_verified:
+        if users.is_dir():
+            yield from (path / "wiki" for path in users.iterdir() if path.is_dir())
+        return
+    try:
+        accounts = os.scandir(users)
+    except FileNotFoundError:
+        return
+    with accounts:
+        # Path.is_dir() can turn a permission error into a missing account.
+        yield from (Path(entry.path) / "wiki" for entry in accounts if entry.is_dir())
 
 
-def _registered_vaults(config: Settings):
+def _registered_vaults(config: Settings, *, require_verified: bool = False):
     from .wiki.protocols import read_registration
     from .wiki.store import WikiError
 
-    for state in _wiki_registration_candidates(config):
+    for state in _wiki_registration_candidates(config, require_verified=require_verified):
         file = state / "config.json"
-        if not file.is_file():
+        if require_verified:
+            # Only an absent registration releases the name. A missing vault
+            # still has a binding, and a failed read cannot prove separation.
+            try:
+                file.lstat()
+            except FileNotFoundError:
+                continue
+        elif not file.is_file():
             continue
         try:
             # A damaged ledger cannot release a valid historical root for a
             # different account. This discovery never opens a writer.
             value = read_registration(state, require_root=False, binding_only=True)
             root = Path(value["root"])
-        except WikiError:
+        except WikiError as error:
+            if require_verified:
+                raise ValueError("Cannot verify Wiki registration for metrics storage") from error
             # Registration diagnostics own malformed configuration. Do not
             # create a guessed vault or prevent the rest of the workbench booting.
             continue
         if root.is_absolute():
-            yield root.resolve(), state.resolve()
+            yield (_trace_storage_path(root) if require_verified else root.resolve()), state.resolve()
 
 
 def _overlaps(first: Path, second: Path) -> bool:

@@ -757,6 +757,28 @@ async def test_original_commit_survives_observer_cancellation_and_orders_later_d
             await asyncio.gather(waiting, return_exceptions=True)
 
 
+async def test_publication_seals_new_readers_and_waits_for_original_exit(client, authorization_barrier):
+    from server.harness import HarnessOneshotError
+
+    login = await start_controlled(*client, True)
+    manager = codex_login.codex_login_manager
+    proof = asyncio.get_running_loop().create_future()
+    manager.track_catalog_read(login.credential_id, proof)
+    try:
+        Path(login._login_home, "authorize").touch()
+        async with asyncio.timeout(3):
+            while login.phase == codex_login.CodexLoginPhase.authorizing:
+                await asyncio.sleep(.01)
+        with pytest.raises(HarnessOneshotError):
+            manager.require_catalog_login(login.credential_id)
+        assert json.loads(Path(login.codex_home, "auth.json").read_text())["tokens"]["access_token"] == "old"
+    finally:
+        proof.set_result(None)
+        await asyncio.wait_for(login._task, 3)
+    assert login.state == codex_login.CodexLoginState.success
+    assert manager.require_catalog_login(login.credential_id)
+
+
 async def test_known_metadata_rollback_restores_only_original_auth_and_keeps_native_history(client, authorization_barrier, monkeypatch):
     c, db = client
     login = await start_controlled(c, db, True)

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from ..session_operations import SteeringReason, SteeringStage
 from ..submission_models import AcpHistoryInstallation, NativeInputEvidence
+from ..usage.measurement import UsageBinding
 from .events import HarnessEvent, NativeFramePosition, NativeQuestionRef
 
 if TYPE_CHECKING:
@@ -35,6 +36,7 @@ class ObservationBinding:
 
     connection: HostConnection
     identity: tuple[str, str] | None
+    usage: UsageBinding | None = field(default=None, kw_only=True)
 
 
 @dataclass(eq=False)
@@ -246,7 +248,7 @@ class DriverHost(Protocol):
     async def emit_event(self, event: HarnessEvent) -> None: ...
 
     def record_measurement(self, event: HarnessEvent, *, request_id: str, attempt_id: str,
-                           include_attempt_clock: bool = False) -> None: ...
+                           include_attempt_clock: bool = False, origin: ObservationBinding | None = None) -> None: ...
 
     def format_exception(self, error: BaseException) -> str: ...
 

@@ -19,6 +19,7 @@ from server.sessions.client_submissions import submission_status, submit_client_
 from server.sessions.handoff import begin_ticket_batch
 from tests import native_app_server as native_tests
 from tests.native_app_server import active_root, wait_until
+from tests.request_metrics import outcomes as outcomes
 from tests.session_runtime import wait_dispatch_idle
 from tests.websocket_client import connection, receipt_frame
 
@@ -196,7 +197,7 @@ async def test_failed_codex_owner_recovers_both_original_receipts(native_runtime
 
     entered, release = asyncio.Event(), asyncio.Event()
     record_terminal, commit = database.record_terminal, database.conn.commit
-    transaction, read_terminal = database.transaction, database.get_committed_terminal
+    transaction, read_terminal = database.transaction, database.get_terminal_record
     complete_submission = database.complete_client_submission
     committing_root = False
     busy_reads = 0
@@ -320,7 +321,7 @@ async def test_failed_codex_owner_recovers_both_original_receipts(native_runtime
     if lock == "many_steers":
         monkeypatch.setattr(database, "complete_client_submission", confirm_slowly)
     elif not paused and lock != "none":
-        monkeypatch.setattr(database, "get_committed_terminal", read_after_lock_timeout)
+        monkeypatch.setattr(database, "get_terminal_record", read_after_lock_timeout)
     if lock == "newer_before_projection":
         monkeypatch.setattr(database, "project_application_terminal", admit_before_projection)
     try:
@@ -394,6 +395,40 @@ async def test_failed_codex_owner_recovers_both_original_receipts(native_runtime
         apps.shutdown()
     await asyncio.wait_for(asyncio.shield(owner.cleanup), 3)
     database.health.require_healthy()
+
+
+async def test_rejected_steer_withdrawal_survives_lost_ack(native_runtime, tmp_path, monkeypatch, outcomes):
+    from server.sessions.owner import SessionOwnerUnavailable
+
+    manager, database, session, mode, starts, _ = native_runtime
+    mode[0] = "steer_reject"
+    await active_root(native_runtime, tmp_path)
+    correction = await submit_client_message(manager, session.id, "Rejected correction", [], "rejected", wiki_mode=None)
+    request_id = correction["request_id"]
+    assert correction["disposition"] == "steered"
+
+    async def requeued():
+        return any(item["request_id"] == request_id for item in manager.dispatch_snapshot(session.id)["items"])
+
+    await wait_until(requeued)
+    complete = database.complete_client_submission
+
+    async def lose_confirmation(sid, original, **kwargs):
+        state = await complete(sid, original, **kwargs)
+        if original == request_id:
+            assert state == "withdrawn"
+            raise RuntimeError("withdrawal confirmation lost")
+        return state
+
+    monkeypatch.setattr(database, "complete_client_submission", lose_confirmation)
+    with pytest.raises(SessionOwnerUnavailable):
+        await manager.cancel_request(session.id, request_id)
+    await manager.drain_turns()
+    row = await database.get_submission_for_request(session.id, request_id)
+    assert (row["execution_state"], row["delivery_state"]) == ("withdrawn", "none")
+    assert [item["state"] for item in row["native_inputs"]] == ["rejected"]
+    assert len(starts) == 1 and not session._pending_queue
+    assert [r.outcome for r in outcomes if r.request_id == request_id] == ["not_executed"]
 
 
 async def test_explicit_rejection_requeues_original_before_later_human_input(native_runtime, tmp_path):

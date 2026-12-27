@@ -24,6 +24,7 @@ from server.routers import applications as route
 from server.routers.auth import logout
 from server.users import UserManager, token_digest
 from server.wiki import app_bridge
+from server.wiki import history as wiki_history
 from server.wiki.registry import WikiRegistry, registry
 from server.wiki.store import WikiError
 from tests.app_proxy import application, paused_observer, write_backend
@@ -569,7 +570,8 @@ async def test_follower_exit_keeps_original_target_and_never_replays_mutation(br
             os.killpg(original.pid, signal.SIGKILL)
             await original.wait()
             replacement = await asyncio.start_server(stranger, "127.0.0.1", port)
-        await wait_until(lambda: not supervisor.drain_blockers())
+        # The backend use retires before the follower resumes from finish().
+        await wait_until(lambda: not supervisor.drain_blockers() and not app_bridge.drain_blockers())
         assert follower.done()
         assert original.returncode is not None
         assert received == []
@@ -637,7 +639,7 @@ async def test_sync_mutation_retains_only_unconfirmed_cleanup(sapphire, monkeypa
     write_backend(directory, "import http.server,os; http.server.HTTPServer(('127.0.0.1',int(os.environ['PORT'])),http.server.BaseHTTPRequestHandler).serve_forever()")
     journal = history.state / "external-change.json"
     document = history.store.path("note.md")
-    real_read = Path.read_bytes
+    real_read = wiki_history._history_bytes
     real_client = httpx.AsyncClient
     dispatched = close_attempted = False
     original_use = failed_cleanup = None
@@ -675,7 +677,7 @@ async def test_sync_mutation_retains_only_unconfirmed_cleanup(sapphire, monkeypa
 
     monkeypatch.setattr(route, "backend_supervisor", supervisor)
     monkeypatch.setattr(route, "_application_for_request", authorized)
-    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(wiki_history, "_history_bytes", read_bytes)
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: real_client(transport=Transport(backend), **kwargs))
     try:
         with pytest.raises(OSError, match=f"{failure} unconfirmed"):

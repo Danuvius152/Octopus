@@ -226,15 +226,14 @@ def observe_model_measurements(monkeypatch, probe):
     monkeypatch.setattr(probe.manager, "_handle_result_event", record_usage)
     original = HarnessRun.record_measurement
 
-    def record(run, event, *, request_id, attempt_id, include_attempt_clock=False):
+    def record(run, event, *, request_id, attempt_id, **kwargs):
         if (run._config.session_id == probe.last_session_id and event.type == 'model_measurement'
                 and event.raw.get('kind') in {'codex_response', 'codex_native_usage', 'codex_run'}):
             probe.model_observations.append({
                 **deepcopy(event.raw), 'session_id': run._config.session_id, 'request_id': request_id,
                 'attempt_id': attempt_id, 'run': run.run_lease_id, 'work_id': run.work_id,
             })
-        return original(run, event, request_id=request_id, attempt_id=attempt_id,
-                        include_attempt_clock=include_attempt_clock)
+        return original(run, event, request_id=request_id, attempt_id=attempt_id, **kwargs)
 
     monkeypatch.setattr(HarnessRun, 'record_measurement', record)
 

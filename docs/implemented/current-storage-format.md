@@ -66,12 +66,60 @@ receipt、正文、来源、当前任务或未决效果。实际清理另受当�
 | Private/shared memory, owned keys and credentials | `agent_memory.py`, `crypto.py`, credential stores | Account transfer preserves supported stable relationships and rewraps owned secrets |
 | App code / `.data` / `.runtime` | `applications.py`, `app_backends.py` | Code and data have distinct lifetimes; dependencies are rebuildable, runtime logs are diagnostic |
 | Chats, input receipts, BG/delegation history and provider transcripts | Their domain owners and provider homes | Complete backup includes configured roots; account transfer excludes execution history |
-| Monitor metrics | `server/monitor/` | Separate bounded store, not input or execution authority |
+| [Instance metrics](#instance-metrics) | `server/monitor/`, `server/usage/` | Bounded observations with independent retention and no execution authority |
 | Process handles, callbacks, capacity claims and browser drafts | Original process or browser lifetime | Not restored as pending execution or permission |
 
 The exact collection and exclusions are maintained in
 [backup and account transfer](../backup-and-migrate.md#account-export-and-import).
 Archive affects visibility; it is not a uniform age-based data deletion policy.
+
+## Instance metrics
+
+Keep `OCTOPUS_METRICS_DB_PATH` (default `octopus-metrics.db`) directly in
+the main database's physical parent directory. The database, `-wal`, `-shm`
+and `-journal` must each be absent or regular files with a single link. Even
+a dangling symlink occupies its name. Keep these paths separate from the
+primary SQLite family, keys, environment and control files, ownership markers,
+account and application data and registered Wiki vaults. Custom application
+storage also counts. The default working directory may be the installation
+directory itself. Public file readers check the opened object and reject
+metrics aliases. See [account migration](../backup-and-migrate.md#contents-and-exclusions).
+
+The installation and main database checks still govern startup. Once they
+pass, an unsafe metrics layout disables collection and file-backed reports.
+The service logs the cause and leaves the files in place. Failed metrics
+initialization, upgrade or startup pruning also disables collection without
+blocking login or chat. Independently readable diagnostic history can remain
+available. The health endpoint can still report current service state.
+
+The separate WAL database keeps diagnostic `events` and `samples`. Three
+SQLite STRICT tables support [personal usage and instance health](codex-performance-monitor.md).
+
+| Table | Identity and retained facts |
+| --- | --- |
+| `store_meta` | Singleton schema version, first successful enablement time (`enabled_at`) and monotonic pruning cutoff (`pruned_before`) |
+| `usage_observations` | Unique `source_identity`, original attribution, completion time, unit, counts, clocks and frozen price evidence. Indexed by account and completion time. `cost_nanousd` stores integer billionths of a dollar. |
+| `request_outcomes` | Unique session and request pair, backend if known, outcome, failure category, completion time, time basis and valid duration if known |
+
+Schema setup, first enablement and startup pruning commit together. Existing
+diagnostic records retain their meaning. No old rows acquire personal ownership
+by looking up current sessions. An ordinary restart preserves enablement.
+A fresh store establishes its own start even before its first measurement.
+Quota snapshots live only in the service process.
+
+A single connection lock serializes startup, batch writes, pruning and final
+drain through transaction settlement. Producers enqueue without waiting.
+A batch commits events, samples and typed observations together. A duplicate
+identity keeps its original attribution and price. A replayed result cannot
+add new model items to a stored group. Roll back failed writes before reuse.
+An uncertain commit or untrusted connection requires isolation. Process loss
+or queue overflow can leave gaps. Metrics never replay business work.
+
+A read-only transaction gives each report one committed snapshot. Queries
+apply `OCTOPUS_METRICS_RETENTION_DAYS` immediately (default 30 days) and
+respect the last committed pruning cutoff. Startup and periodic sweeps remove
+expired observations and their pricing together. Increasing retention cannot
+recover a pruned interval. Usage and request summaries also respect enablement.
 
 ## Current field representations
 
@@ -836,12 +884,6 @@ provides no new native acceptance proof. See
 
 The [Compact result contract](#retained-compact-results) describes inspection of
 retained native maintenance outcomes.
-
-Passive Monitor records use the existing separate bounded metrics store and its
-JSON detail fields. Native phases, response scope, provider snapshots and Owner
-clock projections do not add a main-database column or alter the main format. They do
-not restore input or execution authority. Their collection and deduplication
-contract belongs to [Monitor](codex-performance-monitor.md).
 
 App Server outcomes contain nullable `final_answer` and `native_status` within
 existing result-message JSON. A versioned `final_answer` contains the original

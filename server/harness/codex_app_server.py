@@ -15,7 +15,7 @@ import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from ..context_models import (
@@ -450,7 +450,8 @@ class AppServerDriver(RunDriver):
             # This disposable join buffer never accepts work or delays business
             # output. Unassociated measurements become diagnostic only when the
             # original finite collection ends; capacity loss stays explicit.
-            size = len(json.dumps(event.raw, ensure_ascii=False).encode())
+            metadata = (event.raw, vars(event.measurement)) if event.measurement is not None else event.raw
+            size = len(json.dumps(metadata, ensure_ascii=False).encode())
             if (len(self._pending_measurements) >= _METRICS_PENDING_COUNT
                     or self._pending_measurement_bytes + size > _METRICS_PENDING_BYTES):
                 self._metrics_capacity_drops += 1
@@ -472,6 +473,8 @@ class AppServerDriver(RunDriver):
     def _publish_measurement(self, event: HarnessEvent, scope: str) -> None:
         assert self._io is not None and self._input is not None and event.raw is not None
         event.raw.update(root_thread_id=self._input.thread_id, root_turn_id=self._input.turn_id, scope=scope)
+        if event.measurement is not None:
+            event.measurement = replace(event.measurement, scope=scope) if scope in {"root", "child"} else None
         self._io.record_measurement(event, request_id=self._input.input_id, attempt_id=self._input.attempt_id)
 
     def _flush_measurements(self, *, final: bool = False) -> None:

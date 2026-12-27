@@ -14,7 +14,6 @@ import uvicorn
 from fastapi import Depends, FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from fastapi.staticfiles import StaticFiles
 from starlette._utils import get_route_path
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.middleware.gzip import GZipMiddleware
@@ -46,6 +45,7 @@ from .monitor import Event as _MonEvent
 from .monitor import MetricsStore
 from .monitor import record as _mon_record
 from .monitor import sampler as metrics_sampler
+from .monitor.files import installed_metrics_path
 from .notifiers import notifier_manager
 from .routers import (
     agents,
@@ -65,7 +65,9 @@ from .routers import auth as auth_router
 from .routers import bg_tasks as bg_tasks_router
 from .routers import delegations as delegations_router
 from .routers import monitor as monitor_router
+from .routers import usage as usage_router
 from .routers import wiki as wiki_router
+from .routers.file_response import CheckedStaticFiles
 from .runtime_record_reads import RuntimeRecordError
 from .scheduler import ScheduleRegistrationError, ScheduleRunner
 from .service_health import ServiceHealth
@@ -174,6 +176,8 @@ async def lifespan(app: FastAPI):
         applications_router.set_manager(application_manager)
         # Accounts. Bound like the other managers; `deps.current_user` resolves
         # every request's bearer through it (multi-tenancy.md §5.1).
+        from .usage.quotas import Quotas
+        app.state.quotas = Quotas(db)
         deps.set_user_manager(UserManager(db, previous_writers_retired=installation.profile is not None))
         credentials.set_db(db)
         notifiers.set_db(db)
@@ -219,10 +223,16 @@ async def lifespan(app: FastAPI):
         # session (polish-2026-09.md §4 B1). Each one's session manager has to be
         # running before it will answer, and mounting does not start it, so they run
         # for the lifetime of the app.
-        metrics = MetricsStore(settings.metrics_db_path, settings.metrics_retention_days)
-        await metrics.initialize()
+        try:
+            path = await asyncio.to_thread(installed_metrics_path, settings)
+            metrics = MetricsStore(str(path), settings.metrics_retention_days)
+            await metrics.initialize()  # includes startup pruning in the upgrade transaction
+        except Exception:
+            logger.warning("Metrics unavailable, continuing without collection", exc_info=True)
+            if metrics is None:
+                metrics = MetricsStore(settings.metrics_db_path, settings.metrics_retention_days)
+            await metrics.stop()
         monitor_pkg.set_store(metrics)
-        await metrics.prune()  # honour retention on every boot, not only on a timer
 
         ready = asyncio.get_running_loop().create_future()
         mcp_owner = asyncio.create_task(_serve_mcp(app, ready, mcp_stop), name="mcp-lifespan")
@@ -340,6 +350,8 @@ async def _shutdown_service(db, started, schedule_runner, metrics, sampler_task,
             delegation_manager.shutdown()
         return
     owners = []
+    if quotas := getattr(app.state, "quotas", None):
+        owners.append(("subscription probes", quotas.shutdown()))
     if "sessions" in started:
         owners.extend((("session reaper", session_manager.stop_reaper()),
                        ("session execution", session_manager.drain_turns())))
@@ -591,6 +603,7 @@ app.add_middleware(
 
 app.include_router(agents.router)
 app.include_router(monitor_router.router)
+app.include_router(usage_router.router)
 app.include_router(applications_router.router)
 # /apps/{id}/… — the application itself. Registered before the SPA catch-all
 # mount so it wins the path (applications.md §3).
@@ -626,7 +639,9 @@ def _installation_blockers(request: Request) -> tuple[str, ...]:
     runner = getattr(request.app.state, "schedule_runner", None)
     connector_manager = getattr(request.app.state, "connector_manager", None)
     db = session_manager.db
+    quotas = getattr(request.app.state, "quotas", None)
     facts = (
+        ("quotas", quotas.drain_blockers() if quotas else ()),
         ("requests", () if gate is not None and gate.idle else ("HTTP response or WebSocket input",)),
         ("sessions", session_manager.drain_blockers()),
         ("background", bg_task_manager.drain_blockers()),
@@ -757,7 +772,7 @@ async def readiness(request: Request):
 _dist_dir = Path(__file__).resolve().parent.parent / "web" / "dist"
 app.add_middleware(InstallationAdmission)
 if _dist_dir.is_dir():
-    app.mount("/", StaticFiles(directory=str(_dist_dir), html=True), name="spa")
+    app.mount("/", CheckedStaticFiles(directory=str(_dist_dir), html=True), name="spa")
 
 
 def run():

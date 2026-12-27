@@ -21,6 +21,7 @@ from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
+from ..monitor.files import is_metrics_file
 from ..service_health import ServiceHealth
 from . import (
     catalog,
@@ -82,10 +83,18 @@ def require_document_bytes(raw: bytes, path: str) -> bytes:
     return raw
 
 
+def wiki_file_stat(fd: int) -> os.stat_result:
+    """Protect old instance files before reading content, including dir_fd opens."""
+    info = os.fstat(fd)
+    if is_metrics_file(Path(os.readlink(f"/proc/self/fd/{fd}")), info):
+        raise WikiError("Document unavailable", 404)
+    return info
+
+
 def read_document_bytes(path: Path, *, label: str | None = None) -> bytes:
     """One original handle, bounded even after a zero-size stat or growth."""
     with path.open("rb") as handle:
-        if os.fstat(handle.fileno()).st_size > MAX_DOCUMENT_BYTES:
+        if wiki_file_stat(handle.fileno()).st_size > MAX_DOCUMENT_BYTES:
             raise DocumentTooLarge(label or path.name)
         return require_document_bytes(handle.read(MAX_DOCUMENT_BYTES + 1), label or path.name)
 
@@ -94,7 +103,7 @@ def read_regular_document(path: Path | str, *, label: str, dir_fd: int | None = 
     """Observe a bounded regular file through one nonblocking handle."""
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     with os.fdopen(descriptor, "rb") as handle:
-        before = os.fstat(descriptor)
+        before = wiki_file_stat(descriptor)
         if not stat.S_ISREG(before.st_mode):
             raise WikiError("The target is not a regular file", 409)
         if before.st_size > MAX_DOCUMENT_BYTES:
@@ -240,6 +249,8 @@ def vault_path(root: Path, relative: str) -> Path:
             break
         if parent.is_symlink():
             raise WikiError("Symlink access is not supported", 404)
+    if is_metrics_file(target):
+        raise WikiError("Document unavailable", 404)
     return target
 
 def vault_read(function):

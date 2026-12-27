@@ -15,6 +15,7 @@ from server.sessions.owner_runtime import OwnerRuntime
 from server.sessions.runtime_types import QuotaExceeded
 from server.submission_models import InputRecoveryUnavailable, SubmissionConflict
 from tests.accounts import create_account
+from tests.request_metrics import outcomes as outcomes
 from tests.session_api import session_client, session_socket
 from tests.session_runtime import wait_dispatch_idle
 from tests.test_submission_recovery import runtime as runtime
@@ -271,6 +272,44 @@ async def test_flat_websocket_attachment_only_message_may_omit_content(runtime, 
     assert starts.qsize() == 1
 
 
+async def test_metrics_lookup_failure_preserves_ordinary_attachment_submission(runtime, tmp_path, monkeypatch):
+    from server.config import settings
+    from server.monitor import files
+
+    manager, _, session, _, starts, _ = runtime
+    private = tmp_path / "local.db"
+    private.write_bytes(b"instance only")
+    monkeypatch.setattr(settings, "metrics_db_path", str(private))
+    ordinary = save_upload(session.id, "ordinary.txt", b"document", user_id=session.user_id)
+    alias = save_upload(session.id, "alias.txt", b"placeholder", user_id=session.user_id)
+    alias.path.unlink()
+    alias.path.hardlink_to(private)
+    identity = files._file_identity
+
+    def unavailable(path):
+        if path == private:
+            raise PermissionError("metrics lookup denied")
+        return identity(path)
+
+    monkeypatch.setattr(files, "_file_identity", unavailable)
+    assert files.is_metrics_file(private)
+    assert files.is_metrics_file(alias.path)
+    assert not files.is_metrics_file(ordinary.path)
+    async with session_client(manager, session) as http:
+        for file in (alias, ordinary):
+            response = await http.post(f"/api/sessions/{session.id}/submissions", json={
+                "expected_backend": "codex", "client_request_id": file.id, "attachment_ids": [file.id],
+                "content": "Attached",
+            })
+            receipt = response.json()
+            if file == alias:
+                assert not receipt["accepted"] and receipt["code"] == "attachment_unavailable"
+            else:
+                assert receipt["accepted"]
+        await wait_dispatch_idle(manager, session.id)
+    assert starts.qsize() == 1
+
+
 async def test_attachment_unreadable_at_hash_is_refused_before_admission(runtime, monkeypatch):
     manager, db, session, _, starts, _ = runtime
     attachment = save_upload(session.id, "unreadable.txt", b"document", user_id=session.user_id)
@@ -475,7 +514,7 @@ async def test_owner_post_commit_failure_keeps_original_input_observable(runtime
     assert row["request_id"] == observed["request_id"]
 
 
-async def test_quota_refusal_has_its_own_code_and_does_not_reserve_the_input(runtime, monkeypatch):
+async def test_quota_refusal_has_its_own_code_and_does_not_reserve_the_input(runtime, monkeypatch, outcomes):
     manager, db, session, _, starts, _ = runtime
 
     async def quota(*args, **kwargs):
@@ -486,10 +525,21 @@ async def test_quota_refusal_has_its_own_code_and_does_not_reserve_the_input(run
         reply = await submit_client_message(manager, session.id, "Retry after quota", [], "quota", wiki_mode=None)
     assert reply["code"] == "quota_exceeded" and not reply["accepted"]
     assert await submission_status(manager, session.id, "quota") is None
+    assert not outcomes
     retried = await submit_client_message(manager, session.id, "Retry after quota", [], "quota", wiki_mode=None)
     assert retried["accepted"]
     await manager.await_session_execution(session.id, timeout=5)
     assert starts.qsize() == 1
+    for _ in range(2):
+        assert (await submission_status(manager, session.id, "quota"))["request_id"] == retried["request_id"]
+    assert await submission_status(manager, session.id, "missing") is None
+    other = await manager.create_session(session.agent_id, "Another session", session.working_dir, backend="codex")
+    second = await submit_client_message(manager, other.id, "Other request", [], "quota", wiki_mode=None)
+    await manager.await_session_execution(other.id, timeout=5)
+    assert [(r.session_id, r.request_id, r.outcome) for r in outcomes] == [
+        (session.id, retried["request_id"], "success"), (other.id, second["request_id"], "success"),
+    ]
+    assert starts.qsize() == 2
 
 
 @pytest.mark.parametrize("error,expected", [

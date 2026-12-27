@@ -16,6 +16,7 @@ from time import monotonic
 from typing import Literal
 
 from .application_resources import ApplicationDataRecord, data_dir_for
+from .monitor.files import is_metrics_file
 from .workspace import UserPaths
 
 # Hard cap. PDFs and screenshots are the realistic ceiling; 2 MiB
@@ -750,6 +751,8 @@ def load_safe_file(
                 opened_fd = stream.fileno()
                 if not _has_path(opened_fd, resolved) or not _has_path(parent_fd, resolved.parent):
                     raise FileChanged(_FILE_PATH_CHANGED)
+                if is_metrics_file(resolved, info):
+                    raise FileNotFound("File not found.")
                 parent_stat = os.fstat(parent_fd)
                 if canonical_path_id is not None and (
                     str(relative) != requested or _path_id(root, resolved, root_stat, parent_stat) != canonical_path_id

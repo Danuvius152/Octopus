@@ -60,6 +60,15 @@ def cwd_source(root: Path) -> FileSources:
     return FileSources(cwd=root, directory_identities={root: root.stat()})
 
 
+def test_viewer_never_returns_metrics_bytes_via_a_document_alias(tmp_path, monkeypatch):
+    private = tmp_path / "metrics.db"
+    private.write_bytes(b"instance only")
+    monkeypatch.setattr(settings, "metrics_db_path", str(private))
+    (tmp_path / "alias.txt").hardlink_to(private)
+    with pytest.raises(FileNotFound):
+        load_safe_file(cwd_source(tmp_path), "alias.txt", read_content=True)
+
+
 def test_resolves_simple_relative_path(tmp_path):
     (tmp_path / "doc.md").write_text("# hi")
     r, _ = load_safe_file(cwd_source(tmp_path), "doc.md")

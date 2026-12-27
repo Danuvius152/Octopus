@@ -12,6 +12,7 @@ from server import fork_helpers
 from server.bg_tasks import BgTaskManager
 from server.config import settings
 from server.harness import HarnessRun
+from server.harness.codex_rpc import RPC_TIMEOUT as NATIVE_RPC_TIMEOUT
 from server.question_resolution import AnswerSource
 from server.routers.sessions import get_session, get_submission_status, submit_input
 from server.sessions import SessionManager
@@ -517,7 +518,7 @@ async def test_proven_rejected_steer_requeues_after_compact_in_original_order(na
     assert (await steer.wait()).outcome.status == "success"
 
 
-async def test_automatic_compaction_does_not_complete_pending_manual_request(queued_runtime):
+async def test_automatic_compaction_does_not_complete_pending_manual_request(queued_runtime, monkeypatch):
     runtime = queued_runtime
     manager, session = runtime.manager, runtime.session
     await (await manager.start_message(session.id, "Seed native history", wiki_mode=None)).wait()
@@ -536,6 +537,10 @@ async def test_automatic_compaction_does_not_complete_pending_manual_request(que
         ((e.get("context_state") or {}).get("invalidation") or {}).get("reason") == "compacted" for e in runtime.events))
     assert compact.completion is None and active.completion is None
     assert not any(context.operation == "compact" for context in runtime.starts)
+    if not runtime.claude:
+        # The queued manual start must commit its own proof. The fixture's
+        # short lost-ACK timer can expire during that commit under load.
+        monkeypatch.setattr("server.harness.codex_rpc.RPC_TIMEOUT", NATIVE_RPC_TIMEOUT)
     runtime.ready()
     runtime.finish_message(record, 2)
     await wait_dispatch_idle(manager, session.id)

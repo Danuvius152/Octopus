@@ -39,6 +39,7 @@ from ..context_models import (
 from ..diagnostics import header_secrets
 from ..runtime_records import ClaudeRecordSource
 from ..session_operations import CompactResult, NativeCompactCommand
+from .claude_usage import ClaudeUsage
 from .driver import InputDispatch, InputTarget, SteerNotAccepted, StreamJsonDriver
 from .driver_host import DriverHost, HostConnection, ObservationBinding
 from .events import (
@@ -311,6 +312,8 @@ class ClaudeDriver(StreamJsonDriver):
     def __init__(self, profile: RuntimeProfile, parser: EventParser | None = None) -> None:
         super().__init__(profile, parser if parser is not None else ClaudeEventParser())
         self._generation = str(uuid.uuid4())
+        self._usage = ClaudeUsage()
+        self._root_model: str | None = None
         self._session_id: str | None = None
         self._input_observations: dict[str, ObservationBinding | None] = {}
         self._source_observations: dict[ClaudeSourceKey, ObservationBinding | None] = {}
@@ -354,6 +357,7 @@ class ClaudeDriver(StreamJsonDriver):
 
     def begin_turn(self) -> None:
         super().begin_turn()
+        self._root_model = None
         self._observation = None
         self._opening_id = None
         self._history_opening = None
@@ -507,6 +511,7 @@ class ClaudeDriver(StreamJsonDriver):
         def written() -> None:
             if self._observation is None:
                 self._observation = observation
+                self._usage.open_input()
                 self._opening_id = input_id
                 self._history_opening = (input_id, text, self._history_working_dir)
             original = self._input_observations.get(input_id, self._observation)
@@ -640,8 +645,8 @@ class ClaudeDriver(StreamJsonDriver):
             claims.discard(None)
         return claims
 
-    def _is_held_observation(self, binding: ObservationBinding) -> bool:
-        return binding is not self._observation or self._opening_id is None
+    def _is_held_observation(self, binding: ObservationBinding | None) -> bool:
+        return self._opening_id is None or (binding is not None and binding is not self._observation)
 
     @staticmethod
     def _as_observation(out: ParseOutput, binding: ObservationBinding) -> ParseOutput:
@@ -671,10 +676,19 @@ class ClaudeDriver(StreamJsonDriver):
     ) -> None:
         if self._session_id is None or obj.get("session_id") != self._session_id:
             return
+        task = obj.get("type") == "system" and obj.get("subtype") in _TASK_SUBTYPES
+        if task and not out.events:
+            return
+        assistant = obj.get("type") == "assistant"
+        if assistant and self._is_held_observation(binding):
+            self._usage.observe_held_work(binding)
+        child_output = assistant and (obj.get("parent_tool_use_id") or obj.get("agent_id"))
+        if binding is None and (task or child_output):
+            self._usage.unbound_child_work(reused=self._has_bound_root_results)
         if binding is not None:
-            if obj.get("type") == "system" and obj.get("subtype") in _TASK_SUBTYPES:
-                if not out.events:
-                    return
+            if child_output and binding.identity:
+                self._usage.child_output(binding.identity, obj)
+            if task:
                 # A written input can prove a task after its Agent call has
                 # left the rolling window. Retain the merged tool binding too,
                 # so a later reuse cannot become its only recorded owner.
@@ -685,12 +699,22 @@ class ClaudeDriver(StreamJsonDriver):
                 if key[0] != "tool":
                     self._remember_source(key, binding)
         tool_binding = binding or (self._observation if self._opening_id is not None else None)
-        if tool_binding is not None:
-            for event in out.events:
-                if event.type == "tool_use" and event.tool_use_id:
-                    self._remember_source(("tool", "", event.tool_use_id), tool_binding)
-                    if event.tool_name in ("Agent", "Task") and tool_binding.identity:
-                        self._remember_source(("agent", tool_binding.identity[1], event.tool_use_id), tool_binding)
+        for event in out.events:
+            if event.type != "tool_use" or not event.tool_use_id:
+                continue
+            if tool_binding is not None:
+                self._remember_source(("tool", "", event.tool_use_id), tool_binding)
+            if event.tool_name in ("Agent", "Task"):
+                if tool_binding and tool_binding.identity:
+                    self._remember_source(("agent", tool_binding.identity[1], event.tool_use_id), tool_binding)
+                # Later blocks of a root message can omit the input UUID.
+                # receive() also resolves them by the already bound message ID.
+                # A child tool alias or the active input alone is insufficient.
+                root_block = assistant and not child_output and not self._is_held_observation(binding)
+                if binding and binding.identity and (root_block or self._supplied_inputs(obj)):
+                    self._usage.agent_call(binding.identity, event.tool_use_id)
+                else:
+                    self._usage.unbound_child_work(reused=self._has_bound_root_results)
 
     @property
     def _identity(self) -> tuple[str, str] | None:
@@ -719,6 +743,8 @@ class ClaudeDriver(StreamJsonDriver):
         model, mid, usage = message.get("model"), message.get("id"), message.get("usage")
         if not isinstance(model, str) or not model or model == "<synthetic>":
             return []
+        if model not in ("default", *self.profile.models):
+            self._root_model = model if self._root_model in (None, model) else ""
         mid = mid if isinstance(mid, str) and mid else None
         if mid is not None and mid in self._message_ids and self._last_message_id != mid:
             return []
@@ -812,15 +838,19 @@ class ClaudeDriver(StreamJsonDriver):
 
     def receive_frame(self, io: DriverHost, obj: dict[str, Any], *, raw: str | None = None) -> ParseOutput:
         previous = self.held_work
+        opening = self._opening_id
         out = self.receive(obj, connection=io.connection)
         if self.held_work != previous:
             io.steering_changed()
-        if not out.end_of_stream:
-            return out
-        if self._observation is not None:
+        if out.end_of_stream and self._observation is not None:
             # Seal the native arrival before spending collection time on display.
             hold = any(event.type == "result" and not event.is_error for event in out.events)
             io.finish_process_attempt(self._observation, hold=hold)
+        if (obj.get("type") == "result" and self._session_id and obj.get("session_id") == self._session_id
+                and obj.get("parent_tool_use_id") is None):
+            self._measure_result(io, obj, opening, out)
+        if not out.end_of_stream:
+            return out
         for event in out.events:
             if event.type == "error" and event.content:
                 # A rejected api_retry can arrive before the first input write.
@@ -834,6 +864,21 @@ class ClaudeDriver(StreamJsonDriver):
                 event.classification_text = ""
                 event.content = self._failure_diagnostic(io, obj)
         return out
+
+    def _measure_result(self, io: DriverHost, obj: dict[str, Any], opening: str | None, out: ParseOutput) -> None:
+        supplied = self._supplied_inputs(obj)
+        binding = None
+        if (out.end_of_stream and self._compact_command is None and opening and supplied
+                and opening in supplied and self._matches_input(obj) and obj.get("origin") is None):
+            binding = self._observation
+        elif (keys := self._source_keys(obj)):
+            # A held result may also be routed by an input ID alone. Require
+            # the independently admitted native run to agree with that route.
+            task = self._source_observations.get(keys[0])
+            if task is not None and out.observations.get(0) is task:
+                binding = task
+        if binding is not None:
+            self._usage.record(io, obj, binding, self._root_model or None)
 
     def _init_session(self, obj: dict[str, Any], supplied: set[str] | None) -> ParseOutput | None:
         sid = obj.get("session_id")
@@ -868,8 +913,12 @@ class ClaudeDriver(StreamJsonDriver):
         return self.parser.held_work if isinstance(self.parser, ClaudeEventParser) else None
 
     def _parse_task(self, obj: dict[str, Any], binding: ObservationBinding | None) -> ParseOutput:
-        out = cast(ClaudeEventParser, self.parser)._task_event(
-            obj["subtype"], obj, scope=binding, written_input=self._supplied_inputs(obj) is not None)
+        written = self._supplied_inputs(obj) is not None
+        out, task = cast(ClaudeEventParser, self.parser)._task_event(
+            obj["subtype"], obj, scope=binding, written_input=written)
+        if (task is not None and binding is not None and binding.identity
+                and self._session_id is not None and obj.get("session_id") == self._session_id):
+            self._usage.task_update(task, obj, held=self._is_held_observation(binding), written=written)
         # A competing start can contradict a pinned short ID even without a
         # session label. Mark the route ambiguous without needing another
         # replay slot. A progress update alone does not prove another start.
@@ -997,7 +1046,8 @@ class ClaudeDriver(StreamJsonDriver):
             run = obj.get("run_id")
             if (isinstance(run, str) and run and ("task_run", "", run) not in self._source_observations
                     and self.parser.competing_run(obj, run, binding)):
-                self._parse_task(obj, None)
+                out = self._parse_task(obj, None)
+                self._remember_output_sources(obj, keys, out, None)
                 return ParseOutput(activity=False)
         if kind == "user":
             return self._tool_results(obj, keys, binding, connection)
@@ -1261,7 +1311,8 @@ class ClaudeEventParser(EventParser):
             if subtype == "api_retry":
                 return self._api_retry(obj)
             if subtype in _TASK_SUBTYPES:
-                return self._task_event(subtype, obj)
+                out, _ = self._task_event(subtype, obj)
+                return out
             return ParseOutput()
 
         if kind == "stream_event":
@@ -1461,8 +1512,8 @@ class ClaudeEventParser(EventParser):
         self._tasks.append(task)
 
     def _task_event(self, subtype: str, obj: dict[str, Any], *, scope: ObservationBinding | None = None,
-                    written_input: bool = False) -> ParseOutput:
-        """`system/task_*` → one normalized `subagent` event.
+                    written_input: bool = False) -> tuple[ParseOutput, _ClaudeTask | None]:
+        """Return the normalized event and its admitted task, if any.
 
         The CLI reports a sub-agent in four shapes (started / progress /
         updated / notification), each partial. They are merged downstream; the
@@ -1471,7 +1522,7 @@ class ClaudeEventParser(EventParser):
         """
         task_id = str(obj.get("task_id") or "")
         if not task_id:
-            return ParseOutput()
+            return ParseOutput(), None
 
         run = obj.get("run_id")
         run_id = run if isinstance(run, str) and run else None
@@ -1482,14 +1533,14 @@ class ClaudeEventParser(EventParser):
         matches = [entry for entry in aliases if (run_id and entry.run == run_id)
                    or (tool_use_id and entry.tool == tool_use_id)]
         if len(matches) > 1:
-            return ParseOutput(activity=False)
+            return ParseOutput(activity=False), None
         known = matches[0] if matches else None
         if known is not None:
             if (run_id and known.run and known.run != run_id or
                     tool_use_id and known.tool and known.tool != tool_use_id):
-                return ParseOutput(activity=False)
+                return ParseOutput(activity=False), None
         elif aliases and not tool_use_id and aliases[0].ambiguous and subtype != "task_started":
-            return ParseOutput(activity=False)
+            return ParseOutput(activity=False), None
         elif len(aliases) == 1 and not aliases[0].ambiguous and (
             (not tool_use_id or not aliases[0].tool) and (not run_id or not aliases[0].run)
         ):
@@ -1502,17 +1553,17 @@ class ClaudeEventParser(EventParser):
         if known is not None and known.requires_run and not known.matches_run(
             run_id, tool_use_id, scope if written_input else None,
         ):
-            return ParseOutput(activity=False)
+            return ParseOutput(activity=False), None
         bound = bool(scope and scope.identity and isinstance(obj.get("task_id"), str))
         frame = _ClaudeTask(scope, task_id, run_id, tool_use_id)
         if scope is not None and scope.identity:
             if not self._can_claim_sources(
                 frame, known, starting=starting, written_input=written_input, has_aliases=bool(aliases),
             ):
-                return ParseOutput(activity=False)
+                return ParseOutput(activity=False), None
         if known is None:
             if aliases and not tool_use_id and not run_id:
-                return ParseOutput(activity=False)
+                return ParseOutput(activity=False), None
             # Eviction of one colliding task must not make the other unique.
             for entry in aliases:
                 entry.ambiguous = True
@@ -1590,7 +1641,7 @@ class ClaudeEventParser(EventParser):
         )
         return ParseOutput(
             events=[HarnessEvent(type="subagent", subagent=update, raw=obj, child_identity=child_identity)]
-        )
+        ), known
 
     def _api_retry(self, obj: dict[str, Any]) -> ParseOutput:
         """`system/api_retry` — the CLI retrying a failed API call itself.

@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { IconActivity, IconBolt, IconClock, IconSettings } from "@tabler/icons-react";
+import { IconActivity, IconBolt, IconChartBar, IconClock, IconSettings } from "@tabler/icons-react";
 import { useSessionStore } from "../stores/sessionStore";
 import { SidebarSectionHeader } from "./SidebarSectionHeader";
 import { nextRunLabel, schedules as scheduleList, selectNextScheduleRun } from "../lib/scheduleList";
@@ -8,7 +8,7 @@ import { rotationUnconfirmed } from "../lib/connectorInstallations";
 
 /** The MANAGE group — the system half of the sidebar.
  *
- * Three summary rows, each a link to a full page in the main area (the
+ * Each row links to a full page in the main area (the
  * console design moved these out of dialogs). The right-hand summary is the
  * point: it carries the count plus a health dot, so a lapsed credential or a
  * broken connector is visible from anywhere in the app without opening
@@ -104,6 +104,14 @@ export function SidebarManage() {
               />
             </>
           }
+        />
+        <ManageRow
+          icon={<IconChartBar size={14} />}
+          label="Usage"
+          className="btn-manage-usage"
+          active={mainView === "usage"}
+          onClick={() => openManage("usage")}
+          summary={null}
         />
         {/* Installation-wide operations belong to an identified administrator. */}
         {identity?.user_id && identity.is_admin && (

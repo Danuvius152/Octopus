@@ -1,17 +1,26 @@
-# Codex 性能与 Monitor 观测
+# Usage 个人用量与 Monitor 实例健康
 
-> **Status:** implemented — 被动用量与 TPS、原生根及子任务范围、Owner 计时与资源退休阶段。
+> **Status:** implemented — 个人用量与标价折算、响应级有效 TPS、订阅额度、实例健康和原生诊断。
 
 <a id="1-decision"></a>
 ## Passive observation
 
-Monitor compares ordinary Octopus Codex sessions using effective output TPS,
-including reasoning. It sends no benchmark requests. The metric uses a client
-response window; it does not expose a server decoder clock.
+**Usage** shows the signed-in account's measured consumption and current
+subscription windows. Administrators see their own history here too.
+**Monitor** shows instance health to administrators. Dedicated operator
+reports retain the detailed Codex diagnostics. The composer's
+[context sample](model-reasoning.md#上下文样本与配置绑定) describes the current
+root context independently of all three views.
 
-The composer's [context sample](model-reasoning.md#上下文样本与配置绑定) is a
-separate current-window observation. It neither replaces cumulative usage nor
-adds another counted model response, and Monitor totals do not feed the ring.
+During preparation, each attempt binds measurements to its account, Agent,
+backend, session, original request and attempt ID. HarnessRun routes sanitized
+measurements with that binding, including late output from a reused process. A native child belongs
+to its accepted execution. A delegated session accounts for its own work.
+Handling the return can incur new usage in the parent. Failed or interrupted
+work retains confirmed consumption. Retries can add new measurements, while
+replay, receipt reads, history copies and session deletion leave existing
+measurements intact. Metering cannot accept an input, extend an activity
+clock or decide a request result.
 
 <a id="2-formula"></a>
 ## Formula
@@ -21,12 +30,26 @@ response effective TPS = output tokens / client response window seconds
 window weighted TPS   = Σ timed response output tokens / Σ matching response seconds
 ```
 
-Provider output includes reasoning, answer and tool-call tokens. Input/cached-input tokens are excluded; reasoning is a subset of output and is never added again. Total input+output consumption is useful context, not the TPS numerator. Windows include input processing, queue/network delay and first-token waiting; tools, background execution and human pauses are outside them. Concurrent responses retain their own denominators, rather than dividing combined output by wall time.
+Provider output includes reasoning, answer and tool-call tokens. Count reasoning
+once and exclude input tokens, including cached input. Response windows include
+input processing, queue and network delay, and the wait for the first token.
+They exclude tool execution, background work and human pauses. Each concurrent
+response contributes its own duration to the denominator. Only Codex currently
+provides the response-level evidence needed for this calculation.
 
 <a id="4-collection-boundary"></a>
 ## Collection boundary
 
-Ordinary App Server attempts use one response-accounting source: the existing verified rollout observer in metadata-only mode. It checks native thread identity, file header, secure opening, inode continuity, freshness and bounded incremental reads. It starts at the existing file's EOF; a new thread's not-yet-created file can appear later, while disappearance after verification invalidates the source. Monitor never scans private logs on HTTP requests or backfills historical sessions. The parser projects only timestamps, record types, model/settings, usage and response identity; prompts, reasoning text, arguments and tool outputs are skipped and never persisted in the metrics store.
+### Codex
+
+Ordinary App Server attempts use the verified rollout observer in metadata-only
+mode for response accounting. It checks native thread identity, file header,
+secure opening, inode continuity and freshness. Bounded incremental reads start
+at the existing file's EOF. A new thread's file may appear later. Disappearance
+after verification invalidates the source. HTTP requests never scan private
+logs or backfill historical sessions. The parser extracts timestamps, record
+types, model settings, usage and response identity. It skips prompts, reasoning
+text, arguments and tool outputs.
 
 Only `token_usage_record` with a response identity supplies ordinary native response usage. Accounting uses the verified rollout records even when `rawResponse/completed` events are available, so cold resume does not depend on those events. `thread/tokenUsage/updated` separately retains selected counters from the provider's cumulative `total`, including history replay. It excludes `last` and the model context window. Snapshots are never summed into response usage or used to infer model-request counts. The [text worker](codex-backend.md#single-call-text-contract) runs outside ordinary App Server turns.
 
@@ -38,19 +61,93 @@ Rollout persistence can precede typed root/child acceptance. The Driver temporar
 
 Coverage means timed samples / observed response usage records, not every provider request on the host. Source availability, collection completeness and capacity loss are also reported, so missing observations are not presented as zero consumption. Observation drain and close share a one-second deadline; a late file worker closes its descriptor but cannot publish after invalidation. Optional read/close/finish failures cannot change the confirmed process-retirement result.
 
+### Claude Code
+
+For a result bound to an original input, the driver checks the native session,
+process generation, result UUID and result sequence. Use verified
+`model_usage_since_last_result` items once per result. Process-cumulative
+`modelUsage` and stream previews contribute no additional tokens. Only an item
+whose counts match the entire main loop can take
+the root's tier or cache creation split by lifetime. If increments
+cannot be established, retain the ordinary bound root result as **Main loop
+only**. A background notification requires a uniquely linked native task and
+an attributable increment. Local commands and zero-turn results are excluded.
+
+Total input includes uncached input, cache reads and cache creation. A result
+may supply whole-turn and first-output clocks separately. They cannot time an
+individual model response.
+
+### Antigravity CLI
+
+The ACP peer must report exactly `1.6.4` in `initialize.result.agentInfo.version`.
+Only that version has verified per-prompt increments across consecutive
+inputs. Other peers may report a context snapshot. A missing or different
+version records `unverified_version` even when the total looks valid. A row
+with only that issue and no measurements reports `unsupported`.
+
+For a verified peer, only the matching root `session/prompt` RPC result on
+the originating connection can supply usage. The driver waits within the
+normal closing interval to exclude conflicting replies, compaction and
+multi-input groups.
+Identical replay counts once. A resumed session can emit the previous
+`usage_update` before a new prompt. Such notifications, context size and child
+sessions supply no prompt increments. If this prompt's `usage.totalTokens`
+is valid and consistent with an incomplete breakdown, retain only the total.
+Add ordinary input and separate cache reads and writes only when
+disjoint. Thinking tokens already included in output contribute once. This
+unit has no response clock.
+
 <a id="5-persistence-and-queries"></a>
 ## Persistence and queries
 
-Sanitized `model_measurement` observations are internal; they bypass the necessary output queue and do not enter transcripts, WebSocket messages or liveness signals. The original HarnessRun writes through the existing bounded disposable Monitor sink with captured session/request/attempt/work/run identity and backend; this native path does not attach an agent ID. Slow or failing metering cannot fail the request. Separate response and native turn-latency records retain their proper scope. Unique response/turn identities make persistence idempotent; provider snapshots update their own identity instead of multiplying on replay.
+The [metrics store](current-storage-format.md#instance-metrics) commits
+idempotent observations asynchronously. Raw frames, credentials, prompts and
+tool content stay out of this store. The internal `model_measurement` path
+bypasses transcripts, WebSocket messages and business output queues. Optional
+measurement failures can reduce coverage without changing a request.
 
-`GET /api/monitor/codex` groups only by recorded model. It exposes weighted TPS, latest valid completed response TPS/time, observed and timed sample counts, timing coverage, output/reasoning usage and average **turn** TTFT. Unknown values remain null. The same window governs both weighted and latest values. Default UI window is 24h; existing 1h/7d/30d choices remain.
+### Personal usage
 
-`GET /api/monitor/codex_turns` exposes the latest 20 logical requests within the selected window, grouped by session/request/model, with matching weighted TPS, usage and recorded effort/tier. Retries sharing a request are combined without summing concurrent rates. `/overview` includes both reports. CLI supports `octopus monitor codex --since 24h` and `codex_turns`. All routes retain operator-only access and 30-day retention.
+`GET /api/usage/summary` takes an IANA time zone (`tz`), window, grouping and
+optional backend filter. Account identity comes from the bearer token. The
+routes reject extra or repeated query parameters and return `no-store`.
+Today, the default seven days and 30 days use local calendar boundaries
+including the current day. The rolling 24 hours use elapsed time. Intervals
+include the start and exclude the end. The effective start reflects enablement
+and retention. Hourly buckets for today and 24 hours preserve offset changes.
+Longer windows use local days.
+
+The overview includes all three backends. The filter affects trend and
+breakdown. Models group within backend. Stable Agent identities stay separate
+even with identical names. A complete current account lookup distinguishes
+deleted from unknown Agents. Turn-only clocks have no response model. Trend
+buckets sum tokens and priced amounts. Mixed-backend rows keep separate speeds.
+The latest valid response uses completion time and stable source order for ties.
+Cache read share divides summed read tokens by summed total input over the same
+paired records. A missing or zero denominator leaves the ratio unknown.
+
+Price each eligible observation once using the recorded model, actual tier,
+context band and applicable cache creation lifetimes. A requested Codex tier
+cannot establish a response tier. Where a standard rate applies without tier
+evidence, flag that portion as an estimate. The versioned catalog in
+`server/usage/pricing.py` records source and version at collection. Missing
+rates, conflicting counts and unresolved price bands or write splits leave the
+affected observations unpriced. Sum integer nanodollars before formatting.
+The API returns decimal strings. The UI rounds to at most six fractional
+digits and distinguishes estimates, incomplete coverage and unknown amounts.
+Public API equivalents exclude external tools and do not measure subscription
+charges or actual bills.
+
+### Operator diagnostics
+
+`GET /api/monitor/codex` groups only by recorded model. It exposes weighted TPS, latest valid completed response TPS/time, observed and timed sample counts, timing coverage, output/reasoning usage and average **turn** TTFT. Unknown values remain null. The same window governs both weighted and latest values. The reports support 1h, 24h, 7d and 30d windows.
+
+`GET /api/monitor/codex_turns` exposes the latest 20 logical requests within the selected window, grouped by session/request/model, with matching weighted TPS, usage and recorded effort/tier. Retries sharing a request are combined without summing concurrent rates. `/overview` includes both reports. CLI supports `octopus monitor codex --since 24h` and `codex_turns`. All routes retain operator-only access and the configured retention bound.
 
 `codex_runs`, `codex_native_usage`, `codex_steers` and `codex_retirement` remain available through their dedicated API/CLI reports. Default `/overview` neither computes nor returns those four reports; `codex_anomalies` remains in overview. Product attempts, accepted root/child turns, model responses and provider cumulative counters are distinct counts. Run facts retain preparation start/resume, spawn, start ACK, first output, root activity and retirement durations. Steer ACK proves acceptance, not processing. HarnessRun records only entered retirement phases with their original grace and actual elapsed time; cleanup is never labelled generation or parent continuation. Owner supplies its existing overall/idle elapsed values, limits and suspension state read-only. Monitor creates no clock, extends no budget and grants no idle exemption for polling, ACKs, detail reads, duplicate events or native wait.
 
-Resource sampling recognizes this service's descendant Codex app-server/exec
-and Claude print processes, including configured binaries and supported
+Resource sampling recognizes descendant Codex app-server/exec, Claude print
+and AGY ACP or worker processes, including configured binaries and supported
 interpreter/script entry points. It checks command positions and resolved entry
 paths; a matching name or path in an unrelated argument is insufficient.
 Sampling does not acquire process-lifecycle responsibility.
@@ -73,25 +170,111 @@ sample range, with null for no valid samples.
 <a id="6-ui"></a>
 ## UI
 
-Monitor displays a Codex effective output TPS table. Weighted value is primary, latest measured response is secondary. State distinguishes measured, partial timing and missing timing; missing is `—`, never 0 TPS. Values are completed observations held during tools/waits, with their measurement timestamp. Expandable logical-request detail carries settings and usage context without complicating main model grouping.
+### Usage and subscription quotas
 
-The page retains logical-request detail, anomalies, Connector calls, events,
-latencies, errors and resources. Native execution phases and Native counters
-and input timing are omitted; their dedicated diagnostics remain available.
-Unknown resource readings display `—`.
+Usage opens with a seven-day overview. Changing the window, time zone,
+backend or grouping reads history again. **Refresh usage** updates history.
+Only observed values contribute. Expand a row to inspect token components,
+coverage by unit, latest whole-turn and first-output timing, pricing gaps
+and the portion estimated at standard rates. A dash means no valid reading.
 
-Refresh every 5s only while the page is visible; resume immediately when visible. Requests do not overlap, including manual Refresh; stale responses or errors cannot overwrite a changed window/token. A current refresh error is visible alongside retained data. This is passive performance observation across differing prompts, context sizes, caches, effort and tier, not a controlled model/provider ranking.
+Subscription cards use a separate process-local snapshot. A host pool can
+include consumption by other accounts and clients. Explicit Codex subscriptions
+are private to their current owner. API keys have no subscription reading.
+Claude Code supplies no quota source. Provider pool names can mention other
+models without granting access to another login.
+
+- `GET /api/usage/quotas` rechecks access and login continuity, reads local
+  state without touching token activity and never starts a CLI. A visible page
+  polls every five seconds with a five-second read deadline. A failed read,
+  hidden page or changed identity clears the cards. Returning starts a fresh GET.
+- On opening Usage, the initial GET triggers `POST /api/usage/quotas/refresh`
+  in mode `open` if any source has `can_refresh && needs_refresh`. A transient
+  probe failure can leave the same login's reading marked `stale` with
+  `needs_refresh` set. Reopening after cooldown can retry even before five
+  minutes have elapsed or any window resets. Polling, returning to a visible
+  tab and history controls cannot start probes.
+- **Refresh quotas** uses mode `manual`, which can refresh a fresh source.
+  The service rechecks target eligibility and cooldown on each POST. The
+  POST reports operation status. A confirming GET replaces the entire view.
+- Concurrent authorized refreshes of the same binding share one probe. The
+  service permits two probes at once, with a 15-second cooldown per target
+  from admission. A busy target has no waiting queue. Each probe has a
+  ten-second start and read budget. Harness owns process-group retirement
+  and drain. Unconfirmed exit holds capacity. No probe requests a model
+  turn or writes to an active conversation.
+- Codex uses the selected file login on a short-lived App Server. On the
+  same connection it reads `account/read` with `refreshToken=false`, then
+  `account/rateLimits/read`. ChatGPT user, account, plan, available routing
+  and local owner must agree. An explicit login also requires its current
+  credential publication. Full responses supply remaining percentages by
+  pool and window. Push notifications have no reliable freshness ordering.
+- AGY runs `agy --no-server usage --json` with an isolated embedded server
+  and a restricted environment. The executable and host login file revision
+  must remain verified. The usage command supplies remaining fractions by
+  group, bucket and window. A full bucket may omit its reset time.
+- Successful reads age from complete receipt. Mark readings stale after five
+  minutes or a transient failure while authority and identity remain verified.
+  Remove each window at reset without assuming a refill. Lost authority,
+  changed login or uncertain identity invalidates old numbers immediately.
+  A late result cannot restore them. Restart clears snapshots and cooldowns.
+
+### Monitor health
+
+The administrator page reads `GET /api/monitor/health`. Members receive 403.
+The default window is 24 hours. The other elapsed windows are 1h, 7d and 30d.
+Failures, [logical connector requests](connectors.md#logical-resource-monitoring)
+and extra resource gauges load on expansion. The endpoint does not compute
+the detailed operator reports. It refreshes every five seconds while visible,
+resumes immediately and serializes manual and timed refresh. On HTTP 503 the
+page can confirm admission via `/ready` alone. Failed confirmation leaves it
+unknown. Account or permission changes invalidate previous responses.
+
+- Admission and dispatch are current service facts. Count one active message
+  per occupied session including preparation, waits and active retirement.
+  Count eligible waiting messages separately from paused sessions with
+  ordinary backlog. Eligible priority messages still count while paused.
+  After Owner failure, review-only inputs leave both queues. Confirmed
+  retirement ends activity even if an old snapshot retains the request ID.
+- The Owner and its takeover path offer one observation per accepted
+  independent message after commit confirmation or final reconciliation.
+  A merged steer adds no request. A returned steer executed independently
+  counts once. Standalone compaction, retries and receipt reads add none.
+  Committed success and failure form the failure-rate denominator. Show
+  interruption, verified non-execution, failed recording and unconfirmed
+  outcome separately. Unknown backend stays unassigned.
+- Use the selected outcome time when available. Mark observation time when
+  only the final determination is known. Success P50 and P95 use nearest rank
+  over confirmed durations from preparation through selection, including
+  retries, tools and waits. Queue time and later notification or cleanup
+  fall outside. A recovered outcome alone provides no elapsed time.
+- Current gauges are independent of the history window. Sample every minute
+  and flag ages over two periods. Before the first sample, persisted readings
+  can supply their actual timestamps. A new sample replaces the entire set.
+  Incomplete enumeration limits coverage. Dispatch, admission and process
+  collection counters can survive an unreadable metrics store. Drops, failed
+  batches, uncertain commits and sampling timeouts describe this process.
+  They cannot quantify a particular user's loss.
 
 <a id="7-interpretation-limits"></a>
 ## Interpretation limits
 
-A client log window is an estimate of response latency, not a server inference clock. Millisecond batching, transport and CLI versions affect it. First-token delay is available at native-turn scope and labelled accordingly; it is not copied onto every response. Missing usage cannot be reconstructed from text, and unknown model/settings are never backfilled from current configuration.
+A client log window estimates response latency. Millisecond batching, transport
+and CLI versions affect it. First-token delay belongs to the native turn and
+is labelled accordingly. Missing usage cannot be reconstructed from text.
+Unknown models and settings stay unknown even if the current configuration
+names a default.
 
 <a id="3-evidence-and-precedents"></a>
 <a id="8-accepted-test-seams-and-review-baseline"></a>
 ## Verification
 
-Verification covers Codex event parsing, Monitor HTTP API and Monitor UI/browser. `tests/test_monitor.py`, `tests/test_codex_native_observations.py`, `tests/test_codex_app_server_monitor.py` and `MonitorPage.test.tsx` cover windows, deduplication, cold history, actual root/child association races, anomalies, finite close, optional failures, queue pressure, permissions and rendering. Live native activity, fresh-thread and nested/followup cases verify source reachability through the original Owner and Monitor without a benchmark task. Verification policy and browser entry points belong to [testing.md](../testing.md).
+Provider adapters, attribution, pricing, summary and quota tests live in
+`tests/test_*usage*.py`. The Codex native observation and App Server Monitor
+tests cover verified rollout identity and collection. `tests/test_monitor.py`,
+`web/e2e/monitor.spec.ts` and `web/e2e/usage.spec.ts` exercise diagnostics,
+health and account boundaries. See [live verification](../testing.md#usage-live-verification)
+for the separate provider workflows.
 
 <a id="9-what-this-defers"></a>
 ## Metric boundaries

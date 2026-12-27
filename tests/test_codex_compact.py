@@ -26,12 +26,13 @@ from tests.native_app_server import (
     wire_frames,
 )
 from tests.native_app_server import native_runtime as native_runtime
+from tests.request_metrics import outcomes as outcomes
 from tests.session_api import session_client, session_socket, session_socket_events
 from tests.session_runtime import wait_dispatch_idle
 
 
 @pytest.mark.parametrize("ack_order", ["first", "last", "lost"])
-async def test_idle_compact_resumes_original_history_once_and_continues(native_runtime, tmp_path, ack_order):
+async def test_idle_compact_resumes_original_history_once_and_continues(native_runtime, tmp_path, ack_order, outcomes):
     manager, _, session, mode, starts, _ = native_runtime
     await submit_client_message(manager, session.id, "Keep product history", [], "before", wiki_mode=None)
     await wait_dispatch_idle(manager, session.id)
@@ -61,6 +62,7 @@ async def test_idle_compact_resumes_original_history_once_and_continues(native_r
     compact = [frame for frame in frames if frame.get("method") == "thread/compact/start"]
     assert len(compact) == 1 and compact[0]["params"] == {"threadId": ROOT}
     assert len(starts) == 3 and all(context.resume_id == ROOT for context in starts[1:])
+    assert [r.outcome for r in outcomes] == ["success", "success"]
     assert len([frame for frame in frames if frame.get("method") == "turn/start"]) == 2
     detail = await get_session(manager, session.id, user_id=session.user_id)
     assert [message.content for message in detail.messages if message.role.value == "assistant" and message.type == "text"] == ["Native answer", "Native answer after compaction"]

@@ -4,6 +4,7 @@ import asyncio
 import json
 import sys
 import time
+from collections.abc import Iterable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import quote
@@ -28,6 +29,7 @@ from server.mcp_identity import (
     mint,
     verify,
 )
+from server.monitor.store import Event, Record
 from server.routers import (
     agents,
     applications,
@@ -52,6 +54,12 @@ BACKEND = "antigravity-cli"
 
 NATIVE_SESSION = "00000000-0000-4000-8000-000000000001"
 REPLAY_SESSION = "00000000-0000-4000-8000-000000000003"
+
+
+def _attempt_metrics(records: Iterable[Record], session_id: str | None = None) -> list[Event]:
+    """Select attempt events without treating request outcomes as attempts."""
+    return [event for event in records if isinstance(event, Event) and event.kind == "antigravity_attempt"
+            and (session_id is None or event.session_id == session_id)]
 
 
 @pytest.fixture

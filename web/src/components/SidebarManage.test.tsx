@@ -91,14 +91,16 @@ afterEach(() => {
 });
 
 describe("SidebarManage", () => {
-  it("navigates to each manage page", () => {
+  it("navigates to each manage page", async () => {
     render(<SidebarManage />);
-    fireEvent.click(screen.getByText("Schedules"));
+    fireEvent.click(await screen.findByText("Schedules"));
     expect(useSessionStore.getState().mainView).toBe("schedules");
     fireEvent.click(screen.getByText("Connectors"));
     expect(useSessionStore.getState().mainView).toBe("connectors");
     fireEvent.click(screen.getByText("Harness"));
     expect(useSessionStore.getState().mainView).toBe("harness");
+    fireEvent.click(screen.getByText("Usage"));
+    expect(useSessionStore.getState().mainView).toBe("usage");
   });
 
   it("shows the next fire time next to the schedule count", () => {

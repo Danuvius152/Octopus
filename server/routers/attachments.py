@@ -43,6 +43,7 @@ from ..models import AttachmentMetadata
 from ..sessions import SessionManager
 from ..sessions.base import Session
 from ..sessions.runtime_types import SessionAdmissionClosed
+from .file_response import CheckedFileResponse
 
 logger = logging.getLogger(__name__)
 
@@ -216,4 +217,4 @@ async def download_attachment(
     # Filename in the response: strip the `<id>__` prefix we use on disk
     # so the browser's "Save As" suggests the user's original name.
     display_name = path.name.split("__", 1)[1] if "__" in path.name else path.name
-    return FileResponse(path, filename=display_name, headers={"Cache-Control": "no-store"})
+    return CheckedFileResponse(path, filename=display_name, headers={"Cache-Control": "no-store"})

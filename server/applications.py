@@ -50,6 +50,7 @@ from .db.base import DatabaseBusy, DatabaseLockAdmission, DatabaseLockAdmissionC
 from .diagnostics import exception_diagnostic
 from .fork_git import application_git_pending
 from .models import TurnOutcome
+from .monitor.files import check_public_file, is_metrics_file, overlaps_metrics
 from .sessions.runtime_types import SessionAdmissionClosed
 from .sessions.submission import RequestCompletion
 from .workspace import paths_for
@@ -218,6 +219,11 @@ def resolve_within(app_dir: str, rel_path: str) -> str | None:
     return target
 
 
+def is_static_file(resolved: str) -> bool:
+    """Use the same visibility rule for serving, build status and icon discovery."""
+    return os.path.isfile(resolved) and not is_metrics_file(Path(resolved))
+
+
 # Icon discovery (feature request: "let an Application supply its own icon").
 #
 # Two sources, because neither alone covers how apps actually ship a logo:
@@ -261,7 +267,7 @@ def _usable_icon_file(app_dir: str, rel_path: str) -> str | None:
     file the app asked us to serve.
     """
     target = resolve_within(app_dir, rel_path)
-    if target is None or not os.path.isfile(target):
+    if target is None or not is_static_file(target):
         return None
     try:
         if os.path.getsize(target) > _MAX_ICON_BYTES:
@@ -287,11 +293,12 @@ def discover_icon_src(app_dir: str, entrypoint: str) -> str | None:
 
     # Fall back to whatever the page itself declares.
     entry = resolve_within(app_dir, entrypoint)
-    if entry is None or not os.path.isfile(entry):
+    if entry is None or not is_static_file(entry):
         return None
     try:
         # The link lives in <head>; no need to read a large document.
         with open(entry, encoding="utf-8", errors="replace") as fh:
+            check_public_file(Path(entry), fh.fileno())
             head = fh.read(64 * 1024)
     except OSError:
         return None
@@ -451,6 +458,9 @@ class ApplicationManager:
         # application-owned entries. Never unlink outside the managed tree.
         root = Path(str(paths_for(user_id).applications) if user_id else applications_root()).resolve()
         owned_links = {link for link in links if link != root and link.is_relative_to(root)}
+        if require_managed and (any(overlaps_metrics(Path(path)) for path in paths)
+                                or removing and any(overlaps_metrics(link) for link in owned_links)):
+            raise ApplicationError(f"Application {app_id} overlaps instance metrics storage", status_code=409)
         return removal_order(resources, owned_links) if removing else []
 
     # ------------------------------------------------------------------ reads
@@ -1053,7 +1063,7 @@ class ApplicationManager:
 
     def is_built(self, row: dict[str, Any]) -> bool:
         path = self.entrypoint_path(row)
-        return path is not None and os.path.isfile(path)
+        return path is not None and is_static_file(path)
 
     async def refresh_icons(self) -> int:
         """Re-discover every live application's own icon. Returns how many changed.

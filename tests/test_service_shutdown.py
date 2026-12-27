@@ -332,10 +332,14 @@ async def test_partial_startup_failure_or_cancel_releases_started_owners(service
             raise error
 
         monkeypatch.setattr(owner, method, broken)
-    with pytest.raises(BaseException) as failed:
+    if stage == "metrics" and not cancel:
         async with main.app.router.lifespan_context(main.app):
-            pytest.fail("injected startup must not serve")
-    assert f"injected {stage}" in repr(failed.value)
+            assert monitor_pkg.monitor is store and not store.available
+    else:
+        with pytest.raises(BaseException) as failed:
+            async with main.app.router.lifespan_context(main.app):
+                pytest.fail("injected startup must not serve")
+        assert f"injected {stage}" in repr(failed.value)
     if stage == "background":
         assert not agent_stops
     else:

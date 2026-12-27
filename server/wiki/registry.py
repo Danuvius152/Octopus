@@ -18,6 +18,7 @@ from typing import Any
 from ..aio import complete_cleanup
 from ..config import settings
 from ..fs_sync import sync_directory
+from ..monitor.files import overlaps_metrics
 from ..service_health import ServiceHealth
 from ..service_installation import (
     InstallationError,
@@ -248,6 +249,8 @@ class WikiRegistry:
         self.health.require_healthy()
         account = self._account_lock(user_id)
         root = root.expanduser().resolve()
+        if overlaps_metrics(root):
+            raise WikiError("Wiki vault overlaps instance metrics", 409)
         state = self._checked_state(user_id, root=root, status_code=409)
         with account, self._lock:
             if not self._allowed(user_id):

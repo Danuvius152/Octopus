@@ -321,7 +321,7 @@ is the client's last advertised list, not a new availability check.
 
 ## 上下文样本与配置绑定
 
-`sessions.context_state`保存最近可信原生root样本及其适用范围，与Monitor累计
+`sessions.context_state`保存最近可信原生root样本及其适用范围，与 Usage 累计
 消耗分开。状态为unknown/valid/stale，样本带原request、attempt、连接代次、原生
 thread/turn和观察序号；独立revision表达完整替换顺序，binding revision表达配置
 或原生上下文边界。失效保留历史样本，不把旧值恢复为当前比例；NULL表示尚无

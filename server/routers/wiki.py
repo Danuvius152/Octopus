@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from ..auth import verify_token
 from ..deps import ScopeUser, SessionMgr
 from ..mcp_identity import McpScope, permits_session_tool, scope_is_authorized, verify
+from ..monitor.files import check_public_file
 from ..wiki import WikiError, registry
 from ..wiki.caller import AppBinding, WikiCaller
 from ..wiki.contracts import (
@@ -555,16 +556,21 @@ def image(
         raise WikiError(
             "Inspect associated PNG/JPEG/WebP/GIF images; PDF content is excluded", 422
         )
-    if not target.is_file():
-        raise WikiError("Image not found", 404)
-    if target.stat().st_size > 10 * 1024 * 1024:
-        raise WikiError("Image exceeds the 10 MiB reading limit", 413)
     from ..wiki.history import WikiHistory
 
     with WikiHistory(store).locked(shared=True):
-        return Response(
-            target.read_bytes(), media_type=mime, headers={"Cache-Control": "no-store"}
-        )
+        if not target.is_file():
+            raise WikiError("Image not found", 404)
+        limit = 10 * 1024 * 1024
+        try:
+            with target.open("rb") as source:
+                check_public_file(target, source.fileno())
+                content = source.read(limit + 1)
+        except OSError as error:
+            raise WikiError("Image not found", 404) from error
+        if len(content) > limit:
+            raise WikiError("Image exceeds the 10 MiB reading limit", 413)
+        return Response(content, media_type=mime, headers={"Cache-Control": "no-store"})
 
 
 class Edit(BaseModel):

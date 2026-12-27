@@ -229,6 +229,14 @@ async def current_user(authentication: AuthenticatedAccount) -> dict[str, Any]:
 CurrentUser = Annotated[dict, Depends(current_user)]
 
 
+async def current_user_without_query_token(request: Request, manager: UserMgr, creds: _BearerCreds) -> dict[str, Any]:
+    """Use the same account authentication without advertising or resolving a URL bearer."""
+    return await current_user(await authenticated_account(request, manager, creds))
+
+
+CurrentUserNoQuery = Annotated[dict, Depends(current_user_without_query_token)]
+
+
 async def account_id(user: CurrentUser) -> str:
     return user["id"]
 
@@ -380,3 +388,22 @@ async def require_admin(user: CurrentUser) -> dict[str, Any]:
 
 
 AdminUser = Annotated[dict, Depends(require_admin)]
+
+
+async def read_only_account(request: Request, manager: UserMgr, creds: _BearerCreds) -> AccountAuthentication:
+    """Periodic reads must not renew account activity."""
+    token = presented_token(request, creds)
+    user = await _resolve_account_token(request, manager, token, touch=False)
+    if user is None:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token")
+    return AccountAuthentication(user, token_digest(token))
+
+
+ReadOnlyAccount = Annotated[AccountAuthentication, Depends(read_only_account)]
+
+
+async def read_only_admin(request: Request, manager: UserMgr, creds: _BearerCreds) -> dict[str, Any]:
+    return await require_admin((await read_only_account(request, manager, creds)).user)
+
+
+ReadOnlyAdmin = Annotated[dict, Depends(read_only_admin)]

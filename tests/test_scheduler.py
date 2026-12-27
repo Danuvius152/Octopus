@@ -26,6 +26,8 @@ from tests.accounts import create_account
 from tests.claude_runtime import SID, inject, inputs
 from tests.claude_runtime import claude_runtime as claude_runtime
 from tests.fake_run import capture_model_runs
+from tests.request_metrics import lose_withdrawal_confirmation
+from tests.request_metrics import outcomes as outcomes
 from tests.schedule_support import dispatch_schedule, schedule_job
 from tests.schedule_support import save_schedule as save_schedule
 from tests.session_runtime import wait_dispatch_idle
@@ -648,7 +650,7 @@ async def test_a_stopped_native_preparation_publishes_unsent_evidence(setup, mon
 
 
 @pytest.mark.parametrize("backend", ["antigravity-cli", "claude-code"])
-async def test_schedule_cancellation_settles_before_the_original_preparation_drains(setup, monkeypatch, backend):
+async def test_schedule_cancellation_settles_before_the_original_preparation_drains(setup, monkeypatch, backend, outcomes):
     from server.sessions.owner_runtime import OwnerRuntime
 
     manager, db, runner = setup
@@ -690,6 +692,7 @@ async def test_schedule_cancellation_settles_before_the_original_preparation_dra
             assert not runs
             assert (await asyncio.wait_for(asyncio.shield(control), 2)).status_code == 204
             assert manager.session_is_executing(origin), "The original preparation still needs to retire"
+            assert [(r.request_id, r.outcome) for r in outcomes] == [(active["active_request_id"], "not_executed")]
             fire = ScheduleFire.from_active(active)
             assert fire is not None
             _, receipt = await manager.source_receipt("schedule", fire.delivery_id)
@@ -704,6 +707,51 @@ async def test_schedule_cancellation_settles_before_the_original_preparation_dra
             await asyncio.wait_for(asyncio.gather(control, return_exceptions=True), 3)
         await asyncio.wait_for(firing, 3)
         await manager.await_session_execution(origin.id, timeout=3)
+
+
+@pytest.mark.parametrize("failure", ["after_commit", "during_commit", "rollback"])
+async def test_schedule_withdrawal_evidence_survives_owner_exit(setup, monkeypatch, outcomes, failure):
+    from server.sessions.owner import SessionOwnerUnavailable
+    from server.sessions.owner_runtime import OwnerRuntime
+
+    manager, db, runner = setup
+    agent = await db.get_system_agent()
+    origin = await manager.create_session(agent["id"])
+    schedule_id = "lost-withdrawal"
+    await save_schedule(db, schedule_id=schedule_id, agent_id=agent["id"], name="Reminder", prompt="Schedule",
+                        interval_seconds=3600, origin_session_id=origin.id, created_at="2026-01-01T00:00:00+00:00")
+    preparing, release = asyncio.Event(), asyncio.Event()
+    prepare = OwnerRuntime._prepare_input
+
+    async def hold(self, configured, request, execution):
+        result = await prepare(self, configured, request, execution)
+        preparing.set()
+        await release.wait()
+        return result
+
+    runs = capture_model_runs(manager, monkeypatch)
+    monkeypatch.setattr(OwnerRuntime, "_prepare_input", hold)
+    lose_withdrawal_confirmation(db, monkeypatch, "withdraw_unsent_schedule_input", failure, True)
+    firing = asyncio.create_task(dispatch_schedule(runner, schedule_id))
+    try:
+        await asyncio.wait_for(preparing.wait(), 3)
+        fire = ScheduleFire.from_active(await db.get_schedule_definition(schedule_id))
+        assert fire is not None
+        with pytest.raises(SessionOwnerUnavailable):
+            await manager.cancel_request(origin.id, fire.request_id, schedule_fire=fire)
+    finally:
+        release.set()
+        await asyncio.wait_for(firing, 3)
+        await manager.drain_turns()
+    assert not runs
+    expected = "unconfirmed" if failure == "rollback" else "not_executed"
+    if failure != "rollback":
+        row = await db.get_schedule_definition(schedule_id)
+        assert (row["last_completed_fire_id"], row["last_run_outcome"]) == (fire.fire_id, "cancelled_before_start")
+    else:
+        original = await db.get_submission_for_request(origin.id, fire.request_id)
+        assert original["withdrawn_at"] is None
+    assert [(r.request_id, r.outcome) for r in outcomes] == [(fire.request_id, expected)]
 
 
 @pytest.mark.parametrize("started", [False, True])
@@ -2677,7 +2725,7 @@ async def test_consumed_one_shot_is_visible_after_owner_cancel_during_commit(set
     context = for_account(session_id="definition", request_id="commit-cancel", user_id=agent["user_id"], prompt="Run once")
     entered, release = asyncio.Event(), asyncio.Event()
     execute, commit = db.conn.execute, db.conn.commit
-    read = db.unsettled_submission_ids
+    read = db.ended_queue_inputs
     original = None
     checks = 0
 
@@ -2704,7 +2752,7 @@ async def test_consumed_one_shot_is_visible_after_owner_cancel_during_commit(set
             raise DatabaseBusy("Controlled failure to acquire the queue read")
         return await read(*args, **kwargs)
 
-    monkeypatch.setattr(db, "unsettled_submission_ids", read_after_contention)
+    monkeypatch.setattr(db, "ended_queue_inputs", read_after_contention)
     admission = asyncio.create_task(dispatch_schedule(runner, "commit-cancel") if busy_reads else
                                     manager.start_one_shot(schedule, "Run once", context))
     try:

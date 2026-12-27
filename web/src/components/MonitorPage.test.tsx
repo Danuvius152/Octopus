@@ -1,255 +1,209 @@
-/**
- * The Monitor page.
- *
- * The case it exists for: a connector that fails every day must be visible as
- * data, not only as a log line nobody greps (docs/post-mortems/2026-09-25-polish-pass.md).
- * So the tests that matter are the ones where something IS wrong and the page
- * says so — and the one where nothing has been recorded yet, which must read as
- * "nothing recorded" rather than as a clean bill of health.
- */
-
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-
-import { MonitorPage } from "./MonitorPage";
+import { deferred } from "../test-support/deferred";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import type { components } from "../api/contracts";
 import { useSessionStore } from "../stores/sessionStore";
+import { MonitorPage } from "./MonitorPage";
 
-const overview = (o: Record<string, unknown> = {}) => ({
-  window: "24h",
-  counts: [{ kind: "turn", n: 12, failures: 1 }],
-  turns: [
-    {
-      backend: "claude-code",
-      n: 12,
-      ok_n: 11,
-      avg_ms: 4200.0,
-      max_ms: 91000.0,
-      p50_ms: 3100.0,
-      p95_ms: 88000.0,
-      p99_ms: 91000.0,
-    },
-  ],
-  errors: [{ kind: "connector_call", error_code: "connector_unavailable", n: 11, last_seen: 1758800000 }],
-  resources: [{ metric: "mcp_sidecar_count", n: 60, avg: 0, peak: 0, latest: 0 }],
-  ...o,
-});
+type Health = components["schemas"]["MonitorHealth"];
+const snapshot: Health = {
+  window: "24h", admission: "ready", as_of: 1700000000, available_from: 1699913600, status: "measured",
+  dispatch: { active: 1, waiting: 3, paused: 1, unconfirmed: 0 },
+  collecting: true, collection: { started_at: 1699900000, dropped: 0, failed_batches: 1, uncertain_commits: 0, sample_timeouts: 2 },
+  requests: [{ backend: "codex", decided: 2, failed: 1, success: 1, timed: 1, failure_pct: 50,
+    interrupted: 1, unconfirmed: 1, not_executed: 0, record_failed: 0, observed_time: 0, p50_ms: 1200, p95_ms: 1200 }],
+  resources: { engine_pss_mb: { value: null, limited: true, sampled_at: 1699999000, status: "stale" } },
+  failures: null, connectors: null,
+};
 
-function mockFetch(payload: unknown, ok = true, status = 200) {
-  return vi.fn().mockResolvedValue({
-    ok,
-    status,
-    json: async () => payload,
-  } as Response);
+function response(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), { status });
 }
 
-it("shows daily metrics without native phase and counter diagnostics", async () => {
-  vi.stubGlobal("fetch", mockFetch(overview({
-    codex_runs: [{ request_id: "native-request", input_state: "accepted", resource_state: "proven",
-      preparation_ms: 120, root_active_ms: 2000, retirement_ms: 5000, metrics_unavailable: 1 }],
-    codex_native_usage: [{ native_thread_id: "native-thread", historical: 1, total_tokens: 987 }],
-    codex_steers: [{ input_id: "native-input", ack_ms: 15, state: "accepted" }],
-    codex_retirement: [{ request_id: "native-request", phase: "graceful_exit", grace_ms: 2000, elapsed_ms: 15 }],
-  })));
-  render(<MonitorPage />);
-  await waitFor(() => expect(screen.getByText(/12 turns/)).toBeTruthy());
-  for (const title of ["Native execution phases", "Native counters and input timing",
-    "Provider cumulative snapshots", "Steer acceptance timing", "Owner budget clocks",
-    "Retirement grace phases"]) {
-    expect(screen.queryByText(title)).toBeNull();
-  }
-  expect(screen.queryByText("native-request")).toBeNull();
-  expect(screen.getByText("Recent Codex turns")).toBeTruthy();
-  expect(screen.getByText("Connector logical resource requests")).toBeTruthy();
-  expect(screen.getByText("resources")).toBeTruthy();
-});
-
 beforeEach(() => {
-  useSessionStore.setState({ token: "t" });
+  useSessionStore.setState({ token: "t", identity: { user_id: "a", label: "Admin", is_admin: true } });
 });
 
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 
-describe("MonitorPage", () => {
-  it("separates logical resource requests from historical failure samples", async () => {
-    vi.stubGlobal("fetch", mockFetch(overview({
-      connectors: [
-        { installation: "mixed-connector", n: 3, ok_n: 2, success_pct: 66.7,
-          avg_ms: 300, max_ms: 600, last_seen: 1758800000, legacy_failure_samples: 11 },
-        { installation: "legacy-only", n: 0, ok_n: 0, success_pct: null,
-          avg_ms: null, max_ms: null, last_seen: null, legacy_failure_samples: 7 },
-      ],
-    })));
-    render(<MonitorPage />);
-    await waitFor(() => expect(screen.getByText("mixed-connector")).toBeTruthy());
-    const mixed = screen.getByText("mixed-connector").closest("tr")!;
-    expect(within(mixed).getByText("66.7%")).toBeTruthy();
-    expect(within(mixed).getByText("300ms")).toBeTruthy();
-    expect(within(mixed).getByText("11")).toBeTruthy();
-    const legacy = screen.getByText("legacy-only").closest("tr")!;
-    expect(within(legacy).queryByText("0.0%")).toBeNull();
-    expect(within(legacy).getAllByText("—")).toHaveLength(4);
-    expect(screen.getByText("Connector logical resource requests")).toBeTruthy();
-    expect(screen.getByText("legacy failure samples")).toBeTruthy();
-    expect(screen.getByText("event samples")).toBeTruthy();
-    expect(screen.getByText(/Historical failure samples do not enter/)).toBeTruthy();
-  });
-
-  it("shows the turn count and the window in the header", async () => {
-    vi.stubGlobal("fetch", mockFetch(overview()));
-    render(<MonitorPage />);
-    await waitFor(() => expect(screen.getByText(/12 turns/)).toBeTruthy());
-    expect(screen.getByText(/last 24h/)).toBeTruthy();
-  });
-
-  it("surfaces a persistently failing connector", async () => {
-    vi.stubGlobal("fetch", mockFetch(overview()));
-    render(<MonitorPage />);
-    await waitFor(() =>
-      expect(screen.getByText("connector_unavailable")).toBeTruthy()
-    );
-    // The kind is named too, so the row says WHAT failed, not just how it failed.
-    expect(screen.getByText("connector_call")).toBeTruthy();
-    // 11 appears in more than one table (also turns.ok_n), so assert the row
-    // rather than the bare number.
-    const row = screen.getByText("connector_unavailable").closest("tr");
-    expect(row?.textContent).toContain("11");
-  });
-
-  it("keeps the latency tail visible rather than averaging it away", async () => {
-    vi.stubGlobal("fetch", mockFetch(overview()));
-    render(<MonitorPage />);
-    // p99 of 91s must render as its own column, not be hidden behind the mean.
-    await waitFor(() => expect(screen.getByText("p99")).toBeTruthy());
-    expect(screen.getAllByText("91.0s").length).toBeGreaterThan(0);
-  });
-
-  it("reports an empty section as 'nothing recorded', never as blank", async () => {
-    vi.stubGlobal(
-      "fetch",
-      mockFetch(overview({ counts: [], turns: [], errors: [], resources: [] }))
-    );
-    render(<MonitorPage />);
-    await waitFor(() => expect(screen.getByText("resources")).toBeTruthy());
-    for (const title of ["Codex effective output TPS",
-      "Recent logical requests (up to 20, within window)", "Connector logical resource requests",
-      "event samples", "turns", "top error event samples", "resources"]) {
-      const section = screen.getByText(title).closest("section")!;
-      expect(within(section).getByText(/Nothing recorded in this window/)).toBeTruthy();
+it("shows request outcomes and expands diagnostics only on demand", async () => {
+  const fetch = vi.fn(async (input: string) => {
+    const params = new URL(input).searchParams;
+    if (params.get("window") === "7d") {
+      return response({ ...snapshot, window: "7d", requests: [{ ...snapshot.requests[0], backend: "claude-code" }] });
     }
+    return response({ ...snapshot, failures: params.has("failures")
+      ? [{ backend: "codex", kind: "timeout", n: 1, last_seen: snapshot.as_of }] : null,
+      connectors: params.has("connectors") ? [
+        { installation: "mixed", n: 2, ok_n: 1, success_pct: 50, avg_ms: 300, max_ms: 500,
+          last_seen: snapshot.as_of, legacy_failure_samples: 1 },
+        { installation: "old", n: 0, ok_n: 0, success_pct: null, avg_ms: null, max_ms: null,
+          last_seen: null, legacy_failure_samples: 7 },
+      ] : null });
   });
-
-  it("explains a 503 instead of showing an error", async () => {
-    vi.stubGlobal(
-      "fetch",
-      mockFetch({ detail: "No metrics yet — the store is created when the server starts." }, false, 503)
-    );
-    render(<MonitorPage />);
-    await waitFor(() => expect(screen.getByText(/No metrics yet/)).toBeTruthy());
-  });
-
-  it("refetches when the window changes", async () => {
-    const f = mockFetch(overview());
-    vi.stubGlobal("fetch", f);
-    render(<MonitorPage />);
-    await waitFor(() => expect(f).toHaveBeenCalledTimes(1));
-    fireEvent.click(screen.getByText("7d"));
-    await waitFor(() => expect(f).toHaveBeenCalledTimes(2));
-    expect(String(f.mock.calls[1][0])).toContain("window=7d");
-  });
-
-  it("sends the bearer token", async () => {
-    const f = mockFetch(overview());
-    vi.stubGlobal("fetch", f);
-    render(<MonitorPage />);
-    await waitFor(() => expect(f).toHaveBeenCalled());
-    expect(f.mock.calls[0][1].headers.Authorization).toBe("Bearer t");
-  });
-});
-
-
-it("shows effective TPS, coverage and a missing-timing state", async () => {
-  vi.stubGlobal("fetch", mockFetch(overview({ codex: [
-    { model: "gpt-test", weighted_tps: 25, latest_tps: 20, latest_at: 1758800000,
-      responses: 3, timed_responses: 2, coverage_pct: 66.7, output_tokens: 350,
-      reasoning_tokens: 240, avg_turn_ttft_ms: 2000 },
-    { model: "missing-model", weighted_tps: null, latest_tps: null, latest_at: null,
-      responses: 1, timed_responses: 0, coverage_pct: 0, output_tokens: 25,
-      reasoning_tokens: null, avg_turn_ttft_ms: null },
-  ] })));
+  vi.stubGlobal("fetch", fetch);
   render(<MonitorPage />);
-  await screen.findByText("gpt-test");
-  const row = screen.getByText("gpt-test").closest("tr");
-  expect(row?.textContent).toContain("25.00 tok/s");
-  expect(row?.textContent).toContain("20.00 tok/s");
-  expect(row?.textContent).toContain("66.7%");
-  expect(row?.textContent).toContain("Partial timing");
-  expect(screen.getByText("missing-model").closest("tr")?.textContent).toContain("Missing timing");
-  expect(screen.getByText(/Includes reasoning/)).toBeTruthy();
-});
-
-it("polls every five seconds only while visible and resumes on focus", async () => {
-  vi.useFakeTimers();
-  let visibility = "visible";
-  vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility as DocumentVisibilityState);
-  const fetcher = mockFetch(overview());
-  vi.stubGlobal("fetch", fetcher);
-  render(<MonitorPage />);
-  await act(async () => {});
-  expect(fetcher).toHaveBeenCalledTimes(1);
-  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
-  expect(fetcher).toHaveBeenCalledTimes(2);
-  visibility = "hidden";
-  fireEvent(document, new Event("visibilitychange"));
-  await act(async () => { await vi.advanceTimersByTimeAsync(15000); });
-  expect(fetcher).toHaveBeenCalledTimes(2);
-  visibility = "visible";
-  await act(async () => { fireEvent(document, new Event("visibilitychange")); });
-  expect(fetcher).toHaveBeenCalledTimes(3);
-});
-
-it("keeps refreshes serial while a visible request is pending", async () => {
-  vi.useFakeTimers();
-  let finish!: (response: Response) => void;
-  const fetcher = vi.fn().mockImplementation(() => new Promise<Response>((resolve) => { finish = resolve; }));
-  vi.stubGlobal("fetch", fetcher);
-  render(<MonitorPage />);
-  await act(async () => { await vi.advanceTimersByTimeAsync(15000); });
-  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-  expect(fetcher).toHaveBeenCalledTimes(1);
-  await act(async () => { finish({ ok: true, json: async () => overview() } as Response); });
-  expect(screen.getByText(/12 turns/)).toBeTruthy();
-});
-
-it("reports refresh failure while keeping the last measured data", async () => {
-  const fetcher = mockFetch(overview());
-  vi.stubGlobal("fetch", fetcher);
-  render(<MonitorPage />);
-  await waitFor(() => expect(screen.getByText(/12 turns/)).toBeTruthy());
-  fetcher.mockRejectedValueOnce(new Error("Monitor unavailable"));
-  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-  await waitFor(() => expect(screen.getByText("Monitor unavailable")).toBeTruthy());
-  expect(screen.getByText(/12 turns/)).toBeTruthy();
-});
-
-it("isolates data and errors across window and token changes", async () => {
-  const pending: Array<(response: Response) => void> = [];
-  vi.stubGlobal("fetch", vi.fn().mockImplementation(() => new Promise<Response>((resolve) => pending.push(resolve))));
-  render(<MonitorPage />);
+  expect(await screen.findByText("Accepting requests")).toBeTruthy();
+  expect(fetch.mock.calls[0][0]).toBe(location.origin + "/api/monitor/health?window=24h");
+  expect(screen.getByText("50.0%")).toBeTruthy();
+  expect(screen.getByText(/stale/i)).toBeTruthy();
+  expect(screen.queryByText(/Recent Codex turns|event samples|TPS/)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Failure categories" }));
+  expect(await screen.findByText("Timeout")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Connector requests" }));
+  expect(await screen.findByText("mixed")).toBeTruthy();
+  expect(screen.getByText("300ms")).toBeTruthy();
+  expect(screen.getByText("old").closest("tr")!.textContent).toContain("——");
   fireEvent.click(screen.getByRole("button", { name: "7d" }));
-  await act(async () => {
-    pending[1]({ ok: false, status: 500, json: async () => ({ detail: "7d failed" }) } as Response);
-  });
-  expect(screen.getByText("7d failed")).toBeTruthy();
-  act(() => { useSessionStore.setState({ token: "new-token" }); });
-  expect(screen.queryByText("7d failed")).toBeNull();
-  await act(async () => {
-    pending[2]({ ok: true, json: async () => overview({ counts: [{ kind: "turn", n: 99 }] }) } as Response);
-    pending[0]({ ok: true, json: async () => overview() } as Response);
-  });
-  expect(screen.getByText(/99 turns/)).toBeTruthy();
-  expect(screen.queryByText(/12 turns/)).toBeNull();
+  expect(fetch.mock.calls.at(-1)![0]).toContain("window=7d");
+  expect(await screen.findByText("Claude Code")).toBeTruthy();
+  expect(screen.queryByText("Codex")).toBeNull();
+  expect(screen.queryByText("mixed")).toBeNull();
+});
+
+it("separates empty history from unavailable storage and keeps current dispatch visible", async () => {
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response({ ...snapshot, requests: [], status: "missing" }))
+    .mockResolvedValueOnce(response({ ...snapshot, requests: [], collecting: false, status: "unavailable" })));
+  render(<MonitorPage />);
+  await screen.findByText("No requests observed in this window.");
+  fireEvent.click(screen.getByLabelText("Refresh"));
+  await screen.findByText("Request history temporarily unavailable.");
+  expect(screen.getByText("Accepting requests")).toBeTruthy();
+  expect(screen.getByText("Waiting messages")).toBeTruthy();
+  expect(screen.getByText("Metrics storage unavailable")).toBeTruthy();
+});
+
+it("keeps the coverage boundary when a partially retained window is empty", async () => {
+  const start = snapshot.as_of - 3 * 86400;
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response(snapshot))
+    .mockResolvedValueOnce(response({ ...snapshot, window: "7d", requests: [], available_from: start, status: "partial" })));
+  render(<MonitorPage />);
+  await screen.findByText("Codex");
+  fireEvent.click(screen.getByRole("button", { name: "7d" }));
+  await screen.findByText(/No requests observed/);
+  expect(screen.getByText("Coverage starts " + new Date(start * 1000).toLocaleString())).toBeTruthy();
+});
+
+it.each(["headers", "body", "ready"])("releases a stalled %s read and rejects late results", async stage => {
+  vi.useFakeTimers();
+  const slow = deferred<Response>();
+  const fetch = vi.fn();
+  if (stage === "ready") fetch.mockResolvedValueOnce(response({}, 503));
+  if (stage === "body") fetch.mockResolvedValueOnce({ ok: true, status: 200, json: () => slow.promise.then(r => r.json()) });
+  else fetch.mockReturnValueOnce(slow.promise);
+  fetch.mockImplementation(async () => response(snapshot));
+  vi.stubGlobal("fetch", fetch);
+  await act(async () => { render(<MonitorPage />); });
+  const signal = fetch.mock.calls.at(-1)![1].signal;
+  await act(() => vi.advanceTimersByTimeAsync(12000));
+  expect(signal.aborted).toBe(true);
+  expect(screen.getByLabelText("Refresh").hasAttribute("disabled")).toBe(false);
+  expect(screen.getByText("Admission unknown")).toBeTruthy();
+  await act(() => vi.advanceTimersByTimeAsync(3000));
+  expect(screen.getByText("Codex")).toBeTruthy();
+  await act(async () => slow.resolve(stage === "ready" ? response({ status: "stopping" }, 503)
+    : response({ ...snapshot, admission: "fatal", requests: [] })));
+  expect(screen.getByText("Accepting requests")).toBeTruthy();
+  expect(screen.getByText("Codex")).toBeTruthy();
+});
+
+it("discards delayed details after collapse and a prior page after reopening", async () => {
+  const detail = deferred<Health>();
+  const prior = deferred<Health>();
+  const fetch = vi.fn().mockResolvedValueOnce(response(snapshot))
+    .mockResolvedValueOnce({ ok: true, status: 200, json: () => detail.promise })
+    .mockResolvedValueOnce(response(snapshot))
+    .mockResolvedValueOnce({ ok: true, status: 200, json: () => prior.promise })
+    .mockResolvedValueOnce(response(snapshot));
+  vi.stubGlobal("fetch", fetch);
+  const first = render(<MonitorPage />);
+  await screen.findByText("Codex");
+  const toggle = screen.getByRole("button", { name: "Connector requests" });
+  await act(async () => fireEvent.click(toggle));
+  await act(async () => fireEvent.click(toggle));
+  await act(async () => detail.resolve({ ...snapshot, requests: [] }));
+  expect(screen.getByText("Codex")).toBeTruthy();
+  await act(async () => fireEvent.click(screen.getByLabelText("Refresh")));
+  first.unmount();
+  render(<MonitorPage />);
+  await screen.findByText("Codex");
+  await act(async () => prior.resolve({ ...snapshot, requests: [] }));
+  expect(screen.getByText("Codex")).toBeTruthy();
+});
+
+it("replaces ready immediately when admission closes, including a 503 readiness response", async () => {
+  const ready = deferred<Response>();
+  const fetch = vi.fn().mockResolvedValueOnce(response(snapshot)).mockResolvedValueOnce(response({}, 503))
+    .mockReturnValueOnce(ready.promise).mockResolvedValueOnce(response({}, 503)).mockRejectedValueOnce(Error("offline"));
+  vi.stubGlobal("fetch", fetch);
+  render(<MonitorPage />);
+  await screen.findByText("Accepting requests");
+  fireEvent.click(screen.getByLabelText("Refresh"));
+  await screen.findByText("Admission unknown");
+  expect(fetch.mock.calls.at(-1)![0]).toBe(location.origin + "/ready");
+  expect(screen.queryByText("Accepting requests")).toBeNull();
+  ready.resolve(response({ status: "stopping" }, 503));
+  expect(await screen.findByText("Stopping")).toBeTruthy();
+  expect(screen.queryByText("Codex")).toBeNull();
+  fireEvent.click(screen.getByLabelText("Refresh"));
+  await screen.findByText("Admission unknown");
+  expect(screen.queryByText("Stopping")).toBeNull();
+});
+
+it("retains a dated snapshot on network failure and removes it on access loss", async () => {
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response(snapshot))
+    .mockRejectedValueOnce(Error("unavailable")).mockResolvedValueOnce(response({}, 403)));
+  render(<MonitorPage />);
+  await screen.findByText("Codex");
+  fireEvent.click(screen.getByLabelText("Refresh"));
+  await screen.findByText(/Last successful read/);
+  expect(screen.getByText("Codex")).toBeTruthy();
+  fireEvent.click(screen.getByLabelText("Refresh"));
+  await screen.findByText(/Administrator access required/);
+  expect(screen.queryByText("Codex")).toBeNull();
+});
+
+it("does not revive a previous generation on return or after late body parsing", async () => {
+  const body = deferred<Health>();
+  const json = vi.fn(() => body.promise);
+  const fetch = vi.fn().mockResolvedValueOnce(response(snapshot))
+    .mockResolvedValueOnce({ ok: true, status: 200, json }).mockReturnValue(new Promise(() => {}));
+  vi.stubGlobal("fetch", fetch);
+  render(<MonitorPage />);
+  await screen.findByText("Codex");
+  await act(async () => { fireEvent.click(screen.getByLabelText("Refresh")); });
+  expect(json).toHaveBeenCalledOnce();
+  act(() => useSessionStore.setState({ accountGeneration: 2, token: "different" }));
+  act(() => useSessionStore.setState({ accountGeneration: 3, token: "t" }));
+  await act(async () => body.resolve(snapshot));
+  expect(screen.queryByText("Codex")).toBeNull();
+  expect(screen.getByLabelText("Refresh").hasAttribute("disabled")).toBe(true);
+});
+
+it("skips overlapping ticks and discards a hidden read before immediate resume", async () => {
+  vi.useFakeTimers();
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const slow = deferred<Response>();
+  const fetch = vi.fn().mockReturnValueOnce(slow.promise).mockImplementation(async () => response(snapshot));
+  vi.stubGlobal("fetch", fetch);
+  render(<MonitorPage />);
+  await act(() => vi.advanceTimersByTimeAsync(5000));
+  expect(fetch).toHaveBeenCalledTimes(1);
+  visibility.mockReturnValue("hidden");
+  fireEvent(document, new Event("visibilitychange"));
+  expect(fetch.mock.calls[0][1].signal.aborted).toBe(true);
+  await act(() => vi.advanceTimersByTimeAsync(5000));
+  expect(fetch).toHaveBeenCalledTimes(1);
+  visibility.mockReturnValue("visible");
+  await act(async () => { fireEvent(document, new Event("visibilitychange")); });
+  expect(fetch).toHaveBeenCalledTimes(2);
+  await act(async () => slow.resolve(response({}, 403)));
+  expect(screen.getByText("Codex")).toBeTruthy();
+  await act(() => vi.advanceTimersByTimeAsync(5000));
+  expect(fetch).toHaveBeenCalledTimes(3);
 });

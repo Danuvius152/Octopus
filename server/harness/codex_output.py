@@ -377,6 +377,11 @@ class CodexNativeOutput:
             identifier = turn.get("id")
             if not isinstance(identifier, str) or not identifier:
                 raise ValueError("Native child turn has no identity")
+            # A terminal may be the first evidence of a child turn. Validate
+            # it before consuming pending work or admitting rollout responses.
+            status = turn.get("status", "")
+            if method == "turn/completed" and status not in {"completed", "failed", "interrupted"}:
+                raise ValueError("Unknown native child terminal status")
             key = thread, identifier
             work = self._work.get(key)
             new_turn = work is None
@@ -397,9 +402,6 @@ class CodexNativeOutput:
                 self._first.setdefault(thread, work)
                 self._current[thread] = work
             if method == "turn/completed":
-                status = turn.get("status", "")
-                if status not in {"completed", "failed", "interrupted"}:
-                    raise ValueError("Unknown native child terminal status")
                 if work.update.status != status:
                     reason = interrupt_reason if status == "interrupted" else None
                     work.update = replace(work.update, status=status, stop_reason=reason)

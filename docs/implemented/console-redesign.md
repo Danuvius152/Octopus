@@ -37,7 +37,7 @@ Shared primitives live in `index.css`: `.tile` (identity squares), `.pill`
 | Agent rows | Identity tile, expansion, running state and new-session entry |
 | Session rail | Selected session and session actions; selection belongs to a session |
 | Applications | Pinned applications and their build status |
-| Manage | Schedules, Connectors, Harness and Monitor entry points with available summaries |
+| Manage | Schedules, Connectors, Harness, personal Usage and administrator-only Monitor |
 | Account | Current account menu |
 
 <a id="4-pages-not-dialogs"></a>
@@ -45,7 +45,7 @@ Shared primitives live in `index.css`: `.tile` (identity squares), `.pill`
 
 `mainView` in the store is the router (`chat` | `application` |
 `application-create` | `agent-form` | `schedules` | `connectors` | `harness` |
-`monitor` | `account`). The authoritative union is the store's
+`monitor` | `usage` | `account`). The authoritative union is the store's
 [MainView](../../web/src/stores/sessionStore.ts) type.
 `setActiveSessionId` resets it to `chat`, so every existing "open this
 session" call site keeps working. ChatView stays mounted but hidden behind

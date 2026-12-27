@@ -10,6 +10,31 @@ import pytest
 
 from server.database import Database
 from server.db.base import DatabaseLockAdmission, DatabaseLockAdmissionClosed
+from server.db.transaction import CommitReceipt
+
+
+@pytest.mark.parametrize("refused", [False, True])
+async def test_guarded_write_receipt_matches_committed_row(tmp_path, refused):
+    database = Database(str(tmp_path / "guard.db"))
+    receipt = CommitReceipt()
+
+    def guard():
+        assert not receipt.confirmed
+        if refused:
+            raise ValueError("admission closed")
+
+    await database.initialize()
+    try:
+        try:
+            async with database.transaction(write=True, before_commit=guard) as tx:
+                await tx.execute("INSERT INTO invites(code,created_at,max_uses) VALUES('guarded','2026-10-20',1)")
+                tx.receipt = receipt
+        except ValueError as error:
+            assert refused and str(error) == "admission closed"
+        assert receipt.confirmed is (not refused)
+        assert (await database.get_invite("guarded") is not None) is receipt.confirmed
+    finally:
+        await database.close()
 
 
 async def test_every_acknowledged_message_and_token_touch_releases_the_writer(tmp_path):

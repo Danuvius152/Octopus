@@ -81,7 +81,9 @@ function refresh(): Promise<RefreshResult> {
 
 function confirm() {
   retireRead();
-  useSessionStore.setState((s) => ({ credentialRead: { ...s.credentialRead, stale: true } }));
+  // A second reauthorization may have the same label, ID and stale list.
+  useSessionStore.setState((s) => ({ credentialGeneration: s.credentialGeneration + 1,
+    credentialRead: { ...s.credentialRead, stale: true } }));
   return refresh();
 }
 
@@ -109,6 +111,7 @@ async function remove(id: string): Promise<void> {
     // Each acknowledgment changes the current projection, independent of other writes.
     retireRead();
     useSessionStore.setState((s) => ({ credentials: s.credentials.filter((row) => row.id !== id),
+      credentialGeneration: s.credentialGeneration + 1,
       credentialRead: { ...s.credentialRead, stale: true } }));
     void refresh();
   } catch (error) {

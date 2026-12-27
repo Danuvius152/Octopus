@@ -44,6 +44,7 @@ from server.users import UserManager
 from tests.agy_acp_support import (
     BACKEND,
     NATIVE_SESSION,
+    _attempt_metrics,
     _commit_acp_proof,
     _complete,
     _conversation,
@@ -57,6 +58,7 @@ from tests.agy_acp_support import (
 )
 from tests.agy_acp_support import acp_installation as acp_installation
 from tests.agy_acp_support import acp_peer as acp_peer
+from tests.request_metrics import outcomes as outcomes
 
 
 async def _ticket_receipts(work, tools, count):
@@ -857,7 +859,9 @@ async def test_antigravity_vera_starts_on_domain_receipt_and_return_requires_suc
 
 
 @pytest.mark.parametrize("after_commit", [False, True])
-async def test_antigravity_ticket_settlement_commit_survives_restart_without_replay(acp_installation, monkeypatch, after_commit):
+async def test_antigravity_ticket_settlement_commit_survives_restart_without_replay(
+    acp_installation, monkeypatch, after_commit, outcomes,
+):
     boot, db, work, agent_id = acp_installation
     original_append, original_terminal = db._append_message, db.record_terminal
     fault = asyncio.Event()
@@ -879,8 +883,13 @@ async def test_antigravity_ticket_settlement_commit_survives_restart_without_rep
                 repeated = await original_terminal(**fields)
                 assert repeated == committed
                 for binding in ("attempt_id", "execution_generation"):
-                    with pytest.raises(ValueError, match="terminal record conflict"):
+                    from server.db.sessions import TerminalConflict
+
+                    with pytest.raises(TerminalConflict, match="terminal record conflict") as refusal:
                         await original_terminal(**(fields | {binding: "different-binding"}))
+                    prior = refusal.value.existing
+                    assert prior is not None and prior.created_at == fields["created_at"]
+                    assert prior.outcome["status"] == "success" and prior.outcome["request_id"] == carrier
                 fault.set()
                 raise RuntimeError("Fixture lost the committed terminal acknowledgement")
             return committed
@@ -900,6 +909,11 @@ async def test_antigravity_ticket_settlement_commit_survives_restart_without_rep
             assert row["terminal"] is None and "ticket_batch_update_for" not in row["payload"]
     monkeypatch.setattr(db, "_append_message", original_append)
     monkeypatch.setattr(db, "record_terminal", original_terminal)
+    observed, = [r for r in outcomes if r.request_id == carrier]
+    if after_commit:
+        assert observed.outcome == "success" and observed.backend == BACKEND and observed.duration_ms is not None
+    else:
+        assert observed.outcome == "unconfirmed"
     async with boot() as (client, _):
         status = (await client.get(f"/api/sessions/{sid}/submissions/supplement")).json()
         if after_commit:
@@ -1614,10 +1628,10 @@ async def test_antigravity_steering_gate_uses_ordinary_dispatch(acp_installation
             assert (await _complete(followup)).outcome.status == "success"
         row = await db.get_client_submission(sid, "followup")
         assert row["execution_owner"] == followup.request_id and row["native_inputs"][0]["kind"] == "start"
-        assert [event.detail["steering_qualification"] for event in samples
-                if event.kind == "antigravity_attempt"] == ["configuration_changed", "configuration_changed"]
-        assert [(event.detail["steering_reason"], event.detail["steering_failure_stage"]) for event in samples
-                if event.kind == "antigravity_attempt"] == [("configuration_changed", "negotiation")] * 2
+        attempts = _attempt_metrics(samples)
+        assert [event.detail["steering_qualification"] for event in attempts] == ["configuration_changed"] * 2
+        assert [(event.detail["steering_reason"], event.detail["steering_failure_stage"])
+                for event in attempts] == [("configuration_changed", "negotiation")] * 2
 
 
 @pytest.mark.parametrize("answer", ["overlapping", "group", "wrong-tail", "text", "empty"])

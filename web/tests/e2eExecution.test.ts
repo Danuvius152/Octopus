@@ -6,6 +6,12 @@ afterEach(() => {
 });
 
 describe("Playwright execution-mode boundary", () => {
+  it.each(["codex", "claude-code", "antigravity-cli"])("refuses unprepared %s Usage via native Playwright", async provider => {
+    vi.stubEnv("OCTOPUS_E2E_MODE", "real");
+    vi.stubEnv("OCTOPUS_E2E_USAGE_PROVIDER", provider);
+    vi.stubEnv("OCTOPUS_E2E_SCOPE", undefined);
+    await expect(import("../playwright.config")).rejects.toThrow("Usage isolation");
+  });
   for (const mode of ["offline", "real"]) {
     for (const scope of [undefined, "main", "accounts"]) it(`${mode}/${scope ?? "collection"} prepares only its service pair`, async () => {
       vi.stubEnv("OCTOPUS_E2E_MODE", mode);

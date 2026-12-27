@@ -340,6 +340,7 @@ async def test_concurrent_human_and_background_input_share_the_original_native_o
         assert row["receipt"]["disposition"] == "steered"
         waiting, = manager.dispatch_snapshot(session.id)["items"]
         assert waiting["request_id"] == row["request_id"] and waiting["reason_code"] == "managed_return_inline"
+        assert manager.dispatch_health().waiting == 0
         assert [frame["params"]["clientUserMessageId"] for frame in steers()] == [human["request_id"]]
         with pytest.raises(ValueError, match="pending managed return"):
             await begin_ticket_batch(manager, scope)

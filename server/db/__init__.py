@@ -60,6 +60,20 @@ class Database(
     inherits it, so this only fixes the order, it does not add a base.
     """
 
+    async def quota_credentials(self, user_id: str, token_hash: str) -> list[dict[str, Any]] | None:
+        """Check the account and its active Codex bindings in one committed read."""
+        async with self.transaction(write=False) as tx:
+            grant = await self.viewer_run_grant_in(tx, user_id, token_hash)
+            if grant() is None:
+                return None
+            rows = await tx.fetch_all(
+                f"SELECT {self._CREDENTIAL_COLS} FROM backend_credentials c "
+                "LEFT JOIN credential_secrets s ON s.credential_id = c.id "
+                "WHERE c.user_id = ? AND c.backend = 'codex' AND c.status = 'active' "
+                "AND c.needs_reconnect = 0 ORDER BY c.created_at, c.id", (user_id,),
+            )
+        return [self._row_to_credential(row) for row in rows] if grant() is not None else None
+
     async def get_viewer_account(self, token_hash: str) -> tuple[dict[str, Any], tuple[ApplicationDataRecord, ...]] | None:
         """Read account viewer grants and application addresses in the bearer snapshot."""
         async with self.transaction(write=False) as tx:

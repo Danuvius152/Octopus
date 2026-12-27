@@ -28,6 +28,7 @@ from server.harness.events import HarnessDeadlineExceeded, HarnessPreparationErr
 from server.harness.run import HarnessRun
 from tests.agy_acp_support import (
     BACKEND,
+    _attempt_metrics,
     _complete,
     _conversation,
     _events,
@@ -583,8 +584,8 @@ async def test_current_connection_qualifies_steering(acp_installation, monkeypat
         assert (opening["pid"] == followup["pid"]) is qualified
         if qualified or revoked_in_run:
             original = await db.get_client_submission(sid, "opening")
-            metric = next(event for event in samples if event.kind == "antigravity_attempt"
-                          and event.detail["request_id"] == original["request_id"])
+            metric = next(event for event in _attempt_metrics(samples)
+                          if event.detail["request_id"] == original["request_id"])
             changed = revoked_in_run or case == "late-login-drift"
             assert metric.detail["steering_qualification"] == ("configuration_changed" if changed else "eligible")
         eager, = [frame["eager_mcp"] for frame in frames if frame["pid"] == opening["pid"] and "eager_mcp" in frame]

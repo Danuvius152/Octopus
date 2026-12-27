@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import dataclass
 from math import isfinite
 
 from .. import monitor
@@ -42,7 +43,50 @@ def _agy_fatal_diagnostic(event: monitor.Event) -> tuple[str, str]:
     return "OCTOPUS_AGY_ATTEMPT", json.dumps(record, separators=(",", ":"))
 
 
+@dataclass(frozen=True)
+class DispatchHealth:
+    active: int
+    waiting: int
+    paused: int
+    unconfirmed: int
+
+
 class OwnershipMixin(SessionManagerBase):
+    def dispatch_health(self) -> DispatchHealth:
+        """One synchronous view. Never acquire an Owner or copy message summaries."""
+        active = waiting = paused = unconfirmed = 0
+        for session in self.sessions.values():
+            owner = self._session_owners.get(id(session))
+            if owner is not None and owner.failed:
+                # The last published ID outlives the original resources.
+                execution = owner.runtime.current
+                if execution is not None and execution.request.operation == "message":
+                    retired = execution.retired
+                    if not retired.done() and (owner.resource_cleanup is None or not owner.resource_cleanup.done()):
+                        active += 1
+                    elif not retired.done() or retired.cancelled() or retired.exception() is not None:
+                        unconfirmed += 1
+                continue
+            snapshot = session._dispatch_projection
+            if snapshot is None:
+                continue
+            current = snapshot["active_request_id"]
+            if current and snapshot["active_operation"] == "message":
+                active += 1
+            if session._admission_closed:
+                continue
+            blocked = False
+            for item in snapshot["items"]:
+                if (item["request_id"] == current or item["operation"] != "message"
+                        or item.get("reason_code") == "managed_return_inline"):
+                    continue
+                if snapshot["paused"] and not item["priority"]:
+                    blocked = True
+                else:
+                    waiting += 1
+            paused += blocked
+        return DispatchHealth(active, waiting, paused, unconfirmed)
+
     def has_unretired_writer(self, session_id: str) -> bool:
         """Observe the original Owner and any resources retained during takeover."""
         live = self.sessions.get(session_id)
@@ -256,6 +300,7 @@ class OwnershipMixin(SessionManagerBase):
                     await owner.runtime.confirm_ended_terminal(ended_inputs, lock_timeout=5.0)
                 settled = await owner.runtime.settle_ended_inputs(ended_inputs, requeued)
             except DatabaseBusy:
+                owner.runtime.finish_terminal_observation(ended_inputs)
                 settled = False
                 logger.warning("Original input settlement remains unconfirmed after lock contention session=%s", session.id)
             while True:

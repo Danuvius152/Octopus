@@ -642,29 +642,24 @@ propagates. A successful write response that cannot be decoded still preserves
 the operation/check and unknown-effect instructions above; it never triggers a
 write replay. Cancellation likewise does not prove external effects were undone.
 
-`server/monitor/query.py:connectors` owns aggregation for report, overview, CLI
-and Monitor. `n`, `ok_n`, success rate, duration and `last_seen` use only the exact
-new unit. Unitless historical failure samples remain separately visible as
-`legacy_failure_samples`; no historical successes or logical request totals are
-inferred. A legacy-only connector retains its row with zero new requests and
-unknown rate, duration and resource timestamp. New-unit timestamps cannot be
-advanced by later legacy events. Overview counts and mixed error rankings remain
-event samples, with matching API/CLI/page labels, rather than resource totals.
+The dedicated report, overview and CLI use the same logical resource
+aggregation as the administrator's expanded **Connector requests** section in
+[Monitor health](codex-performance-monitor.md#monitor-health). Only logical
+resource requests contribute to counts, success rate, duration and last
+request time. Unitless historical failures appear separately as
+`legacy_failure_samples`. A legacy-only row retains zero new requests and
+unknown rate, duration and last request time. Overview event counts and error
+rankings remain diagnostic event samples.
 
-Metrics retain the existing bounded, lossy best-effort queue and event storage;
-recording failure cannot change a tool result or replay a resource request.
-Samples contain identities, elapsed time, outcome and error category, without
-tokens, callback URLs, request bodies or resource content. They describe retained
-observations rather than a complete availability audit. No DDL, new persistent
-root or compensation worker is introduced; storage and account-portability
-ownership remain unchanged.
+The bounded metrics queue can drop observations. Recording failure cannot
+change a tool result or replay a resource request. Samples contain identities,
+elapsed time, outcome and error category. They omit tokens, callback URLs,
+request bodies and resource content.
 
-`test_connector_metrics.py` joins real provider wrappers, token HTTP,
-MetricsStore/query, authenticated API and CLI with controlled provider transport.
-It covers recovered success, retries/budgets, malformed write responses,
-resource decoding, cancellation and storage faults. `MonitorPage.test.tsx`
-checks new/legacy presentation, and browser Monitor coverage consumes the same
-headings and report. These checks do not establish current external-provider access.
+`test_connector_metrics.py` exercises provider wrappers, token HTTP, storage,
+authenticated reports and the CLI with controlled provider transport.
+`MonitorPage.test.tsx` and `monitor.spec.ts` cover the health view and its
+on-demand reports.
 
 ## Navigation and verification
 

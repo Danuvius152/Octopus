@@ -9,6 +9,47 @@ from tests.wiki_api import client as client
 from tests.wiki_api import configure
 
 
+@pytest.mark.parametrize("directory", ["", "metrics.db-wal", "metrics.db-journal/child"])
+async def test_vault_cannot_claim_instance_metrics(client, tmp_path, monkeypatch, directory):
+    root = tmp_path / "installation"
+    root.mkdir()
+    monkeypatch.setattr(settings, "db_path", str(root / "main.db"))
+    monkeypatch.setattr(settings, "metrics_db_path", str(root / "metrics.db"))
+    (root / directory).mkdir(parents=True, exist_ok=True)
+    agent = (await wiki_api.session_manager.db.load_agents())[0]
+    response = await client.put("/api/wiki/config", headers=client.headers,
+                                json={"root": str(root / directory), "curator_agent_id": agent["id"]})
+    assert response.status_code == 409
+    assert not list((root / directory).iterdir())
+
+
+@pytest.mark.parametrize("alias", [False, True])
+async def test_wiki_conflict_never_retains_metrics(client, tmp_path, monkeypatch, alias):
+    from server.wiki.store import revision
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    await configure(client, vault)
+    document = vault / "private.md"
+    metrics = tmp_path / "metrics.db" if alias else document
+    monkeypatch.setattr(settings, "metrics_db_path", str(metrics))
+    secret = b"private metrics contents"
+    metrics.write_bytes(secret)
+    if alias:
+        document.hardlink_to(metrics)
+    response = await client.put("/api/wiki/document", json={
+        "path": "private.md", "content": "proposal", "expected_revision": None, "reason": "edit",
+    })
+    assert not list(tmp_path.rglob(revision(secret)))
+    assert response.status_code == 404 and secret not in response.content
+    assert metrics.read_bytes() == secret
+    saved = await client.put("/api/wiki/document", json={
+        "path": "ordinary.md", "content": "ordinary", "expected_revision": None, "reason": "edit",
+    })
+    assert saved.status_code == 200, saved.text
+    assert (vault / "ordinary.md").read_text() == "ordinary"
+
+
 async def test_malformed_portable_metadata_is_evidence_not_executable(client, tmp_path):
     vault = tmp_path / "vault"
     vault.mkdir()
@@ -717,9 +758,11 @@ async def test_mcp_curator_executes_new_contracts_through_real_http(client, tmp_
 
 
 async def test_explicit_image_read_returns_original_bytes_and_rejects_other_assets(
-    client, tmp_path
+    client, tmp_path, monkeypatch
 ):
     import base64
+
+    from server.config import settings
 
     vault = tmp_path / "vault"
     vault.mkdir()
@@ -733,6 +776,10 @@ async def test_explicit_image_read_returns_original_bytes_and_rejects_other_asse
     assert response.status_code == 200, response.text
     assert response.content == png
     assert response.headers["content-type"] == "image/png"
+    private = tmp_path / "metrics.db"
+    private.hardlink_to(vault / "图.png")
+    monkeypatch.setattr(settings, "metrics_db_path", str(private))
+    assert (await client.get("/api/wiki/image?path=图.png", headers=client.headers)).status_code == 404
     excluded = await client.get("/api/wiki/image?path=附件.pdf", headers=client.headers)
     assert excluded.status_code == 422
     escape = await client.get("/api/wiki/image?path=../secret.png", headers=client.headers)

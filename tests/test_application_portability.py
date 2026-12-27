@@ -510,10 +510,16 @@ async def test_account_transfer_preserves_app_directory_alias_and_its_actual_sib
 
 
 async def _export_parent_link_account(tmp_path, monkeypatch, *, external=True, include_data=True,
-                                      runtime_link=False, key_in_traversal=False):
+                                      runtime_link=False, key_in_traversal=False, db_in_project=False,
+                                      removed_app=None):
     source_home = tmp_path / "old user"
     source_home.mkdir()
     config, _ = installation_settings(source_home)
+    if db_in_project:
+        instance = source_home / "project files"
+        instance.mkdir()
+        config.db_path = str(instance / "main.db")
+        config.metrics_db_path = str(instance / "metrics.db")
     if key_in_traversal:
         config = config.model_copy(update={"master_key_file": str(source_home / "project files" / "nested" / "master.key")})
     for name, value in config.model_dump().items():
@@ -539,6 +545,15 @@ async def _export_parent_link_account(tmp_path, monkeypatch, *, external=True, i
             (directory / "marker.txt").write_text(content)
         await database.save_application(app_id="demo", name="Demo", app_dir=str(stored), status="ready",
                                         created_at="time", updated_at="time", user_id=owner["id"])
+        if removed_app:
+            # Only the target host supplies bridge. Crossing it makes the
+            # archived jump usable by this app's unfinished cleanup.
+            orphan = source_home / "bridge" / ".." / "entry points" / "jump" / ".." / removed_app
+            await database.save_application(app_id="removed", name="Removed", app_dir=str(orphan), status="ready",
+                                            created_at="time", updated_at="time", user_id=owner["id"])
+            await database.set_application_deletion("removed", {
+                "phase": "files", "keep_files": False, "error": "unfinished cleanup",
+            })
         if runtime_link:
             other = actual / "other"
             other.mkdir()
@@ -924,6 +939,64 @@ async def test_account_import_refuses_unverified_application_paths(tmp_path, mon
     assert (decoy / "keep.txt").read_text() == "unrelated"
     assert not (target_home / db_relative).exists()
     assert not (target_home / db_relative.parent / (db_relative.name + ".import.env")).exists()
+
+
+@pytest.mark.parametrize(("removed", "metrics"), [
+    ("orphan", "orphan.data"), ("orphan", "orphan.runtime"),
+    ("orphan-wal", "orphan"), ("orphan-shm", "orphan"), ("orphan-journal", "orphan"),
+])
+async def test_import_checks_metrics_after_target_completes_missing_traversal(tmp_path, monkeypatch, removed, metrics):
+    archive, db_relative = await _export_parent_link_account(
+        tmp_path, monkeypatch, db_in_project=True, removed_app=removed,
+    )
+    with zipfile.ZipFile(archive) as package:
+        members = {name: package.read(name) for name in package.namelist()}
+    manifest = json.loads(members["manifest.json"])
+    reserved = db_relative.with_name(metrics)
+    manifest["config"]["metrics_db_path"] = str(Path(manifest["source_home"]) / reserved)
+    modified = tmp_path / "mixed.zip"
+    _write_modified_archive(modified, manifest, members)
+    # The reserved address must also remain safe if bridge appears after import.
+    empty = tmp_path / "empty"
+    with pytest.raises(ValueError, match="metrics"):
+        import_account(modified, home=empty)
+    assert not (empty / db_relative).exists()
+    target = tmp_path / "target"
+    bridge = target / "bridge"
+    bridge.mkdir(parents=True)
+    keep = bridge / "keep"
+    keep.write_text("untouched")
+    with pytest.raises(ValueError, match="metrics"):
+        import_account(modified, home=target)
+    assert keep.read_text() == "untouched"
+    assert not (target / db_relative).exists()
+    assert not (target / reserved).exists()
+    assert not (target / "users").exists()
+    assert not (target / "entry points").exists()
+    restored = import_account(archive, home=target)
+    assert Path(restored.db_path) == target / db_relative
+    assert keep.read_text() == "untouched"
+
+
+async def test_import_refuses_metrics_at_resolved_absent_app_directory(tmp_path, monkeypatch):
+    archive, db_relative = await _export_parent_link_account(
+        tmp_path, monkeypatch, include_data=False, db_in_project=True,
+    )
+    with zipfile.ZipFile(archive) as package:
+        members = {name: package.read(name) for name in package.namelist()}
+    manifest = json.loads(members["manifest.json"])
+    # The absent data directory uses entry points/jump/../demo.data.
+    physical = db_relative.with_name("demo.data")
+    manifest["config"]["metrics_db_path"] = str(Path(manifest["source_home"]) / physical)
+    modified = tmp_path / "mixed.zip"
+    _write_modified_archive(modified, manifest, members)
+    target = tmp_path / "refused"
+    with pytest.raises(ValueError, match="metrics"):
+        import_account(modified, home=target)
+    assert not target.exists()
+    restored = import_account(archive, home=target)
+    assert Path(restored.db_path) == target / db_relative
+    assert not (target / physical).exists()
 
 
 @pytest.mark.parametrize("stored_suffix", ["", "/."])

@@ -20,6 +20,7 @@ from ..execution_inputs import (
     confirmed_execution_from_inputs,
     saved_context,
 )
+from ..monitor.files import check_public_file
 from ..service_health import ServiceUnavailable
 from ..session_operations import (
     HANDOFF_ADMISSION_CLOSED,
@@ -85,6 +86,7 @@ def _files(session_id: str, identifiers: list[str], *, user_id: str) -> list[dic
     for record in validate_message_attachments(session_id, identifiers, user_id=user_id):
         try:
             with record.path.open("rb") as stream:
+                check_public_file(record.path, stream.fileno())
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
         except OSError as error:
             raise AttachmentUnavailable() from error

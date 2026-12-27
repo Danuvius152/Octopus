@@ -27,6 +27,7 @@ from pydantic_settings import (
 )
 
 from .agent_memory import retirement_name, verify_pending_agent_paths
+from .application_resources import runtime_dir_for
 from .config import Settings, _file_identity, _pin_dotenv
 from .db.portability import (
     read_account,
@@ -35,6 +36,9 @@ from .db.portability import (
     verify_account_archive_rows,
 )
 from .fs_sync import sync_directory as _sync_directory
+from .monitor.files import SQLITE_SIDECARS as _SQLITE_SIDECARS
+from .monitor.files import installed_metrics_path, instance_metrics_path
+from .monitor.files import sqlite_files as _sqlite_files
 from .service_installation import (
     _DIRECTORIES,
     _FILES,
@@ -65,7 +69,6 @@ _PORTABLE_SETTINGS = {
     "wiki_selection_max_candidates",
     "wiki_selection_ttl_seconds",
 }
-_SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 _WIKI_SIDECARS = tuple(f"index.sqlite3{suffix}" for suffix in _SQLITE_SIDECARS)
 _WIKI_LEDGER_FILES = ("index.sqlite3", *_WIKI_SIDECARS)
 _WIKI_LOCK_FILES = ("observer.lock", "vault.lock", "config.lock")
@@ -398,6 +401,7 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path, refe
     from .crypto import decrypt
 
     paths = {name: Path(getattr(config, name)).expanduser().resolve() for name in PATH_SETTINGS}
+    metrics = _sqlite_files(installed_metrics_path(config))
     for path in paths.values():
         _relative(path, home)
     environment_files = {environment_path(config).resolve()}
@@ -489,6 +493,8 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path, refe
             return False
         if stat.S_ISLNK(info.st_mode):
             destination = path.resolve()
+            if destination in metrics:
+                raise ValueError("Account link targets instance metrics")
             if (destination in environment_files or _file_identity(destination) in environment_identities
                     or native_home.file_conflicts_at(path) or native_home.contains(destination)):
                 return False
@@ -501,6 +507,8 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path, refe
     # A selected root may start below an excluded directory. In particular,
     # a runtime link and its resolved target are both absent from the archive.
     for required in roots:
+        if any(file.is_relative_to(required) for file in metrics):
+            raise ValueError("Export root overlaps instance metrics")
         if any(required.is_relative_to(directory) for directory in excluded):
             raise ValueError(f"Required export resource is excluded: {required}")
     links = {}
@@ -559,8 +567,11 @@ def _preflight_source(owner: InstallationOwner, user_id: str, home: Path, archiv
     owner.require_completed_publication()
     config = owner.config
     paths = {name: Path(getattr(config, name)).expanduser().resolve() for name in PATH_SETTINGS}
+    metrics = _sqlite_files(installed_metrics_path(config))
     native_home = antigravity_home_paths(home)
     for destination in (owner.lock_path, archive):
+        if destination in metrics:
+            raise ValueError("Account export destination conflicts with metrics")
         if destination is not None and native_home.file_conflicts(destination):
             raise ValueError("Account export files overlap the host Antigravity home")
     for name, path in paths.items():
@@ -657,7 +668,7 @@ class _ResolvedAddress:
 @dataclass(frozen=True)
 class _ApplicationArchiveInfo:
     addresses: dict[str, Path]
-    absent_paths: set[Path]
+    absent_paths: dict[Path, Path]  # stored address -> physical target after declared links
     trees: list[tuple[str, Path]]
     links: list[tuple[str, Path]]
     traversal_dirs: list[tuple[str, Path]]
@@ -685,17 +696,19 @@ def _trace_application_address(address: Path, entries: dict, *,
                 traversal_dirs.add(current)
             continue
         current /= part
-        if not present:
-            continue
         entry = entries.get(current.as_posix())
         if entry is None:
-            present = _existing_application_directory(current, existing_roots)
+            present = present and _existing_application_directory(current, existing_roots)
             continue
+        # After a missing component, '..' can still lead to a declared
+        # link. Follow it to reserve the eventual target, without claiming
+        # the absent resource or granting access through an unused link.
         if entry["kind"] == "symlink":
-            links.add(current)
+            if present:
+                links.add(current)
             current = Path(entry["target"])
             entry = entries[current.as_posix()]
-            if entry["kind"] == "directory":
+            if present and entry["kind"] == "directory":
                 traversal_dirs.add(current)
         directory = entry["kind"] == "directory"
     return _ResolvedAddress(current, present, frozenset(links), frozenset(traversal_dirs))
@@ -716,7 +729,7 @@ def _verify_application_archive(applications: list[dict], targets: object, entri
         raise ValueError("Archive application declarations do not match the account")
     published = tuple(Path(root) for root in roots)
     addresses: dict[str, Path] = {}
-    absent_paths: set[Path] = set()
+    absent_paths: dict[Path, Path] = {}
     trees: list[tuple[str, Path]] = []
     links: list[tuple[str, Path]] = []
     traversal_dirs: list[tuple[str, Path]] = []
@@ -750,7 +763,7 @@ def _verify_application_archive(applications: list[dict], targets: object, entri
             if expected is None:
                 if present:
                     raise ValueError(f"Archive contains undeclared {role} for application {app_id}")
-                absent_paths.add(address)
+                absent_paths[address] = content
             elif (not present or expected != content.as_posix()
                   or not any(content.is_relative_to(root) for root in published)
                   or (role == "code" and entries[content.as_posix()]["kind"] != "directory")):
@@ -833,6 +846,7 @@ def _verify_archive_ownership(
     entries = manifest["entries"]
     account_rel = Path(_relative(Path(config["users_root"]) / manifest["user_id"], source_home))
     db_rel = Path(_relative(Path(config["db_path"]), source_home))
+    metrics_rel = Path(_relative(Path(config["metrics_db_path"]), source_home))
     key_rel = Path(_relative(Path(config["master_key_file"]), source_home))
     account_wiki_rel = account_rel / "wiki"
     wiki_decl = manifest.get("wiki")
@@ -866,6 +880,9 @@ def _verify_archive_ownership(
         *(path for _app_id, path in app_info.trees),
         *((wiki_vault_rel,) if wiki_vault_rel is not None else ()),
     }
+    business_roots = allowed_trees.union(app_info.absent_paths.values(), (path for _, path in app_info.runtimes))
+    if any(_overlaps(file, tree) for file in _sqlite_files(metrics_rel) for tree in business_roots):
+        raise ValueError("Archive business data overlaps instance metrics")
     allowed_files = {db_rel, key_rel}
     allowed_links = {path for _app_id, path in app_info.links}
     app_only_traversal_dirs = {path for _app_id, path in app_info.traversal_dirs}
@@ -885,6 +902,7 @@ def _verify_archive_ownership(
                 )
 
     excluded_prefixes = {
+        *_sqlite_files(metrics_rel),
         account_rel / "codex",
         *(Path(db_rel.as_posix() + suffix) for suffix in (*_SQLITE_SIDECARS, ".service.env", ".import.env", ".importing", ".owner")),
         *(runtime for _app_id, runtime in app_info.runtimes),
@@ -1048,16 +1066,19 @@ def _read_manifest(package: zipfile.ZipFile) -> dict:
 
 def import_account(archive: Path, *, home: Path | None = None) -> Settings:
     """Restore into empty selected data positions; return its ready-to-use config."""
-    home = (home or Path.home()).absolute()
-    if home.is_symlink():
+    requested_home = (home or Path.home()).absolute()
+    if requested_home.is_symlink():
         raise ValueError("Target home cannot be a symlink")
+    # Keep the original spelling only for detecting a changed route. Staging,
+    # configuration, publication and rollback must all use the lock's location.
+    home = requested_home.resolve()
     with zipfile.ZipFile(archive) as package:
         try:
             manifest = _read_manifest(package)
         except (KeyError, TypeError, AttributeError) as error:
             raise ValueError("Malformed account migration archive") from error
-        native_home = antigravity_home_paths(home)
-        target_homes = {home, home.resolve()}
+        native_home = antigravity_home_paths(requested_home)
+        target_homes = {requested_home, home}
         # Ordinary parent directories preserve the route to an excluded home.
         # A file or link on that route can obstruct or redirect it on publication.
         for name, entry in manifest["entries"].items():
@@ -1078,6 +1099,8 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
                 raise ValueError("Octopus migration settings overlap the host Antigravity home")
         values = manifest["config"] | mapped_paths
         config = _ArchiveSettings.model_validate(values)
+        metric_files = {path.relative_to(home) for path in _sqlite_files(instance_metrics_path(config))}
+        metrics = [str(path) for path in metric_files]
         db_relative = _relative(Path(config.db_path), home)
         if any(db_relative + suffix in manifest["entries"] for suffix in _SQLITE_SIDECARS):
             raise ValueError("Account archive contains a SQLite sidecar")
@@ -1127,7 +1150,7 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
         _require_no_database_sidecars(home / db_relative)
         for wiki_db_rel in wiki_db_relatives:
             _require_no_database_sidecars(home / wiki_db_rel)
-        _empty_targets(home, [*roots, env_relative])
+        _empty_targets(home, [*roots, env_relative, *metrics])
         existing = home
         while not existing.exists():
             existing = existing.parent
@@ -1204,16 +1227,30 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
             published: list[Path] = []
             complete = False
             try:
+                # The offline lock belongs to the database resolved before
+                # staging. An ancestor of home may have changed since then.
+                if requested_home.resolve() != home or owner.offline_database() != home / db_relative:
+                    raise ValueError("Target home changed while acquiring the installation lock")
+                _empty_targets(staging, metrics)
+                # Environment serialization resolves paths. A temporary link
+                # during staging may have disappeared by the locked check.
+                if staged_env.read_text() != _service_environment(config, include=set(values)):
+                    raise ValueError("Import configuration changed while verifying metrics storage")
                 _require_no_database_sidecars(home / db_relative)
                 for wiki_db_rel in wiki_db_relatives:
                     _require_no_database_sidecars(home / wiki_db_rel)
-                _empty_targets(home, [*roots, env_relative])
+                _empty_targets(home, [*roots, env_relative, *metrics])
                 # Check the completed staging tree and the ordinary target
                 # directories it will join. Required content was verified
                 # solely against the archive declarations above.
-                for address in sorted(absent_app_paths):
+                # Host directories can complete an address before '..'.
+                # Check the resulting target even when its leaf is absent.
+                runtimes = {Path(runtime_dir_for(str(code))) for code in app_addresses.values()}
+                for address in sorted(absent_app_paths.keys() | runtimes):
                     path, present = _resolve_application_address(address, entries, existing_roots=(staging, home))
-                    if present:
+                    if any(_overlaps(path, file) for file in metric_files):
+                        raise ValueError("Application storage overlaps instance metrics")
+                    if present and address in absent_app_paths:
                         raise ValueError(f"Undeclared application path already exists: {home / path}")
                 _ensure_directory(marker.parent, home)
                 with marker.open("x") as stream:

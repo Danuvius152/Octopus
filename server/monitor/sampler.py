@@ -23,7 +23,7 @@ from pathlib import Path
 from ..config import settings
 from ..harness.antigravity import ordinary_binary as antigravity_binary
 from ..harness.spawn import which_with_fallback
-from . import Sample, sample
+from . import Sample, sample, sample_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -45,8 +45,8 @@ def _pss_kb(pid: str) -> int | None:
 def _argv(pid: str) -> list[str]:
     try:
         raw = (_PROC / pid / "cmdline").read_bytes()
-    except (OSError, PermissionError):
-        return []
+    except (FileNotFoundError, ProcessLookupError):
+        return []  # exited between enumeration and inspection
     return [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
 
 
@@ -67,7 +67,7 @@ def _ppid(pid: str) -> str | None:
         return None
 
 
-def _is_descendant(pid: str, ancestor: str, *, max_depth: int = 12) -> bool:
+def _is_descendant(pid: str, ancestor: str, *, max_depth: int = 12) -> bool | None:
     """Whether `pid` descends from `ancestor`.
 
     Needed because counting every `server.mcp_servers.*` process on the host
@@ -82,12 +82,14 @@ def _is_descendant(pid: str, ancestor: str, *, max_depth: int = 12) -> bool:
     seen = pid
     for _ in range(max_depth):
         parent = _ppid(seen)
-        if parent is None or parent == "0":
-            return False
+        if parent is None:
+            return None
         if parent == ancestor:
             return True
+        if parent in {"0", "1"}:
+            return False
         seen = parent
-    return False
+    return None
 
 
 def _memory_sample(metric: str, pss_kb: int | None) -> Sample:
@@ -117,17 +119,30 @@ def collect() -> list[Sample]:
     claude_path = os.path.realpath(claude_path) if claude_path else None
     agy_binary = antigravity_binary()
     agy_path = os.path.realpath(which_with_fallback(agy_binary) or agy_binary)
-    for entry in _PROC.iterdir():
+    limited = False
+    try:
+        entries = list(_PROC.iterdir())
+    except OSError:
+        entries = []
+        limited = True
+    for entry in entries:
         if not entry.name.isdigit():
             continue
-        argv = _argv(entry.name)
+        try:
+            argv = _argv(entry.name)
+        except OSError:
+            limited = True
+            continue
         if not argv:
             continue
         # argv-structural, never a substring search: an engine process carries
         # the whole --mcp-config JSON on its command line, and that JSON names
         # server.mcp_servers, so a naive match counts engines as sidecars.
         if len(argv) >= 3 and argv[1] == "-m" and argv[2].startswith("server.mcp_servers"):
-            if _is_descendant(entry.name, own):
+            owned = _is_descendant(entry.name, own)
+            if owned is None:
+                limited = True
+            if owned:
                 sidecars += 1
                 pss = _pss_kb(entry.name)
                 sidecar_pss = sidecar_pss + pss if sidecar_pss is not None and pss is not None else None
@@ -146,15 +161,26 @@ def collect() -> list[Sample]:
         agy = cli_entry == agy_path or not script and base == "agy"
         if ((codex and command in ("app-server", "exec")) or (claude and command == "--print")
                 or (agy and command in ("acp", "--worker"))):
-            if _is_descendant(entry.name, own):
+            owned = _is_descendant(entry.name, own)
+            if owned is None:
+                limited = True
+            if owned:
                 engines += 1
                 pss = _pss_kb(entry.name)
                 engine_pss = engine_pss + pss if engine_pss is not None and pss is not None else None
 
-    out.append(Sample("engine_process_count", float(engines)))
-    out.append(_memory_sample("engine_pss_mb", engine_pss))
-    out.append(Sample("mcp_sidecar_count", float(sidecars)))
-    out.append(_memory_sample("mcp_sidecar_pss_mb", sidecar_pss))
+    for count_metric, memory_metric, count, pss_total in (
+        ("engine_process_count", "engine_pss_mb", engines, engine_pss),
+        ("mcp_sidecar_count", "mcp_sidecar_pss_mb", sidecars, sidecar_pss),
+    ):
+        # A restricted scan can report identified descendants, but cannot
+        # establish that no process exists.
+        number = Sample(count_metric, float(count))
+        memory = _memory_sample(memory_metric, pss_total)
+        if limited:
+            number.labels = {"limited": True, "available": count > 0}
+            memory.labels = {"limited": True, "available": count > 0 and pss_total is not None}
+        out.extend((number, memory))
     return out
 
 
@@ -182,6 +208,8 @@ def _collect_all(db_path: str, stopping: threading.Event) -> list[Sample] | None
 
 async def run(db_path: str, held_process_count=None, *, stopping: threading.Event | None = None) -> None:
     """Sample forever in a bounded, non-overlapping worker thread. Cancelled on shutdown."""
+    from .. import monitor as monitor_pkg
+
     loop = asyncio.get_running_loop()
     if stopping is None:
         stopping = threading.Event()
@@ -194,16 +222,20 @@ async def run(db_path: str, held_process_count=None, *, stopping: threading.Even
                     in_flight = loop.run_in_executor(None, _collect_all, db_path, stopping)
                 done, _ = await asyncio.wait({in_flight}, timeout=SAMPLE_TIMEOUT_SECONDS)
                 if not done:
+                    sample_timeout()
                     logger.warning("metrics sampler iteration timed out after %.1fs", SAMPLE_TIMEOUT_SECONDS)
                     continue
                 samples = in_flight.result()
                 in_flight = None
                 if samples is None:
                     continue
+                if held_process_count is not None:
+                    samples.append(Sample("held_process_count", float(held_process_count())))
+                # Publish the entire reading even when persistence is disabled.
+                if monitor_pkg.monitor is not None:
+                    monitor_pkg.monitor.latest_samples = tuple(samples)
                 for s in samples:
                     sample(s)
-                if held_process_count is not None:
-                    sample(Sample("held_process_count", float(held_process_count())))
             except Exception:
                 in_flight = None
                 logger.warning("metrics sampler iteration failed", exc_info=True)

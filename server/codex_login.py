@@ -369,7 +369,7 @@ class CodexLoginManager:
             if credentials is None:
                 raise RuntimeError("Codex credential database is not bound")
             session.phase = CodexLoginPhase.publishing
-            session._committer = asyncio.create_task(credentials.commit(session), name=f"codex-login-{session.id}-commit")
+            session._committer = asyncio.create_task(self._publish(session, credentials), name=f"codex-login-{session.id}-commit")
             await complete_cleanup(self._join_commit(session))
             logger.info("Codex login %s: success", session.id)
         else:
@@ -380,6 +380,16 @@ class CodexLoginManager:
                 else f"Codex sign-in exited with status {rc}.",
             )
         session._scraped.set()  # unblock start() if it never scraped
+
+    async def _publish(self, session: CodexLoginSession, credentials: CodexCredentials) -> None:
+        # Entering publishing seals admission before collecting proofs. Never
+        # hold the database transaction while a native writer may still exit.
+        reads = self._catalog_reads.get(session.credential_id)
+        if reads:
+            await wait_for_retirement(reads, 15)
+            if error := probe_exit_error(reads):
+                raise error
+        await credentials.commit(session)
 
     async def _join_commit(self, session: CodexLoginSession) -> None:
         assert session._committer is not None
@@ -486,11 +496,15 @@ class CodexLoginManager:
         return (self.target_for(credential_id, user_id) is not None
                 or deletion is not None and deletion.user_id == user_id)
 
+    def reads_blocked(self, credential_id: str) -> bool:
+        target = self._targets.get(credential_id)
+        return credential_id in self._deletions or (target is not None and target.phase == CodexLoginPhase.publishing)
+
     def require_catalog_login(self, credential_id: str) -> tuple[str, ...] | tuple[int, int, int]:
         """Old login files without an owner can only be compared as file revisions."""
         from .harness.events import HarnessOneshotError
 
-        if credential_id in self._deletions:
+        if self.reads_blocked(credential_id):
             if error := probe_exit_error(self._catalog_reads.get(credential_id, ())):
                 raise error
         else:

@@ -1133,18 +1133,7 @@ class TurnsMixin(SessionManagerBase):
         contract rather than on whatever a CLI happened to print.
         """
         if event.type == "model_measurement":
-            # The verified native adapter emits metadata only. Keep these
-            # observations out of transcripts, activity signals and WS frames.
-            if session._run.backend is attempt.backend:
-                detail = dict(event.raw or {})
-                kind = detail.pop("kind", None)
-                completed = detail.pop("completed_at", None)
-                if isinstance(kind, str) and kind and isinstance(completed, (int, float)):
-                    detail.update(attempt_id=attempt.attempt_id,
-                                  request_id=session._run.settlement.request_id if session._run.settlement else None)
-                    _monitor.record(_MonEvent(kind=kind, ts=completed, session_id=session.id,
-                                              agent_id=session.agent_id, backend=session.backend,
-                                              duration_ms=event.duration_ms, detail=detail))
+            # HarnessRun owns measurement delivery, including after business completion.
             return []
         if event.type == "native_completion":
             if event.answer_source is not None and event.answer_group is not None:

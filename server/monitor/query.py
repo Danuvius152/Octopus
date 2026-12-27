@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import time
+from dataclasses import dataclass
 from typing import Any
 
 import aiosqlite
@@ -88,13 +89,17 @@ async def connectors(conn: aiosqlite.Connection, window: str = "7d") -> list[dic
     A legacy failure does not tell us how many requests succeeded unobserved.
     It cannot supply a denominator, duration or last observed resource time.
     """
+    return await connector_window(conn, _since(window), float("inf"))
+
+
+async def connector_window(conn: aiosqlite.Connection, start: float, end: float) -> list[dict[str, Any]]:
     return await _rows(
         conn,
         """
         WITH calls AS (
             SELECT json_extract(detail, '$.installation_id') installation,
                    json_extract(detail, '$.unit') unit, ok, duration_ms, ts
-            FROM events WHERE kind='connector_call' AND ts >= ?
+            FROM events WHERE kind='connector_call' AND ts >= ? AND ts < ?
         )
         SELECT installation,
                COUNT(CASE WHEN unit='logical_resource_v1' THEN 1 END) n,
@@ -108,7 +113,7 @@ async def connectors(conn: aiosqlite.Connection, window: str = "7d") -> list[dic
         FROM calls WHERE unit='logical_resource_v1' OR (unit IS NULL AND ok=0)
         GROUP BY installation ORDER BY (n - ok_n) DESC, legacy_failure_samples DESC, installation
         """,
-        (_since(window),),
+        (start, end),
     )
 
 
@@ -122,6 +127,86 @@ async def schedules(conn: aiosqlite.Connection, window: str = "7d") -> list[dict
         "GROUP BY schedule ORDER BY skipped DESC",
         (_since(window),),
     )
+
+
+@dataclass(frozen=True)
+class Gauge:
+    value: float | None
+    sampled_at: float | None
+    limited: bool
+    stale: bool
+
+
+CORE_GAUGES = ("server_pss_mb", "engine_process_count", "engine_pss_mb")
+ALL_GAUGES = (*CORE_GAUGES, "held_process_count", "mcp_sidecar_count", "mcp_sidecar_pss_mb", "db_size_mb", "db_wal_mb")
+
+
+async def current_resources(conn: aiosqlite.Connection | None, as_of: float,
+                            metrics: tuple[str, ...] = ALL_GAUGES) -> dict[str, Gauge]:
+    """Latest reading per gauge, independent of the request history window."""
+    from . import monitor
+    from .sampler import SAMPLE_INTERVAL_SECONDS
+
+    readings: dict[str, Gauge] = {}
+    if monitor is not None and monitor.latest_samples is not None:
+        for sample in monitor.latest_samples:
+            if sample.metric not in metrics:
+                continue
+            labels = sample.labels or {}
+            value = sample.value if labels.get("available", True) else None
+            readings[sample.metric] = Gauge(value, sample.ts, bool(labels.get("limited")),
+                                            as_of - sample.ts > 2 * SAMPLE_INTERVAL_SECONDS)
+        return readings
+    # Before the process's first reading, show the prior persisted gauges
+    # with their actual timestamps. Never fill gaps in a newer reading.
+    if conn is None:
+        return readings
+    for metric in metrics:
+        try:
+            rows = await conn.execute_fetchall(
+                "SELECT ts, CASE WHEN json_extract(labels, '$.available') IS NOT 0 THEN value END, "
+                "json_extract(labels, '$.limited') FROM samples WHERE metric=? "
+                "ORDER BY ts DESC, rowid DESC LIMIT 1", (metric,),
+            )
+            for ts, value, limited in rows:
+                if not math.isfinite(ts) or (value is not None and not math.isfinite(value)):
+                    raise ValueError("Invalid resource sample")
+                readings[metric] = Gauge(value, ts, bool(limited), as_of - ts > 2 * SAMPLE_INTERVAL_SECONDS)
+        except (aiosqlite.Error, OSError, TypeError, ValueError):
+            # A damaged latest sample cannot invalidate its neighbours or justify an older value.
+            readings[metric] = Gauge(None, None, False, False)
+    return readings
+
+
+async def request_summary(conn: aiosqlite.Connection, start: float, end: float) -> list[dict[str, Any]]:
+    # Timed successes sort first, so ranks ignore all other observations.
+    return await _rows(conn, """
+        WITH observed AS (
+            SELECT backend, outcome, time_basis,
+                   CASE WHEN outcome='success' AND duration_ms >= 0 THEN duration_ms END ms
+            FROM request_outcomes WHERE completed_at >= ? AND completed_at < ?
+        ), ranked AS (
+            SELECT *, ROW_NUMBER() OVER (PARTITION BY backend ORDER BY ms NULLS LAST) rank,
+                   COUNT(ms) OVER (PARTITION BY backend) timed FROM observed
+        )
+        SELECT backend, SUM(outcome='success') success, SUM(outcome='failure') failed,
+               SUM(outcome IN ('success','failure')) decided,
+               100.0 * SUM(outcome='failure') / SUM(outcome IN ('success','failure')) failure_pct,
+               SUM(outcome='interrupted') interrupted, SUM(outcome='unconfirmed') unconfirmed,
+               SUM(outcome='record_failed') record_failed, SUM(outcome='not_executed') not_executed,
+               SUM(time_basis='observed') observed_time, MAX(timed) timed,
+               MAX(CASE WHEN rank=(timed+1)/2 THEN ms END) p50_ms,
+               MAX(CASE WHEN rank=(timed*95+99)/100 THEN ms END) p95_ms
+        FROM ranked GROUP BY backend ORDER BY backend NULLS LAST
+    """, (start, end))
+
+
+async def request_failures(conn: aiosqlite.Connection, start: float, end: float) -> list[dict[str, Any]]:
+    return await _rows(conn, """
+        SELECT backend, COALESCE(failure_kind,'unclassified') kind, COUNT(*) n, MAX(completed_at) last_seen
+        FROM request_outcomes WHERE completed_at >= ? AND completed_at < ? AND outcome='failure'
+        GROUP BY backend, kind ORDER BY last_seen DESC
+    """, (start, end))
 
 
 async def resources(conn: aiosqlite.Connection, window: str = "24h") -> list[dict[str, Any]]:
@@ -298,7 +383,7 @@ async def codex_anomalies(conn: aiosqlite.Connection, window: str = "24h") -> li
 
 
 async def overview(conn: aiosqlite.Connection, window: str = "24h") -> dict[str, Any]:
-    """Everything at a glance — what the in-app page renders."""
+    """Aggregate the operator overview. The Monitor page uses the separate health endpoint."""
     counts = await _rows(
         conn,
         "SELECT kind, COUNT(*) n, SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END) failures "

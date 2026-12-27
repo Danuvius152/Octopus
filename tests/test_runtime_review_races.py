@@ -44,6 +44,7 @@ from server.sessions.submission import ReturnRefused
 from server.users import UserManager
 from tests.accounts import create_account
 from tests.harness_profiles import process_profile
+from tests.request_metrics import outcomes as outcomes
 from tests.session_runtime import wait_dispatch_idle
 from tests.sqlite_support import gate_sql
 
@@ -163,7 +164,7 @@ async def runtime(monkeypatch, tmp_path, short_process_shutdown):
     ("Your authentication token has expired", "auth_failed", 1),
     ("controller protocol identity mismatch", "preparation_failed", 1),
 ])
-async def test_preparation_failures_use_bounded_classification(runtime, monkeypatch, diagnostic, code, preparations):
+async def test_preparation_failures_use_bounded_classification(runtime, monkeypatch, diagnostic, code, preparations, outcomes):
     manager, _, session, _, _, events = runtime
     seed = await manager.start_message(session.id, "Create the original history before testing resume preparation")
     assert (await asyncio.wait_for(seed.wait(), 5)).outcome.status == "success"
@@ -183,15 +184,16 @@ async def test_preparation_failures_use_bounded_classification(runtime, monkeypa
     monkeypatch.setattr(manager, "_TRANSIENT_RETRY_BASE_DELAY", 0)
     receipt = await manager.start_message(session.id, "test preparation")
     await wait_dispatch_idle(manager, session.id)
-    outcomes = [event for event in events if event["type"] == "result"]
-    assert len(outcomes) == 1
-    assert outcomes[0]["content"]["code"] == code
-    assert outcomes[0]["content"]["status"] == ("success" if code is None else "failed")
+    result, = [event for event in events if event["type"] == "result"]
+    assert result["content"]["code"] == code
+    assert result["content"]["status"] == ("success" if code is None else "failed")
+    assert [r.request_id for r in outcomes] == [seed.request_id, receipt.request_id]
+    assert outcomes[-1].failure_kind == {None: None, "preparation_failed": "preparation", "auth_failed": "authentication"}[code]
     assert starts == ["review-thread"] * preparations
     assert (await receipt.wait()).outcome.recovery["transient"] == preparations - 1
 
 
-async def test_corrupt_protocol_reports_incomplete_success_without_reexecution(runtime, monkeypatch):
+async def test_corrupt_protocol_reports_incomplete_success_without_reexecution(runtime, monkeypatch, outcomes):
     manager, database, session, _, starts, events = runtime
     def argv(context):
         starts.put_nowait(context)
@@ -200,10 +202,11 @@ async def test_corrupt_protocol_reports_incomplete_success_without_reexecution(r
     monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv))
     await manager.start_message(session.id, "execute once")
     await wait_dispatch_idle(manager, session.id)
-    outcomes = [event["content"] for event in events if event["type"] == "result"]
-    assert len(outcomes) == 1 and outcomes[0]["status"] == "success"
-    assert outcomes[0]["recording_integrity"] == "incomplete"
-    assert outcomes[0]["recording_issues"]["invalid_json"] == 1
+    result, = [event["content"] for event in events if event["type"] == "result"]
+    assert result["status"] == "success"
+    assert result["recording_integrity"] == "incomplete"
+    assert result["recording_issues"]["invalid_json"] == 1
+    assert [r.outcome for r in outcomes] == ["success"]
     assert starts.qsize() == 1
     stored = await database.load_messages(session.id)
     assert stored[-1]["content"]["recording_integrity"] == "incomplete"

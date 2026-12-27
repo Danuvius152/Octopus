@@ -2018,6 +2018,25 @@ async def test_delete_removes_row_and_directory(am, db, sent):
 
 
 @pytest.mark.asyncio
+async def test_delete_preserves_legacy_metrics_family_even_on_retry(am, db, sent, monkeypatch):
+    row = await _create_app(am, db)
+    root = Path(row["app_dir"] + ".data")
+    root.mkdir(exist_ok=True)
+    monkeypatch.setattr(settings, "metrics_db_path", str(root / "old.db"))
+    files = {root / ("old.db" + suffix): b"old" + suffix.encode()
+             for suffix in ("", "-wal", "-shm", "-journal")}
+    for path, data in files.items():
+        path.write_bytes(data)
+    for _ in range(2):
+        with pytest.raises(ApplicationError) as error:
+            await am.delete_application(row["id"])
+        assert error.value.status_code == 409
+        assert Path(row["app_dir"]).is_dir()
+        assert {path: path.read_bytes() for path in files} == files
+        assert await db.get_application(row["id"])
+
+
+@pytest.mark.asyncio
 async def test_delete_can_keep_the_files(am, db, sent):
     row = await _create_app(am, db)
     await am.delete_application(row["id"], keep_files=True)
@@ -3246,6 +3265,83 @@ async def test_static_serves_the_entrypoint_for_the_app_root(client):
     assert "Hello Octopus" in resp.text
     assert resp.headers["content-type"].startswith("text/html")
     assert resp.headers["cache-control"] == "no-store"
+
+
+async def test_static_does_not_publish_instance_metrics(client, monkeypatch):
+    from server.applications import app_scope_token, discover_icon_src
+
+    created = await _api_create(client, name="Local metrics")
+    root = Path(created["app_dir"])
+    url = f"/apps/{created['id']}/"
+    scoped = {"Authorization": "", "X-Octopus-App-Token": app_scope_token(created["id"])}
+    (root / "page.html").write_text("ordinary")
+    monkeypatch.setattr(settings, "metrics_db_path", str(root / "local.db"))
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        target = root / ("local.db" + suffix)
+        target.write_bytes(b"instance only")
+        hard = root / ("hard" + suffix)
+        hard.hardlink_to(target)
+        link = root / ("link" + suffix)
+        link.symlink_to(hard)
+        for headers in (scoped, client.headers):
+            assert (await client.get(url + "page.html", headers=headers)).text == "ordinary"
+            for path in (target, hard, link):
+                assert (await client.get(url + path.name, headers=headers)).status_code == 404
+    (root / "index.html").symlink_to("local.db")
+    assert (await client.get(url, headers=scoped)).status_code == 404
+    (root / "local.db").write_text('<link rel="icon" href="data:image/png;base64,private">')
+    assert discover_icon_src(str(root), "index.html") is None
+
+
+@pytest.mark.parametrize("when", ["before-open", "before-send"])
+async def test_scoped_static_range_stays_on_checked_file_during_rebuild(client, monkeypatch, when):
+    from fastapi.responses import FileResponse
+
+    from server.applications import app_scope_token
+
+    created = await _api_create(client, name="Concurrent rebuild")
+    page = Path(created["app_dir"]) / "page.html"
+    page.write_bytes(b"ordinary")
+    private = page.with_name("local.db")
+    private.write_bytes(b"personal")
+    monkeypatch.setattr(settings, "metrics_db_path", str(private))
+    deliver = FileResponse.__call__
+    open_file = os.open
+
+    def rebuild():
+        page.unlink()
+        page.hardlink_to(private)
+
+    def replace_before_open(path, *args, **kwargs):
+        if path == page:
+            rebuild()
+        return open_file(path, *args, **kwargs)
+
+    async def replace_before_send(response, *args, **kwargs):
+        rebuild()
+        await deliver(response, *args, **kwargs)
+
+    if when == "before-open":
+        monkeypatch.setattr(os, "open", replace_before_open)
+    else:
+        monkeypatch.setattr(FileResponse, "__call__", replace_before_send)
+    scoped = {"Authorization": "", "X-Octopus-App-Token": app_scope_token(created["id"]), "Range": "bytes=1-4"}
+    url = f"/apps/{created['id']}/page.html"
+    response = await client.get(url, headers=scoped)
+    assert page.samefile(private)
+    if when == "before-open":
+        assert response.status_code == 404
+    else:
+        assert response.status_code == 206 and response.content == b"rdin"
+    assert (await client.get(url, headers=scoped)).status_code == 404
+
+
+async def test_static_still_works_when_metrics_parent_is_a_file(client, monkeypatch):
+    created = await _api_create(client, name="Unavailable metrics")
+    root = Path(created["app_dir"])
+    (root / "index.html").write_text("ordinary")
+    monkeypatch.setattr(settings, "metrics_db_path", str(root / "index.html/local.db"))
+    assert (await client.get(f"/apps/{created['id']}/")).text == "ordinary"
 
 
 async def test_static_handles_legacy_nul_entrypoint_and_patch_repairs_it(client, db, models):

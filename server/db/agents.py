@@ -332,6 +332,12 @@ class AgentsMixin(DatabaseBase):
             )
         return [dict(zip(fields, row, strict=True)) for row in rows]
 
+    async def account_agent_names(self, user_id: str) -> dict[str, str]:
+        """Include archived agents even if their saved configuration cannot be decoded."""
+        async with self.transaction(write=False) as tx:
+            rows = await tx.fetch_all("SELECT id, name FROM agents WHERE user_id = ?", (user_id,))
+        return {row[0]: row[1] for row in rows}
+
     async def list_account_agent_ids(self, user_id: str) -> list[str]:
         async with self.transaction(write=False) as tx:
             rows = await tx.fetch_all("SELECT id FROM agents WHERE user_id = ?", (user_id,))

@@ -7,6 +7,7 @@ import sqlite3
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Any
 
 import aiosqlite
@@ -49,6 +50,13 @@ class TransactionCursor:
             self._closed = True
 
 
+@dataclass
+class CommitReceipt:
+    """Keep SQLite's acknowledgement when delayed cancellation loses the caller's result."""
+
+    confirmed: bool = False
+
+
 class Transaction:
     def __init__(self, connection: aiosqlite.Connection, health: ServiceHealth, deadline: float):
         self._connection = connection
@@ -56,6 +64,7 @@ class Transaction:
         self._deadline = deadline
         self._cursors: list[TransactionCursor] = []
         self.cancelled: asyncio.CancelledError | None = None
+        self.receipt: CommitReceipt | None = None
         self.tool_agents: set[str] = set()
         self.tool_installations: set[str] = set()
         self.tool_kinds: set[str] = set()
@@ -137,6 +146,8 @@ class Transaction:
     async def commit(self, before_commit: Callable[[], None] | None) -> Exception | None:
         if before_commit is None:
             await self._wait(self._connection.commit())
+            if self.receipt is not None:
+                self.receipt.confirmed = True
             return None
 
         async def guarded_commit() -> Exception | None:
@@ -152,6 +163,8 @@ class Transaction:
         refusal = await self._wait(guarded_commit())
         if refusal is not None:
             await self._wait(self._connection.rollback())
+        elif self.receipt is not None:
+            self.receipt.confirmed = True
         return refusal
 
     async def finish(self) -> None:

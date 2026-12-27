@@ -25,7 +25,6 @@ import anyio
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import (
-    FileResponse,
     Response,
     StreamingResponse,
 )
@@ -47,6 +46,7 @@ from ..applications import (
     ApplicationError,
     ApplicationManager,
     is_app_scope_token,
+    is_static_file,
     resolve_within,
 )
 from ..auth import verify_token
@@ -65,6 +65,7 @@ from ..models import (
     PinOrderRequest,
 )
 from ..users import owner_is_available
+from .file_response import CheckedFileResponse
 
 router = APIRouter(prefix="/api/applications", tags=["applications"])
 static_router = APIRouter(tags=["applications"])
@@ -346,7 +347,7 @@ async def _serve(request: Request, app_id: str, path: str) -> Response:
         target = resolve_within(target, row["entrypoint"])
         if target is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found")
-    if not os.path.isfile(target):
+    if not is_static_file(target):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found")
     # A slash after either static alias enters a dedicated API route.
     if is_directory and path not in {"api", "wiki"}:
@@ -355,7 +356,7 @@ async def _serve(request: Request, app_id: str, path: str) -> Response:
             return redirect
 
     media_type = mimetypes.guess_type(target)[0] or "application/octet-stream"
-    return FileResponse(
+    return CheckedFileResponse(
         target,
         media_type=media_type,
         headers={"Cache-Control": "no-store"},

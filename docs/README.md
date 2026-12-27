@@ -21,6 +21,7 @@
 | 任务 | 首读范围 | 扩读条件 |
 | --- | --- | --- |
 | 理解组件与事实 owner | [组件责任](architecture.md#components)、[故障边界](architecture.md#ownership-and-failure-boundaries) | 改行为再读对应领域合同 |
+| 个人用量、订阅额度或实例健康 | [Usage 与 Monitor](implemented/codex-performance-monitor.md) | 保留期和升级见[指标存储](implemented/current-storage-format.md#instance-metrics)，原生读数核对见[专项验证](testing.md#usage-live-verification) |
 | 完成消费者或失败交接 | [原请求完成](implemented/input-reliability.md#原请求完成与失败交接) | 要确认资源退出读[执行观察](implemented/input-reliability.md#原执行的观察)和[Harness](implemented/harness-layer.md#execution-and-resources) |
 | BG/委派返回接管 | [公共返回接管](implemented/input-reliability.md#公共返回接管) | 改材料、重试或恢复才读[BG](implemented/background-tasks.md)或[委派](implemented/agent-collaboration.md#reply-delivery-the-original-request-completion) |
 | 输入接纳、恢复或问题 | [输入任务导航](implemented/input-reliability.md) | 改原生写帧或 MCP 清理才读其指向的运行时章节 |

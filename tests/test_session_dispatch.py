@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
 from fastapi import FastAPI
 
+from server import monitor
 from server.database import Database
 from server.deps import get_session_manager
 from server.harness import HarnessEvent
@@ -15,6 +17,8 @@ from server.routers.sessions import router
 from server.session_manager import ForkError, SessionManager
 from tests.accounts import create_account
 from tests.fake_run import FakeRunBase, model_run_factory
+from tests.request_metrics import lose_withdrawal_confirmation
+from tests.request_metrics import outcomes as outcomes
 
 
 @pytest.fixture
@@ -84,6 +88,204 @@ async def dispatch(monkeypatch, request, tmp_path):
             if isinstance(hold, asyncio.Event):
                 hold.set()
         await database.close()
+
+
+async def test_commit_is_visible_before_midnight_projection_and_owner_failure(dispatch, outcomes, monkeypatch, tmp_path):
+    from server.monitor import query
+    from server.sessions import owner_runtime
+
+    manager, session, _, _ = dispatch
+    store = monitor.MetricsStore(str(tmp_path / "metrics.db"))
+    await store.initialize()
+    monkeypatch.setattr(monitor, "monitor", store)
+    chosen = datetime.now(UTC).replace(hour=23, minute=59, second=59, microsecond=0)
+    committed, blocked, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    record, project = manager.db.record_terminal, manager.db.message_sequence_state
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return chosen + timedelta(seconds=30 if committed.is_set() else 0)
+
+    async def commit(**proposal):
+        assert not outcomes
+        result = await record(**proposal)
+        committed.set()
+        return result
+
+    async def project_after_midnight(*args):
+        if committed.is_set():
+            blocked.set()
+            await release.wait()
+            raise RuntimeError("projection lost")
+        return await project(*args)
+
+    monkeypatch.setattr(owner_runtime, "datetime", Clock)
+    monkeypatch.setattr(manager.db, "record_terminal", commit)
+    monkeypatch.setattr(manager.db, "message_sequence_state", project_after_midnight)
+    try:
+        receipt = await manager.start_message(session.id, "once")
+        await asyncio.wait_for(blocked.wait(), 3)
+        assert manager.dispatch_health().active == 1
+        await store.drain()
+        start = chosen.timestamp()
+        row, = await query.request_summary(store.conn, start, start + 1)
+        assert row["success"] == row["timed"] == 1 and row["p95_ms"] < 3000
+        assert not await query.request_summary(store.conn, start - 1, start)
+        release.set()
+        assert (await asyncio.wait_for(receipt.wait(), 2)).recording_state == "committed"
+        assert [r.outcome for r in outcomes] == ["success"]
+    finally:
+        release.set()
+        await manager.drain_turns()
+        await store.stop()
+
+
+async def test_conflicting_terminal_counts_only_original_commit(dispatch, outcomes, monkeypatch):
+    manager, session, started, _ = dispatch
+    record = manager.db.record_terminal
+    original_time = datetime(2026, 10, 14, 23, 59, 59, tzinfo=UTC)
+
+    async def conflict(**proposal):
+        original = {**proposal["content"], "status": "interrupted"}
+        await record(**{**proposal, "content": original, "is_error": True, "created_at": original_time.isoformat()})
+        return await record(**proposal)
+
+    monkeypatch.setattr(manager.db, "record_terminal", conflict)
+    receipt = await manager.start_message(session.id, "single execution")
+    completion = await asyncio.wait_for(receipt.wait(), 2)
+    assert completion.state == "recording_failed"
+    assert started.get_nowait() == "single execution" and started.empty()
+    observed, = outcomes
+    assert (observed.session_id, observed.request_id) == (session.id, receipt.request_id)
+    assert observed.outcome == "interrupted" and observed.duration_ms is None
+    assert observed.time_basis == "selected" and observed.completed_at == original_time.timestamp()
+
+
+async def test_sqlite_rejection_is_definite_even_when_owner_exits(dispatch, outcomes):
+    manager, session, started, _ = dispatch
+    async with manager.db.transaction(write=True) as tx:
+        await tx.execute("CREATE TRIGGER reject_terminal BEFORE INSERT ON messages "
+                         "WHEN NEW.terminal_request_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'refused'); END")
+    receipt = await manager.start_message(session.id, "refused")
+    assert (await asyncio.wait_for(receipt.wait(), 3)).state == "unavailable"
+    await manager.drain_turns()
+    assert await manager.db.get_committed_terminal(session.id, receipt.request_id) is None
+    assert started.get_nowait() == "refused" and started.empty()
+    assert [(r.request_id, r.outcome) for r in outcomes] == [(receipt.request_id, "record_failed")]
+
+
+@pytest.mark.parametrize("proof", ["different", "lost", "rejected", "original"])
+async def test_owner_loss_counts_final_terminal_evidence_once(dispatch, outcomes, monkeypatch, proof):
+    from server.db.base import DatabaseBusy
+
+    manager, session, _, _ = dispatch
+    record, read = manager.db.record_terminal, manager.db.get_terminal_record
+    previous = datetime(2026, 10, 14, 23, 59, 59, tzinfo=UTC)
+    reads = []
+
+    async def lose_ack(**proposal):
+        if proof == "rejected":
+            return await record(**{**proposal, "answer_promotions": {1: {}}})
+        if proof == "different":
+            proposal.update(created_at=previous.isoformat(), content={**proposal["content"], "status": "failed"})
+        if proof != "lost":
+            await record(**proposal)
+        raise RuntimeError("lost confirmation")
+
+    async def recover(*args, **kwargs):
+        reads.append(kwargs["lock_timeout"])
+        if len(reads) == 1 or proof == "lost":
+            raise DatabaseBusy("busy")
+        return await read(*args, **kwargs)
+
+    async def fail_receipt(*args, **kwargs):
+        raise RuntimeError("failed after definite rejection")
+
+    monkeypatch.setattr(manager.db, "record_terminal", lose_ack)
+    monkeypatch.setattr(manager.db, "get_terminal_record", recover)
+    if proof == "rejected":
+        monkeypatch.setattr(manager.db, "complete_client_submission", fail_receipt)
+    receipt = await manager.start_message(session.id, "one")
+    completion = await asyncio.wait_for(receipt.wait(), 3)
+    await manager.drain_turns()
+    assert completion.state == ("unavailable" if proof in {"lost", "rejected"} else "completed")
+    assert len(reads) == (0 if proof == "rejected" else 2)
+    observed, = outcomes
+    assert observed.outcome == {"lost": "unconfirmed", "rejected": "record_failed",
+                                "different": "failure", "original": "success"}[proof]
+    assert observed.time_basis == "selected"
+    if proof == "different":
+        assert observed.completed_at == previous.timestamp() and observed.backend is None and observed.duration_ms is None
+    if proof == "original":
+        assert observed.duration_ms is not None and observed.backend == session.backend
+
+
+async def test_dispatch_health_counts_messages_and_blocked_sessions_separately(dispatch, monkeypatch):
+    from server.config import settings
+
+    manager, active, started, holds = dispatch
+    monkeypatch.setattr(settings, "max_concurrent_turns_per_user", 2)
+    paused = await manager.create_session(active.agent_id, "paused")
+    empty = await manager.create_session(active.agent_id, "empty")
+    await manager.interrupt(empty.id)
+    await manager.interrupt(paused.id)
+    await manager.start_message(active.id, "first")
+    assert await asyncio.wait_for(started.get(), 2) == "first"
+    await manager.start_message(active.id, "waiting one")
+    await manager.start_message(active.id, "waiting two")
+    await manager.start_message(paused.id, "blocked one", source="bg")
+    await manager.start_message(paused.id, "blocked two", source="bg")
+    correction = await manager.start_message(paused.id, "correction held")
+    assert await asyncio.wait_for(started.get(), 2) == "correction held"
+    await manager.start_message(paused.id, "priority")
+    monkeypatch.setattr(settings, "max_concurrent_turns_per_user", 1)
+    holds["correction held"].set()
+    await asyncio.wait_for(correction.wait(), 2)
+    health = manager.dispatch_health()
+    assert (health.active, health.waiting, health.paused) == (1, 3, 1)
+    await manager.interrupt(active.id)
+    holds["first"].set()
+    await manager.drain_turns()
+
+
+async def test_dispatch_health_during_failed_owner_retirement(dispatch, monkeypatch, outcomes):
+    manager, session, started, holds = dispatch
+    await manager.interrupt(session.id)
+    await manager.start_message(session.id, "first")
+    assert await asyncio.wait_for(started.get(), 2) == "first"
+    await manager.start_message(session.id, "paused", source="bg")
+    await manager.start_message(session.id, "priority")
+    owner = manager._session_owners[id(session)]
+    entered, release = asyncio.Event(), asyncio.Event()
+    read = manager.db.ended_queue_inputs
+
+    async def block_review(*args):
+        entered.set()
+        await release.wait()
+        return await read(*args)
+
+    monkeypatch.setattr(manager.db, "ended_queue_inputs", block_review)
+    holds["stop"].clear()
+    try:
+        before = manager.dispatch_health()
+        assert (before.active, before.waiting, before.paused) == (1, 1, 1)
+        owner.task.cancel()
+        await asyncio.wait_for(holds["stop entered"].wait(), 2)
+        during = manager.dispatch_health()
+        assert (during.active, during.waiting, during.paused) == (1, 0, 0)
+        holds["stop"].set()
+        await asyncio.wait_for(entered.wait(), 2)
+        after = manager.dispatch_health()
+        assert (after.active, after.waiting, after.paused) == (0, 0, 0)
+        assert manager.dispatch_snapshot(session.id)["active_request_id"]
+        assert len(manager.dispatch_snapshot(session.id)["items"]) == 2
+        assert [row.outcome for row in outcomes] == ["unconfirmed"]
+    finally:
+        holds["stop"].set()
+        release.set()
+        holds["first"].set()
+        await manager.drain_turns()
 
 
 async def test_stop_preserves_backlog_without_starting_next_message(dispatch):
@@ -162,11 +364,11 @@ async def test_stop_captures_current_request_before_delayed_broadcast(dispatch):
     holds["correction held"].set()
 
 
-async def test_stop_during_queue_claim_preserves_message_that_has_not_started(dispatch):
+async def test_stop_during_queue_claim_preserves_message_that_has_not_started(dispatch, outcomes):
     manager, session, started, holds = dispatch
     await manager.start_message(session.id, "first")
     assert await asyncio.wait_for(started.get(), 2) == "first"
-    await manager.start_message(session.id, "claimed instruction")
+    claimed = await manager.start_message(session.id, "claimed instruction")
     stopped = asyncio.Event()
 
     async def stop_on_claim(event):
@@ -182,8 +384,60 @@ async def test_stop_during_queue_claim_preserves_message_that_has_not_started(di
     assert [item["summary"] for item in manager.dispatch_snapshot(session.id)["items"]] == [
         "claimed instruction",
     ]
+    assert not any(r.request_id == claimed.request_id for r in outcomes)
     await manager.resume_dispatch(session.id)
     assert await asyncio.wait_for(started.get(), 2) == "claimed instruction"
+    assert (await asyncio.wait_for(claimed.wait(), 2)).outcome.status == "success"
+    assert [r.outcome for r in outcomes if r.request_id == claimed.request_id] == ["success"]
+
+
+@pytest.mark.parametrize("failure", [None, "after_commit", "during_commit"])
+async def test_stop_expires_claimed_question_once_after_requeue(dispatch, outcomes, monkeypatch, failure):
+    from server.knowledge import for_entry
+    from server.sessions.owner import SessionOwnerUnavailable
+
+    manager, session, started, _ = dispatch
+    claimed, release = asyncio.Event(), asyncio.Event()
+    reviewing, resume = asyncio.Event(), asyncio.Event()
+    read = manager.db.ended_queue_inputs
+
+    async def review(*args):
+        reviewing.set()
+        await resume.wait()
+        return await read(*args)
+
+    async def hold_claim(event):
+        if event["type"] == "dequeued":
+            claimed.set()
+            await release.wait()
+
+    manager.on_broadcast("hold-claim", hold_claim)
+    context = for_entry(session, "question", request_id="solver", interaction_policy="unattended")
+    receipt = await manager.start_message(
+        session.id, "question", source="delegation", request_id="solver", knowledge_context=context,
+        question_session_id="child", question_id="pending",
+    )
+    try:
+        await asyncio.wait_for(claimed.wait(), 2)
+        if failure:
+            lose_withdrawal_confirmation(manager.db, monkeypatch, "complete_client_submission", failure, "withdrawn")
+            monkeypatch.setattr(manager.db, "ended_queue_inputs", review)
+            with pytest.raises(SessionOwnerUnavailable):
+                await manager.interrupt(session.id)
+            release.set()
+            await asyncio.wait_for(reviewing.wait(), 2)
+            assert not outcomes
+        else:
+            assert await manager.interrupt(session.id)
+    finally:
+        release.set()
+        resume.set()
+        await manager.drain_turns()
+    assert (await receipt.wait()).state == ("unavailable" if failure else "expired")
+    assert started.empty() and not session._pending_queue
+    row = await manager.db.get_submission_for_request(session.id, receipt.request_id)
+    assert (row["execution_state"], row["delivery_state"], row["reason_code"]) == ("withdrawn", "none", "expired")
+    assert [(r.request_id, r.outcome) for r in outcomes] == [(receipt.request_id, "not_executed")]
 
 
 async def test_runtime_restart_has_empty_queue_and_new_generation(dispatch):
@@ -237,6 +491,35 @@ async def test_concurrent_returns_are_preserved_once_across_correction_and_resum
     delivered = [await asyncio.wait_for(started.get(), 2) for _ in range(20)]
     assert delivered == queued
     assert started.empty()
+
+
+async def test_receipt_lookups_and_reused_client_id_do_not_create_outcomes(dispatch, outcomes):
+    from server.users import UserManager
+
+    manager, session, started, _ = dispatch
+    other = await manager.create_session(session.agent_id, "Other")
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_session_manager] = lambda: manager
+    token = await UserManager(manager.db).issue_token(session.user_id)
+    expected = []
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
+                                 headers={"Authorization": "Bearer " + token}) as client:
+        for current in (session, other):
+            path = f"/api/sessions/{current.id}/submissions"
+            sent = await client.post(path, json={"client_request_id": "shared", "content": current.name,
+                                                "expected_backend": current.backend})
+            assert sent.is_success, sent.text
+            assert await asyncio.wait_for(started.get(), 2) == current.name
+            await manager.await_session_execution(current.id)
+            request_id = sent.json()["request_id"]
+            expected.append((current.id, request_id, "success"))
+            if current is session:
+                for _ in range(2):
+                    assert (await client.get(path + "/shared")).json()["request_id"] == request_id
+        assert (await client.get(path + "/missing")).status_code == 404
+    assert started.empty()
+    assert [(r.session_id, r.request_id, r.outcome) for r in outcomes] == expected
 
 
 async def test_http_snapshot_and_resume_are_scoped_to_session_owner(dispatch):
@@ -634,15 +917,52 @@ async def test_accepted_receipt_does_not_wait_for_notification(dispatch):
     assert (await asyncio.wait_for(receipt.wait(), 2)).outcome.status == "success"
 
 
-async def test_withdrawn_queued_receipt_has_no_model_outcome(dispatch):
+async def test_queue_reconciliation_recovers_withdrawal_after_lost_ack(dispatch, outcomes, monkeypatch):
+    from server.sessions.owner import SessionOwnerUnavailable
+
+    manager, session, started, _ = dispatch
+    await manager.interrupt(session.id)
+    receipt = await manager.start_message(session.id, "queued", source="bg")
+    complete = manager.db.complete_client_submission
+
+    async def lose_ack(*args, **kwargs):
+        assert await complete(*args, **kwargs) == "withdrawn"
+        raise RuntimeError("withdrawal confirmation lost")
+
+    monkeypatch.setattr(manager.db, "complete_client_submission", lose_ack)
+    with pytest.raises(SessionOwnerUnavailable):
+        await manager.cancel_request(session.id, receipt.request_id)
+    await manager.drain_turns()
+    assert started.empty() and not session._pending_queue
+    assert [(r.request_id, r.outcome) for r in outcomes] == [(receipt.request_id, "not_executed")]
+
+
+async def test_unknown_withdrawal_is_not_evidence_of_non_execution(dispatch, outcomes, monkeypatch):
+    manager, session, _, _ = dispatch
+    await manager.interrupt(session.id)
+    receipt = await manager.start_message(session.id, "queued", source="bg")
+    complete = manager.db.complete_client_submission
+
+    async def uncertain(*args, **kwargs):
+        return await complete(*args, **{**kwargs, "state": "unknown"})
+
+    monkeypatch.setattr(manager.db, "complete_client_submission", uncertain)
+    assert await manager.cancel_request(session.id, receipt.request_id)
+    assert [row.outcome for row in outcomes] == ["unconfirmed"]
+
+
+async def test_withdrawn_queued_receipt_has_no_model_outcome(dispatch, outcomes):
     manager, session, _, _ = dispatch
     await manager.interrupt(session.id)
     receipt = await manager.start_message(session.id, "return", source="bg", work_id="withdraw-receipt-work")
+    assert not outcomes
     affected = await manager.close_work("withdraw-receipt-work")
     await manager.finish_work_cancellation([affected])
     completion = await asyncio.wait_for(receipt.wait(), .2)
     assert completion.state == "withdrawn"
     assert completion.outcome is None
+    observed, = outcomes
+    assert observed.outcome == "not_executed" and observed.backend is None and observed.time_basis == "observed"
 
 
 async def test_cancel_request_withdraws_input_while_owner_loads_it(dispatch, monkeypatch):
@@ -684,7 +1004,7 @@ async def test_deleted_queued_receipt_ends_wait(dispatch):
 
 
 @pytest.mark.parametrize("dispatch", [True], indirect=True)
-async def test_inline_steer_receipt_follows_actual_logical_request(dispatch):
+async def test_inline_steer_receipt_follows_actual_logical_request(dispatch, outcomes):
     manager, session, started, holds = dispatch
     delivered = asyncio.Event()
 
@@ -705,12 +1025,13 @@ async def test_inline_steer_receipt_follows_actual_logical_request(dispatch):
     assert completed.input_request_id == steer.request_id
     assert completed.request_id == original.request_id
     assert completed.outcome.request_id == original.request_id
+    assert [row.request_id for row in outcomes] == [original.request_id]
     rows = await manager.db.load_messages(session.id)
     assert sum(row["type"] == "result" for row in rows) == 1
 
 
 @pytest.mark.parametrize("dispatch", [True], indirect=True)
-async def test_failed_inline_delivery_retains_receipt_for_queued_execution(dispatch, monkeypatch):
+async def test_failed_inline_delivery_retains_receipt_for_queued_execution(dispatch, monkeypatch, outcomes):
     from server import fork_helpers
 
     manager, session, started, holds = dispatch
@@ -732,6 +1053,7 @@ async def test_failed_inline_delivery_retains_receipt_for_queued_execution(dispa
     assert not holds["frame entered"].is_set()
     release.set()
     assert (await asyncio.wait_for(original.wait(), 2)).outcome.status == "interrupted"
+    assert [row.request_id for row in outcomes] == [original.request_id]
     await manager.resume_dispatch(session.id)
     retried = await asyncio.wait_for(started.get(), 2)
     assert retried.endswith("fallback input")
@@ -741,15 +1063,27 @@ async def test_failed_inline_delivery_retains_receipt_for_queued_execution(dispa
     completed = await asyncio.wait_for(steer.wait(), 2)
     assert completed.request_id == steer.request_id
     assert completed.outcome.status == "success"
+    assert [row.request_id for row in outcomes] == [original.request_id, steer.request_id]
 
 
-async def test_expired_question_delivery_finishes_without_model_outcome(dispatch):
+@pytest.mark.parametrize("failure", [None, "after_commit", "during_commit", "rollback"])
+async def test_expired_question_delivery_finishes_without_model_outcome(dispatch, outcomes, monkeypatch, failure):
     manager, session, started, _ = dispatch
+    if failure:
+        lose_withdrawal_confirmation(manager.db, monkeypatch, "complete_client_submission", failure, "withdrawn")
     receipt = await manager.start_message(session.id, "answer old question", source="delegation", question_session_id="missing-child", question_id="expired")
     completion = await asyncio.wait_for(receipt.wait(), 2)
-    assert completion.state == "expired"
+    await manager.drain_turns()
+    assert completion.state == ("unavailable" if failure else "expired")
     assert completion.outcome is None
     assert started.empty()
+    row = await manager.db.get_submission_for_request(session.id, receipt.request_id)
+    if failure == "rollback":
+        assert row["execution_state"] != "withdrawn"
+    else:
+        assert (row["execution_state"], row["delivery_state"], row["reason_code"]) == ("withdrawn", "none", "expired")
+    expected = "unconfirmed" if failure == "rollback" else "not_executed"
+    assert [(r.request_id, r.outcome) for r in outcomes] == [(receipt.request_id, expected)]
 
 
 async def test_shutdown_withdraws_accepted_unstarted_receipts(dispatch):

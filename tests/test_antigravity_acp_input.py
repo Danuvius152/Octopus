@@ -55,6 +55,7 @@ from tests.accounts import create_account
 from tests.agy_acp_support import (
     BACKEND,
     NATIVE_SESSION,
+    _attempt_metrics,
     _commit_acp_proof,
     _complete,
     _conversation,
@@ -4571,9 +4572,11 @@ async def test_schedule_stop_respects_the_acp_send_reservation(
         assert not group_exists(process)
         assert not any(frame.get("method") == "session/prompt" for frame in _wire(work))
         if not reservation_committed:
-            sample, = [event for event in metrics if event.kind == "antigravity_attempt" and event.session_id == sid]
+            sample, = _attempt_metrics(metrics, sid)
             assert sample.detail["resource_state"] == "proven"
             assert sample.detail["terminal_recording"] == "none"
+            outcome, = [row for row in metrics if isinstance(row, monitor.RequestOutcome) and row.session_id == sid]
+            assert (outcome.request_id, outcome.outcome) == (active["active_request_id"], "not_executed")
 
 
 async def test_acp_silence_expires_using_the_limit_captured_before_child_progress(acp_installation, monkeypatch):
@@ -4603,7 +4606,7 @@ async def test_acp_silence_expires_using_the_limit_captured_before_child_progres
             assert frames[-1]["content"]["code"] == "turn_timeout"
             assert "1s" in frames[-1]["content"]["message"]
             await managers[0].await_session_execution(sid)
-            metric, = [event for event in observations if event.kind == "antigravity_attempt" and event.session_id == sid]
+            metric, = _attempt_metrics(observations, sid)
             assert metric.ok is False and metric.error_code == "turn_timeout"
             assert metric.detail["idle_policy_source"] == "global"
             assert metric.detail["idle_limit_ms"] == 1000
@@ -5168,7 +5171,7 @@ async def test_acp_owner_failure_reconciles_only_committed_queue_changes(acp_ins
             monkeypatch.setattr(db.conn, "execute", observe_sql)
             monkeypatch.setattr(db.conn, "commit", hold_commit)
         if phase == "archive_withdraw_commit":
-            read = db.unsettled_submission_ids
+            read = db.ended_queue_inputs
 
             async def hold_reconciliation(*args, **kwargs):
                 checking.set()
@@ -5180,10 +5183,10 @@ async def test_acp_owner_failure_reconciles_only_committed_queue_changes(acp_ins
                     publishing.set()
                     await published.wait()
 
-            monkeypatch.setattr(db, "unsettled_submission_ids", hold_reconciliation)
+            monkeypatch.setattr(db, "ended_queue_inputs", hold_reconciliation)
             manager.on_broadcast("hold-failed-owner-observation", hold_failed_owner_publication)
         elif phase == "condition_after_contention":
-            read = db.unsettled_submission_ids
+            read = db.ended_queue_inputs
 
             async def read_with_contention(*args, **kwargs):
                 if not checking.is_set():
@@ -5192,7 +5195,7 @@ async def test_acp_owner_failure_reconciles_only_committed_queue_changes(acp_ins
                 await reconciled.wait()
                 return await read(*args, **kwargs)
 
-            monkeypatch.setattr(db, "unsettled_submission_ids", read_with_contention)
+            monkeypatch.setattr(db, "ended_queue_inputs", read_with_contention)
         submit = (manager.reset_session(sid) if withdraw else
                   manager.start_message(sid, "New pending request", client_request_id="cancelled-admission"))
         command = asyncio.create_task(submit)
@@ -5346,7 +5349,7 @@ async def test_acp_activity_keeps_its_time_while_the_owner_is_recording(
         else:
             assert outcome["status"] == "failed" and outcome["code"] == "turn_timeout"
         await manager.await_session_execution(sid)
-        sample, = [event for event in metrics if event.kind == "antigravity_attempt" and event.session_id == sid]
+        sample, = _attempt_metrics(metrics, sid)
         assert sample.detail["activity_coverage_limited"] is (limited_budget == "identities")
         assert sample.detail["observations_intact"]
 
@@ -5503,7 +5506,7 @@ async def test_acp_human_questions_pause_only_the_attempt_clock(
         else:
             assert outcome["status"] == "success"
         await manager.await_session_execution(sid)
-        metric, = [event for event in metrics if event.kind == "antigravity_attempt" and event.session_id == sid]
+        metric, = _attempt_metrics(metrics, sid)
         assert metric.detail["idle_suspended"] is (ending != "resume")
         snapshot = (await client.get(f"/api/sessions/{sid}")).json()
         assert snapshot["pending_questions"] == [] and snapshot["dispatch_state"].get("idle_warning") is None
@@ -5547,7 +5550,7 @@ async def test_acp_unattended_question_cannot_extend_a_scheduled_attempt(
             saved = await db.read_session_result(sid, request_id)
             assert saved.outcome.code == "turn_timeout"
             assert "10s without validated activity" in saved.outcome.message
-            metric, = [event for event in metrics if event.kind == "antigravity_attempt" and event.session_id == sid]
+            metric, = _attempt_metrics(metrics, sid)
             assert metric.error_code == saved.outcome.code
             assert metric.detail["request_source"] == "schedule" and metric.detail["end_reason"] == "idle"
         finally:

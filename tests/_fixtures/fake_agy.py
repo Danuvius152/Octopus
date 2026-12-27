@@ -325,9 +325,14 @@ def serve(*, offline_ui=False):
         model["currentValue"] = override.read_text()
     if (options := ROOT / "fixture-model-options.json").exists():
         model["options"].extend(json.loads(options.read_text()))
+        if (ROOT / "use-last-model").exists():
+            model["currentValue"] = model["options"][-1]["value"]
     config = [model, thought]
     opening, active, entries = "", None, []
     first_prompt = None
+    usage_replies = []
+    usage_at_load = None
+    usage_compaction_at_close = False
     install_members = []
     invocation_history = ROOT / "fixture-invocations.jsonl"
     pending_invocation = None
@@ -814,6 +819,10 @@ def serve(*, offline_ui=False):
                 update("usage_update", used=12175, size=1048576)
                 if (outcome := ROOT / "compact-prompt-result").exists():
                     scenario = outcome.read_text()
+                    if scenario == "usage":
+                        send(id=identifier, result={"stopReason": "end_turn", "usage": {"totalTokens": 12175}})
+                        active = None
+                        continue
                     if scenario == "eof":
                         return
                     if scenario == "cancelled":
@@ -1088,6 +1097,36 @@ def serve(*, offline_ui=False):
                 update("tool_call", toolCallId="query", name="command_status", status="completed",
                        rawInput={"CommandId": target}, rawOutput={"exit_code": 7})
                 update("tool_call_update", toolCallId="query", rawInput={"CommandId": "command-b"})
+            elif "fixture prompt usage" in prompt:
+                plan = json.loads((ROOT / "prompt-usage.json").read_text())
+                usage_compaction_at_close = plan.get("during") == "close-compaction"
+                if prior := plan.get("prior"):
+                    assert opening == "session/resume"
+                    send(**prior)
+                    update("usage_update", used=15233, size=1048576,
+                           _meta={"antigravity": {"turnUsage": prior["result"]["usage"]}})
+                    update("subagent_update", sessionId="worker", state={"state": "running"})
+                    session_update("worker", "usage_update", used=21000, size=100000,
+                                   _meta={"antigravity": {"turnUsage": {"totalTokens": 21000}}})
+                    update("subagent_update", sessionId="worker", state={"state": "idle", "stopReason": "end_turn"})
+                if plan.get("during") == "compaction":
+                    update("compaction_update", compactionId="automatic", status="completed")
+                if plan.get("during") == "changed-model":
+                    update("config_option_update", configOptions=[{**model, "currentValue": "fixture-alt"}, thought])
+                    update("config_option_update", configOptions=config)
+                if plan.get("during") == "duplicate-model":
+                    update("config_option_update", configOptions=[*config, {**model, "currentValue": "fixture-alt"}])
+                if plan.get("during") == "pending-child":
+                    update("subagent_update", sessionId="worker", state={"state": "running"})
+                text("Ordinary model reply")
+                send(id=identifier, result=plan["result"])
+                if "load" in plan:
+                    usage_at_load = (identifier, plan["load"])
+                if plan.get("during") == "pending-child":
+                    return
+                usage_replies = [(identifier, reply) for reply in plan.get("tail", [])]
+                active = None
+                continue
             elif prompt == "fixture context usage":
                 text("Ordinary model reply")
                 update("usage_update", used=15233, size=1000000)
@@ -1218,6 +1257,12 @@ def serve(*, offline_ui=False):
                 continue
             elif steering_root is not None:
                 steers.append(identifier)
+                if steering_mode == "usage":
+                    send(id=steering_root, result={"stopReason": "end_turn", "usage": {"totalTokens": 11}})
+                    text("Group reply")
+                    send(id=identifier, result={"stopReason": "end_turn", "usage": {"totalTokens": 22}})
+                    steering_root = active = None
+                    continue
                 if steering_mode == "permission":
                     send(id=steering_root, result={"stopReason": "end_turn"})
                     update("tool_call", toolCallId="opening-returned", name="inspect", kind="other", status="completed")
@@ -3412,6 +3457,10 @@ def serve(*, offline_ui=False):
         elif method == "session/load":
             trace(load_cwd=params["cwd"], process_cwd=os.getcwd(), load_mcp_servers=params["mcpServers"])
             assert params["sessionId"] == SESSION
+            if usage_at_load is not None:
+                rpc, reply = usage_at_load
+                send(id=rpc, result=reply)
+                trace(usage_at_load=rpc)
             if not offline_ui and invocation_history.exists():
                 # steer_session_load replays each completed call between the two inputs.
                 for line in invocation_history.read_text().splitlines():
@@ -3613,7 +3662,7 @@ def serve(*, offline_ui=False):
                 os.chdir("..")
                 send(id=identifier, result={})
                 continue
-            if steering_mode == "tail-rejected" and (retire := ROOT / "force-peer-exit").exists():
+            if first_prompt and (retire := ROOT / "force-peer-exit").exists():
                 mode = retire.read_text()
                 if mode == "kill":
                     signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -3624,6 +3673,10 @@ def serve(*, offline_ui=False):
                 if mode == "confirmed":
                     send(id=identifier, result={})
                 trace(held_close=mode)
+                if mode in {"clean", "refused"}:
+                    if mode == "refused":
+                        send(id=identifier, error={"code": -32601, "message": "Close unavailable"})
+                    return
                 if mode in {"residual", "inherited-stdout"}:
                     worker = subprocess.Popen([sys.executable, sys.argv[0], "--worker"],
                                               stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -3730,7 +3783,13 @@ def serve(*, offline_ui=False):
                 for block in first_prompt:
                     update("user_message_chunk", content=block)
                 text("Fixture replay must stay private")
+            if usage_compaction_at_close:
+                update("compaction_update", compactionId="closing", status="completed")
             catalog_reply(method, identifier, {})
+            for rpc, reply in usage_replies:
+                send(id=rpc, **reply)
+                trace(usage_replay=rpc)
+            usage_replies.clear()
             if pressure.startswith("closing"):
                 update("tool_call", toolCallId="after-close", name="run_command", status="in_progress")
             if compaction_at_close:

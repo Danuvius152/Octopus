@@ -94,6 +94,29 @@ async def delete(row, history, tid):
     return item
 
 
+async def test_export_rejects_metrics_collisions_with_entrypoint_or_bound_trash(
+    installation, tmp_path, monkeypatch,
+):
+    home, row, history = installation
+    entry = Path(row["app_dir"]) / "index.html"
+    entry.write_text("app page")
+    item = await delete(row, history, A)
+    registry.close()
+    archive = tmp_path / "conflict.zip"
+    for required in (entry, item / "file", item / "info.json"):
+        alias = home / "private.db"
+        alias.symlink_to(required)
+        monkeypatch.setattr(settings, "metrics_db_path", str(alias))
+        with pytest.raises(ValueError, match="metrics"):
+            export_account(settings, row["user_id"], archive, home=home)
+        assert not archive.exists()
+        alias.unlink()
+    alias.hardlink_to(entry)
+    with pytest.raises(ValueError, match="metrics"):
+        export_account(settings, row["user_id"], archive, home=home)
+    assert not archive.exists()
+
+
 async def restore(row, history, item):
     operation = await app_bridge.begin(row, "POST", "restore", {"vault": "obv"}, json.dumps({"id": item.name}).encode())
     await operation.confirm_dispatch()

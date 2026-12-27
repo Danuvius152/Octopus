@@ -53,6 +53,7 @@ from .profile import (
     RuntimeProfile,
     SpawnAuthorizer,
 )
+from .quota import LIMIT, Login, Reading
 from .run import HarnessRun, RunConfig
 from .spawn import which_with_fallback
 
@@ -195,6 +196,24 @@ class Harness:
         if self._model_discoveries:
             await asyncio.gather(*(flight.task for flight in self._model_discoveries.values()), return_exceptions=True)
 
+    def require_quota_available(self, login: Login) -> None:
+        """Check abandoned native writers before consuming a quota slot."""
+        self._processes.require_probe_available(login.probe_resource)
+
+    async def read_quota(
+        self, login: Login, timeout: float, authorize: SpawnAuthorizer,
+        track: Callable[[asyncio.Future[None]], None],
+    ) -> Reading:
+        if login.backend != self.backend:
+            raise ValueError("Incorrect quota backend")
+        with self._processes.admit(timeout, probe_resource=login.probe_resource) as operation:
+            track(operation.retired)
+            argv, options = login.command()
+            return await self._processes.run(
+                operation, argv, options, login.read, authorize=authorize, interactive=self.backend == "codex",
+                diagnostic_secrets=(str(login.home),), discard_stderr=True, stream_limit=LIMIT,
+            )
+
     def validate_resume_id(self, resume_id: str | None) -> None:
         """Check a native identity before persistence. None clears the binding."""
         if resume_id is not None and self.profile.validate_resume_id is not None:
@@ -223,7 +242,8 @@ class Harness:
         # Its readers remain independent. AGY keeps its native query scope.
         probe_resource: Hashable | None = None
         if self.backend == "codex":
-            probe_resource = ("codex", credential.home_dir if credential else None)
+            home = credential.home_dir if credential else None
+            probe_resource = os.path.realpath(home or os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"))
         elif self.backend == "antigravity-cli":
             probe_resource = (scope, working_dir, model)
         if not cached_only and not candidates_only:
@@ -637,6 +657,11 @@ class Harness:
         ) -> T:
             if authorize is None:
                 raise HarnessOneshotError("unauthorized", "A subprocess probe requires a captured launch authorization")
+            if self.backend == "codex" and operation.probe_resource is not None:
+                # The catalog process must use the home admitted before the
+                # authorization await, even if a configured alias moves.
+                env = options.get("env") or os.environ
+                options = {**options, "env": {**env, "CODEX_HOME": operation.probe_resource}}
             return await self._processes.run(operation, argv, self._bind_working_dir(options, working_dir), collect,
                 authorize=authorize, diagnostic_secrets=(settings.auth_token, credential.secret if credential else ""),
                 interactive=interactive, stream_limit=stream_limit, require_cwd_authorization=True,

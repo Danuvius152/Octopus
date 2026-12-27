@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -524,6 +525,7 @@ async def test_provider_results_reach_authenticated_api_and_cli_with_legacy_samp
             metrics.record(Event(kind="connector_call", ok=False, duration_ms=999_999,
                                  detail={"installation_id": installation}))
     await metrics.drain()
+    monkeypatch.setattr(settings, "db_path", str(Path(metrics._db_path).with_name("main.db")))
     monkeypatch.setattr(settings, "metrics_db_path", metrics._db_path)
     monkeypatch.setattr(deps, "_user_manager", None)
     database = Database(":memory:")

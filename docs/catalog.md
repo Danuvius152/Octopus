@@ -20,12 +20,12 @@
 | [Agent 自设计划工具](implemented/schedule-tool.md) | implemented | 按会话作用域创建、列出、改期和暂停所属 Agent 的计划。 |
 | [Agent 记忆：原生文件与内容归属](implemented/memory.md) | implemented | 每个 Agent 的持久 Markdown、角色专属偏好与少量项目入口。 |
 | [Agent 配置与所属会话](implemented/agent-refactor.md) | implemented | 账户所属 Agent 配置、会话继承与归档删除生命周期。 |
-| [Codex 性能与 Monitor 观测](implemented/codex-performance-monitor.md) | implemented | 被动用量与 TPS、原生根及子任务范围、Owner 计时与资源退休阶段。 |
 | [Codex：普通交互与无工具文本调用](implemented/codex-backend.md) | implemented | 普通 App Server 回合、有界恢复与订阅文本 worker。 |
 | [Connector：安装、启用与令牌归属](implemented/connectors.md) | implemented | 账户所属 OAuth 安装、Agent 启用范围与类型化 MCP 工具。 |
 | [Harness 凭据刷新与重新授权](implemented/harness-credential-reauth.md) | implemented | 原 owner 负责主动刷新和拒绝处置，重新授权保留凭据身份。 |
 | [Harness 瞬态错误恢复](implemented/harness-transient-retry.md) | implemented | 仅凭准备或续聊证据有界恢复，缺少输出不授权重放输入。 |
 | [Harness：当前运行时边界](implemented/harness-layer.md) | implemented | 统一公共 Harness、运行时 profile、执行资源所有权与显式能力。 |
+| [Usage 个人用量与 Monitor 实例健康](implemented/codex-performance-monitor.md) | implemented | 个人用量与标价折算、响应级有效 TPS、订阅额度、实例健康和原生诊断。 |
 | [会话回退：分支与安全文件还原](implemented/session-rewind.md) | implemented | 在用户消息前分支，重放保留前缀并按选择还原可归属文件改动。 |
 | [侧栏置顶：可见性、排序与提醒](implemented/sidebar-pins.md) | implemented | 置顶独立于归档，选择和详情刷新在原位置更新会话。 |
 | [共享 Wiki：当前契约与设计理由](implemented/wiki-development-summary.md) | implemented | 当前检索、维护、权限、效果证据及恢复边界；后续产品范围单列。 |

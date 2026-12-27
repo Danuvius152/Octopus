@@ -37,11 +37,19 @@ from .store import (
     require_document_bytes,
     revision,
     vault_path,
+    wiki_file_stat,
 )
 
 _owners = threading.local()
 _UNCHANGED = object()
 logger = logging.getLogger(__name__)
+
+
+def _history_bytes(path: Path) -> bytes:
+    """Historical originals and legacy settlement may exceed today's edit limit."""
+    with path.open("rb") as handle:
+        wiki_file_stat(handle.fileno())
+        return handle.read()
 
 
 class TargetDrift(Exception):
@@ -292,7 +300,7 @@ class WikiHistory:
             raise WikiError("Invalid historical output digest", 409)
         with self.locked(shared=True):
             try:
-                raw = (self.blobs / digest).read_bytes()
+                raw = _history_bytes(self.blobs / digest)
             except FileNotFoundError as error:
                 raise WikiError("Historical output bytes are unavailable; the original receipt is retained", 410) from error
             if revision(raw) != digest:
@@ -1264,7 +1272,7 @@ class WikiHistory:
                 and row["after_hash"]
                 and item["recoverable"]["after"]
             ):
-                raw = (self.blobs / row["after_hash"]).read_bytes()
+                raw = _history_bytes(self.blobs / row["after_hash"])
                 item["proposed_content"] = raw.decode("utf-8", errors="replace")[:24000]
             items.append(item)
         return {
@@ -1516,7 +1524,7 @@ class WikiHistory:
             # This is settlement of an already accepted external mutation,
             # including pre-policy journals. Preserve its complete original
             # bytes; new captures and structured writes enforce admission.
-            relative: self.store.path(relative).read_bytes()
+            relative: _history_bytes(self.store.path(relative))
             for relative in paths
             if history_text(relative) and self.store.path(relative).is_file()
         }

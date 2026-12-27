@@ -43,6 +43,7 @@ account's exported rows. A configuration error identifies the Agent and field.
 
 | Content | Account archive behavior |
 | --- | --- |
+| Instance metrics | Preserve the validated path setting only. Exclude the database, its `-wal`, `-shm` and `-journal` files, and in-memory quota readings. |
 | Account and agents | Preserve account ID, username, password verifier, required keys/DEK, agent configuration, ownership and credential associations |
 | Pending Agent deletion | Preserve the original archived Agent row and its pending status with any remaining private tree and retirement evidence. Verify the included paths before publication. An explicit retry under the same Agent ID completes cleanup. |
 | Unfinished application deletion | Preserve its phase, original keep-files choice and failure, and collect the remaining code/data. Only `files` with `keep_files=false` permits an already removed code directory; other missing code remains an error. Runtime stays excluded. A retained build status does not resume a writer or block transfer once live writes are retired. Excluded session/BG/delegation history does not restore execution authority. The imported app remains closed; opening the account neither runs it nor resumes file removal. Explicit retry continues the remaining phase. |
@@ -203,6 +204,20 @@ leases, waiters, threads, writers or permission to replay an operation.
 | Fork creation and copied history | Exclude fork message/session records and work trees collected solely for excluded conversations. | Preserve `copied_input`, copied terminal keys, native creation checkpoints, selected native home and copied cwd while recovery depends on them. For a copied Antigravity supplement result, retain `ticket_supplement_receipt` with its terminal and verify the settlement against the fork's own terminal binding and copied carrier. Unknown creation stays unknown. Cleanup requires saved actual artifact identity and confirmed non-executing retirement; an ACK, preallocated hint or current transport cannot substitute. |
 | Rewind file revert | Exclude with chats. | Retain the `reverting` row, copied history, worktree path, saved writer scope and any revert result. A relocated backup carries the original writer identity. Reopening it cannot prove retirement outside that scope, and recovery never repeats Git file operations. See [rewind recovery](implemented/session-rewind.md#crash-recovery). |
 | Fork-owned copy directory | Same session-JSON exclusion. | Keep the initializing row, `fork_metadata.owned_copy_dir` receipt and referenced independent directory while recovery depends on them. Missing/mismatched proof preserves the directory; relocation does not grant cleanup rights. Restore does not recreate the copy thread. See [fork recovery](implemented/session-fork.md#crash-safety--limits). |
+
+### Instance metrics and account transfer
+
+Check the [metrics layout](implemented/current-storage-format.md#instance-metrics)
+even if the running service has disabled collection. An older configuration
+can still allow chat while preventing transfer. Resolve overlapping business
+roots, aliases and uncertain ownership before exporting. Keep any old store
+with the source installation. A configuration change does not copy or erase it.
+
+Reserve all four metrics names on the destination. Import requires them to
+be absent at preflight and again under the installation lock before publication.
+It cannot reuse or clear an existing database or sidecar. Even when the account
+ID is preserved, personal history begins at local enablement. The target
+revalidates subscription sources against its own logins.
 
 ### Prepare and export
 

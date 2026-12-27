@@ -43,9 +43,14 @@ from ..db.schedules import (
     ScheduleCancellationBusy,
     ScheduleFire,
 )
-from ..db.sessions import TicketHandoffActivationClosed
+from ..db.sessions import (
+    SavedTerminal,
+    TerminalConflict,
+    TerminalInsertRejected,
+    TicketHandoffActivationClosed,
+)
 from ..db.tool_grants import ToolGrant
-from ..db.transaction import Transaction
+from ..db.transaction import CommitReceipt, Transaction
 from ..diagnostics import diagnostic_text, exception_diagnostic, safe_diagnostic
 from ..execution_inputs import (
     confirmed_execution_from_inputs,
@@ -124,6 +129,7 @@ from ..submission_models import (
     new_native_input,
     opening_execution_binding,
 )
+from ..usage.measurement import UsageBinding, UsageOwner
 from ..workspace import WorkspaceError, confine, decode_extra_roots, paths_for
 from .base import (
     _MAX_PENDING_STEERS,
@@ -555,6 +561,7 @@ class Execution:
     turn: _Turn | None = None
     attempt: _Attempt | None = None
     costed_attempt_id: str | None = None
+    usage_owner: UsageOwner | None = None
     prepared: _PreparedRun | None = None
     # A commit can race the interval between Agent capture and preparation returning.
     agent_during_prepare: dict[str, Any] | None = field(default=None, repr=False)
@@ -616,6 +623,10 @@ class Execution:
         return self.request.batch_return and (
             self.phase in {"claim", "input"} or self.deferred_return_input is not None
         )
+
+    def owns_completion(self, session: Session) -> bool:
+        # Stop can return the claim to the queue while this execution still owns cleanup.
+        return self.request.started or not any(item.request_id == self.request.request_id for item in session._pending_queue)
 
 
 @dataclass(frozen=True)
@@ -1671,9 +1682,11 @@ class OwnerRuntime:
             assert request.knowledge_context is not None
             payload.update(trusted_request=request.trusted_request, knowledge=encode(request.knowledge_context))
         superseded_handoff = None
+        handoff_withdrawal = None
         if (supersedes_handoff and self.current is not None and session._ticket_batch_request_id is not None
                 and not session._dispatch_paused):
             superseded_handoff = (self.current.request.request_id, session._ticket_batch_request_id)
+            handoff_withdrawal = self.current.settlement.withdrawal
         if manager.session_deleting(session.id) or not work_is_open(request.work_id):
             return SubmissionReceipt.closed(request.request_id, "withdrawn")
         bound_source = conversation_handoff_source(session.fork_metadata)
@@ -1698,6 +1711,7 @@ class OwnerRuntime:
                     "defaults_source",
                 )} if new_session else None,
                 superseded_handoff=superseded_handoff,
+                handoff_withdrawal=handoff_withdrawal,
                 reason_code=reason_code,
                 require_live=require_live,
                 check_handoff=check_handoff if bound_source is not None or handoff_source is not None else None,
@@ -1915,6 +1929,63 @@ class OwnerRuntime:
             return event
         return await self._record_terminal(execution)
 
+    def _observe_request(
+        self, execution: Execution, *, saved: SavedTerminal | None = None,
+        fallback: Literal["record_failed", "unconfirmed", "not_executed"] = "unconfirmed",
+    ) -> None:
+        """Offer once at commit, definite rejection or the end of original verification."""
+        from .. import monitor
+
+        settlement = execution.settlement
+        if settlement.outcome_offered or execution.request.operation != "message":
+            return
+        settlement.outcome_offered = True
+        stored = settlement.stored
+        selected_at = stored.created_at if stored is not None else None
+        backend = settlement.request_backend
+        committed = settlement.outcome if settlement.recording_state == "committed" else None
+        if settlement.terminal_insert_rejected:
+            fallback = "record_failed"
+        elif fallback == "unconfirmed" and settlement.withdrawal.confirmed:
+            fallback = "not_executed"
+        duration = (settlement.event or {}).get("duration_ms")
+        if saved is not None:
+            committed = TurnOutcome.model_validate(saved.outcome)
+            if committed.operation != "message" or committed.request_id != settlement.request_id:
+                return
+            # The original transaction can finalize the ticket receipt after selection.
+            selected = stored.content if stored is not None else None
+            if isinstance(selected, dict) and selected.get("ticket_supplement") is None and "ticket_supplement" in saved.outcome:
+                selected = {**selected, "ticket_supplement": saved.outcome["ticket_supplement"]}
+            if selected_at != saved.created_at or settlement.seq != saved.seq or selected != saved.outcome:
+                backend = duration = None
+            selected_at = saved.created_at
+        try:
+            timestamp = datetime.fromisoformat(selected_at).timestamp() if selected_at else None
+        except (ValueError, OSError, OverflowError):
+            timestamp = None
+        from ..monitor.store import FailureKind
+
+        category: FailureKind | None = None
+        if committed is not None and committed.status == "failed":
+            if committed.watchdog is not None or committed.code == "turn_timeout":
+                category = "timeout"
+            elif committed.code in {"preparation_failed", "initialization_error", "working_directory_changed", "fork_worktree_changed"}:
+                category = "preparation"
+            elif committed.code in {"auth_error", "auth_expired", "auth_failed"}:
+                category = "authentication"
+            else:
+                category = "unclassified"
+        result = monitor.RequestOutcome(
+            session_id=self.owner.session.id, request_id=settlement.request_id, backend=backend,
+            completed_at=timestamp if timestamp is not None else time.time(),
+            time_basis="selected" if timestamp is not None else "observed",
+            outcome=fallback if committed is None else "failure" if committed.status == "failed" else committed.status,
+            duration_ms=duration if committed is not None else None,
+            failure_kind=category,
+        )
+        monitor.record(result)
+
     async def _record_terminal(self, execution: Execution) -> dict[str, Any]:
         """The owner awaits the original bounded transaction, then offers I/O."""
         session, settlement = self.owner.session, execution.settlement
@@ -2072,10 +2143,14 @@ class OwnerRuntime:
             database.health.require_healthy()
             self.owner.wake()
             return settlement.event
-        except ValueError as error:
-            if str(error) != "terminal record conflict":
-                raise
+        except TerminalInsertRejected:
+            # The transaction rolled back. Preserve the original Owner failure
+            # and let its existing confirmation read take precedence.
+            settlement.terminal_insert_rejected = True
+            raise
+        except TerminalConflict as error:
             settlement.recording_state = "failed"
+            self._observe_request(execution, saved=error.existing, fallback="record_failed")
             event = {"type": "recording_failed", "session_id": session.id,
                      "request_id": settlement.request_id, "recording_state": "failed",
                      "terminal": False, "message": "This request conflicts with an already recorded outcome."}
@@ -2085,6 +2160,7 @@ class OwnerRuntime:
             return event
         # Original commit acknowledgement precedes projection and publication.
         settlement.recording_state = "committed"
+        self._observe_request(execution)
         if commit.conversation_opening_confirmed:
             session.fork_metadata = fork_helpers.consumed_fork_metadata(session.fork_metadata)
         self.owner.manager._tag_persisted(settlement.event, settlement.seq, stored)
@@ -2148,8 +2224,10 @@ class OwnerRuntime:
             return False
         withdrawn = await manager.input_database().withdraw_unsent_schedule_input(
             session.id, request.request_id, reason=reason, before_first_attempt=attempt is None,
+            withdrawal=execution.settlement.withdrawal,
         )
         if withdrawn:
+            self._observe_request(execution)
             # The committed guard rules out both an existing and a later send reservation.
             request.started = False
             self._confirm_schedule_withdrawal(request.request_id)
@@ -2203,7 +2281,9 @@ class OwnerRuntime:
                 database = self.owner.manager.input_database()
                 reason = "shutdown" if cause == "shutdown" else "withdrawn"
                 if restored_handoff_history is None:
-                    restored_handoff_history = await database.withdraw_unsent_handoff(session.id, execution.request.request_id, reason)
+                    restored_handoff_history = await database.withdraw_unsent_handoff(
+                        session.id, execution.request.request_id, reason, withdrawal=execution.settlement.withdrawal,
+                    )
                 if restored_handoff_history is not None:
                     self._restore_handoff_history(execution, restored_handoff_history)
                     execution.request.started = False
@@ -2419,6 +2499,8 @@ class OwnerRuntime:
             local = execution.attempt is not None and execution.attempt.backend.profile.native_input_transport is None
             if needs_confirmation:
                 deferred.add(execution.request.request_id)
+            elif execution.request.request_id in ended.request_ids and execution.owns_completion(session):
+                self._observe_request(execution)
             if needs_confirmation or local:
                 deferred.update(inline_ids)
             if steer is not None:
@@ -2455,10 +2537,11 @@ class OwnerRuntime:
         if execution is None or not ended.request_ids or not self._terminal_needs_confirmation(execution):
             return
         session, manager, request = self.owner.session, self.owner.manager, execution.request
-        terminal = await manager.input_database().get_committed_terminal(session.id, request.request_id, lock_timeout=lock_timeout)
+        terminal = await manager.input_database().get_terminal_record(session.id, request.request_id, lock_timeout=lock_timeout)
         if terminal is not None:
-            execution.settlement.outcome = TurnOutcome.model_validate(terminal)
+            execution.settlement.outcome = TurnOutcome.model_validate(terminal.outcome)
             execution.settlement.recording_state = "committed"
+        self._observe_request(execution, saved=terminal)
         if request.request_id in ended.request_ids:
             completion = self.completion(request, settlement=execution.settlement, owner_ended=True,
                 notification_state=self.notification_state(execution), execution=execution)
@@ -2562,9 +2645,9 @@ class OwnerRuntime:
         previously_visible = manager._session_dispatch_snapshot(session)["items"]
         uncertain, temporary = self._unconfirmed_queue_admission or (None, False)
         candidates = (*queued, uncertain) if uncertain is not None else tuple(queued)
-        retained = await manager.input_database().unsettled_submission_ids(
+        retained, unsent = await manager.input_database().ended_queue_inputs(
             session.id, tuple(item.request_id for item in candidates),
-        ) if candidates else set()
+        ) if candidates else (set(), set())
         waiting = tuple(item.request_id for item in ended.waiting_steers if item.request_id not in requeued)
         if self._unconfirmed_steer_admission is not None:
             waiting = (*waiting, self._unconfirmed_steer_admission)
@@ -2579,6 +2662,9 @@ class OwnerRuntime:
 
         # Preserve the observations and projection until storage confirms both.
         if candidates:
+            for pending in queued:
+                if pending.request_id in unsent and pending.operation == "message":
+                    self._observe_queued(pending, "not_executed")
             queued[:] = [item for item in candidates if item.request_id in retained and item.request_id not in withdrawn]
             if uncertain is not None and uncertain.request_id in retained:
                 session._dispatch_order = max(session._dispatch_order, uncertain.order)
@@ -2602,7 +2688,24 @@ class OwnerRuntime:
             (item.request_id, item.reason_code) for item in queued
         ]
 
+    def _observe_queued(self, item: PendingInput, result: Literal["not_executed", "unconfirmed"]) -> None:
+        from .. import monitor
+
+        monitor.record(monitor.RequestOutcome(
+            session_id=self.owner.session.id, request_id=item.request_id, backend=None,
+            completed_at=time.time(), outcome=result, time_basis="observed",
+        ))
+
+    def finish_terminal_observation(self, ended: EndedOwnerInputs) -> None:
+        # Only a pending terminal read deferred an execution observation.
+        # A returned claim may already have left the queue during reconciliation.
+        execution = ended.execution
+        if (execution is not None and execution.request.request_id in ended.request_ids
+                and self._terminal_needs_confirmation(execution)):
+            self._observe_request(execution)
+
     def finish_unconfirmed_ended_requests(self, ended: EndedOwnerInputs) -> None:
+        self.finish_terminal_observation(ended)
         if not ended.request_ids:
             return
         execution = ended.execution
@@ -2658,7 +2761,7 @@ class OwnerRuntime:
 
     async def _persist_completion(
         self, completion: RequestCompletion, owner: str, *, reason: str, unsent_steer: bool,
-        transaction: Transaction | None = None,
+        transaction: Transaction | None = None, withdrawal: CommitReceipt | None = None,
     ) -> tuple[str | None, RequestCompletion]:
         database = self.owner.manager.input_database()
         session_id, request_id = self.owner.session.id, completion.input_request_id
@@ -2668,7 +2771,7 @@ class OwnerRuntime:
             return "withdrawn", replace(completion, reason=committed)
         state = await database.complete_client_submission(
             session_id, request_id, owner=owner, state=self._submission_completion_state(completion), reason=reason,
-            **options,
+            withdrawal=withdrawal, **options,
         )
         return state, completion
 
@@ -2720,9 +2823,16 @@ class OwnerRuntime:
                 # The preparation claim can already belong to the carrier even
                 # though this input was cancelled before any native write.
                 storage_owner = steer.execution.request.request_id
+            original = execution if execution is not None and execution.request is request else None
             state, completion = await self._persist_completion(
                 completion, storage_owner, reason=reason or completion.state, unsent_steer=unsent_steer,
+                withdrawal=original.settlement.withdrawal if original is not None else None,
             )
+            if request.operation == "message":
+                if original is not None:
+                    self._observe_request(original)
+                elif queued is not None and queued in session._pending_queue:
+                    self._observe_queued(queued, "not_executed" if state == "withdrawn" else "unconfirmed")
             if state == "withdrawn" and request.source == "schedule":
                 self._confirm_schedule_withdrawal(request.request_id)
             if (execution is not None and state in {"done", "withdrawn"}
@@ -3057,7 +3167,11 @@ class OwnerRuntime:
                 return
             configured = capture_configuration(session)
             request = replace(execution.request)
+            if configured.user_id:
+                execution.usage_owner = UsageOwner(configured.user_id, configured.agent_id, configured.backend,
+                                                   configured.id, request.request_id)
             execution.settlement.started_at = time.monotonic()
+            execution.settlement.request_backend = configured.backend
             execution.settlement.overall_limit = settings.effective_turn_max_seconds
             transport = get_harness(configured.backend).runtime_profile(None).native_input_transport
             if transport is not None:
@@ -3831,7 +3945,9 @@ class OwnerRuntime:
         execution.settlement.attempt_id = attempt.attempt_id
         session._run.backend, session._run.held_since = backend, None
         session._run.held_settlement = None
-        backend.bind_tool_context(execution.request.request_id, attempt.attempt_id)
+        owner = execution.usage_owner
+        usage = UsageBinding(**vars(owner), attempt_id=attempt.attempt_id) if owner else None
+        backend.bind_tool_context(execution.request.request_id, attempt.attempt_id, usage=usage)
         if backend.profile.validates_model_on_connection:
             manager = self.owner.manager
             captured = prepared.configured
@@ -4617,8 +4733,7 @@ class OwnerRuntime:
         published = not execution.publication_failed and all(
             notice.publication is not None and notice.publication.delivered for notice in prefix
         ) and all(item.delivered for item in execution.prefix)
-        # A stopped, unstarted claim remains in the original pending queue.
-        if execution.request.started or not any(item.request_id == execution.request.request_id for item in session._pending_queue):
+        if execution.owns_completion(session):
             await self.complete(execution.request, settlement=execution.settlement,
                                 reason=execution.completion_reason or ("request_not_executed" if execution.settlement.outcome is None else None),
                                 published=published, execution=execution)

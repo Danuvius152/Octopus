@@ -131,6 +131,25 @@ async def test_response_metrics_exclude_long_tool_execution_even_when_usage_arri
     assert all("PRIVATE_" not in repr(event.raw) for event in measurements)
 
 
+async def test_bad_reasoning_count_keeps_the_independent_output_window(native_source):
+    path, observer, events = native_source
+    append_rows(path, [
+        row(0, "event_msg", {"type": "task_started", "turn_id": TURN}),
+        row(1, "response_item", {"type": "message", "role": "user"}),
+        row(3, "response_item", {"type": "function_call"}),
+        row(12, "response_item", {"type": "function_call_output"}),
+        row(13, "token_usage_record", {"response_id": "late", "usage": {
+            "input_tokens": 50, "output_tokens": 5, "total_tokens": 55, "reasoning_output_tokens": 6,
+        }}),
+        row(14, "event_msg", {"type": "task_complete", "turn_id": TURN}),
+    ])
+    await observer.drain_observations()
+    response_event, = events
+    assert response_event.raw["completed_at"] == STARTED + 3
+    assert response_event.measurement.response_ms == 2000
+    assert response_event.duration_ms is None and response_event.raw["timing_status"] == "invalid_usage"
+
+
 async def test_stale_wrong_thread_and_post_close_usage_cannot_change_measurements(native_source):
     path, observer, events = native_source
     foreign = response("foreign")

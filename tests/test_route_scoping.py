@@ -36,6 +36,12 @@ SCOPE_MARKERS = (
     "scope_user_id",
     "CurrentUser",
     "current_user",
+    "CurrentUserNoQuery",
+    "current_user_without_query_token",
+    "ReadOnlyAccount",
+    "read_only_account",
+    "ReadOnlyAdmin",
+    "read_only_admin",
     "AuthenticatedAccount",
     "authenticated_account",
     "AdminUser",
@@ -46,6 +52,7 @@ SCOPE_MARKERS = (
 
 SCOPE_GUARDS = (
     deps.scope_user_id, deps.authenticated_account, deps.current_user, deps.require_admin,
+    deps.current_user_without_query_token, deps.read_only_account, deps.read_only_admin,
     deps.viewer_user_id,
     connectors.connector_callback,
     # These resolve the original session and current file sources inside the worker.

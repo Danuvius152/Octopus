@@ -31,7 +31,7 @@ from collections.abc import (
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractAsyncContextManager, contextmanager, nullcontext
 from contextvars import copy_context
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
@@ -63,6 +63,7 @@ from ..submission_models import (
     AcpNativeInputEvidence,
     NativeInputEvidence,
 )
+from ..usage.measurement import UsageBinding, observation
 from . import assembly
 from .antigravity_execution import AcpExecutionObservation, process_matches
 from .antigravity_mcp import AntigravityAskSettings
@@ -233,6 +234,7 @@ class RunConfig:
     # a tool call carries an owner without a round trip and the signature
     # covers it.
     user_id: str | None = None
+    usage: UsageBinding | None = field(default=None, kw_only=True)
     wiki_task_id: str | None = None
     wiki_mode: str | None = None
     work_id: str | None = None
@@ -716,7 +718,8 @@ class HarnessRun:
                     self.invalidate_steering("assembly_mismatch")
             if capture := self._profile.capture_execution_binding:
                 directory = f"/proc/self/fd/{self._working_directory[0]}" if self._working_directory else context.working_dir
-                self._execution_binding = await self._read_before_launch(lambda: capture(directory, argv[0]))
+                binding = await self._read_before_launch(lambda: capture(directory, argv[0]))
+                self._execution_binding = replace(binding, usage=self._config.usage)
             self._private_settings = kwargs.pop("private_settings", None)
             if self._private_settings is not None:
                 self._check_turn_deadline()
@@ -976,7 +979,8 @@ class HarnessRun:
 
     def capture_observation(self, scope: BusinessInputScope) -> ObservationBinding:
         self._require_business_scope(scope)
-        return _ObservationWriter(scope.connection, scope.identity, self._observation_handler, self._tool_identity_tracker)
+        return _ObservationWriter(scope.connection, scope.identity, self._observation_handler, self._tool_identity_tracker,
+                                  usage=self._config.usage)
 
     async def write_business_input(
         self, scope: BusinessInputScope, data: bytes, *, working_dir: str | None = None,
@@ -1836,7 +1840,6 @@ class HarnessRun:
     def matches_configuration(self, config: RunConfig, working_dir: str,
                               credential: HarnessCredential | None) -> bool:
         """Compare the requested assembly with what this process captured."""
-        from dataclasses import replace
 
         # Human additions revise request instructions through the existing
         # steer contract; they do not replace spawn-time configuration.
@@ -2351,31 +2354,53 @@ class HarnessRun:
     # ------------------------------------------------------------------ helpers
 
     def record_measurement(self, event: HarnessEvent, *, request_id: str, attempt_id: str,
-                           include_attempt_clock: bool = False) -> None:
+                           include_attempt_clock: bool = False, origin: ObservationBinding | None = None) -> None:
         """Disposable metadata bypasses necessary-output capacity and activity."""
         try:
             self._record_measurement(event, request_id=request_id, attempt_id=attempt_id,
-                                     include_attempt_clock=include_attempt_clock)
+                                     include_attempt_clock=include_attempt_clock, origin=origin)
         except Exception as error:
             logger.warning("Supplementary measurement unavailable provider=%s run=%s\n%s",
                            self._profile.backend, self.run_lease_id, self.format_exception(error))
 
     def _record_measurement(self, event: HarnessEvent, *, request_id: str, attempt_id: str,
-                            include_attempt_clock: bool) -> None:
+                            include_attempt_clock: bool, origin: ObservationBinding | None) -> None:
         from .. import monitor
         from ..monitor import Event
 
+        binding = self._config.usage
+        if origin is not None:
+            if (not isinstance(origin, _ObservationWriter) or origin.connection is not self._connection
+                    or origin.identity != (request_id, attempt_id)):
+                return
+            binding = origin.usage
+            include_attempt_clock &= origin.identity == self._tool_context
         detail = dict(event.raw or {})
         kind, completed = detail.pop("kind", None), detail.pop("completed_at", None)
-        if not isinstance(kind, str) or not kind:
+        # The adapter may have a bound increment without a diagnostic, or vice versa.
+        if isinstance(kind, str) and kind:
+            detail.update(request_id=request_id, attempt_id=attempt_id, work_id=self.work_id,
+                          run_lease_id=self.run_lease_id)
+            if include_attempt_clock and self._observation_clock is not None:
+                detail.update(self._observation_clock(self.admission_closed_at or time.monotonic()))
+            monitor.record(Event(kind=kind, ts=completed if isinstance(completed, (int, float)) else time.time(),
+                session_id=self._config.session_id, backend=self._profile.backend,
+                duration_ms=event.duration_ms, detail=detail))
+        if binding is None or (request_id, attempt_id) != (binding.request_id, binding.attempt_id):
             return
-        detail.update(request_id=request_id, attempt_id=attempt_id, work_id=self.work_id,
-                      run_lease_id=self.run_lease_id)
-        if include_attempt_clock and self._observation_clock is not None:
-            detail.update(self._observation_clock(self.admission_closed_at or time.monotonic()))
-        monitor.record(Event(kind=kind, ts=completed if isinstance(completed, (int, float)) else time.time(),
-            session_id=self._config.session_id, backend=self._profile.backend,
-            duration_ms=event.duration_ms, detail=detail))
+        if group := event.result_measurements:
+            rows = []
+            for item in group.items:
+                row = observation(binding, item, completed)
+                if row is None:
+                    return
+                rows.append(row)
+            if rows:
+                monitor.record(monitor.UsageGroup(group.identity, tuple(rows)))
+        elif event.measurement is not None:
+            sample = observation(binding, event.measurement, completed)
+            if sample is not None:
+                monitor.record(sample)
 
     def bind_observation_clock(self, clock: Callable[[float], dict[str, Any]]) -> None:
         """Read the Owner's existing clocks without creating another deadline."""
@@ -2702,9 +2727,11 @@ class HarnessRun:
         if self._connection_observation_handler is None:
             self._connection_observation_handler = connection_handler
 
-    def bind_tool_context(self, request_id: str, attempt_id: str) -> None:
+    def bind_tool_context(self, request_id: str, attempt_id: str, *, usage: UsageBinding | None = None) -> None:
         self._ensure_tool_identity_tracker()
         self._tool_context = (request_id, attempt_id)
+        # A retained host takes the new attempt without changing earlier observation writers.
+        self._config = replace(self._config, usage=usage)
 
     def _ensure_tool_identity_tracker(self) -> None:
         from .tool_identity import ToolIdentityTracker

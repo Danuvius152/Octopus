@@ -279,6 +279,8 @@ for line in frames():
             count = int(counter.read_text()) + 1 if counter.exists() else 1
             counter.write_text(str(count))
             thread_id = "exact-native-thread" if count == 1 else f"exact-native-thread-{count}"
+            if metrics_enabled:
+                history = metrics_root / f"rollout-{thread_id}.jsonl"
             history.write_text(json.dumps({"type": "session_meta", "payload": {"id": thread_id}}) + "\n"
                 + json.dumps({"type": "response_item", "payload": {"type": "message", "role": "developer",
                     "content": [{"type": "input_text", "text": params["developerInstructions"]}]}}) + "\n")

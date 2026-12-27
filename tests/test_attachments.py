@@ -111,10 +111,16 @@ def test_save_upload_handles_blank_filename(attachments_root, storage_user_id):
     assert rec.path.is_file()
 
 
-def test_get_path_roundtrip(attachments_root, storage_user_id):
+def test_get_path_roundtrip(attachments_root, storage_user_id, monkeypatch):
+    from server.config import settings
+
     rec = save_upload("s", "hello.txt", b"data", user_id=storage_user_id)
     found = get_path("s", rec.id, user_id=storage_user_id)
     assert found == rec.path
+    private = attachments_root / "metrics.db"
+    private.hardlink_to(rec.path)
+    monkeypatch.setattr(settings, "metrics_db_path", str(private))
+    assert get_path("s", rec.id, user_id=storage_user_id) is None
 
 
 def test_get_path_missing_returns_none(attachments_root, storage_user_id):
@@ -217,6 +223,34 @@ async def test_failed_upload_leaves_no_partial_file(client, account_user_id, mon
     stored = get_path(sid, retried.json()["id"], user_id=account_user_id)
     assert stored.read_bytes() == b"complete payload"
     assert list(destination.iterdir()) == [stored]
+
+
+@pytest.mark.asyncio
+async def test_attachment_download_stays_on_checked_file(client, account_user_id, tmp_path, monkeypatch):
+    from fastapi.responses import FileResponse
+
+    from server.config import settings
+
+    agent = await session_manager.db.get_system_agent(account_user_id)
+    create = await client.post("/api/sessions", json={"agent_id": agent["id"], "name": "U"})
+    sid = create.json()["id"]
+    record = save_upload(sid, "document.txt", b"ordinary", user_id=account_user_id)
+    private = tmp_path / "metrics.db"
+    private.write_bytes(b"personal")
+    monkeypatch.setattr(settings, "metrics_db_path", str(private))
+    deliver = FileResponse.__call__
+
+    async def replace(response, *args, **kwargs):
+        record.path.unlink()
+        record.path.symlink_to(private)
+        await deliver(response, *args, **kwargs)
+
+    monkeypatch.setattr(FileResponse, "__call__", replace)
+    url = f"/api/sessions/{sid}/attachments/{record.id}"
+    response = await client.get(url)
+    assert record.path.is_symlink()
+    assert response.status_code == 200 and response.content == b"ordinary"
+    assert (await client.get(url)).status_code == 404
 
 
 @pytest.mark.asyncio

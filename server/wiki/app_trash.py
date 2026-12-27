@@ -11,7 +11,7 @@ from pathlib import Path
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from .store import WikiError, WikiStore, file_revision, revision
+from .store import WikiError, WikiStore, file_revision, revision, wiki_file_stat
 
 
 def conflict(detail):
@@ -78,7 +78,7 @@ def _inspect_file(path, *, capture=False):
 
     expected = identity(path.lstat())
     with path.open("rb") as handle:
-        opened = os.fstat(handle.fileno())
+        opened = wiki_file_stat(handle.fileno())
         if identity(opened) != expected:
             raise conflict("file changed while opening")
         raw = handle.read() if capture else None

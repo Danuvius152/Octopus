@@ -1,28 +1,30 @@
-"""Monitoring: what the system actually did, kept long enough to analyse.
+"""Process-wide recording for instance health, diagnostics and personal usage.
 
-The motivating case is in this repo's own history. The Gmail connector was
-unavailable for eleven consecutive days; a daily schedule fired on each of
-them, failed on each of them, and nothing anywhere counted it. The mechanism to
-record a broken connector already existed (`mark_needs_reconnect`); what was
-missing was any durable record of repeated failure.
-
-Design (docs/post-mortems/2026-09-25-polish-pass.md):
-
-- A bounded, non-blocking sink (`store.MetricsStore`) in front of a batched
-  writer, so recording cannot stall or fail a turn.
-- A separate `octopus-metrics.db`, independently prunable, 30-day retention.
-- Hooks at chokepoints that already exist, so instrumentation does not spread
-  through feature code. In particular turn metrics ride `HarnessEvent`, which
-  already carries `cost`, `duration_ms` and `num_turns` and is already
-  backend-neutral — so nothing backend-specific is needed to measure a turn,
-  which is what keeps this on the right side of the harness contract.
+Producers offer observations to a bounded queue without waiting for storage.
+The batched writer owns the separate metrics database and its retention window.
+Missing observations can limit report coverage without affecting execution.
 """
 
 from __future__ import annotations
 
-from .store import Event, MetricsStore, Sample
+import time
 
-__all__ = ["Event", "MetricsStore", "Sample", "monitor", "record", "sample"]
+from ..usage import UsageGroup
+from .store import (
+    CollectionHealth,
+    Event,
+    MetricsStore,
+    Record,
+    RequestOutcome,
+    Sample,
+    UsageObservation,
+    read_snapshot,
+)
+
+__all__ = [
+    "CollectionHealth", "Event", "MetricsStore", "RequestOutcome", "Sample", "UsageGroup", "UsageObservation",
+    "monitor", "read_snapshot", "record", "sample", "sample_timeout", "set_store",
+]
 
 # One process-wide store, initialized from main's lifespan. A module-level
 # singleton matches how `session_manager` and `bg_task_manager` are reached, and
@@ -36,8 +38,8 @@ def set_store(store: MetricsStore | None) -> None:
     monitor = store
 
 
-def record(event: Event) -> None:
-    """Record an event if monitoring is up; otherwise do nothing.
+def record(event: Record) -> None:
+    """Queue a record if monitoring is up; otherwise do nothing.
 
     The no-op path matters: tests, the CLI and `octopus handoff` all import
     feature code without a running server, and a hook must not care.
@@ -49,3 +51,9 @@ def record(event: Event) -> None:
 def sample(s: Sample) -> None:
     if monitor is not None:
         monitor.sample(s)
+
+
+def sample_timeout() -> None:
+    if monitor is not None:
+        monitor.health.sample_timeouts += 1
+        monitor.health.last_timeout_at = time.time()
