@@ -16,7 +16,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from .. import fork_helpers
+from ..application_resources import BuildDirectory, BuildRefused
 from ..attachments import AttachmentUnavailable, validate_message_attachments
 from ..config import settings
 from ..context_models import ContextBinding, context_binding, context_target
@@ -35,7 +36,11 @@ from ..conversation_handoff import (
     conversation_handoff_source,
 )
 from ..credential_bindings import CredentialBindingError
-from ..db.applications import ApplicationDeleting, require_application_writable
+from ..db.applications import (
+    ApplicationDeleting,
+    BuildAdmission,
+    require_application_writable,
+)
 from ..db.base import ConfigurationGuard, DatabaseBusy
 from ..db.schedules import (
     ScheduleAdmission,
@@ -152,7 +157,7 @@ from .client_submissions import (
     validate_claimed_attachments,
 )
 from .commands import CorrelatedControl, _process_owned_command, current_interrupt
-from .events import prepare_stream_observation, unbound_answer_text
+from .events import hidden_record_frame, prepare_stream_observation, unbound_answer_text
 from .observation import AttemptResource, RequestObservation
 from .owner_questions import (
     BeginQuestionAttempt,
@@ -203,6 +208,7 @@ class Submit:
     return_parent: AdmittedRequest | None = None
     expected_backend: str | None = None
     expected_wiki_registration: tuple[str, str] | None = None
+    build: BuildAdmission | None = None
 
 
 @dataclass(frozen=True)
@@ -400,6 +406,13 @@ class ExecutionPublication:
     frame: dict[str, Any]
     stream_bytes: int | None = None
 
+    def release(self) -> None:
+        execution = self.origin.execution
+        execution.pending_publications -= 1
+        if self.stream_bytes is not None:
+            execution.stream_publications -= 1
+            execution.stream_publication_bytes -= self.stream_bytes
+
 
 RuntimeCommand = (Submit | Resume | Interrupt | CancelRequest | Reset | ReadContext | UpdateConfiguration | CloseWork | RetireProcess | RetireHeldProcess
                   | CloseExecution | ReleaseApplication | ReserveFork | OwnForkProcess | OwnHistoryProbe | ReleaseHistoryProbe
@@ -418,11 +431,44 @@ class _PreparedInput:
     anchor: QueuedGitAnchor | None = None
 
 
+class _AccountUnavailable(HarnessPreparationError):
+    """The owning account was disabled before this step could run."""
+
+
+class _SteerAccountUnavailable(Exception):
+    def __init__(self, merged: KnowledgeContext) -> None:
+        super().__init__("Account is unavailable")
+        self.merged = merged
+
+
+def _bind_steer_message(
+    request: QueuedPrompt, merged: KnowledgeContext, *, managed: bool, native_steer: bool,
+) -> MessageContent:
+    from ..knowledge import encode
+    request.knowledge_context, request.trusted_request, request.wiki_mode = (
+        merged, merged.trusted_request, merged.mode,
+    )
+    tool_input: dict[str, Any] = {
+        "request_context": {
+            "request_id": request.request_id,
+            "source": request.source,
+            "work_id": request.work_id,
+            "knowledge": json.loads(encode(merged)),
+        },
+    }
+    if managed:
+        tool_input["request_context"]["delivery_id"] = request.delivery_id
+    if native_steer:
+        tool_input["native_steer"] = True
+    return MessageContent(role=MessageRole.user, type="text", content=request.prompt, tool_input=tool_input)
+
+
 @dataclass(frozen=True)
 class _RequestDirectory:
     fd: int
     original: str
-    worktree: Worktree
+    worktree: Worktree | None
+    build_directory: BuildDirectory | None = None
 
     @property
     def identity(self) -> DirectoryIdentity:
@@ -433,17 +479,20 @@ class _RequestDirectory:
         return self._resolve(configured, roots)[0]
 
     def git_worktree(self, configured: Session, roots: list[str]) -> tuple[str, Worktree]:
+        assert self.worktree is not None
         path, ancestry, depth = self._resolve(configured, roots)
         root = Path(path).parents[depth - 1] if depth else Path(path)
         return path, replace(self.worktree, path=root, ancestors=ancestry)
 
     def _resolve(self, configured: Session, roots: list[str]) -> tuple[str, tuple[DirectoryIdentity, ...], int | None]:
         try:
-            ancestry, depth = self.worktree.require_open_directory(self.fd)
+            ancestry, depth = self.worktree.require_open_directory(self.fd) if self.worktree else ((), None)
             require_rewind_worktree(self.original, configured.fork_metadata, worktree=self.worktree)
             path = session_working_directory_path(self.fd, self.original, paths_for(configured.user_id).workspace, roots)
+            if self.build_directory is not None:
+                self.build_directory.require_current(self.original)
             return path, ancestry, depth
-        except (WorkingDirectoryUnavailable, WorktreeChanged, OSError) as error:
+        except (BuildRefused, WorkingDirectoryUnavailable, WorktreeChanged, OSError) as error:
             raise HarnessPreparationError("The authorized working directory changed or is unavailable",
                                           error_code="working_directory_changed") from error
 
@@ -593,6 +642,8 @@ class Execution:
     input_history_dirty: bool = False
     completion_reason: Literal["expired", "handoff_authorization_changed"] | None = None
     schedule_stop_reason: str | None = None
+    app_write_holder: Any = None
+    app_write_release: asyncio.Task[None] | None = None
 
     def record_attempt_cost(self) -> None:
         # Backoff still points at the previous attempt. A Stop can settle
@@ -678,7 +729,7 @@ def capture_configuration(session: Session) -> Session:
         parent_session_id=session.parent_session_id, app_id=session.app_id,
         forked_from_session_id=session.forked_from_session_id, fork_after_seq=session.fork_after_seq,
         fork_needs_replay=session.fork_needs_replay, fork_metadata=session.fork_metadata,
-        _run=ActiveRun(knowledge_context=session._run.knowledge_context,
+        _run=ActiveRun(knowledge_context=session._run.knowledge_context, captured_source=session._run.request_source,
                        wiki_task_id=session._run.wiki_task_id, wiki_mode=session._run.wiki_mode,
                        settlement=replace(session._run.settlement) if session._run.settlement is not None else None),
     )
@@ -1607,6 +1658,10 @@ class OwnerRuntime:
             request.trusted_request = request.knowledge_context.trusted_request
             if session._dispatch_paused and self._unattended_question_return(request):
                 return SubmissionReceipt.closed(request.request_id, "withdrawn")
+        app_mgr = manager._application_manager
+        queue_app_id = (
+            await app_mgr.queue_app_id(session) if app_mgr is not None and request.operation == "message" else None
+        )
         request.priority = session._dispatch_paused and request.source == "human"
         if request.source == "human":
             manager._check_turn_quota(session)
@@ -1701,48 +1756,54 @@ class OwnerRuntime:
             updated_handoff = json.dumps(metadata)
             await tx.execute("UPDATE sessions SET fork_metadata=? WHERE id=?", (updated_handoff, session.id))
 
-        try:
-            created, row = await database.admit_client_submission(
-                session.id, client_id, digest, request.request_id, payload=payload,
-                receipt={"accepted": True, "disposition": disposition}, recovery_of=command.recovery_of,
-                schedule=command.schedule,
-                new_session={key: getattr(session, key) for key in (
-                    "id", "name", "working_dir", "created_at", "credential_id", "agent_id", "origin", "backend", "user_id",
-                    "defaults_source",
-                )} if new_session else None,
-                superseded_handoff=superseded_handoff,
-                handoff_withdrawal=handoff_withdrawal,
-                reason_code=reason_code,
-                require_live=require_live,
-                check_handoff=check_handoff if bound_source is not None or handoff_source is not None else None,
-            )
-        except ScheduleAdmissionInterrupted as error:
-            raise asyncio.CancelledError from error
-        except asyncio.CancelledError:
-            # A durable COMMIT can finish before cancellation returns to us.
-            # Failure takeover verifies this exact input before projecting it.
+        admission = (
+            app_mgr.track_write_admission(queue_app_id, session, request.request_id)
+            if app_mgr is not None and queue_app_id is not None and not steering else nullcontext()
+        )
+        with admission:
+            try:
+                created, row = await database.admit_client_submission(
+                    session.id, client_id, digest, request.request_id, payload=payload,
+                    receipt={"accepted": True, "disposition": disposition}, recovery_of=command.recovery_of,
+                    schedule=command.schedule,
+                    new_session={key: getattr(session, key) for key in (
+                        "id", "name", "working_dir", "created_at", "credential_id", "agent_id", "origin", "backend", "user_id",
+                        "defaults_source",
+                    )} if new_session else None,
+                    superseded_handoff=superseded_handoff,
+                    handoff_withdrawal=handoff_withdrawal,
+                    reason_code=reason_code,
+                    require_live=require_live,
+                    check_handoff=check_handoff if bound_source is not None or handoff_source is not None else None,
+                    build=command.build,
+                )
+            except ScheduleAdmissionInterrupted as error:
+                raise asyncio.CancelledError from error
+            except asyncio.CancelledError:
+                # A durable COMMIT can finish before cancellation returns to us.
+                # Failure takeover verifies this exact input before projecting it.
+                if steering:
+                    self._unconfirmed_steer_admission = request.request_id
+                else:
+                    self._unconfirmed_queue_admission = self._pending_input(request, reason_code=reason_code), new_session
+                raise
+            if not created:
+                return self._existing_input(row, digest, pointers)
+            if updated_handoff is not None:
+                session.fork_metadata = updated_handoff
+            restored_handoff_history = row.get("restored_handoff_history")
+            if restored_handoff_history is not None:
+                request.ticket_batch_candidate_for = row["payload"]["ticket_batch_candidate_for"]
+            if new_session:
+                manager.sessions[session.id] = session
+            session._dispatch_order = request.order
+            queue_entry = self._pending_input(request, reason_code=reason_code)
             if steering:
-                self._unconfirmed_steer_admission = request.request_id
+                if managed_steer:
+                    queue_entry.return_target = managed_target
+                session._steer_queue.append(queue_entry)
             else:
-                self._unconfirmed_queue_admission = self._pending_input(request, reason_code=reason_code), new_session
-            raise
-        if not created:
-            return self._existing_input(row, digest, pointers)
-        if updated_handoff is not None:
-            session.fork_metadata = updated_handoff
-        restored_handoff_history = row.get("restored_handoff_history")
-        if restored_handoff_history is not None:
-            request.ticket_batch_candidate_for = row["payload"]["ticket_batch_candidate_for"]
-        if new_session:
-            manager.sessions[session.id] = session
-        session._dispatch_order = request.order
-        queue_entry = self._pending_input(request, reason_code=reason_code)
-        if steering:
-            if managed_steer:
-                queue_entry.return_target = managed_target
-            session._steer_queue.append(queue_entry)
-        else:
-            session._pending_queue.append(queue_entry)
+                session._pending_queue.append(queue_entry)
         receipt = manager._new_receipt(session, request, disposition)
         if human_message:
             try:
@@ -1810,6 +1871,7 @@ class OwnerRuntime:
                             request.priority, request.order, operation=request.operation,
                             batch_return=request.batch_return, ticket_batch_candidate_for=request.ticket_batch_candidate_for,
                             reason_code=reason_code, delivery_id=request.delivery_id,
+                            build_directory=request.build_directory if isinstance(request, QueuedPrompt) else None,
                             git_anchor=request.git_anchor if isinstance(request, QueuedPrompt) else None)
 
     def _queued_event(
@@ -2667,6 +2729,10 @@ class OwnerRuntime:
                     self._observe_queued(pending, "not_executed")
             queued[:] = [item for item in candidates if item.request_id in retained and item.request_id not in withdrawn]
             if uncertain is not None and uncertain.request_id in retained:
+                # A commit can outlive receipt registration. Only this Owner's
+                # exact admission, now confirmed by storage, joins its retirement.
+                if uncertain.request_id not in self.owner.ended_input_ids:
+                    self.owner.ended_input_ids += (uncertain.request_id,)
                 session._dispatch_order = max(session._dispatch_order, uncertain.order)
                 if temporary:
                     # The same transaction created the target and consumed
@@ -2855,9 +2921,15 @@ class OwnerRuntime:
             session._pending_queue.remove(queued)
         elif queued in session._steer_queue:
             session._steer_queue.remove(queued)
+        app_mgr = self.owner.manager._application_manager
+        if app_mgr is not None:
+            app_mgr.cancel_write_waiter_for_session(
+                session.id, request_id=queued.request_id, session=session,
+            )
 
     def _offer_observation_publication(self, pending: IdlePublication) -> bool:
-        if self.owner.publisher.offer(pending.frame, pending.audience, marker=pending.original) is None:
+        if (self.owner.publisher.offer(pending.frame, pending.audience, marker=pending.original) is None
+                and pending.frame.get("type") != "hidden_record"):
             return False
         if pending.observation_bytes is not None:
             self.owner.release_observation(pending.original, pending.observation_bytes)
@@ -2876,12 +2948,27 @@ class OwnerRuntime:
             self._queue_publication(execution, frame)
 
     def _defer_stream_publications(self, execution: Execution, frames: list[dict[str, Any]]) -> None:
+        def full(size: int) -> bool:
+            return (execution.stream_publications >= _MAX_DEFERRED_STREAM_FRAMES or
+                    execution.stream_publications > 0 and execution.stream_publication_bytes + size > _MAX_DEFERRED_STREAM_BYTES)
+
         for frame in frames:
             if execution.stream_publication_lost:
                 return
             size = publication_bytes(frame)
-            if (execution.stream_publications >= _MAX_DEFERRED_STREAM_FRAMES or
-                    execution.stream_publications and execution.stream_publication_bytes + size > _MAX_DEFERRED_STREAM_BYTES):
+            if full(size):
+                # A committed hidden position can be recovered from history.
+                # It must not cost the visible stream its delivery receipt.
+                if frame["type"] == "hidden_record":
+                    continue
+                for pending in tuple(self._publications):
+                    if (isinstance(pending, ExecutionPublication) and pending.origin.execution is execution
+                            and pending.stream_bytes is not None and pending.frame["type"] == "hidden_record"):
+                        self._publications.remove(pending)
+                        pending.release()
+                        if not full(size):
+                            break
+            if full(size):
                 # Recording has already committed. Give the original receipt
                 # the existing failed-notification outcome, keeping its saved reply.
                 execution.stream_publication_lost = execution.publication_failed = True
@@ -2926,15 +3013,15 @@ class OwnerRuntime:
             if not (event.get("terminal") and execution.publication_failed):
                 publication = self.owner.publisher.offer(event, self.owner.session.user_id, marker=pending.origin)
                 if publication is None:
-                    return False
-                execution.prefix.append(publication)
-                if event.get("terminal") or event.get("type") == "recording_failed":
-                    execution.terminal = publication
+                    # A saturated position budget must not stall later notifications.
+                    if event.get("type") != "hidden_record":
+                        return False
+                else:
+                    execution.prefix.append(publication)
+                    if event.get("terminal") or event.get("type") == "recording_failed":
+                        execution.terminal = publication
             self._publications.popleft()
-            execution.pending_publications -= 1
-            if pending.stream_bytes is not None:
-                execution.stream_publications -= 1
-                execution.stream_publication_bytes -= pending.stream_bytes
+            pending.release()
         return True
 
     def _flush(self) -> bool:
@@ -3072,9 +3159,15 @@ class OwnerRuntime:
             if (eligible is None or manager._admission_closed or manager.session_deleting(session.id)
                     or session._forking or session._archive_reservation is not None or session._run.retirements
                     or self._idle_action is not None):
+                if (manager._application_manager is not None
+                        and (eligible is None or manager._admission_closed or manager.session_deleting(session.id)
+                             or session._forking or session._archive_reservation is not None)):
+                    manager._application_manager.cancel_write_waiter_for_session(session.id, session=session)
                 return
             pending = session._pending_queue[eligible]
             if self.owner.input_claim_blocked(pending):
+                if manager._application_manager is not None:
+                    manager._application_manager.cancel_write_waiter_for_session(session.id, session=session)
                 return
             if pending.source == "handoff" and session._run.backend is not None:
                 self.retire(session._run.backend, "ticket_handoff")
@@ -3097,16 +3190,44 @@ class OwnerRuntime:
             # Retain the projection while loading. An awaited database read
             # must not make admitted work disappear or leave a stale quota
             # decision in force before this Owner reserves its active slot.
-            if manager._admission_closed or manager.session_deleting(session.id):
+            app_mgr = manager._application_manager
+            writable_app_id = (
+                await app_mgr.resolve_writable_app_id(session)
+                if app_mgr is not None and request.operation == "message"
+                else None
+            )
+            if (self.owner.input_claim_blocked(pending)
+                    or manager._admission_closed
+                    or manager.session_deleting(session.id)
+                    or manager._eligible_request(session) != eligible
+                    or session._pending_queue[eligible] is not pending
+                    or session._forking
+                    or session._archive_reservation is not None
+                    or session._run.retirements
+                    or self._idle_action is not None):
+                if app_mgr is not None and writable_app_id is not None:
+                    app_mgr.cancel_write_waiter_for_session(
+                        session.id, request_id=request.request_id, session=session,
+                    )
                 return
             try:
                 manager._check_turn_quota(session)
             except QuotaExceeded:
+                if app_mgr is not None and writable_app_id is not None:
+                    app_mgr.cancel_write_waiter_for_session(session.id, session=session)
                 return
+            app_write_holder = None
+            if app_mgr is not None and writable_app_id is not None:
+                app_write_holder = app_mgr.try_claim_write_turn(
+                    writable_app_id, session, request.request_id, request.work_id,
+                )
+                if app_write_holder is None:
+                    return
             session._pending_queue.pop(eligible)
             settlement = _Settlement(request_id=request.request_id, work_id=request.work_id)
             execution = Execution(request, settlement, asyncio.get_running_loop().create_future(),
-                                  asyncio.get_running_loop().create_future())
+                                  asyncio.get_running_loop().create_future(),
+                                  app_write_holder=app_write_holder)
             self.current = execution
             session._run.request, session._run.settlement = request, settlement
             state = manager._dispatch_event(session)
@@ -3115,6 +3236,10 @@ class OwnerRuntime:
                 "queue_length": len(session._pending_queue), "dispatch_state": state["dispatch_state"],
             }])
             self.owner.wake()
+            return
+        if execution.app_write_release is not None:
+            if execution.app_write_release.done():
+                await self._finish(execution)
             return
         await self._deadline(execution)
         if self.owner.stop_waiting:
@@ -3250,7 +3375,7 @@ class OwnerRuntime:
             await self._steering(execution)
             return
         if execution.phase == "retire":
-            if any(not resource.task.done() for resource in session._run.retirements.values()):
+            if self._retirement_pending(execution):
                 return
             if execution.operation is not None and not execution.operation.done():
                 return
@@ -3296,21 +3421,37 @@ class OwnerRuntime:
         manager = self.owner.manager
         if not await claim_input(manager, configured.id, request.request_id):
             return None
+        if execution.app_write_holder is not None and manager._application_manager is not None:
+            try:
+                await manager._application_manager.prepare_write_lease(execution.app_write_holder)
+            except Exception as error:
+                raise HarnessPreparationError(
+                    f"Could not pause application backend before writing: {error}",
+                    error_code="backend_pause_failed",
+                ) from error
         if request.source == "human" and request.operation == "message":
             # Publish the claim observation before attachment or Git work.
             execution.human_message_claimed = True
             self.owner.wake()
         working_dir = configured.working_dir
-        if (configured.user_id is not None and (get_harness(configured.backend).profile.binds_working_directory
-                or isinstance(request, QueuedPrompt) and request.git_anchor is not None)):
+        build_directory = request.build_directory if isinstance(request, QueuedPrompt) else None
+        bind_worktree = (get_harness(configured.backend).profile.binds_working_directory
+                         or isinstance(request, QueuedPrompt) and request.git_anchor is not None)
+        if configured.user_id is not None and (bind_worktree or build_directory is not None):
             roots = await self._request_directory_roots(configured)
             try:
-                with open_session_working_directory(working_dir, paths_for(configured.user_id).workspace, roots) as fd:
-                    worktree = worktree_for(working_dir)
-                    worktree.require_open_directory(fd)
+                if build_directory is not None:
+                    build_directory.require_current(working_dir)
+                with open_session_working_directory(
+                    working_dir, paths_for(configured.user_id).workspace, roots,
+                    expected=build_directory.identity if build_directory else None,
+                ) as fd:
+                    worktree = worktree_for(working_dir) if bind_worktree else None
+                    if worktree is not None:
+                        worktree.require_open_directory(fd)
                     require_rewind_worktree(working_dir, configured.fork_metadata, worktree=worktree)
-                    execution.directory = _RequestDirectory(os.dup(fd), working_dir, worktree)
-            except (WorkingDirectoryUnavailable, WorktreeChanged, OSError) as error:
+                    execution.directory = _RequestDirectory(os.dup(fd), working_dir, worktree, build_directory)
+            except (BuildRefused, WorkingDirectoryUnavailable, WorktreeChanged, OSError) as error:
                 raise HarnessPreparationError("The authorized working directory changed or is unavailable",
                                               error_code="working_directory_changed") from error
         await validate_claimed_attachments(manager, configured.id, request.request_id)
@@ -3333,8 +3474,8 @@ class OwnerRuntime:
         if anchor is None:
             head, clean, ignored = await self._capture_input_git_anchor(configured, execution)
         else:
-            if (directory is None or directory.identity != anchor.directory
-                    or directory.worktree.repository != anchor.repository):
+            if (directory is None or directory.worktree is None
+                    or not anchor.matches(directory.identity, directory.worktree)):
                 raise HarnessPreparationError("The original input's authorized Git directory changed",
                                               error_code="working_directory_changed")
             directory.resolve(configured, await self._request_directory_roots(configured))
@@ -3350,22 +3491,41 @@ class OwnerRuntime:
             configured.user_id, credential_id, configured.backend, token_hash=None, credential_use=None,
         )
         if user is None:
-            raise HarnessPreparationError("Account is unavailable")
+            raise _AccountUnavailable("Account is unavailable")
         return decode_extra_roots(user["extra_roots"])
 
     async def _capture_input_git_anchor(
         self, configured: Session, execution: Execution,
     ) -> tuple[str | None, bool | None, str | None]:
         db = self.owner.manager.db
-        directory = execution.directory
-        if directory is None:
+        project = execution.directory
+        if project is None:
             return await fork_helpers.capture_git_anchor(
                 configured.working_dir, db=db, session_id=configured.id, fork_metadata=configured.fork_metadata,
             )
+        # An ordinary build pins the project for execution. Bind its Git
+        # repository only during anchor capture, which can be unavailable.
+        try:
+            anchor = await self._capture_bound_git_anchor(configured, execution, project)
+        except WorktreeChanged as error:
+            if project.worktree is None and not execution.interrupted:
+                project.resolve(configured, await self._request_directory_roots(configured))
+                return None, None, None
+            raise HarnessPreparationError(str(error), error_code="working_directory_changed") from error
+        return anchor.head, anchor.clean, anchor.ignored_baseline
+
+    async def _capture_bound_git_anchor(
+        self, configured: Session, execution: Execution, project: _RequestDirectory,
+    ) -> QueuedGitAnchor:
+        """Keep repository identity and all Rewind evidence under one reservation."""
+        reserved = project.worktree or worktree_for(project.original)
+        directory = replace(project, worktree=reserved)
         authorized_path: str | None = None
+        account_unavailable = False
 
         async def authorize_worktree(stopping: asyncio.Event | None) -> Worktree:
-            nonlocal authorized_path
+            nonlocal authorized_path, account_unavailable
+            account_unavailable = False
             try:
                 roots = await self._request_directory_roots(configured)
                 # The request may be stopped while preparation still runs,
@@ -3373,6 +3533,9 @@ class OwnerRuntime:
                 if execution.interrupted or (stopping is not None and stopping.is_set()):
                     raise WorktreeChanged("Git was stopped before launch")
                 path, worktree = directory.git_worktree(configured, roots)
+            except _AccountUnavailable as error:
+                account_unavailable = True
+                raise WorktreeChanged(str(error)) from error
             except HarnessPreparationError as error:
                 raise WorktreeChanged(str(error)) from error
             if authorized_path is not None and path != authorized_path:
@@ -3382,13 +3545,16 @@ class OwnerRuntime:
 
         try:
             anchor = await fork_helpers.capture_git_anchor(
-                configured.working_dir, db=db, session_id=configured.id, fork_metadata=configured.fork_metadata,
-                authorize_worktree=authorize_worktree,
+                configured.working_dir, db=self.owner.manager.db, session_id=configured.id,
+                fork_metadata=configured.fork_metadata, authorize_worktree=authorize_worktree,
             )
             await authorize_worktree(None)
         except WorktreeChanged as error:
-            raise HarnessPreparationError(str(error), error_code="working_directory_changed") from error
-        return anchor
+            if account_unavailable:
+                raise _AccountUnavailable("Account is unavailable") from error
+            raise
+        assert reserved.identity is not None  # Verified against the open directory.
+        return QueuedGitAnchor(directory.identity, reserved.identity, reserved.repository, *anchor)
 
     async def _input_ready(self, execution: Execution, prepared: _PreparedInput) -> None:
         from ..knowledge import render
@@ -3581,6 +3747,8 @@ class OwnerRuntime:
         backend = manager._make_run(configured, agent, tools.connectors)
         diagnostic.bind(backend)
         prompt = await self._prepare_backend_input(configured, backend, prompt, compact=compact)
+        if not compact and backend.reusable and self.owner.session._run.backend is not None:
+            backend.prepare_reuse_candidate(configured.working_dir, credential)
         return _PreparedRun(configured, agent, credential, tools, backend, prompt,
                             context_binding(context_target(configured, agent), configured.context_state))
 
@@ -3638,7 +3806,7 @@ class OwnerRuntime:
         backend, reused = prepared.backend, False
         held = session._run.backend
         if held is not None:
-            if (execution.request.operation == "message" and held.can_reuse
+            if (execution.request.operation == "message" and backend.reusable and held.can_reuse
                     and held.spawn_signature(session.working_dir, prepared.credential)
                     == backend.spawn_signature(session.working_dir, prepared.credential)):
                 backend, reused = held, True
@@ -3809,9 +3977,14 @@ class OwnerRuntime:
                                 raise ConversationHandoffAuthorityChanged()
                             if steer is not None:
                                 anchor = steer.prepared.result()[1].anchor
-                                if anchor is None or (physical.st_dev, physical.st_ino) != anchor.directory:
+                                # resolve() verified a carrier's bound worktree.
+                                # Other carriers only pinned the project directory.
+                                tree = directory.worktree if directory is not None else None
+                                if anchor is None or not anchor.matches(
+                                    (physical.st_dev, physical.st_ino), tree or worktree_for(working_dir),
+                                ):
                                     raise HarnessPreparationError("The original input directory changed")
-                    except (HarnessPreparationError, WorkspaceError) as error:
+                    except (HarnessPreparationError, WorkspaceError, WorktreeChanged) as error:
                         if check_handoff:
                             raise ConversationHandoffAuthorityChanged() from error
                         raise HarnessPreparationError.pre_send(
@@ -4310,7 +4483,7 @@ class OwnerRuntime:
                                session.id, execution.request.request_id, attempt.attempt_id, attempt.backend.format_exception(error))
                 attempt.pre_send_refusal = isinstance(error, HarnessPreSendError)
                 preparation_event = HarnessEvent(type="error", content=str(error), error_code=error.error_code,
-                                                 error_details=error.error_details)
+                                                 error_details=error.error_details, failure=error.failure)
                 if error.error_details is not None:
                     frames = await manager._handle_stream_event(session, attempt, preparation_event)
                     for frame in frames:
@@ -4319,7 +4492,7 @@ class OwnerRuntime:
                         frame["attempt_id"] = attempt.attempt_id
                     self._queue_publications(execution, frames)
                 else:
-                    manager._capture_error_text(attempt, preparation_event)
+                    manager._capture_failure(attempt, preparation_event)
                 execution.stream_ended = True
                 if execution.reader is not None:
                     assert execution.reader.task is not None
@@ -4339,7 +4512,8 @@ class OwnerRuntime:
                     # records its already selected outcome. Retain that proof
                     # and keep draining the original reader; ordinary failure
                     # cleanup would cancel the finite prefix Stop still owns.
-                    manager._capture_error_text(attempt, HarnessEvent(type="error", content=str(error)))
+                    manager._capture_failure(attempt, HarnessEvent(type="error", content=str(error),
+                                                                   failure="checked_no_evidence"))
                     logger.info("Backend start ended after interruption session=%s request=%s error_type=%s\n%s",
                                 session.id, execution.request.request_id, type(error).__name__, attempt.backend.format_exception(error))
                 else:
@@ -4509,7 +4683,9 @@ class OwnerRuntime:
                             if attempt.backend.profile.native_input_transport is not None
                             else bool(issues.get("fatal_protocol_error")))
         compact_unconfirmed = execution.request.operation == "compact" and attempt.backend.compact_result.unconfirmed
-        failed = attempt.failed or attempt.timeout is not None or recording_failed or compact_unconfirmed or handoff_unconfirmed
+        # A successful native reply does not prove the copied history was installed.
+        failed = (attempt.failed or attempt.timeout is not None or recording_failed or compact_unconfirmed
+                  or handoff_unconfirmed or detail.get("code") == "replay_installation_unknown")
         reason = detail.get("message")
         if compact_unconfirmed and not reason:
             reason = "Native compaction effects could not be confirmed; this operation will not run again automatically."
@@ -4544,11 +4720,19 @@ class OwnerRuntime:
         if (attempt.result is not None and attempt.result.error_code == "native_turn_interrupted"
                 and attempt.timeout is None and not attempt.backend.collection_preceded_terminal):
             status = "interrupted"
+        # A clean native terminal only provisionally holds the writer. A
+        # failed settlement (e.g. unconfirmed replay) cannot own a held Stop
+        # target. Keep the decision while the original host drains its tail.
+        retire_held = status != "success" and session._run.held_settlement is settlement
+        if retire_held:
+            execution.retirement = self.retire(attempt.backend, "parent_error")
         await self.settle(execution, status=status,
                                    message=reason, code=detail.get("code"), result=attempt.result,
                                    metadata=detail, provider_code=attempt.public_failure_code,
+                                   defer_recording=retire_held,
                                    error_details={"phase": "pre_send"} if attempt.pre_send_refusal else None)
-        execution.phase = "terminal"
+        if not retire_held:
+            execution.phase = "terminal"
         self.owner.wake()
 
     @staticmethod
@@ -4642,6 +4826,18 @@ class OwnerRuntime:
             execution.retirement = self.retire(execution.prepared.backend, "late_preparation")
             execution.prepared = None
 
+    def _retirement_pending(self, execution: Execution) -> bool:
+        # Process exit seals the finite prefix, but its captured observations
+        # may still be queued. Yield to the Owner to record them in order
+        # before deciding a retry or committing an already selected terminal.
+        for resource in self.owner.session._run.retirements.values():
+            if not resource.task.done():
+                return True
+            if (execution.attempt is not None and resource.backend is execution.attempt.backend
+                    and self.owner.has_queued_observations(resource.backend)):
+                return True
+        return False
+
     async def _finish_selected(self, execution: Execution) -> None:
         if self.steer is not None and self.steer.execution is execution:
             return
@@ -4670,7 +4866,7 @@ class OwnerRuntime:
             if not execution.retirement.done():
                 return
             execution.retirement.result()
-        if any(not resource.task.done() for resource in self.owner.session._run.retirements.values()):
+        if self._retirement_pending(execution):
             return
         if (execution.interrupted and execution.request.started and execution.settlement.outcome is None
                 and execution.attempt is not None and execution.attempt.timeout is not None):
@@ -4724,11 +4920,25 @@ class OwnerRuntime:
     async def _finish(self, execution: Execution) -> None:
         session, manager = self.owner.session, self.owner.manager
         assert self._confirm_retired(execution), "Execution resources must retire before completion"
-        await self._requeue_waiting_steers()
-        if execution.deadline is not None:
-            execution.deadline.cancel()
-        self._retire_request_context(execution)
-        self._record_attempt_metric(execution)
+        if execution.app_write_release is None:
+            await self._requeue_waiting_steers()
+            if execution.deadline is not None:
+                execution.deadline.cancel()
+            self._retire_request_context(execution)
+            self._record_attempt_metric(execution)
+            holder = execution.app_write_holder
+            if holder is not None and manager._application_manager is not None:
+                # Keep completion behind the pause decision, but let the Owner
+                # accept new input while the final dependency scan is running.
+                execution.app_write_release = self.task(
+                    manager._application_manager.release_write_holder(holder),
+                    f"app-write-release-{execution.request.request_id}",
+                )
+                execution.app_write_holder = None
+                # The manager observes release errors independently of the
+                # already selected request outcome, including on Owner failure.
+                manager._own_task(execution.app_write_release)
+                return
         prefix = (*execution.settlement.question_prefix, *self.owner.questions.capture_prefix(execution.request.request_id))
         published = not execution.publication_failed and all(
             notice.publication is not None and notice.publication.delivered for notice in prefix
@@ -4915,6 +5125,20 @@ class OwnerRuntime:
             retained = still_queued or any(
                 request.request_id == steer.request.request_id for request in session._pending_queue
             )
+            prepared_error = None if steer.prepared.cancelled() else steer.prepared.exception()
+            if isinstance(prepared_error, _SteerAccountUnavailable) and steer.target is None and still_queued:
+                request = steer.request
+                steer.message = _bind_steer_message(request, prepared_error.merged, managed=managed, native_steer=False)
+                if steer.seq is None:
+                    steer.seq = await manager._persist_message(session, steer.message)
+                request.started = False
+                await self.complete(request, reason="account_unavailable")
+                session._steer_queue[:] = [item for item in session._steer_queue if item.request_id != request.request_id]
+                self.steer = None
+                session._steer_open = False
+                self.changed()
+                self.owner.wake()
+                return
             # A local writer must still record a claimed message and classify
             # account withdrawal. It checks steering again before any frame.
             if (root_ended or not session._steer_open or self.current is not steer.execution
@@ -4923,8 +5147,6 @@ class OwnerRuntime:
                     or not still_queued
                     or (managed and session._run.knowledge_context is not steer.previous)
                     or ((session_scoped or managed) and steer.backend.active_input_target != steer.target)):
-                if not steer.prepared.cancelled():
-                    steer.prepared.exception()
                 if retained:
                     await self._return_steer_to_queue(steer)
                 self.steer = None
@@ -4934,18 +5156,10 @@ class OwnerRuntime:
                 merged, prepared = steer.prepared.result()
                 steer.merged = merged
                 request = steer.request
-                request.knowledge_context, request.trusted_request, request.wiki_mode = merged, merged.trusted_request, merged.mode
-                from ..knowledge import encode
-                steer.message = MessageContent(role=MessageRole.user, type="text", content=request.prompt,
-                    tool_input={"request_context": {"request_id": request.request_id, "source": request.source,
-                        "work_id": request.work_id, "knowledge": json.loads(encode(merged))}})
-                if managed:
-                    assert steer.message.tool_input is not None
-                    steer.message.tool_input["request_context"]["delivery_id"] = request.delivery_id
-                if steer.target is not None:
-                    assert steer.message.tool_input is not None
-                    steer.message.tool_input["native_steer"] = True
-                else:
+                steer.message = _bind_steer_message(
+                    request, merged, managed=managed, native_steer=steer.target is not None,
+                )
+                if steer.target is None:
                     steer.seq = await manager._persist_message(
                         session, steer.message, git_head=prepared.git_head, git_status_clean=prepared.git_clean,
                         git_ignored_baseline=prepared.git_ignored_baseline)
@@ -4982,7 +5196,7 @@ class OwnerRuntime:
                     # Only the child preparation's cancellation is a refusal.
                     # Manager needs this claim if the Owner lost the message transaction's return.
                     raise
-                if isinstance(error, Exception):
+                if isinstance(error, Exception) and not isinstance(error, _SteerAccountUnavailable):
                     logger.error("Steer preparation failed session=%s error=%s\n%s", session.id,
                                  type(error).__name__, attempt.backend.format_exception(error))
                 if retained:
@@ -5242,14 +5456,22 @@ class OwnerRuntime:
             assert previous is not None
             merged = previous
         directory = execution.directory
-        if directory is not None:
-            identity, repository = directory.identity, directory.worktree.repository
-        else:
-            worktree = worktree_for(configured.working_dir)
-            identity, repository = worktree.ancestors[0], worktree.repository
-        head, clean, ignored = await self._capture_input_git_anchor(configured, execution)
-        anchor = QueuedGitAnchor(identity, repository, head, clean, ignored)
-        return merged, _PreparedInput((), (), head, clean, ignored, anchor)
+        try:
+            if directory is not None:
+                anchor = await self._capture_bound_git_anchor(configured, execution, directory)
+            else:
+                # A steer can become a separate queued turn even when its carrier
+                # did not need a pinned directory. Borrow one for this observation.
+                roots = await self._request_directory_roots(configured)
+                with open_session_working_directory(
+                    configured.working_dir, paths_for(configured.user_id).workspace, roots,
+                ) as fd:
+                    anchor = await self._capture_bound_git_anchor(
+                        configured, execution, _RequestDirectory(fd, configured.working_dir, None),
+                    )
+        except _AccountUnavailable as error:
+            raise _SteerAccountUnavailable(merged) from error
+        return merged, _PreparedInput((), (), anchor.head, anchor.clean, anchor.ignored_baseline, anchor)
 
     @staticmethod
     def _return_context_fits(live: KnowledgeContext | None, original: KnowledgeContext | None) -> bool:
@@ -5278,7 +5500,9 @@ class OwnerRuntime:
             available = True if target is not None else await database.set_steer_delivery(session_id, request_id, confirmed=False)
         except asyncio.CancelledError as error:
             raise SteerNotAccepted("Native input was cancelled before entering its writer") from error
-        if target is not None and backend.active_input_target != target:
+        # Session-scoped dispatch checks the target and its live binding
+        # together inside the driver, synchronously after this lease check.
+        if target is not None and not backend.profile.session_scoped_steering and backend.active_input_target != target:
             raise SteerNotAccepted("The original native target ended before writing")
         # Check the original Run lease before dispatch. The writer checks it
         # again after asynchronous preparation, just before submitting the frame.
@@ -5322,6 +5546,8 @@ class OwnerRuntime:
             seq = await manager._persist_message(session, message)
             if frame is not None:
                 manager._tag_persisted(frame, seq, message)
+            else:
+                frame = hidden_record_frame(session.id, seq, message)
         if frame is not None:
             if command.captured:
                 frame["observation_only"] = True
@@ -5351,6 +5577,8 @@ class OwnerRuntime:
         execution = self.current
         operations: set[asyncio.Task[Any]] = set()
         if execution is not None:
+            if execution.app_write_release is not None:
+                await asyncio.shield(asyncio.gather(execution.app_write_release, return_exceptions=True))
             if execution.operation is not None:
                 operations.add(execution.operation)
                 if execution.phase not in {"input", "prepare", "resume"} and not execution.operation.done():

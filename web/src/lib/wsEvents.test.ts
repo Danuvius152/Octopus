@@ -1,6 +1,7 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { decodeWsEvent } from "./wsEvents";
 import producers from "./wsProducerFixtures.json";
+import projections from "./browserProjectionReplay.json";
 import recording from "./recordingReplay.json";
 import versionedReplies from "./versionedReplyReplay.json";
 import importedReply from "./typedImportReplyReplay.json";
@@ -10,6 +11,17 @@ import { sessions } from "./sessionList";
 import { useSessionStore, type SessionInfo } from "../stores/sessionStore";
 
 beforeEach(() => useSessionStore.setState(useSessionStore.getInitialState(), true));
+
+it("accepts only bodyless hidden records with their original role and sequence", () => {
+  for (const { event } of [projections.thinking, projections.tool_progress]) {
+    expect(decodeWsEvent(event)).toEqual({ kind: "event", event });
+    for (const change of [{ role: event.role === "tool" ? "assistant" : "tool" }, { record_type: "tool_result" },
+      { seq: -1 }, { seq: 1.5 }, { seq: null }, { seq: 2 ** 53 }, { session_id: "" },
+      { content: "body" }, { summary: "summary" }, { tool_input: {} }]) {
+      expect(decodeWsEvent({ ...event, ...change }).kind).toBe("invalid");
+    }
+  }
+});
 
 const delegationEvent = { type: "delegation_delivery", session_id: "parent", delegation: {
   delegation_id: "child", work_id: "work", sub_session_id: "child", parent_session_id: "parent",
@@ -407,13 +419,15 @@ it.each([
 it("feeds real producers into their original consumers", () => {
   const app = decodeWsEvent(producers.application_updated);
   if (app.kind !== "event" || app.event.type !== "application_updated") throw new Error("Expected an application update fixture");
-  useSessionStore.setState({ applications: [{ ...app.event.application, status: "ready", pinned: false }] });
+  useSessionStore.setState({ applications: [{
+    ...app.event.application, status: "ready", writer_exit_unconfirmed: false, pinned: false, latest_build: { state: "unknown", request_id: null, error: null },
+  }] });
   handleWsMessage(producers.agent_updated);
   handleWsMessage(producers.application_updated);
   handleWsMessage(producers.assistant_text);
   expect(useSessionStore.getState().agents[0].id).toBe("agent");
   expect(useSessionStore.getState().applications[0]).toMatchObject({
-    id: "application", status: app.event.application.status, pinned: false,
+    id: "application", status: "ready", pinned: false,
   });
   expect(useSessionStore.getState().messages.session[0].content).toBe("Complete text");
 });

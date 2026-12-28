@@ -9,7 +9,7 @@ import { readAttemptIdentity, sameAttempt, toolReadKey } from "../lib/toolIdenti
 import { ordinaryEngine, stepKey } from "../lib/ordinarySteps";
 import { joinDetail, liveDetailSeq, prepareDetail, type DisplayPage } from "../lib/nativeDetailRows";
 import { sameBlock } from "../lib/rootText";
-import { streamingTranscriptSource, type BgTask, type Message, type SubagentRun, type useSessionStore } from "../stores/sessionStore";
+import { isHiddenPosition, streamingTranscriptSource, type BgTask, type Message, type SubagentRun, type useSessionStore } from "../stores/sessionStore";
 import type { RuntimeMetadata } from "../api";
 import { clippedMathmlSelector, formulaBodySelector, formulaProbeOptions, projectMarkdownOutput } from "./chatMarkdown";
 import { bgTaskCardClass, bgTaskOutputClass, bgTaskSummaryClass, bgTaskSummaryDetails } from "./bgTaskSummary";
@@ -165,10 +165,19 @@ export function chatProjection(messages = EMPTY_ROWS, cards = EMPTY_HELPERS, act
   return projection.rows;
 }
 
+// A hidden position proves continuity, but no output has been seen there.
+function knownOutputSequences(rows = EMPTY_ROWS) {
+  const known = new Set<number>();
+  for (const row of rows) {
+    if (row.seq !== undefined && !isHiddenPosition(row)) known.add(row.seq);
+  }
+  return known;
+}
+
 export function matchTranscriptTransfers(sid: string, state: SessionState, before: SessionState) {
   const transfers = new Map<string, TranscriptTransfer>();
   if (state.messages[sid] === before.messages[sid]) return transfers;
-  const known = new Set(before.messages[sid]?.map((message) => message.seq));
+  const known = knownOutputSequences(before.messages[sid]);
   const oldest = before.oldestSeq[sid] ?? ((before.lastAppliedSeq[sid] ?? -1) + 1);
   for (const message of state.messages[sid] ?? []) {
     if (message.seq === undefined || message.seq < oldest || known.has(message.seq) || message.role !== "assistant" ||
@@ -182,8 +191,12 @@ export function matchTranscriptTransfers(sid: string, state: SessionState, befor
     if (!key && oldRoot?.root_text && !sameBlock(message.root_text, oldRoot.root_text)) continue;
     const preview = key ? before.streamingItems[sid]?.[key] : oldRoot;
     if (!preview || (!key && attempt && !sameAttempt(attempt, oldRoot?.attempt))) continue;
-    const { text, afterSeq } = streamingTranscriptSource(preview);
-    if (!text || message.seq <= (afterSeq ?? -1) || !message.content.startsWith(text)) continue;
+    const { text, historyHigh } = streamingTranscriptSource(preview);
+    if (!text || message.seq < (historyHigh ?? -1) || !message.content.startsWith(text)) continue;
+    // At the observed boundary only a body replacing a hidden position
+    // can be new. A lower same-text row belongs to older history.
+    if (message.seq === historyHigh && !before.messages[sid]?.some(row =>
+      row.seq === historyHigh && isHiddenPosition(row))) continue;
     // Rows arrive in sequence order. Only the first compatible completion
     // past the observed preview can consume it, even when another has equal text.
     transfers.set(key, { message, previous: text, displayed: preview.content });
@@ -421,14 +434,14 @@ export function recordTranscriptOutput(pending: PendingTranscriptOutput, sid: st
     affectedHelpers.add(id);
   }
   if (oldRows !== rows && rows) {
-    const known = new Set(oldRows?.map((message) => message.seq));
+    const known = knownOutputSequences(oldRows);
     const oldest = before.oldestSeq[sid] ?? ((before.lastAppliedSeq[sid] ?? -1) + 1);
     let projection: ChatProjectionIndex | undefined;
     let prior: ChatProjectionIndex | undefined;
     const awaiting = new Set<number>();
     for (const message of rows) {
       const seq = message.seq;
-      if (seq === undefined || seq < oldest) continue;
+      if (seq === undefined || seq < oldest || isHiddenPosition(message)) continue;
       const queuedTool = message.type === "tool_result" && pending.saved.has(seq) && usesSavedAcpOutput(message);
       if (known.has(seq) && !pending.awaitingToolOutput.has(seq) && !queuedTool) continue;
       if (message.type === "tool_result" || message.type === "tool_patch") {

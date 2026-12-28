@@ -46,7 +46,7 @@ from ..submission_models import (
     read_acp_history_installation,
     require_acp_history_opening,
 )
-from .applications import require_application_writable
+from .applications import BuildAdmission, require_application_writable
 from .base import ConfigurationGuard, DatabaseBase
 from .delegation_evidence import record_delegation_admission
 from .schedules import (
@@ -1422,6 +1422,7 @@ class ClientSubmissionsMixin(DatabaseBase):
                                       reason_code: str | None = None,
                                       require_live: Callable[[], None] | None = None,
                                       check_handoff: Callable[[Transaction], Awaitable[None]] | None = None,
+                                      build: BuildAdmission | None = None,
                                       ) -> tuple[bool, dict[str, Any]]:
         """Commit the complete input and its acceptance in the same operation.
 
@@ -1439,7 +1440,10 @@ class ClientSubmissionsMixin(DatabaseBase):
                 schedule.validate_admission()
 
         guard = validate_commit if schedule is not None or require_live is not None else None
-        async with self.transaction(write=True, before_commit=guard) as tx:
+        async with self.transaction(
+            write=True, before_commit=guard,
+            before_begin=build.check_directory if build is not None else None,
+        ) as tx:
             now = datetime.now(UTC).isoformat()
             existing = await self._get_client_submission(tx, session_id, client_id)
             if existing is not None:
@@ -1473,6 +1477,8 @@ class ClientSubmissionsMixin(DatabaseBase):
                                 else:
                                     await record_delegation_admission(tx, caller, session_id, payload["work_id"])
             await require_application_writable(tx, session_id)
+            if build is not None:
+                await build.verify(tx, session_id)
             if schedule is not None:
                 if not schedule.matches_input({"request_id": request_id, "payload": payload}):
                     raise SubmissionConflict("This input does not match the original schedule fire")

@@ -106,6 +106,7 @@ from .events import (
     QuestionCleanupTarget,
     QuestionRef,
     event_payload_size,
+    shared_opening_bytes,
 )
 from .launch_limits import validate_launch
 from .model_settings import (
@@ -237,6 +238,7 @@ class RunConfig:
     usage: UsageBinding | None = field(default=None, kw_only=True)
     wiki_task_id: str | None = None
     wiki_mode: str | None = None
+    question_target: Literal["human", "parent", "none"] = field(default="human", kw_only=True)
     work_id: str | None = None
     system_prompt: str | None = None   # agent persona
     turn_instructions: str = ""
@@ -376,6 +378,7 @@ class HarnessRun:
         self._working_directory: tuple[int, Callable[[], Awaitable[str]]] | None = None
         self._private_settings: PrivateLaunchSettings | None = None
         self._spawn_identity: str | None = None
+        self._reuse_candidate: TurnContext | None = None
         self._started_at: float | None = None
         self._spawned_at: float | None = None
         self._event_queue: deque[tuple[HarnessEvent, int]] = deque()
@@ -643,6 +646,7 @@ class HarnessRun:
         context = assembly.assemble_turn(
             self._profile, self._config, prompt, working_dir, resume_id, credential,
             run_lease_id=self.run_lease_id, work_id=self.work_id,
+            mcp_restricted=self._mcp_resume_notice is not None,
             transport_only=self._mcp_input_gate is not None, protect_bearer=self._protect,
         )
         self._protect(*context.mcp_diagnostic_secrets())
@@ -690,13 +694,19 @@ class HarnessRun:
 
         async def prepare() -> tuple[TurnContext, list[str], dict[str, Any]]:
             await self._driver.begin_input(self, resume_id, operation=operation)
-            context = self._make_context(prompt, working_dir, resume_id, credential)
+            candidate, self._reuse_candidate = self._reuse_candidate, None
+            if candidate is None:
+                context = self._make_context(prompt, working_dir, resume_id, credential)
+            else:
+                context = replace(candidate, prompt=prompt, resume_id=resume_id, turn_deadline=self._turn_deadline)
             context.operation = operation
             if self._mcp_resume_notice is not None:
                 context.system_prompt = "\n\n".join((context.system_prompt, self._mcp_resume_notice))
             argv, kwargs = self._driver.build_argv(context)
             self._protect(*self._driver.bind_launch(context, kwargs.get("env") or dict(os.environ)))
-            argv, kwargs = prepare_spawn(argv, kwargs, create_cwd=not self._profile.binds_working_directory)
+            argv, kwargs = prepare_spawn(
+                argv, kwargs, create_cwd=self._working_directory is None and not self._profile.binds_working_directory,
+            )
             if self._driver.observes_acp_configuration and operation == "message" and self.mcp_input_available:
                 try:
                     observer = AcpExecutionObservation(self.invalidate_steering, self._read_acp_configuration)
@@ -1022,11 +1032,15 @@ class HarnessRun:
                     await recorder(None, True)
                 await self.authorize_input()
                 async with self._configuration_write():
-                    if working_dir is not None and await self._physical_working_directory() != working_dir:
+                    if working_dir is None and self._working_directory is not None:
+                        # A retained process must still target this request's pinned directory.
+                        working_dir = await self._physical_working_directory()
+                    elif working_dir is not None and await self._physical_working_directory() != working_dir:
                         raise self._working_directory_changed("The runtime session directory moved before input was written")
                     proc = self._process
                     stdin = proc.stdin if proc is not None else None
                     if stdin is None:
+                        self._require_business_scope(scope)
                         raise RuntimeError("CLI stdin is not open")
 
                     def write() -> None:
@@ -1035,6 +1049,9 @@ class HarnessRun:
                             self.invalidate_steering("authority_revoked", "write")
                             raise SteerNotAccepted("The original tool selection changed")
                         if stdin.is_closing():
+                            # A terminal may have revoked this scope while the
+                            # write guard waited, before the peer closed stdin.
+                            self._require_business_scope(scope)
                             raise RuntimeError("CLI stdin is not open")
                         if verify is not None:
                             with self.steering_check("write"):
@@ -1666,8 +1683,12 @@ class HarnessRun:
         self._begin_retirement()
 
     @property
+    def _steering_available(self) -> bool:
+        return not self._lease_closed and self._mcp_resume_notice is None and self.tools_current
+
+    @property
     def can_steer(self) -> bool:
-        return not self._lease_closed and self._mcp_resume_notice is None and self.tools_current and self._driver.can_steer
+        return self._steering_available and self._driver.can_steer
 
     @property
     def steering_block(self) -> SteeringBlock | None:
@@ -1741,7 +1762,7 @@ class HarnessRun:
 
     @property
     def active_input_target(self) -> InputTarget | None:
-        if self._lease_closed or self._mcp_resume_notice is not None or not self.tools_current:
+        if not self._steering_available:
             return None
         return self._driver.active_input_target
 
@@ -1808,13 +1829,21 @@ class HarnessRun:
     async def steer(self, text: str, *, input_id: str | None = None,
                     target: InputTarget | None = None) -> InputDispatch:
         """Deliver to the captured target with the driver's native evidence."""
-        if target is None and self._profile.session_scoped_steering:
+        session_scoped = self._profile.session_scoped_steering
+        if target is None and session_scoped:
             raise SteerNotAccepted("The original session target was not captured")
-        if not self.can_steer:
+        # The session driver verifies qualification together with the
+        # captured target on entry, before its first persistence await.
+        if not self._steering_available or (not session_scoped and not self._driver.can_steer):
             if target is not None or not self.tools_current:
                 raise SteerNotAccepted("The original native target closed before writing")
             raise RuntimeError(f"{self._profile.backend} does not support steering")
         return await self._driver.steer(self, text, input_id=input_id, target=target)
+
+    def prepare_reuse_candidate(self, working_dir: str, credential: HarnessCredential | None) -> None:
+        """Assemble inside request preparation. If the held host differs, this
+        same Run launches after retirement and the resume-history read."""
+        self._reuse_candidate = self._make_context("", working_dir, None, credential)
 
     def spawn_signature(
         self, working_dir: str, credential: HarnessCredential | None
@@ -1835,7 +1864,7 @@ class HarnessRun:
         """
         if self._spawn_identity is not None:
             return self._spawn_identity
-        return self._context_signature(self._make_context("", working_dir, None, credential))
+        return self._context_signature(self._reuse_candidate or self._make_context("", working_dir, None, credential))
 
     def matches_configuration(self, config: RunConfig, working_dir: str,
                               credential: HarnessCredential | None) -> bool:
@@ -2562,7 +2591,8 @@ class HarnessRun:
             budget = _event_budget(event)
             if not self._fits_native_event(event, size):
                 return
-            if not self._event_fits(size, preview=preview, budget=budget):
+            shared = shared_opening_bytes(self._event_queue[-1][0], event) if self._event_queue else 0
+            if not self._event_fits(size - shared, preview=preview, budget=budget):
                 if preview or budget == "coverage":
                     return
                 if budget == "work_state":
@@ -2576,7 +2606,7 @@ class HarnessRun:
                         else:
                             retained.append((queued, charged))
                     self._event_queue = retained
-                if not self._event_fits(size, budget=budget):
+                if not self._event_fits(size - shared, budget=budget):
                     if budget is None:
                         if self._driver.strict_event_budget:
                             self._root_output_cutoff = True
@@ -2597,6 +2627,11 @@ class HarnessRun:
                         **({"observation_budget": budget} if budget is not None else {}),
                     })
                     return
+            if shared:
+                # Keep the charge on the patch until it too leaves the queue.
+                opening, charged = self._event_queue[-1]
+                self._event_queue[-1] = opening, charged - shared
+                self._event_bytes -= shared
         else:
             while not self._stream_closed and not self._event_fits(size):
                 self._event_changed.clear()

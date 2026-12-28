@@ -42,7 +42,8 @@ export class SessionSnapshotFlights<T extends Snapshot> {
     sessionId: string, purpose: string, start: SnapshotStart, share: boolean,
     issue: (observation: SessionObservation, signal: AbortSignal) => T,
   ) {
-    const consumer = sessions.observe(sessionId, start);
+    const consumer = sessions.observe(sessionId, start,
+      purpose === "complete" || purpose === "detail" ? "transcript" : undefined);
     const key = JSON.stringify([sessionId, purpose, consumer.observation.scope]);
     const pending = share ? this.pending.get(key) : undefined;
     const flight = pending && sessions.current(pending.observation) ? pending :

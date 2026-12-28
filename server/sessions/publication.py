@@ -45,10 +45,18 @@ def publication_bytes(event: dict[str, Any]) -> int:
     return sum(len(part) for part in json.JSONEncoder(default=vars).iterencode(event))
 
 
+@dataclass
+class _PublicationBudget:
+    count: int = 0
+    size: int = 0
+
+
 class SessionPublisher:
     """Deliver captured events; only the owner consumes completion facts.
 
-    In-flight events and completed facts share one budget. A subscriber may
+    In-flight events and completed facts share a budget per class. Hidden
+    positions follow the same order but cannot consume delivery capacity
+    reserved for the original notifications. A subscriber may
     submit another command while this worker awaits it: the owner can accept
     that command without asking this worker to consume its own later event.
     """
@@ -60,8 +68,9 @@ class SessionPublisher:
         self._broadcast = broadcast
         self._wake_owner = wake_owner
         self._format_error = format_error
-        self._entries: deque[tuple[Publication, int]] = deque()
-        self._bytes = 0
+        self._entries: deque[tuple[Publication, tuple[_PublicationBudget, int]]] = deque()
+        self._notifications = _PublicationBudget()
+        self._positions = _PublicationBudget()
         self._latest_dispatch_observation: DispatchObservation | None = None
         self._pending_dispatch_clearance: DispatchObservation | None = None
         self.dispatch_clearance = DispatchClearance()
@@ -69,15 +78,19 @@ class SessionPublisher:
         self._sealed = False
         self.task = asyncio.create_task(self._deliver(), name="session-publication")
 
+    def _budget(self, event: dict[str, Any]) -> _PublicationBudget:
+        return self._positions if event.get("type") == "hidden_record" else self._notifications
+
     def can_offer(self, event: dict[str, Any]) -> bool:
         if self._sealed:
             return False
-        if not self._entries:
+        budget = self._budget(event)
+        if budget is self._notifications and not budget.count:
             # One legal large frame may own an otherwise empty buffer. The
             # publisher does not narrow the pre-existing event-size contract.
             return True
-        return (len(self._entries) < _MAX_PUBLICATIONS
-                and self._bytes + publication_bytes(event) <= _MAX_PUBLICATION_BYTES)
+        return (budget.count < _MAX_PUBLICATIONS
+                and budget.size + publication_bytes(event) <= _MAX_PUBLICATION_BYTES)
 
     def offer(
         self, event: dict[str, Any], audience: str | None, *, marker: object | None = None,
@@ -90,8 +103,10 @@ class SessionPublisher:
         captured = deepcopy(event)
         size = publication_bytes(captured)
         publication = Publication(captured, audience, marker)
-        self._entries.append((publication, size))
-        self._bytes += size
+        budget = self._budget(captured)
+        self._entries.append((publication, (budget, size)))
+        budget.count += 1
+        budget.size += size
         self._wake.set()
         return publication
 
@@ -112,11 +127,12 @@ class SessionPublisher:
     def take_completed(self) -> tuple[Publication, ...]:
         completed = []
         while self._entries:
-            publication, size = self._entries[0]
+            publication, (budget, size) = self._entries[0]
             if not publication.delivered and publication.error is None:
                 break
             self._entries.popleft()
-            self._bytes -= size
+            budget.count -= 1
+            budget.size -= size
             completed.append(publication)
         return tuple(completed)
 
@@ -148,7 +164,7 @@ class SessionPublisher:
 
     async def _deliver(self) -> None:
         while True:
-            ordinary = next((entry for entry, _size in self._entries if not entry.delivered and entry.error is None), None)
+            ordinary = next((entry for entry, _ in self._entries if not entry.delivered and entry.error is None), None)
             clearance = self._pending_dispatch_clearance
             observation = clearance or self._latest_dispatch_observation
             prefix = observation[1] if observation is not None else None

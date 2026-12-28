@@ -19,6 +19,7 @@ from typing import Any, NamedTuple
 import aiosqlite
 
 from ..account_baseline import require_account_database
+from ..application_resources import installation_writer_runtime
 from ..expiry import is_expired
 from ..runtime_record_reads import (
     runtime_acp_command_delta,
@@ -27,6 +28,7 @@ from ..runtime_record_reads import (
     runtime_tool_update_valid,
 )
 from ..service_health import ServiceHealth
+from ..session_operations import is_compact_submission
 from .projection import RecordProjection
 from .schema import initialize_main_storage, require_current_main_format
 from .tool_grants import ToolGrant
@@ -171,6 +173,9 @@ class DatabaseBase:
 
     def __init__(self, db_path: str, *, health: ServiceHealth | None = None) -> None:
         self._db_path = db_path
+        self.blocked_app_writers: set[str] = set()
+        self.retired_app_inputs: set[str] = set()
+        self.installation_runtime = installation_writer_runtime(db_path)
         self.health = health if health is not None else ServiceHealth()
         self._conn: aiosqlite.Connection | None = None
         self._closed: bool = False
@@ -186,6 +191,7 @@ class DatabaseBase:
         # `add_close_hook`.
         self._close_hooks: list[Callable[[], Awaitable[object]]] = []
         self._session_delete_hooks: list[Callable[[str], None]] = []
+        self._pending_unbinds: dict[tuple[str, str], tuple[bool, list[dict[str, Any]]]] = {}
 
     def owns_connection(self, connection: aiosqlite.Connection) -> bool:
         return not self._closed and self._conn is connection and self.health.cause is None
@@ -220,6 +226,7 @@ class DatabaseBase:
     async def transaction(self, *, write: bool = True, timeout: float = 5.0,
                           lock_timeout: float | None = None,
                           lock_admission: DatabaseLockAdmission | None = None,
+                          before_begin: Callable[[], None] | None = None,
                           before_commit: Callable[[], None] | None = None) -> AsyncIterator[Transaction]:
         """Own BEGIN, SQL, cursors and commit/rollback under one total deadline.
 
@@ -227,6 +234,8 @@ class DatabaseBase:
         recursively enter another public operation on the same connection.
         An explicit lock timeout or observer admission bounds the lock wait
         separately. Acquiring the lock starts the normal storage deadline.
+        A synchronous before_begin guard rechecks external facts after the
+        lock wait and before SQLite takes transaction ownership.
         A before_commit guard can refuse the commit without failing storage.
         """
         self.health.require_healthy()
@@ -256,8 +265,12 @@ class DatabaseBase:
             async with asyncio.timeout_at(deadline):
                 self.health.require_healthy()
                 await self._ensure_connected()
+                # Check external preconditions after the writer wait, outside SQLite.
+                if before_begin is not None:
+                    before_begin()
                 self._write_owner = asyncio.current_task()
                 tx = Transaction(self.conn, self.health, deadline)
+                tx.blocked_app_writers = self.blocked_app_writers
                 try:
                     await tx.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 except sqlite3.OperationalError as error:
@@ -343,6 +356,8 @@ class DatabaseBase:
                     await durability.close()
                     tx = Transaction(self.conn, self.health, deadline)
                     await tx._wait(self.conn.create_function("octopus_is_expired", 1, is_expired))
+                    await tx._wait(self.conn.create_function("octopus_is_compact_submission", 1,
+                                                            is_compact_submission, deterministic=True))
                     await tx._wait(self.conn.create_function("octopus_runtime_relation_keys", 5, runtime_relation_keys, deterministic=True))
                     await tx._wait(self.conn.create_function("octopus_acp_command_delta", 8, runtime_acp_command_delta, deterministic=True))
                     await tx._wait(self.conn.create_function("octopus_runtime_scope_overlap", 2,

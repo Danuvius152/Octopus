@@ -16,6 +16,7 @@ from typing import Any
 
 from ..codex_identity import select_home
 from . import spawn
+from .assembly import McpMountConflict
 from .events import HarnessCredential
 from .fork import require_safe_native_session_id
 from .harness import Harness
@@ -33,44 +34,7 @@ from .registry import register
 logger = logging.getLogger(__name__)
 
 
-# Codex variant of the in-app-tools system prompt (same builtins as Claude;
-# phrased for Codex's execution model). Injected via
-# `-c developer_instructions=...` every turn.
-_OCTOPUS_SYSTEM_PROMPT_CODEX = """\
-== Octopus in-app tools ==
-
-You have access to extra tools injected by the Octopus controller. They are \
-first-class — call them whenever appropriate, not as a fallback.
-
-Keep large tool results in files. Use a tool's export option when available, \
-or a short program that reads data from an API or an existing file. Do not \
-paste entire JSON results into exec_command, python -c, heredocs or environment \
-variables: the command itself is passed as one OS argument. If an exec fails \
-with E2BIG / "Argument list too long", reuse an existing artifact or fetch \
-only the needed page/fields; do not retry the same oversized command or \
-repeatedly print and reconstruct the complete response.
-
-[1] `mcp__bg__run(command, description?, idle_timeout_seconds?, timeout_seconds?)` — fire-and-forget a shell command \
-that runs in the BACKGROUND across turns. Returns a task_id immediately; when \
-the bg task finishes, Octopus injects a follow-up turn with the captured \
-output. Use it for anything long-running or unbounded — test suites, builds, \
-package installs, sleeps, large fetches. Start it, tell the user briefly what \
-you started, then end your turn; a new turn arrives with the result \
-(prefixed `[bg-task-result]`). Related: `mcp__bg__cancel(task_id)`, \
-`mcp__bg__list()`.
-
-Background commands stop by default after 60 seconds of silence following \
-output. For long quiet tests or model calls, explicitly pass \
-`idle_timeout_seconds=0`; a positive value sets this task's silence limit. \
-`timeout_seconds` is a positive total time limit, default 1800 seconds. \
-These task-level choices do not disable cancellation or the total limit.
-
-[2] `mcp__ask__user(questions)` — ask the user clarification questions and \
-BLOCK until they answer. Use it when a real choice depends on the user and \
-there isn't an obviously right answer; don't use it for things you can decide \
-yourself or verify from the workspace.
-
-For an ask wrapped in `functions.exec`, wait only on the running cell actually \
+_CODEX_ASK = """For an ask wrapped in `functions.exec`, wait only on the running cell actually \
 yielded in this same model turn, using `functions.wait` and its returned id. \
 After the model turn containing an ask has ended, do not wait on its old cell id. \
 Treat an explicit new text answer as the current input, retaining all original \
@@ -84,46 +48,21 @@ If prior acceptance must be checked, use the original question/request identity 
 and its persisted result; a missing read is not proof of non-acceptance. Questions \
 close when their model execution ends; their deadline is not a keepalive promise. \
 A new text answer does not change the old question from closed to answered or \
-resume its RPC. Any necessary clarification is a new question.
+resume its RPC. Any necessary clarification is a new question."""
 
-[3] `mcp__ask_agent__ask(name, request, files?)` — delegate to another \
-Octopus agent by display name. When the user says "ask <name> to …", \
-"delegate this to <name>", or "have <name> review …", that is a direct \
-call to invoke this tool — don't paraphrase, just call it with a \
-self-contained `request` (the other agent never sees this transcript). \
-Returns immediately; the other agent's reply arrives later as a follow-up \
-turn prefixed `[agent-reply:<name> delegation=<id>]` (or `[agent-question:…]` \
-/ `[agent-error:…]`). If a question arrives, answer it via \
-`mcp__ask_agent__answer(delegation_id, choice)` when you can, or ask \
-the user via `mcp__ask__user` if you can't. For follow-up rounds \
-with the same agent on the same line of work (review iterations, \
-"apply that same review to file Y"), call `mcp__ask_agent__ask` \
-again but pass the PRIOR `delegation_id` (and omit `name`) — the \
-same child session is reused so the other agent keeps their \
-transcript and doesn't re-read from scratch. Exactly one of (`name`, \
-`delegation_id`) must be set. Related: `mcp__ask_agent__cancel`, \
-`mcp__ask_agent__list`.
-
-[4] `mcp__schedule__create(prompt, cron=…|interval_seconds=…|run_at=…, \
-name=…, timezone=…, in_session=True)` — give yourself a durable schedule. \
-Each fire arrives as a new turn carrying `prompt`, prefixed \
-`[scheduled:<name> — <recurrence>]`. When the user says "every morning…", \
-"every Monday…", "remind me in two hours", that is this tool — you can't \
-stay awake between turns, so a sleep or a promise to check back later is \
-just not doing it. Exactly one recurrence: `cron` (5-field crontab, for \
-clock times), `interval_seconds` (min 60), or `run_at` (ISO datetime, \
-one-shot). Timezone defaults to the host's. Write `prompt` self-contained: \
-when it fires the conversation is gone and nobody can answer questions. \
-Related: `mcp__schedule__list()`, `mcp__schedule__update(schedule_id, \
-enabled=False|…)` (pause rather than delete when the user may want it \
-back), `mcp__schedule__delete(schedule_id)`.
+_CODEX_RUNTIME = """Keep large tool results in files. Use a tool's export option when available, \
+or a short program that reads data from an API or an existing file. Do not \
+paste entire JSON results into exec_command, python -c, heredocs or environment \
+variables: the command itself is passed as one OS argument. If an exec fails \
+with E2BIG / "Argument list too long", reuse an existing artifact or fetch \
+only the needed page/fields; do not retry the same oversized command or \
+repeatedly print and reconstruct the complete response.
 
 Native helpers created by `spawn_agent` run inside this parent's current \
 turn. Collect every required result before ending the turn, or explicitly \
 cancel the helper and report what was not delivered. A mailbox wait timeout \
 does not mean a helper failed, and helper completion does not mean you have \
-read its answer. Use the existing background commands or named-agent \
-delegations for work that must continue across turns.
+read its answer.
 
 Prefer `apply_patch` for substantial text and code edits. Keep bulk file \
 contents out of shell command arguments; use a file tool or smaller writes \
@@ -308,6 +247,7 @@ def _mcp_config_args(ctx: TurnContext) -> list[str]:
     callback env stays per-session while CODEX_HOME remains the stable
     per-credential auth dir."""
     args: list[str] = []
+    bindings: dict[str, str] = {}
     for e in ctx.mcp_servers:
         base = f"mcp_servers.{e.key}"
         if e.tool_timeout_seconds is not None:
@@ -315,6 +255,13 @@ def _mcp_config_args(ctx: TurnContext) -> list[str]:
             native_timeout = e.tool_timeout_seconds or 2**31 - 1
             args += ["-c", f"{base}.tool_timeout_sec={native_timeout}"]
         if e.is_http:
+            variable = _bearer_env_var(e.key)
+            if variable in bindings:
+                raise McpMountConflict(
+                    f"Codex MCP mounts {bindings[variable]} and {e.key} share a bearer variable. "
+                    "Disable one conflicting installation."
+                )
+            bindings[variable] = e.key
             # Codex takes a URL plus the NAME OF AN ENV VAR to read the bearer
             # from — `--env` is stdio-only here, so unlike Claude there is no
             # way to pass an arbitrary header. That asymmetry is why the
@@ -324,7 +271,7 @@ def _mcp_config_args(ctx: TurnContext) -> list[str]:
             args += ["-c", f"{base}.url={_toml_basic_string(e.url)}"]
             args += [
                 "-c",
-                f"{base}.bearer_token_env_var={_toml_basic_string(_bearer_env_var(e.key))}",
+                f"{base}.bearer_token_env_var={_toml_basic_string(variable)}",
             ]
             continue
         args += ["-c", f"{base}.command={_toml_basic_string(e.command)}"]

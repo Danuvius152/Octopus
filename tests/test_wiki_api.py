@@ -1808,7 +1808,7 @@ async def test_explicit_turn_has_tools_and_credentials_expire_at_turn_end(
             session_id=session.id,
             user_id=session.user_id,
             wiki_task_id=run_config.wiki_task_id,
-        )
+        ).entries
         wiki = next((e for e in entries if e.key == "wiki"), None)
         from server.wiki.workflow import BOOTSTRAP
 

@@ -181,11 +181,11 @@ class GitHubConnector(ConnectorBase):
         "create_issue",
         "comment",
     )
-    blurb_intro = (
-        "Read and act on the linked GitHub account: search issues/PRs, read "
-        "repos and files, search code, open issues, and comment. Creating "
-        "issues/comments writes to GitHub — say what you're about to do first."
-    )
+    def operation_instructions(self, operations: dict[str, str], ask: str | None) -> str:
+        if operations.keys() & {"create_issue", "comment"}:
+            return "Before writing to GitHub, say what you're about to do."
+        return ""
+
     setup_url = "https://github.com/settings/developers"
     setup_steps = (
         "Open GitHub → Settings → Developer settings → OAuth Apps → New OAuth App.",

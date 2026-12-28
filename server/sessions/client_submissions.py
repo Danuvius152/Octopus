@@ -130,6 +130,7 @@ async def load_pending_input(manager: SessionManager, session_id: str, pending: 
                         if "handoff_source" in payload else None),
         handoff_client_id=row["client_id"] if "handoff_source" in payload else None,
         git_anchor=pending.git_anchor,
+        build_directory=pending.build_directory,
     )
 
 
@@ -186,6 +187,8 @@ def status_from_row(session_id: str, row: dict[str, Any], *, include_input=True)
         result["message"] = (str(refusal()) if refusal is not None else
                              "This compaction was withdrawn before execution. It will not run again automatically."
                              if result["operation"] == "compact" else
+                             "This saved build is read-only. Use Iterate in the application to request a new change."
+                             if (row["payload"] or {}).get("source") == "application" else
                              "This retained input has no verifiable request context. Review the original record; it cannot be recovered."
                              if context is None else
                              "This input was withdrawn before execution. You can restore it and send it again."
@@ -349,11 +352,30 @@ async def validate_claimed_attachments(manager: SessionManager, session_id: str,
 
 
 async def require_retired_writers(manager: SessionManagerBase, session_id: str) -> None:
+    from ..app_writers import EXIT_MESSAGE, input_key
     from ..execution_identity import process_group_exited
-    for row in await manager.input_database().uncertain_submission_writers(session_id):
+    db = manager.input_database()
+    if await db.blocked_writer(session_id):
+        raise PreviousWriterUnconfirmed(EXIT_MESSAGE)
+    for row in await db.uncertain_submission_writers(session_id):
+        if input_key(session_id, row["request_id"], row["execution_generation"], row["execution_boot"],
+                     row["process_group"]) in db.retired_app_inputs:
+            continue
         if row["execution_generation"] in manager._retired_dispatch_generations:
             continue
         if row["delivery_state"] != "unknown" and row["terminal"] is not None:
+            continue
+        # A failed Owner outlives the archived Session. Its successful cleanup
+        # proves retirement only for its own captured inputs in this run.
+        if row["execution_generation"] == manager._dispatch_generation and any(
+            owner.session.id == session_id and owner.session.origin == "application" and owner.session.app_id is not None
+            and owner.session is not manager.sessions.get(session_id)
+            and row["request_id"] in owner.ended_input_ids
+            and row["execution_owner"] in owner.ended_input_ids
+            and owner.resource_cleanup is not None and owner.resource_cleanup.done()
+            and not owner.resource_cleanup.cancelled() and owner.resource_cleanup.exception() is None
+            for owner in manager._session_owners.values()
+        ):
             continue
         if not process_group_exited(row["process_group"], row["execution_boot"]):
             raise PreviousWriterUnconfirmed(

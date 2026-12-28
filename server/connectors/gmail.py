@@ -125,16 +125,26 @@ class GmailConnector(ConnectorBase):
         "label",
         "unlabel",
     )
-    blurb_intro = (
-        "Read and triage the linked Gmail account: search, read messages, "
-        "manage labels, and draft replies. Creating a draft does not send it. "
-        "To reply, give create_draft the Gmail message id from search/get; "
-        "it retrieves the thread and RFC headers. Omit to/subject to use the "
-        "original reply recipient and subject, or supply explicit recipients. "
-        "Before calling send_draft, ALWAYS show the drafted message and get "
-        "an explicit yes via mcp__ask__user in the same turn — never send "
-        "without the user's OK."
-    )
+
+    def guided_operations(self, confirmation: str | None) -> tuple[str, ...]:
+        return self.tools if confirmation else ("create_draft",)
+
+    def operation_instructions(self, operations: dict[str, str], ask: str | None) -> str:
+        notes = []
+        if create := operations.get("create_draft"):
+            notes.append(
+                f"`{create}` saves a draft. For replies pass the Gmail message id as in_reply_to_message_id. "
+                "Omit to and subject to use the original reply recipient and subject."
+            )
+        if send := operations.get("send_draft"):
+            notes.append(
+                f"Before calling `{send}`, ALWAYS show the drafted message and get an explicit yes "
+                f"via `{ask}` in the same turn. Never send without the user's OK."
+            )
+        else:
+            notes.append("Do not send email this turn." + (" Stop at a draft." if create else ""))
+        return " ".join(notes)
+
     setup_url = "https://console.cloud.google.com/apis/credentials"
     setup_steps = (
         "Enable the Gmail API for your project "

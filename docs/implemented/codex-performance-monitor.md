@@ -138,6 +138,24 @@ digits and distinguishes estimates, incomplete coverage and unknown amounts.
 Public API equivalents exclude external tools and do not measure subscription
 charges or actual bills.
 
+Catalog `2026-12-28.1` matches `gpt-6.3-astra` exactly. The higher band
+starts above 272,000 input tokens, including cache reads. Use the returned
+`default` tier for standard prices and `priority` or `fast` for a single Fast
+rate. An explicit unsupported tier stays unpriced. Zero cache writes and a
+missing count differ. Positive writes without the required lifetime split
+stay unpriced. The [local tariff table](../../server/usage/pricing.py) owns
+the rates and their sources. Queries sum stored amounts across catalog
+versions without repricing. A missing model ID, a local catalog miss and an
+unsupported tier have separate explanations.
+
+Trend labels use `partial hour` or `partial day` for a shortened time span.
+Selected points and accessible names report token-total coverage separately
+for each observation unit. A bucket with one known total of 100 across two
+responses shows 100 and `1/2 responses`. Missing totals remain unknown and
+measured zeros remain zero. USD coverage uses priced observations. Standard
+price estimates for missing tier evidence are already included in the sum.
+The collapsed row identifies the estimate and the expanded row gives its amount.
+
 ### Operator diagnostics
 
 `GET /api/monitor/codex` groups only by recorded model. It exposes weighted TPS, latest valid completed response TPS/time, observed and timed sample counts, timing coverage, output/reasoning usage and average **turn** TTFT. Unknown values remain null. The same window governs both weighted and latest values. The reports support 1h, 24h, 7d and 30d windows.

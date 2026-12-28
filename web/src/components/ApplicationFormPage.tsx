@@ -5,6 +5,7 @@ import {
   IconSparkles,
 } from "@tabler/icons-react";
 import { applications as applicationList, orderedApplicationPins, type ApplicationCreation } from "../lib/applicationList";
+import { applicationStatusMeta, writerExitMessage } from "../lib/applicationFeedback";
 import {
   useSessionStore,
   type Application,
@@ -450,11 +451,11 @@ function ApplicationLibrary({
   const items: LibraryItem[] = ordered.map((a) => ({
     id: a.id,
     name: a.name,
-    description: a.description,
+    description: a.writer_exit_unconfirmed ? writerExitMessage(a) : a.description,
     icon: <AppIcon app={a} />,
-    meta: a.status,
+    meta: applicationStatusMeta(a).shortLabel.toLowerCase(),
     pinned: a.pinned !== false,
-    pinDisabled: ordering || busy,
+    pinDisabled: ordering || busy || a.writer_exit_unconfirmed,
     archived: !!a.archived,
   }));
 
@@ -471,7 +472,7 @@ function ApplicationLibrary({
               size="sm"
               variant="outline"
               className="btn-restore"
-              disabled={busy}
+              disabled={busy || app.writer_exit_unconfirmed}
               onClick={() => onRestore(app)}
             >
               Restore
@@ -491,7 +492,7 @@ function ApplicationLibrary({
             <button
               type="button"
               className="btn-library-archive inline-flex size-8 items-center justify-center rounded-lg text-gray-600 transition-colors hover:bg-warn-bg hover:text-warn-foreground"
-              disabled={busy}
+              disabled={busy || app.writer_exit_unconfirmed}
               onClick={() => onArchive(app)}
               title="Archive"
               aria-label={`Archive ${app.name}`}

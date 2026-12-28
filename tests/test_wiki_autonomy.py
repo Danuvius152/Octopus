@@ -46,7 +46,7 @@ async def test_current_modes_and_recovered_read_keep_lookup_and_enforce_maintena
         from server.wiki.workflow import BOOTSTRAP, guide, view
 
         entries = select_mcp_servers(run_config.mcp_servers, [], {}, session_id=session.id,
-                                     user_id=session.user_id, wiki_task_id=run_config.wiki_task_id)
+                                     user_id=session.user_id, wiki_task_id=run_config.wiki_task_id).entries
         wiki = next((entry for entry in entries if entry.key == "wiki"), None)
         captured.append((run_config, wiki))
         prompt = compose_system_prompt(run_config.system_prompt, "", [], wiki_mode=run_config.wiki_mode,

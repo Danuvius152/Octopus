@@ -1517,7 +1517,9 @@ async def test_codex_first_turn_wraps_dispatch_only(manager, monkeypatch):
 
     receipt = await manager.start_message(fork.id, "edited prompt")
     completion = await asyncio.wait_for(receipt.wait(), 2)
-    assert completion.recording_state == "committed" and completion.outcome.status == "success"
+    assert completion.recording_state == "committed" and completion.outcome.status == "failed"
+    assert completion.outcome.code == "replay_installation_unknown"
+    assert not any(completion.outcome.recovery.values())
     await manager.await_session_execution(fork.id)
 
     # Dispatch prompt was wrapped with the fork history…

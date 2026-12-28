@@ -12,6 +12,8 @@ function deferred<T>() {
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
 const row = (id = "a", patch: Partial<Application> = {}): Application => ({
   id, name: id, description: "app", icon: null, agent_id: "agent", session_id: null,
+  writer_exit_unconfirmed: false,
+  latest_build: { state: "unknown", request_id: null, error: null },
   app_dir: `/apps/${id}`, entrypoint: "index.html", status: "building", error: null,
   archived: false, pinned: true, pin_order: id === "a" ? 1 : 2,
   created_at: "now", updated_at: "now", last_built_at: null, ...patch,
@@ -53,23 +55,26 @@ describe("application list observations", () => {
     await flush(); expect(calls).toHaveLength(1);
     calls[0].reply.resolve(json([row()]));
     expect(await first).toEqual({ state: "pending" });
-    await flush(); expect(calls).toHaveLength(2); expect(rows()[0].status).toBe("ready");
+    await flush(); expect(calls).toHaveLength(2); expect(rows()[0].status).toBe("building");
     list.receive({ type: "application_updated", application: row("b") });
     calls[1].reply.resolve(json([row()]));
     await flush(); expect(calls).toHaveLength(3);
     calls[2].reply.resolve(json([row("a", { status: "ready" }), row("b")]));
     await flush(); expect(rows().map((item) => item.id)).toEqual(["a", "b"]);
+    expect(rows()[0].status).toBe("ready");
     expect(useSessionStore.getState().applicationReads.live.stale).toBe(false);
     expect(calls).toHaveLength(3);
   });
 
-  it("confirms a late building event after a ready snapshot, preserving optional runtime fields", async () => {
+  it("confirms a late building event via targeted GET without overwriting confirmed state", async () => {
     const ready = row("a", { status: "ready" });
     const read = list.refresh(); calls[0].reply.resolve(json([ready])); await read;
     list.receive({ type: "application_updated", application: row() });
-    expect(rows()[0].status).toBe("building");
-    expect(rows()[0]).not.toHaveProperty("backend");
-    await flush(); calls[1].reply.resolve(json([ready])); await flush();
+    // WS only signals change; confirmed build fields stay untouched until GET returns.
+    expect(rows()[0].status).toBe("ready");
+    await flush();
+    expect(calls[1].url).toMatch(/\/api\/applications\/a$/);
+    calls[1].reply.resolve(json(ready)); await flush();
     expect(rows()[0].status).toBe("ready");
   });
 
@@ -178,16 +183,17 @@ describe("application list observations", () => {
       expect(useSessionStore.getState().archivedApplications.map((app) => app.id)).toEqual(["a"]);
     }
     const state = useSessionStore.getState();
-    const visible = result === "failed" ? ["a"] : [];
-    expect(state.unseenFailedApplications).toEqual(visible);
-    expect(sidebarApplications(state.applications, state).present.map((app) => app.id)).toEqual(visible);
+    expect(state.unseenFailedApplications).toEqual([]);
+    expect(sidebarApplications(state.applications, state).present).toEqual([]);
   });
 
   it("treats creation preparation failure as an unseen failure once confirmed", async () => {
+    const initial = list.refresh();
+    calls[0].reply.resolve(json([])); await initial;
     const failed = row("a", { status: "failed" });
     list.receive({ type: "application_created", application: failed });
     await flush();
-    calls[0].reply.resolve(json([{ ...failed, pinned: false }])); await flush();
+    calls[1].reply.resolve(json([{ ...failed, pinned: false }])); await flush();
     const state = useSessionStore.getState();
     expect(sidebarApplications(state.applications, state).present.map((app) => app.id)).toEqual(["a"]);
   });
@@ -295,7 +301,7 @@ describe("application list observations", () => {
     expect(calls).toHaveLength(2); expect(rows()).toHaveLength(1);
     list.receive({ type: "application_updated", application: row() }); await flush();
     expect(calls).toHaveLength(3);
-    expect(calls[2].url).not.toContain("archived=true");
+    expect(calls[2].url).toMatch(/\/api\/applications\/a$/);
   });
 
   it.each(["account", "service", "socket"])("invalidates old decoded responses and callbacks on %s changes", async (kind) => {
@@ -344,13 +350,14 @@ describe("application writes and ordering", () => {
     expect(calls.filter((call) => call.init?.method === "POST")).toHaveLength(1);
   });
 
-  it("keeps pushed status and removals under ID-only optimistic ordering and rejects competing pin", async () => {
+  it("keeps removals under ID-only optimistic ordering and rejects competing pin", async () => {
     const order = list.reorder(["b", "a"]);
     await expect(list.setPinned("a", false)).rejects.toMatchObject({ outcome: "refused" });
     expect(calls).toHaveLength(1);
     list.receive({ type: "application_updated", application: row("b", { status: "ready" }) });
     list.receive({ type: "application_deleted", application_id: "a" });
-    expect(orderedApplicationPins(rows(), useSessionStore.getState().applicationPinOrder).map((item) => [item.id, item.status])).toEqual([["b", "ready"]]);
+    // WS must not overwrite b's build status before HTTP confirmation.
+    expect(orderedApplicationPins(rows(), useSessionStore.getState().applicationPinOrder).map((item) => [item.id, item.status])).toEqual([["b", "building"]]);
     calls[0].reply.resolve(json([row(), row("b")])); await order; await flush();
     expect(rows().map((item) => item.id)).toEqual(["b"]);
     expect(useSessionStore.getState().applicationPinOrder).toEqual(["b"]);
@@ -402,5 +409,306 @@ describe("application writes and ordering", () => {
     expect(useSessionStore.getState().applicationPinOrder).toBeNull();
     expect(calls.filter((call) => call.init?.method === "PUT")).toHaveLength(1);
     expect(useSessionStore.getState().applicationOrdering).toBe(false);
+  });
+});
+
+describe("05a targeted confirmation, cross-window sync and unread alerts", () => {
+  it("keeps the target confirmation when a previously started build POST resolves late", async () => {
+    const initial = list.refresh();
+    calls[0].reply.resolve(json([row()])); await initial;
+    list.receive({ type: "application_updated", application: row() });
+    const build = list.build("a", "Change");
+    await flush();
+    const confirmed = row("a", { status: "ready", latest_build: { state: "succeeded", request_id: "new", error: null } });
+    calls[2].reply.resolve(json(confirmed)); await flush();
+    expect(rows()).toEqual([confirmed]);
+    calls[1].reply.resolve(json(row())); await build;
+    expect(rows()).toEqual([confirmed]);
+  });
+
+  it("targets known archived members and isolates their read failures", async () => {
+    const archived = row("a", { archived: true });
+    const initial = list.refresh("archived");
+    calls[0].reply.resolve(json([archived])); await initial;
+    const live = useSessionStore.getState().applicationReads.live;
+    list.receive({ type: "application_updated", application: archived });
+    await flush();
+    expect(calls[1].url).toMatch(/applications\/a$/);
+    calls[1].reply.reject(new Error("Disconnected")); await flush();
+    expect(useSessionStore.getState().applicationReads.archived.error).toBe("Disconnected");
+    list.receive({ type: "application_updated", application: archived });
+    await flush();
+    calls[2].reply.resolve(json({ ...archived, name: "Renamed" })); await flush();
+    expect(useSessionStore.getState().archivedApplications[0].name).toBe("Renamed");
+    expect(useSessionStore.getState().applicationReads.archived.stale).toBe(false);
+    expect(useSessionStore.getState().applicationReads.live).toEqual(live);
+    expect(calls).toHaveLength(3);
+  });
+
+  it("notices a background failure first seen in the reorder response", async () => {
+    const background = row("c", { pinned: false, status: "ready" });
+    const initial = list.refresh();
+    calls[0].reply.resolve(json([row(), row("b"), background])); await initial;
+    const order = list.reorder(["b", "a"]);
+    calls[1].reply.resolve(json([row("b", { pin_order: 1 }), row("a", { pin_order: 2 }),
+      { ...background, latest_build: { state: "failed", request_id: "r", error: "Failed" } }]));
+    await order;
+    expect(useSessionStore.getState().unseenFailedApplications).toEqual(["c"]);
+  });
+
+  it("coalesces consecutive ordinary updates into one targeted GET without full list read", async () => {
+    const initial = list.refresh();
+    calls[0].reply.resolve(json([row("a", { status: "ready" }), row("b", { status: "ready" })]));
+    await initial;
+    list.receive({ type: "application_updated", application: row("a", { name: "One" }) });
+    list.receive({ type: "application_updated", application: row("a", { name: "Two", status: "failed" }) });
+    expect(rows()[0]).toMatchObject({ name: "a", status: "ready" });
+    await flush();
+    expect(calls).toHaveLength(2);
+    expect(calls[1].url).toMatch(/\/api\/applications\/a$/);
+    const updated = row("a", { name: "Two", status: "ready", latest_build: { state: "succeeded", request_id: "r1", error: null } });
+    calls[1].reply.resolve(json(updated));
+    await flush();
+    expect(rows()[0]).toMatchObject({ name: "Two", status: "ready" });
+    expect(useSessionStore.getState().applicationReads.live.stale).toBe(false);
+  });
+
+  it("keeps two independent windows aligned through restore, pin, reorder and unpin", async () => {
+    vi.resetModules();
+    const { applications: other } = await import("./applicationList");
+    const { useSessionStore: otherStore } = await import("../stores/sessionStore");
+    expect(otherStore).not.toBe(useSessionStore);
+    otherStore.setState({ token: "token", dispatchGeneration: "service-a" });
+    let a = row();
+    let b = row("b", { archived: true, pinned: false, pin_order: null });
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/b/unarchive")) b = { ...b, archived: false };
+      else if (url.endsWith("/b/pin")) b = { ...b, pinned: true, pin_order: 2 };
+      else if (url.endsWith("/a/unpin")) a = { ...a, pinned: false, pin_order: null };
+      else if (url.endsWith("/pin-order")) {
+        expect(JSON.parse(String(init?.body))).toEqual({ ids: ["b", "a"] });
+        b = { ...b, pin_order: 1 };
+        a = { ...a, pin_order: 2 };
+        return json([a, b]);
+      } else if (url.endsWith("/applications?archived=true")) return json(b.archived ? [b] : []);
+      else if (url.endsWith("/applications")) return json(b.archived ? [a] : [a, b]);
+      else throw new Error(url);
+      return json(url.endsWith("/a/unpin") ? a : b);
+    }));
+    async function confirm(observer: ApplicationList, changed: Application, pins: string[]) {
+      observer.receive({ type: "application_updated", application: changed });
+      await flush(); await flush();
+      for (const store of [useSessionStore, otherStore]) {
+        const state = store.getState();
+        expect(state.archivedApplications).toEqual([]);
+        expect(state.applications.map(app => app.id)).toEqual(["a", "b"]);
+        expect(orderedApplicationPins(state.applications, state.applicationPinOrder).map(app => app.id)).toEqual(pins);
+        expect(state.applicationReads.live.stale).toBe(false);
+      }
+    }
+    try {
+      await Promise.all([list.refresh(), other.refresh()]);
+      await Promise.all([list.refresh("archived"), other.refresh("archived")]);
+      expect(otherStore.getState().archivedApplications).toEqual([b]);
+      await confirm(other, await list.restore("b"), ["a"]);
+      await confirm(list, await other.setPinned("b", true), ["a", "b"]);
+      await list.reorder(["b", "a"]);
+      await confirm(other, b, ["b", "a"]);
+      await confirm(list, await other.setPinned("a", false), ["b"]);
+    } finally {
+      other.dispose();
+    }
+  });
+
+  it("escalates targeted 404 to full list confirmation instead of deleting directly", async () => {
+    const initial = list.refresh();
+    calls[0].reply.resolve(json([row("a", { status: "ready" })]));
+    await initial;
+    list.receive({ type: "application_updated", application: row("a", { name: "Updated" }) });
+    await flush();
+    expect(calls[1].url).toMatch(/\/api\/applications\/a$/);
+    calls[1].reply.resolve(new Response(JSON.stringify({ detail: "Not found" }), { status: 404 }));
+    await flush();
+    // Still present until full list read confirms deletion.
+    expect(rows().map((item) => item.id)).toEqual(["a"]);
+    expect(calls[2].url).toMatch(/\/api\/applications$/);
+    calls[2].reply.resolve(json([]));
+    await flush();
+    expect(rows()).toEqual([]);
+  });
+
+  it("keeps confirmed row and does not poll when targeted GET fails", async () => {
+    const initial = list.refresh();
+    calls[0].reply.resolve(json([row("a", { status: "ready", name: "Stable" })]));
+    await initial;
+    list.receive({ type: "application_updated", application: row("a", { name: "New" }) });
+    await flush();
+    calls[1].reply.reject(new Error("network down"));
+    await flush();
+    expect(rows()[0].name).toBe("Stable");
+    expect(useSessionStore.getState().applicationReads.live).toMatchObject({ stale: true, error: "network down" });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("retires in-flight targeted GET when application_deleted arrives", async () => {
+    const initial = list.refresh();
+    calls[0].reply.resolve(json([row("a", { status: "ready" })]));
+    await initial;
+    list.receive({ type: "application_updated", application: row("a", { name: "Editing" }) });
+    await flush();
+    expect(calls[1].url).toMatch(/\/api\/applications\/a$/);
+    list.receive({ type: "application_deleted", application_id: "a" });
+    expect(calls[1].init?.signal?.aborted).toBe(true);
+    calls[1].reply.resolve(json(row("a", { name: "Late" })));
+    await flush();
+    expect(rows()).toEqual([]);
+  });
+
+  it("tracks unread alerts by request/state, keeps initial load and standalone unknown silent, and re-alerts on a new failing request", async () => {
+    const initial = list.refresh();
+    calls[0].reply.resolve(json([
+      row("old-fail", { pinned: false, status: "ready", latest_build: { state: "failed", request_id: "r0", error: "old" } }),
+      row("unknown-app", { pinned: false, status: "ready", latest_build: { state: "unknown", request_id: null, error: null } }),
+      row("ok-app", { pinned: false, status: "ready", latest_build: { state: "succeeded", request_id: "r0", error: null } }),
+    ]));
+    await initial;
+    // Initial load does not re-alert preexisting failures or standalone unknown.
+    expect(useSessionStore.getState().unseenFailedApplications).toEqual([]);
+
+    // Unpinned background app enters ready + interrupted -> visible alert.
+    list.receive({ type: "application_updated", application: row("ok-app", { pinned: false, status: "ready" }) });
+    await flush();
+    calls[1].reply.resolve(json(row("ok-app", {
+      pinned: false, status: "ready",
+      latest_build: { state: "interrupted", request_id: "r1", error: "Withdrawn" },
+    })));
+    await flush();
+    expect(useSessionStore.getState().unseenFailedApplications).toEqual(["ok-app"]);
+    expect(sidebarApplications(rows(), useSessionStore.getState()).present.map((a) => a.id)).toEqual(["ok-app"]);
+
+    // Open clears alert; repeated confirmation of same r1 does not re-alert.
+    useSessionStore.getState().openApplication("ok-app");
+    useSessionStore.getState().showChat();
+    list.receive({ type: "application_updated", application: row("ok-app", { pinned: false, status: "ready" }) });
+    await flush();
+    calls[2].reply.resolve(json(row("ok-app", {
+      pinned: false, status: "ready",
+      latest_build: { state: "interrupted", request_id: "r1", error: "Withdrawn" },
+    })));
+    await flush();
+    expect(useSessionStore.getState().unseenFailedApplications).toEqual([]);
+
+    // A second distinct failing request (r2) alerts again.
+    list.receive({ type: "application_updated", application: row("ok-app", { pinned: false, status: "ready" }) });
+    await flush();
+    calls[3].reply.resolve(json(row("ok-app", {
+      pinned: false, status: "ready",
+      latest_build: { state: "unconfirmed", request_id: "r2", error: "Lost receipt" },
+    })));
+    await flush();
+    expect(useSessionStore.getState().unseenFailedApplications).toEqual(["ok-app"]);
+
+    // No-request entrypoint failure alerts when newly entering failed.
+    list.receive({ type: "application_updated", application: row("unknown-app", { pinned: false, status: "ready" }) });
+    await flush();
+    calls[4].reply.resolve(json(row("unknown-app", {
+      pinned: false, status: "failed", error: "index.html is unavailable.",
+      writer_exit_unconfirmed: false,
+      latest_build: { state: "unknown", request_id: null, error: null },
+    })));
+    await flush();
+    expect(useSessionStore.getState().unseenFailedApplications).toEqual(["ok-app", "unknown-app"]);
+    useSessionStore.getState().openApplication("unknown-app");
+    useSessionStore.getState().showChat();
+    list.receive({ type: "application_updated", application: row("unknown-app", { pinned: false }) });
+    await flush();
+    calls[5].reply.resolve(json(row("unknown-app", { pinned: false, status: "failed", error: "Missing entry" })));
+    await flush();
+    expect(useSessionStore.getState().unseenFailedApplications).toEqual(["ok-app"]);
+  });
+
+  it("keeps live error/stale across sibling acceptItem and never forces loaded true", async () => {
+    useSessionStore.setState({
+      applications: [row("a", { status: "ready" }), row("b", { status: "ready" })],
+      applicationReads: {
+        live: { loaded: false, loading: false, stale: false, error: null },
+        archived: { loaded: false, loading: false, stale: false, error: null },
+      },
+    });
+    list.receive({ type: "application_updated", application: row("a", { status: "ready" }) });
+    list.receive({ type: "application_updated", application: row("b", { status: "ready" }) });
+    await flush();
+    expect(calls).toHaveLength(2);
+    const callA = calls.find((c) => c.url.endsWith("/api/applications/a"))!;
+    const callB = calls.find((c) => c.url.endsWith("/api/applications/b"))!;
+    callA.reply.resolve(json({ detail: "boom" }, 503));
+    await flush();
+    expect(useSessionStore.getState().applicationReads.live.error).toBeTruthy();
+    expect(useSessionStore.getState().applicationReads.live.stale).toBe(true);
+    callB.reply.resolve(json(row("b", { status: "ready" })));
+    await flush();
+    const liveRead = useSessionStore.getState().applicationReads.live;
+    expect(liveRead.error).toBeTruthy();
+    expect(liveRead.stale).toBe(true);
+    expect(liveRead.loaded).toBe(false);
+    // Starting a new sibling read must not clear A's retained error.
+    list.receive({ type: "application_updated", application: row("b", { status: "ready" }) });
+    await flush();
+    expect(useSessionStore.getState().applicationReads.live.error).toBeTruthy();
+    calls[2].reply.resolve(json(row("b", { status: "ready" })));
+    await flush();
+    expect(useSessionStore.getState().applicationReads.live.error).toBeTruthy();
+    expect(useSessionStore.getState().applicationReads.live.stale).toBe(true);
+    expect(useSessionStore.getState().applicationReads.live.loaded).toBe(false);
+  });
+
+  it("keeps live error/stale from a failed full-list read across targeted item GETs and keeps sibling item GETs alive", async () => {
+    useSessionStore.setState({ applications: [row("a", { status: "ready" }), row("b", { status: "ready" })] });
+    const full = list.refresh();
+    await flush();
+    calls[0].reply.resolve(json({ detail: "list down" }, 503));
+    expect((await full).state).toBe("failed");
+    expect(useSessionStore.getState().applicationReads.live.error).toBeTruthy();
+    expect(useSessionStore.getState().applicationReads.live.stale).toBe(true);
+
+    // Concurrent item updates: B's invalidation must not discard A's in-flight targeted GET.
+    list.receive({ type: "application_updated", application: row("a", { status: "ready" }) });
+    await flush();
+    const callA = calls[1];
+    expect(callA.url).toMatch(/\/api\/applications\/a$/);
+    list.receive({ type: "application_updated", application: row("b", { status: "ready" }) });
+    await flush();
+    const callB = calls[2];
+    expect(callB.url).toMatch(/\/api\/applications\/b$/);
+
+    callA.reply.resolve(json(row("a", { status: "ready", name: "A confirmed" })));
+    callB.reply.resolve(json(row("b", { status: "ready", name: "B confirmed" })));
+    await flush();
+    expect(rows().map((r) => r.name)).toEqual(["A confirmed", "B confirmed"]);
+    expect(useSessionStore.getState().applicationReads.live.error).toBeTruthy();
+    expect(useSessionStore.getState().applicationReads.live.stale).toBe(true);
+    expect(useSessionStore.getState().applicationReads.live.loaded).toBe(false);
+
+    // A subsequent successful full-list read clears failedLiveList and restores settled state.
+    const recovered = list.refresh();
+    await flush();
+    calls[3].reply.resolve(json([row("a", { status: "ready", name: "A confirmed" }), row("b", { status: "ready", name: "B confirmed" })]));
+    expect(await recovered).toEqual({ state: "applied" });
+    expect(useSessionStore.getState().applicationReads.live).toEqual({
+      loaded: true, loading: false, stale: false, error: null,
+    });
+  });
+
+  it("blocks a stale write receipt when a concurrent item update arrives", async () => {
+    useSessionStore.setState({ applications: [row("a", { status: "ready" }), row("b", { status: "ready" })] });
+    const build = list.build("a", "Add chart");
+    await flush();
+    list.receive({ type: "application_updated", application: row("b", { status: "ready" }) });
+    await flush();
+    calls[0].reply.resolve(json(row("a", { status: "building", name: "Stale build receipt" })));
+    await build;
+    expect(rows().find((r) => r.id === "a")?.status).toBe("ready");
+    expect(rows().find((r) => r.id === "a")?.name).toBe("a");
   });
 });

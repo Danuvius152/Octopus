@@ -26,6 +26,7 @@ from tests.accounts import create_account
 from tests.claude_runtime import SID, inject, inputs
 from tests.claude_runtime import claude_runtime as claude_runtime
 from tests.fake_run import capture_model_runs
+from tests.native_app_server import native_runtime as native_runtime
 from tests.request_metrics import lose_withdrawal_confirmation
 from tests.request_metrics import outcomes as outcomes
 from tests.schedule_support import dispatch_schedule, schedule_job
@@ -2784,18 +2785,37 @@ async def test_consumed_one_shot_is_visible_after_owner_cancel_during_commit(set
         await asyncio.gather(admission, return_exceptions=True)
 
 
-@pytest.mark.parametrize("backend", ["claude-code", "codex"])
-async def test_rewind_keeps_the_relationship_pending_between_fork_reservation_and_archive(setup, monkeypatch, backend):
-    manager, db, runner = setup
+@pytest.fixture(params=["claude_runtime", "native_runtime"], ids=["claude-code", "codex"])
+def rewind_runtime(request):
+    return request.getfixturevalue(request.param)
+
+
+async def test_rewind_keeps_the_relationship_pending_between_fork_reservation_and_archive(
+    rewind_runtime, tmp_path, monkeypatch,
+):
+    # A scheduled opening on a rewind must install actual replay history.
+    manager, db, old = rewind_runtime[:3]
+    if old.backend == "codex":
+        rewind_runtime.mode[0] = "replay_installed"
+    else:
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-home"))
+        (tmp_path / "claude-plan.json").write_text('{"save_input_history": true}')
+    runner = ScheduleRunner(manager, db)
     agent = await db.get_system_agent()
-    old = await manager.create_session(agent["id"], backend=backend)
     await db.append_message(session_id=old.id, seq=0, role="user", type="text", content="Rewind here")
     run_at = "2020-01-01T01:00:00Z"
     await save_schedule(db, schedule_id="rewind-rebind", agent_id=agent["id"], name="Rewind reminder",
                         prompt="Run once", created_at="2019-01-01T00:00:00Z", run_at=run_at,
                         origin_session_id=old.id)
     await runner.initialize(paused=True)
-    runs = capture_model_runs(manager, monkeypatch)
+    runs = []
+    make_run = manager._make_run
+
+    def observe_run(session, *args, **kwargs):
+        runs.append(session.id)
+        return make_run(session, *args, **kwargs)
+
+    monkeypatch.setattr(manager, "_make_run", observe_run)
     handoff, release_archive = asyncio.Event(), asyncio.Event()
     fire_captured = asyncio.Event()
     archive = manager._archive_original
@@ -2829,12 +2849,15 @@ async def test_rewind_keeps_the_relationship_pending_between_fork_reservation_an
         await asyncio.wait_for(firing, 3)
         target, receipt = await manager.source_receipt("schedule", delivery_id)
         assert target == successor.id and receipt.accepted
-        assert (await asyncio.wait_for(receipt.wait(), 3)).outcome.status == "success"
-        assert [run.session_id for run in runs] == [successor.id]
+        completion = await asyncio.wait_for(receipt.wait(), 3)
+        assert completion.outcome.status == "success", (completion.outcome.code, completion.outcome.message)
+        assert not successor.fork_needs_replay
+        assert runs == [successor.id]
         assert manager.get_session(old.id) is None and schedule_job(runner, "rewind-rebind") is None
     finally:
         release_archive.set()
         await asyncio.gather(rewind, *([firing] if firing else []), return_exceptions=True)
+        await runner.shutdown()
 
 
 @pytest.mark.asyncio

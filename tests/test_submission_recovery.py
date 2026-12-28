@@ -293,6 +293,67 @@ async def test_manual_resubmission_has_new_identity_and_one_recovery_owner(tmp_p
         await db.close()
 
 
+async def test_withdrawn_application_briefs_are_read_only_after_restart(tmp_path):
+    from server.applications import ApplicationManager
+
+    path = str(tmp_path / "build.db")
+    db = Database(path)
+    await db.initialize()
+    await create_account(db, extra_roots=[tmp_path])
+    agent = await db.get_system_agent()
+    await db.update_agent(agent["id"], backend="codex")
+    manager = SessionManager()
+    await manager.initialize(db)
+    apps = ApplicationManager()
+    apps.bind(manager, db)
+
+    async def pause_builder(event):
+        if event.get("type") == "application_created":
+            await manager.interrupt(event["application"]["session_id"])
+
+    manager.on_broadcast("pause-builder", pause_builder)
+    try:
+        app = await apps.create_application(name="Saved build", agent_id=agent["id"], description="First page")
+        sid = app["session_id"]
+        await apps.request_build(app["id"], "Add a counter")
+        initial, change = manager.dispatch_snapshot(sid)["items"]
+        Path(app["app_dir"]).rmdir()
+    finally:
+        manager.remove_broadcast("pause-builder")
+        apps.shutdown()
+        await db.close()
+
+    reopened = Database(path)
+    await reopened.initialize()
+    deps.set_user_manager(UserManager(reopened))
+    restored = SessionManager()
+    await restored.initialize(reopened)
+    try:
+        session = restored.get_session(sid)
+        endpoint = f"/api/sessions/{sid}/submissions"
+        async with session_client(restored, session) as http, session_socket(restored, session) as send:
+            items = (await http.get(endpoint)).json()["items"]
+            assert {row["request_id"] for row in items} == {initial["request_id"], change["request_id"]}
+            for row in items:
+                client_id = row["client_request_id"]
+                saved = (await http.get(f"{endpoint}/{client_id}")).json()
+                assert saved["accepted"] and saved["execution"]["state"] == "withdrawn"
+                expected = "First page" if row["request_id"] == initial["request_id"] else "Add a counter"
+                assert expected in saved["input"]["content"]
+                body = {"expected_backend": "codex", "content": saved["input"]["content"],
+                        "recovery_of_client_id": client_id}
+                replies = [(await http.post(endpoint, json={**body, "client_request_id": "retry-http"})).json(),
+                           await send({**body, "session_id": sid, "client_request_id": "retry-ws"})]
+                for denied in replies:
+                    assert not denied["accepted"] and denied["code"] == "recovery_unavailable"
+                assert "Iterate" in saved["message"]
+                assert not row["execution"]["recoverable_input"] and not saved["execution"]["recoverable_input"]
+            assert not restored.dispatch_snapshot(sid)["items"]
+            assert not Path(app["app_dir"]).exists()
+    finally:
+        await reopened.close()
+
+
 async def test_retired_report_is_read_only_even_before_dismissal_and_after_reopen(tmp_path):
     path = str(tmp_path / "saved.db")
     db = Database(path)

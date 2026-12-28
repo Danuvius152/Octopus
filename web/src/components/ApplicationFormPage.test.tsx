@@ -18,6 +18,7 @@ function application(o: Partial<Application> = {}): Application {
   return {
     id: "a1",
     name: "Habit Tracker",
+    latest_build: { state: "unknown", request_id: null, error: null },
     description: "Track habits",
     icon: "✅",
     agent_id: "ag1",
@@ -133,16 +134,20 @@ describe("ApplicationFormPage", () => {
     expect((submit as HTMLButtonElement).disabled).toBe(false);
   });
 
-  it("POSTs the brief and opens the new application", async () => {
+  it("POSTs the brief with the chosen non-default agent and opens the new application", async () => {
+    const selected = { ...agent, id: "ag2", name: "Reader builder", is_system: false };
+    const created = application({ archived: false, agent_id: selected.id });
     fetchMock.mockImplementation(async (url: unknown, init?: RequestInit) =>
       String(url).endsWith("/api/applications") && init?.method === "POST"
-        ? new Response(JSON.stringify(application({ archived: false })), {
+        ? new Response(JSON.stringify(created), {
             status: 201,
             headers: { "Content-Type": "application/json" },
           })
-        : json([application({ archived: false })])
+        : json([created])
     );
     mount();
+    act(() => useSessionStore.setState({ agents: [agent, selected] }));
+    fireEvent.click(screen.getByRole("button", { name: /Reader builder/ }));
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Habit Tracker" } });
     fireEvent.change(screen.getByLabelText(/What problem/), {
       target: { value: "track habits" },
@@ -160,7 +165,7 @@ describe("ApplicationFormPage", () => {
     expect(JSON.parse(String(body.body))).toMatchObject({
       name: "Habit Tracker",
       description: "track habits",
-      agent_id: "ag1",
+      agent_id: "ag2",
     });
   });
 
@@ -478,14 +483,18 @@ describe("ApplicationFormPage", () => {
     expect(useSessionStore.getState().activeApplicationId).toBeNull();
   });
 
-  it("uses the target archived row after a late live metadata update", async () => {
+  it("requires fresh confirmation of an archived target after a late live update", async () => {
     const live = application({ archived: false });
     let finishWrite!: (response: Response) => void;
-    let finishTarget!: (response: Response) => void;
+    let finishTarget: ((response: Response) => void) | undefined;
     let listReads = 0;
+    let rechecking = false;
     fetchMock.mockImplementation(async (url: unknown, init?: RequestInit) => {
       if (init?.method === "POST") return new Promise<Response>(resolve => { finishWrite = resolve; });
-      if (String(url).endsWith("/applications/a1")) return new Promise<Response>(resolve => { finishTarget = resolve; });
+      if (String(url).endsWith("/applications/a1")) {
+        if (rechecking) return json(application());
+        return finishTarget ? new Promise<Response>(() => {}) : new Promise<Response>(resolve => { finishTarget = resolve; });
+      }
       if (++listReads === 1) return json([live]);
       return new Promise<Response>(() => {});
     });
@@ -497,8 +506,12 @@ describe("ApplicationFormPage", () => {
     await act(async () => applicationList.receive({
       type: "application_updated", application: { ...live, status: "building", session_id: null },
     }));
-    expect(useSessionStore.getState().applications[0]?.status).toBe("building");
-    await act(async () => finishTarget(json(application())));
+    expect(useSessionStore.getState().applications[0]?.status).toBe("ready");
+    await act(async () => finishTarget!(json(application())));
+    expect(screen.getByText(/Application a1 was created/)).toBeTruthy();
+    expect(useSessionStore.getState().applications).toEqual([live]);
+    rechecking = true;
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Check application again" })));
     expect(screen.getByText("The application was archived.")).toBeTruthy();
     expect(useSessionStore.getState().applications).toEqual([]);
     expect(useSessionStore.getState().activeApplicationId).toBeNull();
@@ -557,13 +570,55 @@ describe("ApplicationFormPage", () => {
     expect(useSessionStore.getState().activeApplicationId).toBeNull();
   });
 
-  it.each(["live", "archived"])("preserves WS fields when the target GET confirms %s membership", async (membership) => {
+  it.each(["success", "failure"])("rejects an obsolete creation retry before a follow-up %s", async (result) => {
+    const creation = deferred<Response>();
+    const retry = deferred<Response>();
+    const followUp = deferred<Response>();
+    const live = application({ archived: false, session_id: null, status: "building" });
+    const next = { ...live, name: "Confirmed new build" };
+    let reads = 0;
+    fetchMock.mockImplementation(async (url: unknown, init?: RequestInit) => {
+      if (init?.method === "POST") return creation.promise;
+      if (!String(url).endsWith("/applications/a1")) return json({}, 503);
+      reads++;
+      if (reads === 1) return json({}, 503);
+      if (reads === 2) return retry.promise;
+      return followUp.promise;
+    });
+    mount("form", [live]);
+    startBuild();
+    await act(async () => {
+      applicationList.receive({ type: "application_archived", application_id: live.id });
+      creation.resolve(json(live, 201));
+    });
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Check application again" })));
+    expect(reads).toBe(2);
+    await act(async () => applicationList.receive({
+      type: "application_updated", application: { ...live, name: "Event hint" },
+    }));
+    expect(reads).toBe(3);
+    await act(async () => retry.resolve(json({ ...live, name: "Old build", status: "ready" })));
+    expect(useSessionStore.getState().activeApplicationId).toBeNull();
+    expect(useSessionStore.getState().applications).toEqual([live]);
+    await act(async () => followUp.resolve(result === "success" ? json(next) : json({}, 503)));
+    expect(useSessionStore.getState().applications).toEqual([result === "success" ? next : live]);
+    expect(useSessionStore.getState().activeApplicationId).toBeNull();
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  });
+
+  it.each(["live", "archived"])("uses only a fresh GET to confirm %s membership after a WS update", async (membership) => {
     const creation = deferred<Response>();
     const target = deferred<Response>();
     const live = application({ archived: false, status: "building", session_id: null });
+    const archived = membership === "archived";
+    const confirmed = { ...live, name: "Fresh target", archived, pinned: !archived };
+    let targetReads = 0;
+    let rechecking = false;
     fetchMock.mockImplementation(async (url: unknown, init?: RequestInit) => {
       if (init?.method === "POST") return creation.promise;
-      return String(url).endsWith("/applications/a1") ? target.promise : json({}, 503);
+      if (!String(url).endsWith("/applications/a1")) return json({}, 503);
+      if (rechecking) return json(confirmed);
+      return ++targetReads === 1 ? target.promise : json({}, 503);
     });
     mount("form", [live]);
     startBuild();
@@ -575,11 +630,14 @@ describe("ApplicationFormPage", () => {
     await act(async () => applicationList.receive({
       type: "application_updated", application: { ...live, status: "ready", name: "Updated by WS" },
     }));
-    const archived = membership === "archived";
-    await act(async () => target.resolve(json({ ...live, archived, pinned: !archived })));
+    await act(async () => target.resolve(json({ ...confirmed, name: "Stale target" })));
+    expect(useSessionStore.getState().applications).toEqual([live]);
+    expect(useSessionStore.getState().activeApplicationId).toBeNull();
+    rechecking = true;
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Check application again" })));
     const state = useSessionStore.getState();
     const result = (archived ? state.archivedApplications : state.applications)[0];
-    expect(result).toMatchObject({ id: "a1", status: "ready", name: "Updated by WS", archived, pinned: !archived });
+    expect(result).toEqual(confirmed);
     expect(state.activeApplicationId).toBe(archived ? null : "a1");
     if (archived) expect(screen.getByText("The application was archived.")).toBeTruthy();
   });

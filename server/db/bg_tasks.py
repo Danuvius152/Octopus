@@ -12,7 +12,7 @@ import json
 from collections.abc import Callable
 from typing import Any
 
-from .applications import require_application_writable
+from .applications import require_application_writable, writer_application
 from .base import DatabaseBase
 from .projection import RecordProjection
 from .transaction import OptionalReadBudgetExceeded, Transaction
@@ -83,7 +83,7 @@ class BgTasksMixin(DatabaseBase):
         knowledge_context: str | None = None,
         *,
         before_commit: Callable[[], None] | None = None,
-    ) -> None:
+    ) -> tuple[str, str] | None:
         async with self.transaction(write=True, before_commit=before_commit) as tx:
             await require_application_writable(tx, session_id)
             await tx.execute(
@@ -94,6 +94,7 @@ class BgTasksMixin(DatabaseBase):
                 (task_id, session_id, command, description, working_dir, started_at,
                  idle_timeout_seconds, timeout_seconds, work_id, knowledge_context),
             )
+            return await writer_application(tx, session_id)
 
     async def update_bg_task(self, task_id: str, **fields: Any) -> None:
         """Patch task progress or its server-encoded return context."""
@@ -154,10 +155,8 @@ class BgTasksMixin(DatabaseBase):
         self, completed_at: str
     ) -> int:
         """Called once at startup: any row left in `running` belongs to a
-        prior FastAPI process that crashed or was restarted. The
-        subprocess is gone (child of the dead parent), so the row is
-        garbage — flip it to `interrupted` so the chat doesn't show a
-        spinner that will never resolve. Returns rows updated.
+        prior service. Classify the business result only after the App
+        recovery owner has captured any unresolved process groups.
         """
         async with self.transaction(write=True) as tx:
             cursor = await tx.execute(

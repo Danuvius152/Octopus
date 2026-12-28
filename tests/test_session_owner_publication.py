@@ -11,9 +11,35 @@ from httpx import ASGITransport, AsyncClient
 from server.database import Database
 from server.deps import get_session_manager
 from server.routers.sessions import router
-from server.sessions import SessionManager
+from server.sessions import SessionManager, publication
 from server.sessions.publication import SessionPublisher
 from tests.accounts import create_account
+
+
+async def test_hidden_positions_have_a_bounded_byte_budget_and_share_delivery_order(monkeypatch):
+    position = {"type": "hidden_record", "seq": 1, "record_type": "thinking", "role": "assistant"}
+    body = {"type": "assistant_text", "content": "Visible"}
+    monkeypatch.setattr(publication, "_MAX_PUBLICATION_BYTES", publication.publication_bytes(position))
+    delivered = []
+    ready = asyncio.Event()
+
+    async def broadcast(event, **_):
+        delivered.append(event)
+        if event == body:
+            ready.set()
+
+    publisher = SessionPublisher(broadcast, lambda: None, lambda _marker, error: str(error))
+    try:
+        assert publisher.offer(position, None) is not None
+        assert publisher.offer({**position, "seq": 2}, None) is None
+        assert publisher.offer(body, None) is not None
+        await asyncio.wait_for(ready.wait(), 2)
+        assert not publisher.can_offer(position)
+        assert len(publisher.take_completed()) == 2
+        assert publisher.offer({**position, "seq": 3}, None) is not None
+    finally:
+        await publisher.close()
+    assert delivered == [position, body, {**position, "seq": 3}]
 
 
 async def test_publication_keeps_latest_clearance_ahead_of_new_warnings():

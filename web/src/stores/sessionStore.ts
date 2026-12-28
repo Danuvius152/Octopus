@@ -106,11 +106,11 @@ const streamingEntryBytes = (key: string, value: unknown) => streamingBytes(key)
 const streamingTotalBytes = (count: number, entrySum: number) => 2 + entrySum + Math.max(0, count - 1);
 const streamingItemBudgets = new WeakMap<Record<string, StreamingItem>, { entries: Map<string, number>; entrySum: number }>();
 // Private facts follow the lifetime of each displayed preview.
-const streamingFacts = new WeakMap<{ content: string }, { truncated: boolean; arrival: symbol; afterSeq?: number }>();
+const streamingFacts = new WeakMap<{ content: string }, { truncated: boolean; arrival: symbol; historyHigh?: number }>();
 
 export function streamingTranscriptSource(preview: { content: string }) {
   const facts = streamingFacts.get(preview);
-  return { text: facts?.truncated ? preview.content.slice(0, -1) : preview.content, afterSeq: facts?.afterSeq };
+  return { text: facts?.truncated ? preview.content.slice(0, -1) : preview.content, historyHigh: facts?.historyHigh };
 }
 
 function streamingPreview(previous: { content: string } | undefined, chunk: string, budget: number, omitted = false) {
@@ -271,7 +271,7 @@ export interface MessagePageBasis {
   beforeSeq: number;
 }
 
-export type MessagePageResult = { state: "merged"; added: number } | { state: "obsolete" } |
+export type MessagePageResult = { state: "merged"; added: number; replaced?: true } | { state: "obsolete" } |
   { state: "failed"; error: string };
 
 export interface QuestionOption {
@@ -936,6 +936,18 @@ export function hasEmptyTranscript(
     !Object.keys(state.subagents[id] ?? {}).length;
 }
 
+/** Both browser transports represent these positions without a body.
+ * A real row at the same sequence always has priority. */
+export function isHiddenPosition(row: MessageInput | undefined): boolean {
+  return row?.body_state === "inline" && (row.type === "thinking" || row.type === "tool_progress") &&
+    row.content == null && row.runtime_metadata == null && row.tool_input == null;
+}
+
+function previewHistoryEnd(messages: Message[], snapshotHigh = -1): number {
+  // Even a hidden position places any earlier gap before this preview.
+  return messages.reduce((high, row) => Math.max(high, row.seq ?? -1), snapshotHigh);
+}
+
 function continuousTranscript(previous: Message[], messages: MessageInput[]): boolean {
   const persisted = previous.filter((message) => typeof message.seq === "number");
   const first = messages.find((message) => typeof message.seq === "number")?.seq;
@@ -1358,7 +1370,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
           !consistentVersionedTools(current, msg)) return s;
       const duplicate = typeof msg.seq === "number" ? current.findIndex((message) => message.seq === msg.seq) : -1;
       const old = current[duplicate];
-      if (old && !(msg.root_text && old.identity_unavailable && !msg.identity_unavailable &&
+      if (old && !isHiddenPosition(old) && !(msg.root_text && old.identity_unavailable && !msg.identity_unavailable &&
           (!old.root_text || sameBlock(old.root_text, msg.root_text)))) return s;
       const messages = [...current];
       if (duplicate >= 0) messages.splice(duplicate, 1);
@@ -1370,7 +1382,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       rememberThinkingSeals(s.activeAttempts[sessionId], [msg]);
       sealRoot(s.activeAttempts[sessionId], msg.root_text);
       added = true;
-      if (duplicate < 0 && msg.role === "assistant" && msg.type === "text" && typeof msg.content === "string" && msg.content.length > 0) {
+      if ((!old || isHiddenPosition(old)) && msg.role === "assistant" && msg.type === "text" && typeof msg.content === "string" && msg.content.length > 0) {
         consumers = textConsumers(sessionId, s.accountGeneration);
       }
       const identity = readAttemptIdentity(msg);
@@ -1449,6 +1461,11 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         (message.seq > snapshot.high || preservePrefix && message.seq < oldest!));
       const merged = [...retained, ...mergeSavedToolRows(previous, snapshot.messages)];
       const sequenced = new Map(merged.filter((message) => typeof message.seq === "number").map((message) => [message.seq!, message]));
+      for (const row of previous) {
+        if (row.seq !== undefined && isHiddenPosition(sequenced.get(row.seq)) && !isHiddenPosition(row)) {
+          sequenced.set(row.seq, row);
+        }
+      }
       const rows = [...sequenced.values()].sort((a, b) => a.seq! - b.seq!);
       rows.push(...snapshot.messages.filter((message) => typeof message.seq !== "number"));
       if (!reconcileVersionedAnswers(rows) || !consistentVersionedTools(rows)) return s;
@@ -1506,11 +1523,16 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         result = { state: "failed", error: "History page did not extend the window." }; return cur;
       }
       const previous = cur.messages[sessionId] || [];
-      const known = new Set(previous.map((message) => message.seq));
-      const fresh = page.filter((message) => !known.has(message.seq));
+      const known = new Map(previous.map(row => [row.seq, row]));
+      // An overlapping response can supply a body even at the cursor.
+      // Only positions strictly before it can extend the page.
+      const replacements = msgs.filter(row => isHiddenPosition(known.get(row.seq)) && !isHiddenPosition(row));
+      const replaced = new Set(replacements.map(row => row.seq));
+      const additions = page.filter(row => !known.has(row.seq));
+      const fresh = [...additions, ...replacements];
       let messages = previous;
       if (fresh.length) {
-        const merged: MessageInput[] = [...previous];
+        const merged: MessageInput[] = previous.filter(row => !replaced.has(row.seq));
         mergeSavedToolRows(previous, fresh).forEach((message) => insertMessage(merged, message));
         if (!reconcileVersionedAnswers(merged)) {
           result = { state: "failed", error: "History page contradicts a saved answer." }; return cur;
@@ -1523,7 +1545,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       const root = cur.streamingText[sessionId];
       const closed = hasTerminalFor(page, root?.attempt) || fresh.some(row => sameBlock(row.root_text, root?.root_text));
       rememberSavedBlocks(cur.activeAttempts[sessionId], fresh);
-      result = { state: "merged", added: fresh.length };
+      result = { state: "merged", added: additions.length, ...(replaced.size && { replaced: true as const }) };
       return {
       ...settledQuestions(cur, sessionId, fresh),
       messages: {
@@ -1575,7 +1597,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       if (old?.capped && old.root_text) {
         if (span.end <= old.root_text.end) return s;
         const preview = { ...old, root_text: { ...old.root_text, end: span.end } };
-        streamingFacts.set(preview, { truncated: true, arrival: Symbol(), afterSeq: streamingFacts.get(old)?.afterSeq });
+        streamingFacts.set(preview, { truncated: true, arrival: Symbol(), historyHigh: streamingFacts.get(old)?.historyHigh });
         return updateRoot(s, sessionId, preview);
       }
       const received = old?.root_text?.prefix_bytes ?? 0;
@@ -1590,9 +1612,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       const preview = { content, attempt: active, recovered, capped: kept < size,
         requestedGap: truncated && (requestGap || old?.requestedGap),
         root_text: { ...span, start: 0, end, prefix_bytes: kept, truncated } };
-      const afterSeq = old ? streamingFacts.get(old)?.afterSeq :
-        messages.reduce((high, message) => Math.max(high, message.seq ?? -1), s.lastAppliedSeq[sessionId] ?? -1);
-      streamingFacts.set(preview, { truncated, arrival: Symbol(), afterSeq });
+      const historyHigh = old ? streamingFacts.get(old)?.historyHigh :
+        previewHistoryEnd(messages, s.lastAppliedSeq[sessionId]);
+      streamingFacts.set(preview, { truncated, arrival: Symbol(), historyHigh });
       if (!recovered && kept > received) consumers = textConsumers(sessionId, s.accountGeneration);
       return updateRoot(s, sessionId, preview);
     });
@@ -1663,11 +1685,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       if (!chunk && previous === root) return s;
       const { content, truncated } = streamingPreview(previous, chunk, 64 * 1024);
       const preview = previous && content === previous.content ? previous : { content, attempt };
-      // The ordered live channel sends the delta before its durable block.
-      // Preserve the known history frontier as of the first observed chunk.
-      const afterSeq = previous ? streamingFacts.get(previous)?.afterSeq
-        : messages.reduce((high, message) => Math.max(high, message.seq ?? -1), s.lastAppliedSeq[sessionId] ?? -1);
-      streamingFacts.set(preview, { truncated, arrival: Symbol(), afterSeq });
+      const historyHigh = previous ? streamingFacts.get(previous)?.historyHigh
+        : previewHistoryEnd(messages, s.lastAppliedSeq[sessionId]);
+      streamingFacts.set(preview, { truncated, arrival: Symbol(), historyHigh });
       if (preview === previous) return s;
       return updateRoot(s, sessionId, preview);
     });

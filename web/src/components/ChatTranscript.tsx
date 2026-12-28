@@ -2089,7 +2089,8 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
         setOlderStalled(true);
         return;
       }
-      if (result.state === "failed" || result.state === "in_flight" || result.state === "merged" && result.added === 0) {
+      if (result.state === "failed" || result.state === "in_flight" ||
+          result.state === "merged" && result.added === 0 && !result.replaced) {
         retirePosition(mergedPosition);
         setOlderStalled(true);
       }

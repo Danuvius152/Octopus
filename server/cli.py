@@ -300,15 +300,27 @@ def do_serve(args: argparse.Namespace) -> None:
         os.environ["OCTOPUS_ENABLE_TUNNEL"] = str(args.tunnel).lower()
 
     from .config import settings
-    from .service_installation import InstallationError, read_service_profile
+    from .service_installation import (
+        InstallationError,
+        read_service_profile,
+        start_with_confirmation,
+    )
 
     try:
         profile = read_service_profile(settings)
+        confirm = frozenset(getattr(args, "confirm_app_writers_exited", ()))
+        if confirm and getattr(args, "service_process", False):
+            raise InstallationError("Use serve --confirm-app-writers-exited once, outside the managed unit")
+        if confirm and settings.debug:
+            raise InstallationError("Exit confirmation must be supplied to the serving process without reload")
         if getattr(args, "service_process", False) and profile is None:
             raise InstallationError("--service-process requires a configured managed installation")
         if profile is not None and not getattr(args, "service_process", False):
             command = ["systemctl", *(["--user"] if profile.manager == "user" else []), "start", "--", profile.unit]
-            subprocess.run(command, check=True)
+            if confirm:
+                start_with_confirmation(settings, profile, command, confirm)
+            else:
+                subprocess.run(command, check=True)
             print(f"Using {profile.unit}; readiness: http://127.0.0.1:{profile.port}/ready")
             return
     except (InstallationError, OSError, subprocess.SubprocessError) as error:
@@ -323,7 +335,8 @@ def do_serve(args: argparse.Namespace) -> None:
             "  Run `cd web && bun run build` to build the frontend.\n"
         )
 
-    from .main import run
+    from .main import app, run
+    app.state.confirm_app_writers_exited = confirm
     run()
 
 
@@ -354,6 +367,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     # serve (default)
     serve_parser = subparsers.add_parser("serve", help="Start the Octopus server")
+    serve_parser.add_argument(
+        "--confirm-app-writers-exited", action="append", default=[], metavar="APP_ID",
+        help="Confirm this App's unobservable writers have stopped. Keep external writers stopped until ready.",
+    )
     serve_parser.add_argument(
         "--tunnel",
         action="store_true",

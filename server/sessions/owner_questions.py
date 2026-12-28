@@ -338,12 +338,9 @@ class OwnerQuestions:
             timeout = 0
         elif interaction_policy == "human" and wait_mode == "optional":
             timeout = 120
-        answer_target: Literal["human", "parent", "none"] = "human"
+        answer_target = session.question_target
         if interaction_policy == "unattended":
-            request = session._run.request
-            if form is None and session.parent_session_id and request is not None and request.source == "delegation":
-                answer_target = "parent"
-            else:
+            if form is not None:
                 answer_target = "none"
             timeout = 0
         pending = PendingQuestion(

@@ -11,9 +11,8 @@ from pathlib import Path
 
 import pytest
 
-from server.harness import assembly, get_harness
+from server.harness import RunConfig, assembly, get_harness
 from server.harness.claude_code import (
-    _OCTOPUS_SYSTEM_PROMPT,
     ClaudeEventParser,
     build_oneshot_argv,
     build_turn_argv,
@@ -97,17 +96,13 @@ def test_effort_catalog_covers_aliases_and_custom_models():
 
 def _assemble_ctx(
     *, prompt, wd, resume, credential, model=None, mcp_servers=None,
-    tool_allow=None, tool_deny=None, persona=None, session_id=None, connectors=(),
+    tool_allow=None, tool_deny=None, persona=None, connectors=(),
 ) -> TurnContext:
-    abs_wd = str(Path(wd).resolve())
-    cb = assembly.build_callback_env(session_id)
-    entries = assembly.select_mcp_servers(mcp_servers, list(connectors), cb)
-    sysp = assembly.compose_system_prompt(persona, _OCTOPUS_SYSTEM_PROMPT, list(connectors))
-    return TurnContext(
-        prompt=prompt, working_dir=abs_wd, resume_id=resume, system_prompt=sysp,
-        model=model, tool_allow=tool_allow, tool_deny=tool_deny,
-        mcp_servers=entries, credential=credential,
+    config = RunConfig(
+        model=model, mcp_servers=mcp_servers, system_prompt=persona,
+        tool_allow=tool_allow, tool_deny=tool_deny, connectors=list(connectors),
     )
+    return assembly.assemble_turn(get_harness("claude-code").profile, config, prompt, wd, resume, credential)
 
 
 def test_turn_argv_full_config(tmp_path):
@@ -120,7 +115,7 @@ def test_turn_argv_full_config(tmp_path):
         prompt="hello", wd=str(tmp_path), resume="resume-1",
         credential=HarnessCredential(backend="claude-code", auth_type="oauth", secret="tok-xyz"),
         model="claude-opus-4-7", mcp_servers=["bg", "ask"],
-        tool_deny=["Write"], persona="PERSONA", session_id="s1",
+        tool_deny=["Write"], persona="PERSONA",
     )
     argv, kw = build_turn_argv(ctx)
 
@@ -306,9 +301,8 @@ def test_parser_api_retry_401_is_a_fatal_auth_error():
     assert [e.type for e in out.events] == ["error"]
     assert out.events[0].is_error is True
     assert out.end_of_stream is True
-    # The wording has to match the backend's auth patterns, or the session
-    # manager would treat it as a generic failure and respawn.
-    assert get_harness("claude-code").is_auth_error(out.events[0].content)
+    assert out.events[0].failure == "auth"
+    assert "failure" not in vars(out.events[0])
 
 
 def test_parser_api_retry_transient_stays_quiet():

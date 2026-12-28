@@ -1,5 +1,6 @@
 import { createStore } from "zustand/vanilla";
 import { applications } from "./applicationList";
+import { ListWriteError } from "./listState";
 import { textDrafts, type TextDraft } from "./textDrafts";
 import { errorMessage } from "./utils";
 
@@ -29,9 +30,16 @@ class ApplicationDraft {
   async build(): Promise<boolean> {
     const { text, version } = this.text.store.getState();
     if (!text.trim()) return false;
-    const accepted = await this.perform(() => {
+    const accepted = await this.perform(async () => {
       this.text.consume(version);
-      return applications.build(this.id, text.trim());
+      try {
+        await applications.build(this.id, text.trim());
+      } catch (error) {
+        if (error instanceof ListWriteError && error.outcome !== "refused") {
+          throw new Error("Outcome unknown. Refresh applications and check the original build session before sending again.");
+        }
+        throw error;
+      }
     }, "Failed to start the build");
     return accepted && this.text.clear(version);
   }

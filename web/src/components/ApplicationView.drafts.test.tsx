@@ -7,6 +7,8 @@ import { deferred } from "../test-support/deferred";
 
 const app = (id: string, patch: Partial<Application> = {}): Application => ({
   id, name: `App ${id}`, description: "", icon: "", agent_id: "agent", session_id: null,
+  writer_exit_unconfirmed: false,
+  latest_build: { state: "unknown", request_id: null, error: null },
   app_dir: `/tmp/${id}`, entrypoint: "index.html", status: "ready", error: null,
   archived: false, pinned: true, pin_order: 1, created_at: "2026-01-01", updated_at: "2026-01-01", last_built_at: null,
   ...patch,
@@ -32,10 +34,54 @@ beforeEach(() => {
   vi.stubGlobal("fetch", transport);
 });
 afterEach(() => {
+  vi.useRealTimers();
   cleanup();
   vi.restoreAllMocks();
   useSessionStore.getState().setToken("");
   vi.unstubAllGlobals();
+});
+
+it.each(["current", "reconnected"])("bounds headers and body together and checks the %s list without replay", async connection => {
+  vi.useFakeTimers();
+  const headers = deferred<Response>(), body = deferred<Application>();
+  const response = json({});
+  vi.spyOn(response, "json").mockReturnValue(body.promise);
+  transport.mockImplementation((url: unknown) => String(url).endsWith("/a/build") ? headers.promise : Promise.resolve(json(rows)));
+  render(<ApplicationView onToggleSidebar={() => {}} />);
+  open(); edit("request"); send();
+  await act(() => vi.advanceTimersByTimeAsync(29_000));
+  await act(async () => headers.resolve(response));
+  expect(screen.getByLabelText("Send the change request")).toBeDisabled();
+  if (connection === "reconnected") {
+    await act(async () => { useSessionStore.setState({ dispatchGeneration: "replacement-service" }); });
+  }
+  const reads = () => transport.mock.calls.filter(([url]) => String(url).endsWith("/api/applications")).length;
+  const beforeTimeout = reads();
+  if (connection === "reconnected") expect(beforeTimeout).toBeGreaterThan(0);
+  await act(() => vi.advanceTimersByTimeAsync(1_000));
+  expect(screen.getByText(/Outcome unknown.*original build session/)).toBeVisible();
+  expect(box().value).toBe("request");
+  expect(screen.getByLabelText("Send the change request")).not.toBeDisabled();
+  expect(reads()).toBeGreaterThan(beforeTimeout);
+  fireEvent.keyDown(document, { key: "Escape" });
+  open(); edit("next request");
+  await act(async () => body.resolve(app("a", { status: "building" })));
+  expect(box().value).toBe("next request");
+  expect(useSessionStore.getState().applications[0].status).toBe("ready");
+  const posts = transport.mock.calls.filter(([url]) => String(url).endsWith("/a/build"));
+  expect(posts).toHaveLength(1);
+  expect(JSON.parse(posts[0][1].body)).toEqual({ prompt: "request" });
+  expect(posts[0][1].signal.aborted).toBe(true);
+});
+
+it("keeps an explicitly refused change with the server reason", async () => {
+  transport.mockImplementation((url: unknown) => Promise.resolve(String(url).endsWith("/a/build")
+    ? json({ detail: "Original agent archived" }, 409) : json(rows)));
+  render(<ApplicationView onToggleSidebar={() => {}} />);
+  open(); edit("change"); send();
+  expect(await screen.findByText("Original agent archived")).toBeVisible();
+  expect(box().value).toBe("change");
+  expect(screen.queryByText(/Outcome unknown/)).toBeNull();
 });
 
 it("keeps B's draft and dialog when A's build is acknowledged, and still adopts A's result", async () => {

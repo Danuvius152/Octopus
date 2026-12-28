@@ -101,7 +101,7 @@ def test_mcp_entry_shape():
 def test_system_prompt_blurb_lists_tools():
     c = DummyConnector()
     inst = _install()
-    blurb = c.system_prompt_blurb(inst)
+    blurb = c.system_prompt_blurb(inst, c.mcp_key(inst), lambda key, verb: f"mcp__{key}__{verb}", None)
     assert "[dummy / me@example.com]" in blurb
     assert "A dummy connector." in blurb
     for verb in c.tools:

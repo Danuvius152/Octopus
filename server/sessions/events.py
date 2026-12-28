@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..browser_messages import hidden_record
 from ..harness import HarnessEvent
 from ..models import MessageContent, MessageRole, RuntimeMetadata
 from ..runtime_records import RuntimeRecord
@@ -18,6 +19,13 @@ from .base import (
     Session,
     SessionManagerBase,
 )
+
+
+def hidden_record_frame(session_id: str, seq: int | None, message: MessageContent) -> dict[str, Any] | None:
+    if seq is None or not hidden_record(message):
+        return None
+    return {"type": "hidden_record", "session_id": session_id, "seq": seq,
+            "record_type": message.type, "role": message.role.value}
 
 
 def _invocation_display(event: HarnessEvent) -> dict[str, Any]:

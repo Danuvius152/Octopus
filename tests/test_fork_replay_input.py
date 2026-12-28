@@ -13,9 +13,9 @@ from server.harness import run as harness_run
 from server.harness.claude_code import ClaudeDriver
 from server.sessions.client_submissions import submit_client_message
 from server.workspace import paths_for
+from tests.claude_runtime import SID, inputs
 from tests.claude_runtime import claude_runtime as claude_runtime
 from tests.claude_runtime import inject as inject_claude
-from tests.claude_runtime import inputs
 from tests.native_app_server import codex_catalog_peer as codex_catalog_peer
 from tests.native_app_server import (
     fail_deep_history_decode,
@@ -75,13 +75,17 @@ async def test_ack_and_success_without_saved_replay_cannot_enable_replay_again(n
     manager, db, parent, mode, _, _ = native_runtime
     child = await branch(manager, parent)
     mode[0] = "control_output"
-    await submit_client_message(manager, child.id, "First input", [], "first", wiki_mode=None)
+    first = await submit_client_message(manager, child.id, "First input", [], "first", wiki_mode=None)
     await until(lambda: child._run.backend is not None and child._run.backend.active_turn is not None)
     inject(tmp_path, item("exact-native-thread", "turn-1", "answer", "Response without persistence"), terminal())
     await wait_dispatch_idle(manager, child.id)
     assert child.fork_needs_replay is True
+    outcome = (await db.read_session_result(child.id, first["request_id"])).outcome
+    assert outcome.status == "failed" and outcome.code == "replay_installation_unknown"
+    assert not any(outcome.recovery.values())
     assert json.loads(child.fork_metadata)["prefilled_prompt"] == "Edit me"
     before = len([f for f in wire_frames(tmp_path) if f.get("method") == "turn/start"])
+    assert before == 1
     await submit_client_message(manager, child.id, "Next input", [], "next", wiki_mode=None)
     await wait_dispatch_idle(manager, child.id)
     assert len([f for f in wire_frames(tmp_path) if f.get("method") == "turn/start"]) == before
@@ -309,37 +313,167 @@ async def test_claude_scan_timeout_without_root_result_allows_retirement(claude_
         release.set()
 
 
-@pytest.mark.parametrize("retire", ["stop", "archive"])
-async def test_claude_held_result_retains_late_history_proof(claude_runtime, tmp_path, monkeypatch, retire):
-    manager, db, parent, _, _ = claude_runtime
+def finish_claude_root_with_helper(tmp_path, opening, *, success=True):
+    root = {"session_id": SID, "user_message_uuid": opening}
+    inject_claude(tmp_path,
+        {**root, "type": "assistant", "message": {"id": "helper-call", "content": [
+            {"type": "tool_use", "name": "Agent", "id": "tool", "input": {}}]}},
+        {**root, "type": "system", "subtype": "task_started", "task_id": "helper", "tool_use_id": "tool"},
+        {**root, "type": "result", "subtype": "success" if success else "error_during_execution", "is_error": not success})
+
+
+@pytest.mark.parametrize("retire", ["unknown", "stop", "archive"])
+async def test_claude_replay_holds_active_children_only_after_installation(claude_runtime, tmp_path, monkeypatch, retire):
+    manager, db, parent, _, events = claude_runtime
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-home"))
+    child = await branch(manager, parent)
+    installed = retire != "unknown"
+    (tmp_path / "claude-plan.json").write_text(json.dumps(
+        {"save_input_history": True, "hold_after_history": True} if installed else {"hold": True}))
+    receipt = await manager.start_message(child.id, "Start a helper")
+    opening = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+    host = child._run.backend
+    finish_claude_root_with_helper(tmp_path, opening)
+    outcome = (await asyncio.wait_for(receipt.wait(), 4)).outcome
+    await wait_dispatch_idle(manager, child.id)
+    assert not any(outcome.recovery.values()) and child.fork_needs_replay is not installed
+    assert any(event.get("task_id") == "helper" and event.get("status") == "running" for event in events)
+    snapshot = manager.dispatch_snapshot(child.id)
+    if installed:
+        assert outcome.status == "success" and host.is_alive()
+        assert snapshot["stop_target"]["kind"] == "claude_host"
+        assert snapshot["stop_target"]["request_id"] == receipt.request_id
+        if retire == "archive":
+            await manager.archive_session(child.id, replace=False)
+        else:
+            await manager.interrupt(child.id)
+        await asyncio.wait_for(host.wait_retirement(), 3)
+        saved, = await db.load_sessions(session_id=child.id, include_archived=True)
+        assert saved["fork_needs_replay"] == 0 and await db.get_session_resume_id(child.id) == SID
+        return
+    assert outcome.status == "failed" and outcome.code == "replay_installation_unknown"
+    assert host.retirement_state == "proven" and not host.is_alive() and child._run.backend is None
+    assert "stop_target" not in snapshot
+    assert any(event.get("task_id") == "helper" and event.get("status") == "interrupted"
+               and event.get("stop_reason") == "parent_error" for event in events)
+    saved = await db.get_committed_terminal(child.id, receipt.request_id)
+    assert saved["code"] == "replay_installation_unknown"
+    blocked = await manager.start_message(child.id, "Do not repeat the opening")
+    assert (await asyncio.wait_for(blocked.wait(), 4)).outcome.code == "replay_installation_unknown"
+    assert len(await inputs(tmp_path, 1)) == 1
+
+
+async def test_claude_replay_retirement_keeps_late_history_and_child_completion(claude_runtime, tmp_path, monkeypatch):
+    manager, db, parent, _, events = claude_runtime
     config = tmp_path / "claude-home"
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config))
     child = await branch(manager, parent)
-    await submit_client_message(manager, child.id, "Opening with late history", [], "late", wiki_mode=None)
-    await wait_dispatch_idle(manager, child.id)
-    original = child._run.backend
-    assert original is not None and original.is_alive()
-    saved = next(row for row in await db.load_sessions() if row["id"] == child.id)
-    assert saved["fork_needs_replay"] == 1
-
-    # The native result preceded installation. Only EOF/retirement can now
-    # record that this original input consumed the branch replay.
+    (tmp_path / "claude-plan.json").write_text('{"hold": true}')
+    receipt = await manager.start_message(child.id, "Opening with late history")
     delivered = (await inputs(tmp_path, 1))[0]["input"]
-    directory = config / "projects" / re.sub(r"[^A-Za-z0-9]", "-", child.working_dir)
-    directory.mkdir(parents=True)
-    (directory / "exact-claude-session.jsonl").write_text(json.dumps({
-        "type": "user", "uuid": delivered["uuid"], "sessionId": "exact-claude-session",
-        "isSidechain": False, "message": delivered["message"],
-    }) + "\n")
-    if retire == "archive":
-        await manager.archive_session(child.id, replace=False)
-    else:
-        await manager.interrupt(child.id)
-        await original.wait_retirement()
-    saved = next(row for row in await db.load_sessions(include_archived=True) if row["id"] == child.id)
+    original = child._run.backend
+    stop = original._stop_process
+    retiring, release = asyncio.Event(), asyncio.Event()
+
+    async def wait_for_tail():
+        retiring.set()
+        await release.wait()
+        await stop()
+
+    monkeypatch.setattr(original, "_stop_process", wait_for_tail)
+    try:
+        finish_claude_root_with_helper(tmp_path, delivered["uuid"])
+        await asyncio.wait_for(retiring.wait(), 3)
+        assert child.fork_needs_replay and original.is_alive()
+        assert await db.get_committed_terminal(child.id, receipt.request_id) is None
+        # Installation during shutdown consumes the original replay without
+        # changing the already selected outcome or resending its input.
+        directory = config / "projects" / re.sub(r"[^A-Za-z0-9]", "-", child.working_dir)
+        directory.mkdir(parents=True)
+        (directory / f"{SID}.jsonl").write_text(json.dumps({
+            "type": "user", "uuid": delivered["uuid"], "sessionId": SID,
+            "isSidechain": False, "message": delivered["message"],
+        }) + "\n")
+        inject_claude(tmp_path, {"session_id": SID, "user_message_uuid": delivered["uuid"],
+                                 "type": "system", "subtype": "task_notification",
+                                 "task_id": "helper", "status": "completed", "summary": "done"})
+        await until(lambda: any(event.get("task_id") == "helper" and event.get("status") == "completed"
+                                for event in events))
+    finally:
+        release.set()
+    outcome = (await asyncio.wait_for(receipt.wait(), 4)).outcome
+    assert outcome.status == "failed" and outcome.code == "replay_installation_unknown"
+    assert not any(outcome.recovery.values()) and len(await inputs(tmp_path, 1)) == 1
+    assert not any(event.get("task_id") == "helper" and event.get("status") == "interrupted" for event in events)
+    assert not child.fork_needs_replay and await db.get_session_resume_id(child.id) == SID
+    saved, = await db.load_sessions(session_id=child.id)
     assert saved["fork_needs_replay"] == 0
-    assert await db.get_session_resume_id(child.id) == "exact-claude-session"
     assert original.retirement_state == "proven"
+
+
+@pytest.mark.parametrize("success", [True, False], ids=["selected-before-exit", "decided-after-exit"])
+async def test_claude_replay_terminal_follows_admitted_retirement_output(claude_runtime, tmp_path, monkeypatch, success):
+    manager, db, parent, _, events = claude_runtime
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-home"))
+    child = await branch(manager, parent)
+    (tmp_path / "claude-plan.json").write_text('{"hold": true}')
+    receipt = await manager.start_message(child.id, "Collect the original helper's response")
+    opening = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+    host = child._run.backend
+    owner = manager._session_owners[id(child)]
+    retiring, release_host = asyncio.Event(), asyncio.Event()
+    busy, release_owner = asyncio.Event(), asyncio.Event()
+    stop, lookup = host._stop_process, db.has_delivery_notice
+
+    async def hold_host():
+        retiring.set()
+        await release_host.wait()
+        await stop()
+
+    async def hold_owner(session_id, delivery_id):
+        if delivery_id == "queue-tail":
+            busy.set()
+            await release_owner.wait()
+        return await lookup(session_id, delivery_id)
+
+    monkeypatch.setattr(host, "_stop_process", hold_host)
+    monkeypatch.setattr(db, "has_delivery_notice", hold_owner)
+    finish_claude_root_with_helper(tmp_path, opening, success=success)
+    barrier = None
+    try:
+        await asyncio.wait_for(retiring.wait(), 3)
+        barrier = asyncio.create_task(manager.retain_result_notice(child.id, "queue-tail", "Writer barrier"))
+        await asyncio.wait_for(busy.wait(), 3)
+        root = {"session_id": SID, "user_message_uuid": opening}
+        inject_claude(tmp_path,
+            {**root, "type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "tool", "content": "Helper output"}]}},
+            {**root, "type": "system", "subtype": "task_notification",
+             "task_id": "helper", "status": "completed", "summary": "done"},
+            {"__exit": True})
+        await until(lambda: not host.is_alive())
+        release_host.set()
+        await asyncio.wait_for(asyncio.shield(owner.runtime.current.retirement), 3)
+        assert host.retirement_state == "proven" and owner.has_queued_observations(host)
+    finally:
+        release_host.set()
+        release_owner.set()
+        if barrier is not None:
+            await barrier
+    outcome = (await asyncio.wait_for(receipt.wait(), 4)).outcome
+    assert outcome.status == "failed" and outcome.code == "replay_installation_unknown"
+    assert not any(outcome.recovery.values()) and len(await inputs(tmp_path, 1)) == 1
+    await until(lambda: any(e.get("task_id") == "helper" and e.get("status") == "completed" for e in events))
+    rows = await db.load_messages(child.id)
+    tool, = [row for row in rows if row["type"] == "tool_result"]
+    terminal, = [row for row in rows if row["type"] == "result"]
+    assert tool["content"] == "Helper output" and tool["seq"] < terminal["seq"]
+    assert tool["runtime_metadata"]["request_id"] == receipt.request_id
+    tail = [e for e in events if e["type"] in {"tool_result", "result"}
+            or e.get("task_id") == "helper" and e.get("status") != "running"]
+    assert [event["type"] for event in tail] == ["tool_result", "subagent", "result"]
+    assert all(event["request_id"] == receipt.request_id for event in tail)
+    assert (tail[0]["seq"], tail[-1]["seq"]) == (tool["seq"], terminal["seq"])
 
 
 async def test_unknown_installation_remains_blocked_after_restart(native_runtime, tmp_path):

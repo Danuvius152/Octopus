@@ -3,7 +3,9 @@
 > **Status:** implemented — 仅凭准备或续聊证据有界恢复，缺少输出不授权重放输入。
 
 Transient provider failure, credential rejection and user quota have different recovery actions.
-Idle timeout classification precedes this dispatch; see [turn safety](turn-safety.md).
+An idle deadline can coincide with a provider refusal. The original Owner
+checks [recovery eligibility](#recovery-evidence-in-the-original-owner) before
+using the [watchdog budget](turn-safety.md#per-turn-watchdog-idle--overall).
 
 <a id="2-three-dispositions-for-a-failed-turn"></a>
 ## Three dispositions for a failed turn
@@ -11,16 +13,16 @@ Idle timeout classification precedes this dispatch; see [turn safety](turn-safet
 A failed turn's owned error facts are classified behind the harness contract.
 Ordinary Codex uses only its bound root provider error (message, additional
 details and typed code), or its preparation refusal. Claude uses attributed
-terminal/raw and preparation errors; held-process stderr remains local diagnosis.
+root failures and preparation errors. Held-process stderr stays local to diagnosis.
 Native tool, child and unbound stderr text
 cannot classify the main request or its credential.
 
 1. **Auth-credential rejection** (401 / revoked / expired) →
-   `Harness.is_auth_error` → STOP and conditionally reject the actual adopted
+   stop and conditionally reject the actual adopted
    material under the [credential contract](harness-credential-reauth.md#run-loop-wiring-serversessionsturnspy).
    Obsolete or unproven adoption leaves the current login unchanged.
 2. **Transient backend error** (5xx / overloaded / dropped connection /
-   timeout) → `Harness.is_transient_error` → bounded retry (this doc).
+   timeout) → bounded recovery with delivery evidence.
 3. **Everything else** — including quota/credit ("rate limit", 429,
    "insufficient quota", billing) — surfaces as-is without automatic transient recovery.
 
@@ -33,12 +35,16 @@ retry. A bare `429`, "rate limit" or "quota" is not a reliability match.
 <a id="3-detection-behind-the-harness-contract"></a>
 ## Detection behind the harness contract
 
-Classification uses the actual attempt profile:
+The driver can supply a failure kind or `checked_no_evidence` after examining
+the attributed failure. Both decisions are final for that event. Only an
+`unclassified` event permits the Owner to classify its attributed error fields
+with the actual attempt profile. These decisions stay in memory. The Owner
+never searches the serialized frame or a joined display diagnostic.
 
-- `RuntimeProfile.transient_error_patterns: tuple[str, ...]` — lowercased,
-  auth-/quota-free, server-reliability phrases per backend.
-- `Harness.is_transient_error(text, *, code=None) -> bool` — typed exclusions,
-  provider codes and case-insensitive reliability matching; pure.
+Claude checks a decisive provider status or error type first. Otherwise it
+checks the original strings in `errors`, `error` and the failed `result`
+individually, before masking and truncation. Tool arguments, child output and
+unassociated compaction responses cannot classify the current input.
 
 Patterns are specific server-reliability phrases ("overloaded", "internal
 server error", "service unavailable", "bad gateway", "529", "connection
@@ -66,17 +72,29 @@ authentication retain precedence. Exact source rules belong to
 <a id="4-recovery-evidence-in-the-original-owner"></a>
 ## Recovery evidence in the original Owner
 
-The original Owner classifies watchdog timeout first, authentication next,
-then preparation/stale-history/transient failure and premature exit. A failed
-result or missing result permits classification, not replay. Error notifications
-remain diagnostics until the final outcome is known. Transient recovery permits
+The original Owner resolves each attempt in this order.
+
+1. Fatal protocol ownership failure selects `protocol_failed`. An independently
+   attributed authentication rejection still triggers the credential check.
+2. Authentication rejection stops the attempt, followed in precedence by
+   explicit refusal such as invalid input, unavailable model, permission
+   denial or personal quota. Neither permits another send on idle expiry.
+3. Uncertain replay installation after possible execution stops recovery.
+   Manual compaction observes deadlines and records its effect separately.
+   It never starts a chat continuation.
+4. A blocking recording gap ends the attempt with `protocol_incomplete` or
+   the specific `input_cancelled_recording_gap` disposition.
+5. Apply the watchdog decision. Only eligible idle timeouts can continue.
+   For a remaining failure, check stale history, transient failure and finally
+   premature exit. A preparation failure without recovery ends in preparation.
+   AGY permits only eligible transient recovery before writing input.
+
+Transient recovery permits
 at most two additional attempts, after 1 second and 2 seconds
 (`_TRANSIENT_RETRY_BASE_DELAY * 2**(n-1)`). The original logical turn owns this
 budget across hosts; idle recovery retains its separate configurable budget.
 The logical-turn deadline and manual interruption bound preparation, retirement
-and backoff alike. Known native auth/quota/nonrecoverable facts veto recovery
-even when admission closure also crossed an idle deadline; the earlier timeout
-cause is retained rather than replaced by late provider observations.
+and backoff alike. Late observations cannot reopen a settled request.
 
 | Original evidence | Allowed action |
 | --- | --- |

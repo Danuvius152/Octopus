@@ -634,6 +634,43 @@ async def test_acp_keeps_deep_json_as_literal_read_output(acp_installation):
         assert len([row for row in frames if row["type"] == "tool_result"]) == 1
 
 
+async def test_acp_deep_sensitive_dual_input_is_masked_and_settled(acp_installation):
+    boot, db, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "deep", "fixture nested dual inputs")
+        assert frames[-1]["content"]["status"] == "success"
+        rows = await db.load_messages(sid)
+        patch, = [row for row in rows if row["type"] == "tool_patch"]
+        assert patch["content"]["raw_input"] == {"password": "[redacted]", "text": "visible"}
+        result, = [row for row in rows if row["type"] == "tool_result"]
+        assert result["runtime_metadata"]["tool_call_id"] == patch["runtime_metadata"]["tool_call_id"]
+        assert "private-value" not in str(rows)
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_acp_parallel_inputs_settle_behind_pending_redaction(acp_installation, wrapped):
+    boot, db, work, agent_id = acp_installation
+    async with boot(mcp=wrapped) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        prompt = "fixture wrapped dual inputs" if wrapped else "fixture simultaneous dual inputs"
+        frames = await _turn(address, sid, "dual", prompt)
+        assert frames[-1]["content"]["status"] == "success"
+        rows = await db.load_messages(sid)
+        calls = [row for row in rows if row["type"] == "tool_use"]
+        assert [row["tool_input"]["text"] for row in calls] == ["a" * 300_000, "b" * 300_000]
+        ids = [row["runtime_metadata"]["tool_call_id"] for row in calls]
+        assert len(set(ids)) == 2
+        for kind in ("tool_patch", "tool_result"):
+            assert [row["runtime_metadata"]["tool_call_id"] for row in rows if row["type"] == kind] == ids
+        assert [row["tool_name"] for row in calls] == ["mcp__bg__run" if wrapped else "read"] * 2
+        assert [row["content"]["raw_input"] for row in rows if row["type"] == "tool_patch"] == [
+            {"ServerName": "bg", "ToolName": "run", "Arguments": {"text": c * 300_000}}
+            if wrapped else {"text": c * 300_000} for c in ("a", "b")
+        ]
+        assert "private-value" not in str(rows)
+
+
 async def test_acp_keeps_an_observed_settlement_when_an_index_replacement_exceeds_capacity(acp_installation):
     boot, db, work, agent_id = acp_installation
     async with boot(mcp=False) as (client, address):

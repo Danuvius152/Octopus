@@ -30,6 +30,151 @@ from tests.test_service_shutdown import synthetic_cli
 client = api.client
 
 
+@pytest.fixture
+async def existing_apps(service, tmp_path):
+    db = Database(settings.db_path)
+    await db.initialize()
+    try:
+        user, bearer = await create_account(db, extra_roots=[tmp_path])
+        for name in ("alpha", "beta"):
+            code = tmp_path / name
+            code.mkdir()
+            (code / "index.html").write_text(name)
+            await db.save_application(app_id=name, name=name, user_id=user["id"], app_dir=str(code),
+                                      created_at="now", updated_at="now", status="ready")
+        runtime = db.installation_runtime
+    finally:
+        await db.close()
+    main.app.add_api_route("/ready", main.readiness)
+    main.app.include_router(main.applications_router.router)
+    main.app.include_router(main.applications_router.static_router)
+    async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test",
+                           headers={"Authorization": f"Bearer {bearer}"}) as http:
+        yield user["id"], runtime, http
+
+
+@pytest.mark.parametrize("prior_service, verified", [(True, True), (True, False), (False, True)])
+async def test_first_managed_upgrade_needs_verified_previous_writer_exit(existing_apps, monkeypatch, prior_service, verified):
+    from server.db.portability import require_retired_application_writers
+    from server.service_installation import profile_path
+    from server.service_scope import GitWriterScope
+
+    owner, runtime, http = existing_apps
+    profile = configure_service(settings, unit="octopus-upgrade.service", manager="user")
+    if prior_service:
+        # A newly configured service cannot vouch for prior standalone writers.
+        Path(profile.paths.pop("writer_runtime"), ".octopus-installation").unlink()
+        profile_path(settings).write_text(profile.model_dump_json())
+    scope = GitWriterScope("this-installation", "current") if verified else None
+    monkeypatch.setattr("server.service_installation._verify_service", lambda profile: scope)
+    async with main.app.router.lifespan_context(main.app):
+        assert (await http.get("/ready")).status_code == 200
+        for name in ("alpha", "beta"):
+            response = await http.get(f"/apps/{name}/")
+            if prior_service and verified:
+                assert response.status_code == 200 and response.text == name
+            else:
+                assert response.status_code == 409
+    source = sqlite3.connect(settings.db_path)
+    try:
+        if prior_service and verified:
+            require_retired_application_writers(source, owner, runtime)
+        else:
+            with pytest.raises(ValueError, match="exit"):
+                require_retired_application_writers(source, owner, runtime)
+    finally:
+        source.close()
+
+
+@pytest.mark.parametrize("record", ["blocked.json", "retired.json"])
+async def test_unreadable_application_evidence_only_blocks_its_owner(existing_apps, record):
+    from server.app_writers import save_writer_record, writer_directory
+    from server.db.portability import require_retired_application_writers
+
+    owner, runtime, http = existing_apps
+    save_writer_record(runtime / "coverage.json", {"handles": True})
+    broken = writer_directory(runtime, "alpha", "") / record
+    broken.mkdir(parents=True)
+    async with main.app.router.lifespan_context(main.app):
+        assert (await http.get("/ready")).status_code == 200
+        assert (await http.get("/apps/beta/")).text == "beta"
+        detail = await http.get("/api/applications/alpha")
+        assert detail.status_code == 200 and detail.json()["writer_exit_unconfirmed"]
+        assert (await http.get("/apps/alpha/")).status_code == 409
+        build = await http.post("/api/applications/alpha/build", json={"prompt": "Change page"})
+        assert build.status_code == 409 and "exit" in build.json()["detail"]
+    assert broken.is_dir()
+    source = sqlite3.connect(settings.db_path)
+    try:
+        with pytest.raises(ValueError, match="alpha.*exit"):
+            require_retired_application_writers(source, owner, runtime)
+    finally:
+        source.close()
+
+
+@pytest.mark.parametrize("temporary", ["blocked.tmp", "retired.tmp"])
+async def test_first_upgrade_isolates_failed_evidence_writes_and_preserves_export_hold(existing_apps, temporary):
+    from server.app_writers import writer_directory
+    from server.db.portability import require_retired_application_writers
+
+    owner, runtime, http = existing_apps
+    directory = writer_directory(runtime, "alpha", "")
+    broken = directory / temporary
+    broken.mkdir(parents=True)
+    receipt = directory / "retired.json"
+    if temporary == "retired.tmp":
+        # A receipt for an execution no longer in the database needs pruning.
+        receipt.write_text('{"old": true}')
+    main.app.state.confirm_app_writers_exited = frozenset({"beta"})
+    async with main.app.router.lifespan_context(main.app):
+        assert (await http.get("/ready")).status_code == 200
+        assert (await http.get("/apps/beta/")).text == "beta"
+        assert (await http.get("/api/applications/alpha")).json()["writer_exit_unconfirmed"]
+        assert (await http.get("/apps/alpha/")).status_code == 409
+        assert (await http.post("/api/applications/alpha/build", json={"prompt": "Change page"})).status_code == 409
+    if temporary == "retired.tmp":
+        assert receipt.read_text() == '{"old": true}'
+    broken.rmdir()
+    # Repairing the filesystem alone cannot prove the previous writer stopped.
+    source = sqlite3.connect(settings.db_path)
+    try:
+        with pytest.raises(ValueError, match="alpha.*exit"):
+            require_retired_application_writers(source, owner, runtime)
+    finally:
+        source.close()
+
+
+@pytest.mark.parametrize("confirm", [True, False])
+async def test_lifespan_checks_writers_before_background_interruption_and_blocks_cold_start(service, tmp_path, confirm):
+    from server.app_backends import BackendCapacityError
+    from server.cli import build_parser
+
+    db = Database(settings.db_path)
+    await db.initialize()
+    user, _ = await create_account(db, extra_roots=[tmp_path])
+    code = tmp_path / "old-app"
+    code.mkdir()
+    (code / "index.html").touch()
+    await db.save_session("old", "old", str(code), "now", origin="application", user_id=user["id"])
+    await db.save_application(app_id="old-app", name="Old", session_id="old", user_id=user["id"],
+                              app_dir=str(code), created_at="now", updated_at="now", status="ready")
+    await db.create_bg_task("legacy", "old", "true", None, str(code), "now")
+    await db.close()
+
+    if confirm:
+        args = build_parser().parse_args(["serve", "--confirm-app-writers-exited", "old-app"])
+        main.app.state.confirm_app_writers_exited = frozenset(args.confirm_app_writers_exited)
+    async with main.app.router.lifespan_context(main.app):
+        row = await main.application_manager.get_application("old-app")
+        assert main.application_manager.presentation(row)["writer_exit_unconfirmed"] is not confirm
+        assert (await service.db.get_bg_task("legacy"))["status"] == "interrupted"
+        if not confirm:
+            with pytest.raises(BackendCapacityError, match="exit"):
+                await main.backend_supervisor.ensure_running("old-app", str(code))
+            await main.backend_supervisor.stop("old-app")
+        assert not main.app.state.confirm_app_writers_exited
+
+
 @pytest.mark.parametrize("collision", ["dotenv", "renamed-dotenv", "directory", "sidecar"])
 async def test_metrics_cannot_take_configuration_or_future_directories(service, tmp_path, monkeypatch, collision):
     from server import monitor
@@ -487,3 +632,87 @@ async def test_wiki_config_with_an_unresolvable_host_antigravity_home(service, t
     else:
         assert response.status_code == 200, response.text
         assert response.json() == initial.json()
+
+
+@pytest.mark.parametrize("abort", [False, True])
+async def test_managed_cli_confirms_only_the_serving_startup(service, tmp_path, monkeypatch, capsys, abort):
+    import subprocess
+    import sys
+
+    from server import cli
+    from server.applications import ApplicationManager
+
+    db = Database(settings.db_path)
+    await db.initialize()
+    user, _ = await create_account(db, extra_roots=[tmp_path])
+    code = tmp_path / "legacy"
+    code.mkdir()
+    (code / "index.html").touch()
+    await db.save_application(app_id="legacy", name="Legacy", user_id=user["id"], app_dir=str(code),
+                              created_at="now", updated_at="now", status="ready")
+    await db.close()
+    unit = "octopus-confirm-test.service"
+    configure_service(settings, unit=unit, manager="user")
+    monkeypatch.setattr("server.service_installation._verify_service", lambda profile: None)
+    monkeypatch.setattr(sys, "argv", ["octopus", "serve", "--confirm-app-writers-exited", "legacy"])
+    loop = asyncio.get_running_loop()
+    starting = asyncio.Event()
+    run = subprocess.run
+
+    def systemctl(command, **kwargs):
+        if command[:2] != ["systemctl", "--user"]:
+            return run(command, **kwargs)
+        assert command[-1] == unit
+        if "show" in command:
+            return subprocess.CompletedProcess(command, 0, stdout="MainPID=0\nActiveState=inactive\nJob=\n")
+        assert "start" in command
+        loop.call_soon_threadsafe(starting.set)
+        return subprocess.CompletedProcess(command, 0)
+
+    def serve():
+        try:
+            cli.main()
+        except SystemExit as error:
+            return error.code
+        return 0
+
+    monkeypatch.setattr(subprocess, "run", systemctl)
+    if abort:
+        async def fail_before_bg_recovery():
+            raise RuntimeError("BG recovery unavailable")
+
+        monkeypatch.setattr(main.bg_task_manager, "start", fail_before_bg_recovery)
+    task = asyncio.create_task(asyncio.to_thread(serve))
+    task.add_done_callback(lambda _: starting.set())
+    await asyncio.wait_for(starting.wait(), 5)
+    if task.done():
+        assert task.result() == 0, capsys.readouterr().err
+    if abort:
+        with pytest.raises(RuntimeError, match="BG recovery unavailable"):
+            async with main.app.router.lifespan_context(main.app):
+                pytest.fail("unrecovered service became ready")
+        assert await asyncio.wait_for(task, 5) == 78
+        assert "Confirmed application" not in capsys.readouterr().out
+        return
+    async with main.app.router.lifespan_context(main.app):
+        assert await asyncio.wait_for(task, 5) == 0
+        row = await main.application_manager.get_application("legacy")
+        assert not main.application_manager.presentation(row)["writer_exit_unconfirmed"]
+        assert "legacy" in capsys.readouterr().out
+
+    # A later invocation on this same boot must not inherit CLI consent.
+    (tmp_path / "service.db.runtime" / "coverage.json").unlink()
+    owner = InstallationOwner(settings)
+    owner.acquire()
+    db = Database(settings.db_path)
+    apps = ApplicationManager()
+    try:
+        await db.initialize()
+        confirmation = owner.startup_confirmation()
+        assert not confirmation
+        await apps.recover_startup(SessionManager(), db, confirm=confirmation)
+        assert apps.presentation(await apps.get_application("legacy"))["writer_exit_unconfirmed"]
+    finally:
+        apps.shutdown()
+        await db.close()
+        owner.close()

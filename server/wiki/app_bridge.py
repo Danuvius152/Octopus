@@ -103,6 +103,7 @@ class AppMutation:
     async def forward(self, use: Any, request: Any) -> Any:
         """Own dispatch, receipt interpretation and the original client transfer."""
         self.use = use
+        use.protected = True
         self._settled = False
         client: httpx.AsyncClient | None = None
 

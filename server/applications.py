@@ -20,15 +20,18 @@ completion observer as requests from the application view.
 from __future__ import annotations
 
 import asyncio
+import getpass
 import hashlib
 import hmac
 import logging
 import os
 import re
 import shutil
+import stat
 import uuid
-from collections.abc import Awaitable, Callable
-from dataclasses import replace
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, contextmanager
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -36,27 +39,52 @@ from weakref import WeakValueDictionary
 
 from .agent_configuration import AgentConfigurationError
 from .aio import complete_cleanup
+from .app_writers import (
+    EXIT_MESSAGE,
+    WriterRecovery,
+    pending_legacy_apps,
+    read_writer_record,
+    save_writer_record,
+    writer_directory,
+)
 from .application_resources import (
     ApplicationResource,
+    BuildDirectory,
+    BuildRefused,
     application_resources,
     removal_order,
 )
 from .application_resources import data_dir_for as data_dir_for
 from .application_resources import runtime_dir_for as runtime_dir_for
+from .application_static import (
+    discover_icon_src,
+    entry_available,
+    entry_icon_src,
+    resolve_static_path,
+    resolve_within,
+)
 from .config import settings
 from .crypto import is_sha256_hexdigest
-from .db.applications import ApplicationNameConflict, ApplicationVisibilityField
+from .db.applications import (
+    ApplicationNameConflict,
+    ApplicationVisibilityField,
+    BuildAdmission,
+)
 from .db.base import DatabaseBusy, DatabaseLockAdmission, DatabaseLockAdmissionClosed
+from .db.sessions import ApplicationEntryChanged, ApplicationEntryCheck
 from .diagnostics import exception_diagnostic
+from .execution_identity import boot_identity
 from .fork_git import application_git_pending
+from .knowledge import RequestRef
 from .models import TurnOutcome
-from .monitor.files import check_public_file, is_metrics_file, overlaps_metrics
+from .monitor.files import overlaps_metrics
 from .sessions.runtime_types import SessionAdmissionClosed
 from .sessions.submission import RequestCompletion
 from .workspace import paths_for
 
 if TYPE_CHECKING:
     from .database import Database
+    from .service_scope import GitWriterScope
     from .session_manager import SessionManager
     from .sessions.base import Session
 
@@ -200,132 +228,136 @@ def is_safe_relative_path(rel_path: str) -> bool:
     if not rel_path or "\x00" in rel_path or os.path.isabs(rel_path) or rel_path.startswith("/"):
         return False
     parts = PurePosixPath(rel_path).parts
-    return bool(parts) and ".." not in parts
+    return bool(parts) and ".." not in parts and ".git" not in parts
 
 
-def resolve_within(app_dir: str, rel_path: str) -> str | None:
-    """Resolve an app path, returning None for NUL bytes or an escape.
+_MAX_DEP_HASH_BYTES = 256 * 1024
+_DEP_MANIFEST_NAMES = frozenset({
+    "install.sh",
+    "start.sh",
+    "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+    "requirements.txt",
+    "requirements-dev.txt",
+    "pyproject.toml",
+    "uv.lock",
+    "poetry.lock",
+    "Pipfile",
+    "Pipfile.lock",
+    "Cargo.toml",
+    "Cargo.lock",
+    "go.mod",
+    "go.sum",
+    "Gemfile",
+    "Gemfile.lock",
+    "composer.json",
+    "composer.lock",
+    "environment.yml",
+    "setup.py",
+    "setup.cfg",
+})
 
-    Leading slashes are app-relative. Check containment after resolving
-    parent components and symlinks. The static-file route uses 404 for
-    paths that cannot be resolved inside the app.
+_DepFingerprint = bytes | None
+
+
+def _dependency_snapshot(app_dir: str) -> _DepFingerprint:
+    """Stream the source tree into a fixed-size install fingerprint.
+
+    Include link targets without descending into linked directories.
+    Use SHA-256 on backend scripts and common dependency manifests (ignoring
+    mtime when hashed) and `(rel, size, mode, mtime_ns)` on other files so
+    pure Q&A, failed, or cancelled turns keep `install.sh` cached.
     """
-    if "\x00" in rel_path:
-        return None
-    base = os.path.realpath(app_dir)
-    target = os.path.realpath(os.path.join(base, rel_path.lstrip("/")))
-    if target != base and os.path.commonpath([base, target]) != base:
-        return None
-    return target
+    def unavailable(error: OSError) -> None:
+        # A partial walk cannot establish that the install inputs are unchanged.
+        raise error
 
-
-def is_static_file(resolved: str) -> bool:
-    """Use the same visibility rule for serving, build status and icon discovery."""
-    return os.path.isfile(resolved) and not is_metrics_file(Path(resolved))
-
-
-# Icon discovery (feature request: "let an Application supply its own icon").
-#
-# Two sources, because neither alone covers how apps actually ship a logo:
-# a conventional file at the root (what `compose_build_prompt` now asks agents
-# to write), and the `<link rel="icon">` the app already declares in its own
-# entry point. Real apps overwhelmingly do the second — one points at a file in
-# a subdirectory, another inlines a `data:` SVG — and a convention-only
-# implementation would light up neither.
-_ICON_CANDIDATES = (
-    "icon.svg",
-    "icon.png",
-    "favicon.svg",
-    "favicon.png",
-    "apple-touch-icon.png",
-    "favicon.ico",
-)
-
-# A file this big isn't a sidebar icon. Skipping it keeps a stray large asset
-# from being fetched on every render.
-_MAX_ICON_BYTES = 512 * 1024
-
-# A `data:` icon is stored inline on the row and shipped in every API response,
-# so it has to stay small. A real inline SVG favicon is well under a kilobyte.
-_MAX_DATA_ICON_CHARS = 64 * 1024
-
-_ICON_LINK_RE = re.compile(
-    r"""<link\b[^>]*\brel\s*=\s*["'][^"']*\bicon\b[^"']*["'][^>]*>""",
-    re.IGNORECASE,
-)
-# Capture the opening quote and stop only at the MATCHING one: a data: URI
-# routinely contains the other quote character (`<svg xmlns='…'>` inside a
-# double-quoted href), and a naive [^"']+ truncates it mid-payload.
-_HREF_RE = re.compile(r"""\bhref\s*=\s*(["'])(.*?)\1""", re.IGNORECASE | re.DOTALL)
-
-
-def _usable_icon_file(app_dir: str, rel_path: str) -> str | None:
-    """`rel_path` if it's a sane icon file inside `app_dir`, else None.
-
-    Goes through `resolve_within`, so `..` and symlinks pointing outside are
-    rejected exactly as they are for the static route — an icon is just another
-    file the app asked us to serve.
-    """
-    target = resolve_within(app_dir, rel_path)
-    if target is None or not is_static_file(target):
-        return None
+    snapshot = hashlib.sha256()
     try:
-        if os.path.getsize(target) > _MAX_ICON_BYTES:
-            logger.info("icon candidate %s is too large; skipping", rel_path)
-            return None
+        for dirpath, dirnames, filenames in os.walk(app_dir, followlinks=False, onerror=unavailable):
+            dirnames[:] = sorted(d for d in dirnames if d != ".git")
+            links = [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]
+            for name in sorted(filenames + links):
+                full = os.path.join(dirpath, name)
+                rel = os.path.relpath(full, app_dir)
+                st = os.lstat(full)
+                digest: str | None = None
+                if stat.S_ISLNK(st.st_mode):
+                    digest = hashlib.sha256(os.fsencode(os.readlink(full))).hexdigest()
+                elif (name in _DEP_MANIFEST_NAMES and stat.S_ISREG(st.st_mode)
+                        and st.st_size <= _MAX_DEP_HASH_BYTES):
+                    hasher = hashlib.sha256()
+                    with open(full, "rb") as fh:
+                        while chunk := fh.read(65536):
+                            hasher.update(chunk)
+                    digest = hasher.hexdigest()
+                snapshot.update(os.fsencode(rel) + b"\0")
+                stamp = digest if digest is not None else str(st.st_mtime_ns)
+                snapshot.update(f"{st.st_size}:{st.st_mode}:{stamp}\0".encode())
     except OSError:
         return None
-    return rel_path.lstrip("/")
+    return snapshot.digest()
 
 
-def discover_icon_src(app_dir: str, entrypoint: str) -> str | None:
-    """What the UI should put in an `<img src>` for this app, or None.
+def _is_preparation_failure(row: dict[str, Any]) -> bool:
+    error = row.get("error") or ""
+    return row.get("status") == STATUS_FAILED and (
+        error.startswith("failed to prepare the build session:")
+        or error.startswith("Build admission is unconfirmed")
+        or error.startswith("Build input was accepted")
+    )
 
-    Returns either a path relative to the app directory (served through
-    `/apps/{id}/…`) or a `data:` URI to use verbatim. Server-owned: callers
-    never pass this in, so a rebuild can refresh it and a deleted icon clears
-    it, without ever touching the emoji a user typed.
-    """
-    for candidate in _ICON_CANDIDATES:
-        found = _usable_icon_file(app_dir, candidate)
-        if found:
-            return found
 
-    # Fall back to whatever the page itself declares.
-    entry = resolve_within(app_dir, entrypoint)
-    if entry is None or not is_static_file(entry):
-        return None
-    try:
-        # The link lives in <head>; no need to read a large document.
-        with open(entry, encoding="utf-8", errors="replace") as fh:
-            check_public_file(Path(entry), fh.fileno())
-            head = fh.read(64 * 1024)
-    except OSError:
-        return None
+@dataclass
+class _AppWriteLease:
+    app_id: str
+    app_dir: str
+    user_id: str | None
+    root_work_id: str | None
+    caller: RequestRef | None
+    # The last writer to retire may be a child process, long after its
+    # parent released the execution holder. Keep queues with the pause.
+    sessions: dict[str, Session] = field(default_factory=dict)
+    released: asyncio.Event = field(default_factory=asyncio.Event)
+    pause_token: object = None
+    dep_fingerprint: _DepFingerprint = None
+    holders: set[_AppWriteHolder] = field(default_factory=set)
+    paused: bool = False
+    releasing: bool = False
 
-    for tag in _ICON_LINK_RE.findall(head):
-        match = _HREF_RE.search(tag)
-        if not match:
-            continue
-        href = match.group(2).strip()
-        if not href:
-            continue
-        low = href.lower()
-        if low.startswith("data:"):
-            # Inline SVG/PNG favicons are common and are the app's real mark.
-            # Rendered through <img src>, so scripts inside an SVG don't run.
-            if not low.startswith("data:image/"):
-                continue
-            if len(href) > _MAX_DATA_ICON_CHARS:
-                logger.info("inline icon for %s is too large; skipping", app_dir)
-                continue
-            return href
-        if "://" in low or low.startswith("//"):
-            continue  # remote icon: not ours to serve, and not always reachable
-        found = _usable_icon_file(app_dir, href.split("?")[0].split("#")[0])
-        if found:
-            return found
-    return None
+
+@dataclass(eq=False)
+class _AppWriteHolder:
+    lease: _AppWriteLease
+    session_id: str
+    request_id: str
+    work_id: str | None
+    is_root: bool
+    released: bool = False
+
+
+@dataclass
+class _AppWriteWaiter:
+    app_id: str
+    session_id: str
+    request_id: str
+    work_id: str | None
+    session: Session
+
+
+@dataclass
+class _PendingBackendHandoff:
+    app_id: str
+    app_dir: str
+    user_id: str | None
+    pause_token: object
+    dep_fingerprint: _DepFingerprint
+    sessions: dict[str, Session]
+    reopening: bool = False
 
 
 class ApplicationManager:
@@ -339,6 +371,9 @@ class ApplicationManager:
         # Projection writers and finite application effects share per-App
         # coordination. No result or application status is copied into this map.
         self._build_updates: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        # At most one entry observation per App under _build_updates.
+        # A later writer can finish while this observation waits for SQLite.
+        self._entry_observations: set[str] = set()
         # One notification owner per App. It rereads after subscribers return,
         # so a slow or reentrant subscriber cannot finish on an obsolete row.
         self._publications: dict[str, asyncio.Task[None]] = {}
@@ -349,20 +384,129 @@ class ApplicationManager:
         # Allocation commits a row before releasing this lock; deletion keeps
         # the row's resource claim until all removals and row deletion finish.
         self._resource_updates = asyncio.Lock()
+        # Cross-session write serialization per persistent App id.
+        self._write_leases: dict[str, _AppWriteLease] = {}
+        self._write_admissions: dict[str, dict[RequestRef, Session]] = {}
+        self._write_waiters: dict[str, list[_AppWriteWaiter]] = {}
+        self._pending_handoffs: dict[str, _PendingBackendHandoff] = {}
+
+    async def recover_startup(
+        self, session_mgr: SessionManager, db: Database, *, confirm: frozenset[str] = frozenset(),
+        previous_writers_retired: bool = False, git_writer_scope: GitWriterScope | None = None,
+        legacy_service: bool = False,
+    ) -> None:
+        """Called under the installation lock, before any producer or recovery delivery."""
+        runtime = db.installation_runtime
+        coverage = runtime / "coverage.json" if runtime is not None else None
+        record = read_writer_record(coverage) if coverage else None
+        previous = record or {}
+        upgrading = coverage is not None and previous.get("handles") is not True
+        # Only a pre-handle service already bound to these resources and a
+        # verified empty unit can account for untracked legacy processes.
+        legacy_retired = legacy_service and record is None and git_writer_scope is not None
+        outstanding = pending_legacy_apps(previous)
+        deferred = []
+        pending = {}
+        for row in await db.load_applications(include_archived=True):
+            app_id = row["id"]
+            if row.get("deletion") is not None:
+                from .app_backends import backend_supervisor
+
+                backend_supervisor.close_application(app_id)
+            recovery = WriterRecovery(app_id, writer_directory(runtime, app_id, row["app_dir"]))
+            ids, executions, tasks = await db.application_writer_facts(app_id)
+            needs_legacy_check = (upgrading and not legacy_retired) or app_id in outstanding
+            recovery.capture(row["app_dir"], executions, tasks, upgrading=needs_legacy_check,
+                             coverage=previous, scope=git_writer_scope)
+            if needs_legacy_check and recovery.inaccessible:
+                deferred.append(app_id)
+            pending[app_id] = recovery, ids
+            if app_id in confirm:
+                recovery.require_access()
+                if recovery.live:
+                    raise ValueError(f"Application {app_id} still has live writers: {sorted(recovery.live)}")
+        if confirm - pending.keys():
+            raise ValueError("Unknown application in --confirm-app-writers-exited")
+        # Keep any legacy holds whose App marker could not be read or saved across
+        # classification of old inputs and background tasks.
+        handles: dict[str, Any] = {"handles": True}
+        pending_scopes = {app_id: recovery.pending_scopes for app_id, (recovery, _) in pending.items()
+                          if recovery.pending_scopes}
+        if pending_scopes:
+            handles["pending_scopes"] = pending_scopes
+        if deferred:
+            handles.update(pending_legacy=deferred, boot_id=boot_identity())
+        if coverage is not None and upgrading:
+            save_writer_record(coverage, handles)
+        await session_mgr.initialize(db, previous_writers_retired=previous_writers_retired,
+                                     git_writer_scope=git_writer_scope, defer_copy_delivery=True)
+        db.blocked_app_writers.clear()
+        db.retired_app_inputs.clear()
+        for app_id, (recovery, ids) in pending.items():
+            if recovery.inaccessible:
+                continue
+            git_pending = await application_git_pending(db, app_id, ids)
+            if git_pending and app_id in confirm:
+                raise ValueError(f"Application {app_id} still requires Git retirement")
+            if git_pending:
+                recovery.unresolved.add("git")
+                recovery.save_marker()
+            else:
+                recovery.unresolved.discard("git")
+        self.bind(session_mgr, db)
+        for app_id, (recovery, _) in pending.items():
+            if recovery.unresolved and app_id not in confirm:
+                db.blocked_app_writers.add(app_id)
+                continue
+            if app_id in confirm:
+                resources = sorted(recovery.unresolved)
+                recovery.record_retirement(confirmed=True)
+                recovery.require_access()
+                pending_scopes.pop(app_id, None)
+            db.retired_app_inputs.update(recovery.retired)
+            current = await db.get_application(app_id)
+            if current and current["deletion"] is None:
+                if current["status"] == STATUS_BUILDING:
+                    check = self._check_retired_entry(current)
+                    await db.recover_application_build(
+                        current, built=check.built, icon_src=check.icon_src, now=check.updated_at,
+                    )
+                else:
+                    await self.recheck_application_entry(app_id)
+            recovery.finish()
+            if app_id in confirm:
+                logger.warning("App writer exit confirmed app=%s operator=%s time=%s resources=%s",
+                               app_id, getpass.getuser(), _now(), resources)
+        if coverage is not None:
+            save_writer_record(coverage, {**handles, "generation": session_mgr._dispatch_generation,
+                                          "scope": vars(git_writer_scope) if git_writer_scope else None})
 
     def bind(self, session_mgr: SessionManager, db: Database) -> None:
         if self._shutdown_builds and (self.db is not db or self.session_mgr is not session_mgr):
             raise RuntimeError("Application shutdown still owns unconfirmed build projections")
+        from .bg_tasks import bg_task_manager
+        from .delegations import delegation_manager
+
         self.session_mgr = session_mgr
         self.db = db
+        session_mgr._application_manager = self
         db.add_close_hook(self._join_deletions)
         session_mgr.on_broadcast(self.BROADCAST_KEY, self._on_broadcast, required=False)
         session_mgr.on_request_complete(self.BROADCAST_KEY, self._on_completion)
+        bg_task_manager.on_work_retired(self.BROADCAST_KEY, self._on_work_retired)
+        delegation_manager.on_work_retired(self.BROADCAST_KEY, self._on_work_retired)
 
     def shutdown(self) -> None:
+        from .bg_tasks import bg_task_manager
+        from .delegations import delegation_manager
+
         if self.session_mgr is not None:
+            if self.session_mgr._application_manager is self:
+                self.session_mgr._application_manager = None
             self.session_mgr.remove_broadcast(self.BROADCAST_KEY)
             self.session_mgr.remove_request_complete(self.BROADCAST_KEY)
+        bg_task_manager.remove_work_retired(self.BROADCAST_KEY)
+        delegation_manager.remove_work_retired(self.BROADCAST_KEY)
 
     def _require_db(self) -> Database:
         if self.db is None:
@@ -374,14 +518,22 @@ class ApplicationManager:
         if tasks:
             await asyncio.gather(*(asyncio.shield(task) for task in tasks), return_exceptions=True)
 
-    @staticmethod
-    def require_writable(row: dict[str, Any]) -> None:
+    def require_writer_exit(self, app_id: str) -> None:
+        if self.db and app_id in self.db.blocked_app_writers:
+            raise ApplicationError(EXIT_MESSAGE, status_code=409)
+
+    def require_writable(self, row: dict[str, Any]) -> None:
+        self.require_writer_exit(row["id"])
+        self._require_not_deleting(row)
+
+    def _require_not_deleting(self, row: dict[str, Any]) -> None:
         if row.get("deletion") is not None:
             raise ApplicationError("Application deletion is unfinished; retry deletion", status_code=409)
 
     async def run_effect[T](
         self, app_id: str, user_id: str | None, operation: Callable[[], Awaitable[T]], *,
         after_commit: Callable[[T], Awaitable[None]] | None = None,
+        entry_correction: bool = False,
     ) -> T:
         """Order a new effect against deletion; retain its actual exit owner."""
         from .users import owner_is_available
@@ -397,7 +549,10 @@ class ApplicationManager:
                 raise ApplicationError("Application deletion is unfinished; retry deletion", status_code=409)
             async with self._build_updates.setdefault(app_id, asyncio.Lock()):
                 row = await self.get_application(app_id, user_id)
-                self.require_writable(row)
+                if entry_correction:
+                    self._require_not_deleting(row)
+                else:
+                    self.require_writable(row)
                 if app_id in self._deletions:
                     raise ApplicationError("Application deletion is unfinished; retry deletion", status_code=409)
                 if row.get("user_id") != user_id or not await owner_is_available(self._require_db(), user_id):
@@ -471,15 +626,17 @@ class ApplicationManager:
         include_archived: bool = False,
         only_archived: bool = False,
         user_id: str | None = None,
+        include_latest_build: bool = False,
     ) -> list[dict[str, Any]]:
         return await self._require_db().load_applications(
             include_archived=include_archived,
             only_archived=only_archived,
             user_id=user_id,
+            include_latest_build=include_latest_build,
         )
 
     async def get_application(
-        self, app_id: str, user_id: str | None = None
+        self, app_id: str, user_id: str | None = None, *, include_latest_build: bool = False,
     ) -> dict[str, Any]:
         """One application, or a 404 — which is also the answer for one that
         belongs to another account (multi-tenancy.md §5).
@@ -488,15 +645,21 @@ class ApplicationManager:
         here is what scopes them all; a method that forgot would be a method
         that does not read its own row.
         """
-        row = await self._require_db().get_application(app_id, user_id)
+        row = await self._require_db().get_application(
+            app_id, user_id, include_latest_build=include_latest_build,
+        )
         if row is None:
             raise ApplicationError("Application not found", status_code=404)
         return row
 
     # ----------------------------------------------------------------- create
 
-    async def _read_created_application(self, app_id: str) -> dict[str, Any]:
-        row = await self._require_db().get_application(app_id)
+    async def _read_created_application(
+        self, app_id: str, *, include_latest_build: bool = False,
+    ) -> dict[str, Any]:
+        row = await self._require_db().get_application(
+            app_id, include_latest_build=include_latest_build,
+        )
         if row is None:
             raise ApplicationDeletedDuringCreation(app_id)
         return row
@@ -552,19 +715,26 @@ class ApplicationManager:
             try:
                 async with self.session_mgr.agent_operation(agent_id, creates_session=False):
                     async with self._build_updates.setdefault(row["id"], asyncio.Lock()):
-                        current = await self._read_created_application(row["id"])
+                        current = await self._read_created_application(row["id"], include_latest_build=True)
                         self.require_writable(current)
-                        if current["session_id"] != session.id:
-                            raise ApplicationError("Application builder changed during creation", status_code=409)
-                    prompt = self.compose_build_prompt(
-                        name=row["name"], description=row["description"], app_dir=row["app_dir"],
-                        entrypoint=row["entrypoint"], instructions=instructions,
-                    )
+                        if current["session_id"] != session.id or any(
+                            current[key] != row[key] for key in ("user_id", "agent_id", "app_dir")
+                        ):
+                            return current  # Another binding now owns the project.
+                        _, directory = await self._require_build_project(current, session)
+                        initialize = not await self._require_db().session_has_inputs(session.id)
+                        with os.scandir(current["app_dir"]) as files:
+                            initialize = initialize and next(files, None) is None
+                        build = self._build_admission(current, session, directory, initialize=initialize)
+                        if initialize:
+                            prompt = self.compose_build_prompt(current, instructions)
+                        else:
+                            prompt = self.compose_change_prompt(current, f"{current['description']}\n{instructions}".strip())
                     # This exact identity can confirm acceptance after a lost
                     # waiter response. Absence never proves an unsent command.
                     handed_off = True
                     receipt = await self.session_mgr.start_message(
-                        session.id, prompt, source="application", request_id=request_id, delivery_id=request_id,
+                        session.id, prompt, source="application", request_id=request_id, delivery_id=request_id, build=build,
                     )
                     if not receipt.accepted:
                         handed_off = False
@@ -574,10 +744,12 @@ class ApplicationManager:
             except Exception as error:
                 row = await self._fail_creation(
                     row["id"], session, error, request_id=request_id,
-                    known_unaccepted=not handed_off or isinstance(error, (SessionAdmissionClosed, AgentConfigurationError)),
+                    known_unaccepted=not handed_off or isinstance(
+                        error, (SessionAdmissionClosed, AgentConfigurationError, BuildRefused),
+                    ),
                 )
                 await self._publish_creation("application_updated", row)
-        return await self._read_created_application(row["id"])
+        return await self._read_created_application(row["id"], include_latest_build=True)
 
     async def _prepare_application(
         self, *, name: str, description: str, agent_id: str, icon: str | None, entrypoint: str,
@@ -678,6 +850,10 @@ class ApplicationManager:
             row = await self._read_created_application(app_id)
             if row.get("deletion") is not None or session is not None and row["session_id"] not in {None, session.id}:
                 return row
+            if request_id is not None and row["session_id"] is None:
+                # Only preparation can still own an unbound session. After
+                # notification the original binding has already been removed.
+                return row
             if row["status"] != STATUS_BUILDING:
                 return row  # A committed completion already owns this result.
             message = f"failed to prepare the build session: {error}"
@@ -736,6 +912,55 @@ class ApplicationManager:
 
     # ------------------------------------------------------------------ build
 
+    async def _require_build_project(
+        self, row: dict[str, Any], session: Session | None,
+    ) -> tuple[dict[str, Any], BuildDirectory]:
+        """Validate the registered family and builder before creating or addressing a session."""
+        from .users import owner_is_available
+
+        db = self._require_db()
+        owner, agent_id, app_dir = row["user_id"], row["agent_id"], row["app_dir"]
+        if not await owner_is_available(db, owner):
+            raise ApplicationError("Application owner is unavailable", status_code=409)
+        agent = await db.get_live_agent_configuration(agent_id, owner) if agent_id else None
+        if agent is None or agent["deletion_pending"]:
+            raise ApplicationError("The original build agent is missing or archived", status_code=409)
+        async with self._resource_updates:
+            try:
+                directory = BuildDirectory(app_dir, os.stat(app_dir))
+            except OSError as error:
+                raise ApplicationError(f"Application directory unavailable: {app_dir}: {error}", status_code=409) from error
+            await self._require_exclusive_resources(row["id"], app_dir, owner)
+            if not os.path.isdir(app_dir):
+                raise ApplicationError(f"Application directory missing or not a directory: {app_dir}", status_code=409)
+            if not os.access(app_dir, os.R_OK | os.W_OK | os.X_OK):
+                raise ApplicationError(f"Application directory is not readable and writable: {app_dir}", status_code=409)
+        sid = row["session_id"]
+        stored = await db.load_session_for_restore(sid) if sid else None
+        if stored is not None:
+            if (stored["user_id"] != owner or stored["agent_id"] != agent_id
+                    or stored["app_id"] not in (None, row["id"]) or stored["origin"] != "application"):
+                raise ApplicationError("Stored build session belongs to another application or agent", status_code=409)
+            if os.path.realpath(stored["working_dir"]) != os.path.realpath(app_dir):
+                raise ApplicationError("Stored build session working directory differs from the project", status_code=409)
+        if session is not None:
+            if (stored is None or stored["archived"] or session.id != sid or session.user_id != owner
+                    or session.agent_id != agent_id or session.app_id not in (None, row["id"])
+                    or session.origin != "application"):
+                raise ApplicationError("Build session is unavailable or its binding changed", status_code=409)
+            if os.path.realpath(session.working_dir) != os.path.realpath(app_dir):
+                raise ApplicationError("Build session working directory differs from the project", status_code=409)
+        return agent, directory
+
+    @staticmethod
+    def _build_admission(
+        row: dict[str, Any], session: Session, directory: BuildDirectory, *, initialize: bool = False,
+    ) -> BuildAdmission:
+        return BuildAdmission(
+            row["id"], row["user_id"], row["agent_id"], directory, session.working_dir,
+            row["name"], row["entrypoint"], initialize,
+        )
+
     async def request_build(
         self, app_id: str, prompt: str, user_id: str | None = None
     ) -> dict[str, Any]:
@@ -747,7 +972,7 @@ class ApplicationManager:
         try:
             async with self._build_updates.setdefault(app_id, asyncio.Lock()):
                 return await self._admit_build(app_id, prompt, user_id)
-        except (SessionAdmissionClosed, AgentConfigurationError) as error:
+        except (SessionAdmissionClosed, AgentConfigurationError, BuildRefused) as error:
             failed = True
             raise ApplicationError(f"The build did not start: {error}", status_code=409) from error
         except BaseException:
@@ -756,7 +981,9 @@ class ApplicationManager:
         finally:
             async def publish() -> None:
                 try:
-                    row = await self._require_db().get_application(app_id, user_id)
+                    row = await self._require_db().get_application(
+                        app_id, user_id, include_latest_build=True,
+                    )
                     if row is not None:
                         await self._broadcast_application("application_updated", row)
                 except Exception as cleanup_error:
@@ -775,10 +1002,7 @@ class ApplicationManager:
     async def _admit_build(
         self, app_id: str, prompt: str, user_id: str | None,
     ) -> dict[str, Any]:
-        """Run another build turn — "make the header sticky", "add a dark
-        mode". Reuses the build session so the agent keeps its context; if that
-        session is gone (deleted), a fresh one is opened under the same agent
-        and given the full brief again."""
+        """Iterate always maintains the registered project, with or without prior chat."""
         db = self._require_db()
         if self.session_mgr is None:
             raise ApplicationError("ApplicationManager not bound", status_code=500)
@@ -790,18 +1014,10 @@ class ApplicationManager:
             raise ApplicationError("prompt must be a non-empty string")
 
         session_id = row["session_id"]
-        session = (
-            self.session_mgr.get_session(session_id) if session_id else None
-        )
+        session = self.session_mgr.get_session(session_id) if session_id else None
+        agent, directory = await self._require_build_project(row, session)
         if session is None:
             agent_id = row["agent_id"]
-            agent = await db.get_agent(agent_id, row["user_id"]) if agent_id else None
-            if agent is None:
-                raise ApplicationError(
-                    "This application's agent is gone — pick a new one before "
-                    "asking for changes",
-                    status_code=409,
-                )
             if session_id is not None:
                 # A builder archived before attribution was retained still has
                 # this exact relationship; save it before repointing the app.
@@ -814,25 +1030,17 @@ class ApplicationManager:
                 app_id=app_id,
                 backend=(agent.get("backend") or "claude-code"),
             )
+            await self._require_build_project({**row, "session_id": session.id}, session)
+            directory.require_current(session.working_dir)
             await db.update_application(app_id, session_id=session.id)
-            body = self.compose_build_prompt(
-                name=row["name"],
-                description=row["description"],
-                app_dir=row["app_dir"],
-                entrypoint=row["entrypoint"],
-                instructions=prompt,
-            )
-        else:
-            body = self.compose_change_prompt(
-                request=prompt,
-                app_dir=row["app_dir"],
-                entrypoint=row["entrypoint"],
-            )
+        body = self.compose_change_prompt(row, prompt)
 
         async def admit() -> None:
             try:
                 assert self.session_mgr is not None
-                receipt = await self.session_mgr.start_message(session.id, body, source="application")
+                receipt = await self.session_mgr.start_message(
+                    session.id, body, source="application", build=self._build_admission(row, session, directory),
+                )
             except ValueError as exc:
                 raise ApplicationError(f"The build did not start: {exc}", status_code=409) from exc
             if not receipt.accepted:
@@ -840,7 +1048,7 @@ class ApplicationManager:
 
         # Owner admission does not await its publisher or completion consumers.
         await complete_cleanup(admit())
-        return await self.get_application(app_id, user_id)
+        return await self.get_application(app_id, user_id, include_latest_build=True)
 
     # ----------------------------------------------------------------- update
 
@@ -852,7 +1060,7 @@ class ApplicationManager:
         async def update() -> dict[str, Any]:
             return await self._update_application(app_id, **fields)
 
-        updated = await self.run_effect(app_id, row["user_id"], update)
+        updated = await self.run_effect(app_id, row["user_id"], update, entry_correction=fields.keys() == {"entrypoint"})
         await self._broadcast_application("application_updated", updated)
         return updated
 
@@ -860,7 +1068,7 @@ class ApplicationManager:
         """Rename / re-icon / repoint the entrypoint. The directory never
         moves — `app_dir` is the identity of the files on disk."""
         db = self._require_db()
-        row = await self.get_application(app_id)
+        row = await self.get_application(app_id, include_latest_build=True)
         updates: dict[str, Any] = {}
 
         if "name" in fields and fields["name"] is not None:
@@ -874,7 +1082,7 @@ class ApplicationManager:
             updates["icon"] = fields["icon"]
         if "entrypoint" in fields and fields["entrypoint"] is not None:
             ep = str(fields["entrypoint"]).strip()
-            if not is_safe_relative_path(ep):
+            if not is_safe_relative_path(ep) or resolve_static_path(row["app_dir"], ep) is None:
                 raise ApplicationError("entrypoint must be a path inside the app")
             updates["entrypoint"] = ep
 
@@ -890,9 +1098,9 @@ class ApplicationManager:
             ) from error
         # An entrypoint change can flip a failed app to ready (and back), so
         # re-derive rather than trusting the stored status.
-        if "entrypoint" in updates:
+        if "entrypoint" in updates and app_id not in db.blocked_app_writers:
             await self._evaluate({**row, **updates})
-        updated = await db.get_application(app_id)
+        updated = await db.get_application(app_id, include_latest_build=True)
         assert updated is not None  # written immediately above
         return updated
 
@@ -918,6 +1126,9 @@ class ApplicationManager:
             user_id = (await self.get_application(app_id))["user_id"]
 
         async def commit() -> tuple[dict[str, Any], bool]:
+            if app_id in db.blocked_app_writers:
+                await self.get_application(app_id, user_id)
+                self.require_writer_exit(app_id)
             try:
                 result = await db.set_application_visibility(app_id, user_id, field=field, value=value, updated_at=_now())
             except ApplicationNameConflict as error:
@@ -970,6 +1181,7 @@ class ApplicationManager:
         """Take cleanup ownership; cancellation only ends this HTTP wait."""
         async with self._build_updates.setdefault(app_id, asyncio.Lock()):
             row = await self.get_application(app_id, user_id)
+            self.require_writer_exit(app_id)
             state = row.get("deletion")
             if state is not None and state["keep_files"] != keep_files:
                 raise ApplicationError("Deletion already owns a different keep_files choice", status_code=409)
@@ -998,6 +1210,8 @@ class ApplicationManager:
         async with self._build_updates.setdefault(app_id, asyncio.Lock()):
             await db.set_application_deletion(app_id, state)
             backend_supervisor.close_application(app_id)
+            self._pending_handoffs.pop(app_id, None)
+            self._write_waiters.pop(app_id, None)
         session_ids = await db.application_session_ids(app_id)
         try:
             # A preexisting conflict must not advance the original phase or
@@ -1014,6 +1228,12 @@ class ApplicationManager:
                 await self.session_mgr.retire_application_writers(session_ids)
             if await application_git_pending(db, app_id, session_ids):
                 raise ApplicationError("An application session is waiting for Git execution retirement", status_code=409)
+            # A later account task in a completed delegation is independent
+            # of that round's cancellation, but still owns this App's files.
+            # The lease covers both startup and execution until retirement.
+            lease = self._write_leases.get(app_id)
+            if lease is not None and not lease.releasing:
+                raise ApplicationError("Application deletion is waiting for an active writer to exit", status_code=409)
             if state["phase"] == "retiring":
                 await backend_supervisor.stop(app_id)
                 if app_agent_manager.session_mgr is self.session_mgr:
@@ -1042,7 +1262,9 @@ class ApplicationManager:
             db.health.require_healthy()
             state = dict(state, error=str(exc))
             await db.set_application_deletion(app_id, state)
-            await self._broadcast_application("application_updated", await db.get_application(app_id))
+            await self._broadcast_application(
+                "application_updated", await db.get_application(app_id, include_latest_build=True),
+            )
             if isinstance(exc, ApplicationError):
                 raise
             raise ApplicationError(f"Application deletion unfinished: {exc}", status_code=409) from exc
@@ -1055,67 +1277,659 @@ class ApplicationManager:
         self._deletions.pop(app_id, None)
         await self._broadcast_application("application_deleted", row)
 
-    # ------------------------------------------------------------- build eval
+    def _check_retired_entry(self, row: dict[str, Any]) -> ApplicationEntryCheck:
+        built = self.is_built(row)
+        icon_src: str | None = row.get("icon_src")
+        try:
+            icon_src = discover_icon_src(row["app_dir"], row["entrypoint"])
+        except Exception:
+            logger.exception("icon discovery failed during session retirement app=%s", row["id"])
+        return ApplicationEntryCheck(
+            app_id=row["id"],
+            user_id=row["user_id"],
+            session_id=row["session_id"],
+            app_dir=row["app_dir"],
+            entrypoint=row["entrypoint"],
+            built=built,
+            icon_src=icon_src,
+            updated_at=_now(),
+        )
 
-    def entrypoint_path(self, row: dict[str, Any]) -> str | None:
-        """Absolute path of the app's entry file, or None if it cannot be resolved safely."""
-        return resolve_within(row["app_dir"], row["entrypoint"])
-
-    def is_built(self, row: dict[str, Any]) -> bool:
-        path = self.entrypoint_path(row)
-        return path is not None and is_static_file(path)
-
-    async def refresh_icons(self) -> int:
-        """Re-discover every live application's own icon. Returns how many changed.
-
-        Discovery otherwise only happens in `_evaluate`, i.e. after a build —
-        which would leave every application that already exists showing the
-        generic fallback until someone happened to rebuild it. Running this at
-        startup means an app that already ships a logo picks it up with no user
-        action, and one whose icon was deleted outside a build stops pointing at
-        a file that isn't there.
-
-        Touches only `icon_src`; a user's emoji and the app's status are left
-        exactly as they are.
-        """
-        db = self._require_db()
-        changed = 0
-        for row in await db.load_applications(include_archived=False):
-            if row.get("deletion") is not None:
-                from .app_backends import backend_supervisor
-
-                backend_supervisor.close_application(row["id"])
-                continue
-            try:
-                found = discover_icon_src(row["app_dir"], row["entrypoint"])
-            except Exception:
-                logger.exception(
-                    "icon refresh failed for application %s", row["id"]
-                )
-                continue
-            if found != row.get("icon_src"):
-                await db.update_application(row["id"], icon_src=found)
-                changed += 1
-        if changed:
-            logger.info("refreshed the icon on %d application(s)", changed)
-        return changed
-
-    async def _evaluate(
-        self, row: dict[str, Any], *, error: str | None = None,
-        completion: RequestCompletion | None = None,
-        lock_admission: DatabaseLockAdmission | None = None,
-        backend_retired: bool = False,
+    async def archive_retired_builder(
+        self, session_id: str, app_id: str, user_id: str, ended_inputs: tuple[str, ...], generation: str,
     ) -> dict[str, Any] | None:
-        """Derive terminal status from the filesystem: the entrypoint exists →
-        `ready`, it doesn't → `failed`. `error` is the turn-level failure
-        message, used only when the entrypoint is also missing (an agent can
-        hit an error *after* writing a perfectly good app)."""
+        """A lost admission receipt leaves no completion callback to reopen the App."""
         db = self._require_db()
-        app_id = row["id"]
+        async with self._build_updates.setdefault(app_id, asyncio.Lock()):
+            for _ in range(4):
+                row = await db.get_application(app_id, user_id)
+                check = None
+                if (row and row["session_id"] == session_id and row["status"] == STATUS_BUILDING
+                        and row["deletion"] is None):
+                    check = self._check_retired_entry(row)
+                try:
+                    return await db.archive_retired_builder(session_id, app_id, ended_inputs, generation, check=check)
+                except ApplicationEntryChanged:
+                    continue
+        raise ApplicationError("Application changed repeatedly during builder archive", status_code=409)
+
+    async def delete_bound_session(
+        self,
+        session_id: str,
+        user_id: str,
+        *,
+        writers_retired: bool,
+        seal_factory: Callable[[], AbstractAsyncContextManager[Any]],
+    ) -> tuple[bool, list[dict[str, Any]]]:
+        """Delete a retired session and atomically unbind any owned applications."""
+        db = self._require_db()
+        for _ in range(4):
+            initial = sorted(
+                (r for r in await db.get_applications_for_session(session_id) if r["user_id"] == user_id),
+                key=lambda r: r["id"],
+            )
+            locked_ids = [r["id"] for r in initial]
+            async with AsyncExitStack() as stack:
+                for app_id in locked_ids:
+                    await stack.enter_async_context(self._build_updates.setdefault(app_id, asyncio.Lock()))
+                current = sorted(
+                    (r for r in await db.get_applications_for_session(session_id) if r["user_id"] == user_id),
+                    key=lambda r: r["id"],
+                )
+                if any(r["id"] not in locked_ids for r in current):
+                    continue
+                specs: dict[str, ApplicationEntryCheck] = {}
+                if writers_retired:
+                    for row in current:
+                        if row.get("deletion") is not None or row["status"] != STATUS_BUILDING:
+                            continue
+                        specs[row["id"]] = self._check_retired_entry(row)
+                try:
+                    async with seal_factory():
+                        return await db.delete_session_and_unbind_applications(
+                            session_id,
+                            user_id=user_id,
+                            writers_retired=writers_retired,
+                            unbind_specs=specs,
+                        )
+                except ApplicationEntryChanged:
+                    continue
+        raise ApplicationError("Bound applications changed repeatedly while deleting this session", status_code=409)
+
+    # ---------------------------------------------------- write admission
+
+    async def resolve_writable_app_id(self, session: Session) -> str | None:
+        """Resolve the persistent App owning writes from this session, or None.
+
+        Running app-agent conversations (`origin == "app"`) never pause or
+        serialize with the application's backend.
+        """
+        app_id = await self.queue_app_id(session)
+        if self.db is None or app_id is None:
+            return None
+        # Histories retain the old ID after successful App deletion.
+        row = await self.db.get_application(app_id, session.user_id)
+        return app_id if row is not None and row["user_id"] == session.user_id else None
+
+    async def queue_app_id(self, session: Session) -> str | None:
+        """Identify a queue's App relationship, not permission to execute."""
+        if self.db is None or session.origin not in {"application", "fork", "delegation"}:
+            return None
+        source_id, origin, app_id = session.id, session.origin, session.app_id
+        parent_id = session.parent_session_id
+        seen = {source_id}
+        while origin == "delegation":
+            if not parent_id or parent_id in seen or len(seen) > 32:
+                break
+            source_id = parent_id
+            seen.add(source_id)
+            parent = self.session_mgr.get_session(source_id, session.user_id) if self.session_mgr else None
+            if parent is not None:
+                origin, app_id, parent_id = parent.origin, parent.app_id, parent.parent_session_id
+            else:
+                # Ownership remains visible even when deletion blocks restore.
+                rows = await self.db.load_sessions(
+                    session_id=source_id, user_id=session.user_id, include_archived=True,
+                )
+                if not rows or rows[0]["user_id"] != session.user_id:
+                    break
+                stored = rows[0]
+                origin, app_id, parent_id = stored["origin"], stored["app_id"], stored["parent_session_id"]
+        if origin == "delegation" or (origin == "fork" and app_id):
+            # Shared Rewinds and detached delegates retain the App but can
+            # descend from a data chat. Only code writers pause the backend.
+            # A live delegate can predate the transaction deleting its parent.
+            retained = app_id if origin == "fork" else await self.db.writer_app_id(session.id)
+            if retained is None:
+                return None
+            app = await self.db.get_application(retained, session.user_id)
+            if not app or app["user_id"] != session.user_id:
+                return None
+            if session.working_dir == os.path.realpath(data_dir_for(app["app_dir"])):
+                return None
+            return retained
+        if origin not in {"application", "fork"}:
+            return None
+        if app_id:
+            return app_id
+        # A legacy builder may still be identified by its current binding.
+        bound = await self.db.get_applications_for_session(source_id)
+        return next((row["id"] for row in bound if row["user_id"] == session.user_id), None)
+
+    @contextmanager
+    def track_write_admission(self, app_id: str, session: Session, request_id: str) -> Iterator[None]:
+        """Keep an existing pause through SQLite commit and Owner queue publication.
+
+        Admission itself never claims a turn or stops a backend. The pause
+        may change hands before SQLite returns, so track the original input
+        independently of the current lease.
+        """
+        ref = RequestRef(session.id, request_id, session.user_id)
+        pending = self._write_admissions.setdefault(app_id, {})
+        pending[ref] = session
+        try:
+            yield
+        finally:
+            del pending[ref]
+            if not pending:
+                del self._write_admissions[app_id]
+            handoff = self._pending_handoffs.get(app_id)
+            pause = self._write_leases.get(app_id) or handoff
+            if pause is not None and pause.user_id == session.user_id and session._pending_queue:
+                pause.sessions[session.id] = session
+            if handoff is not None:
+                # Refusal, rollback or a non-dispatchable queue can leave
+                # the original pause without a successor.
+                self._reopen_if_unclaimed(handoff)
+
+    def _next_writer(self, session: Session) -> str | None:
+        manager = self.session_mgr
+        if (manager is None or manager.get_session(session.id) is not session
+                or manager._admission_closed or manager.session_deleting(session.id)
+                or session._forking or session._archive_reservation is not None):
+            return None
+        eligible = manager._eligible_request(session)
+        if eligible is None:
+            return None
+        pending = session._pending_queue[eligible]
+        owner = manager._session_owners.get(id(session))
+        if owner is not None and (owner.failed or owner.input_claim_blocked(pending)):
+            return None
+        return pending.request_id if pending.operation == "message" else None
+
+    def _prune_write_waiters(self, app_id: str) -> list[_AppWriteWaiter]:
+        waiters = self._write_waiters.get(app_id)
+        if not waiters:
+            self._write_waiters.pop(app_id, None)
+            return []
+        alive = [w for w in waiters if self._next_writer(w.session) == w.request_id]
+        if alive:
+            self._write_waiters[app_id] = alive
+        else:
+            self._write_waiters.pop(app_id, None)
+        return alive
+
+    def _enqueue_write_waiter(
+        self, app_id: str, session: Session, request_id: str, work_id: str | None,
+    ) -> None:
+        waiters = self._write_waiters.setdefault(app_id, [])
+        if not any(w.session_id == session.id and w.request_id == request_id for w in waiters):
+            waiters.append(_AppWriteWaiter(app_id, session.id, request_id, work_id, session))
+
+    def _remove_write_waiter(self, app_id: str, session_id: str, request_id: str) -> None:
+        waiters = self._write_waiters.get(app_id)
+        if not waiters:
+            return
+        remaining = [w for w in waiters if not (w.session_id == session_id and w.request_id == request_id)]
+        if remaining:
+            self._write_waiters[app_id] = remaining
+        else:
+            self._write_waiters.pop(app_id, None)
+
+    def _waiting_writers(self, pause: _AppWriteLease | _PendingBackendHandoff) -> dict[str, Session]:
+        # A registered request can be withdrawn while its replacement is
+        # still loading. Keep the actual successor sessions for that check.
+        writers = {w.session_id: w.session for w in self._prune_write_waiters(pause.app_id)}
+        for session in pause.sessions.values():
+            if self._next_writer(session) is not None:
+                writers[session.id] = session
+        for ref, session in self._write_admissions.get(pause.app_id, {}).items():
+            if ref.user_id == pause.user_id:
+                writers[ref.session_id] = session
+        return writers
+
+    def _wake_app_waiters(self, app_id: str) -> None:
+        if self.session_mgr is None:
+            return
+        waiters = self._prune_write_waiters(app_id)
+        for waiter in waiters:
+            owner = self.session_mgr._session_owners.get(id(waiter.session))
+            if owner is not None:
+                owner.wake()
+
+    def try_claim_write_turn(
+        self, app_id: str, session: Session, request_id: str, work_id: str | None,
+    ) -> _AppWriteHolder | None:
+        """Synchronously claim or inherit the write lease for `app_id`.
+
+        Does not pause or touch the backend; backend pause happens only after
+        `claim_input` succeeds so pre-schedule withdrawals never stop a server.
+        """
+        from .delegations import delegation_manager
+
+        active = self._write_leases.get(app_id)
+        if active is not None:
+            if (not active.releasing and work_id is not None and active.caller is not None
+                    and delegation_manager.db is self.db
+                    and delegation_manager.is_descendant_work(work_id, active.root_work_id, active.caller)):
+                self._remove_write_waiter(app_id, session.id, request_id)
+                holder = _AppWriteHolder(active, session.id, request_id, work_id, is_root=False)
+                active.holders.add(holder)
+                active.sessions[session.id] = session
+                return holder
+            self._enqueue_write_waiter(app_id, session, request_id, work_id)
+            return None
+
+        waiters = self._prune_write_waiters(app_id)
+        if waiters and (waiters[0].session_id, waiters[0].request_id) != (session.id, request_id):
+            self._enqueue_write_waiter(app_id, session, request_id, work_id)
+            return None
+        self._remove_write_waiter(app_id, session.id, request_id)
+
+        handoff = self._pending_handoffs.pop(app_id, None)
+        if handoff is not None:
+            lease = _AppWriteLease(
+                app_id=app_id,
+                app_dir=handoff.app_dir,
+                user_id=session.user_id,
+                root_work_id=work_id,
+                caller=RequestRef(session.id, request_id, session.user_id),
+                sessions=handoff.sessions,
+                pause_token=handoff.pause_token,
+                dep_fingerprint=handoff.dep_fingerprint,
+                paused=True,
+            )
+        else:
+            lease = _AppWriteLease(
+                app_id=app_id,
+                app_dir="",
+                user_id=session.user_id,
+                root_work_id=work_id,
+                caller=RequestRef(session.id, request_id, session.user_id),
+            )
+        lease.sessions[session.id] = session
+        holder = _AppWriteHolder(lease, session.id, request_id, work_id, is_root=True)
+        lease.holders.add(holder)
+        self._write_leases[app_id] = lease
+        return holder
+
+    async def admit_background_write(self, session: Session, caller: RequestRef) -> None:
+        """An account launch must start now or refuse without queuing a turn."""
+        app_id = await self.resolve_writable_app_id(session)
+        if app_id is None:
+            return
+        if app_id in self._write_leases or app_id in self._pending_handoffs or self._prune_write_waiters(app_id):
+            raise ApplicationError("Another write is currently active for this application", status_code=409)
+        holder = self.try_claim_write_turn(app_id, session, caller.request_id, None)
+        assert holder is not None
+        try:
+            await self.prepare_write_lease(holder)
+        finally:
+            # The original BG reservation already owns this caller. Its
+            # retirement notification covers failed starts as well as exit.
+            await self.release_write_holder(holder)
+
+    async def prepare_write_lease(self, holder: _AppWriteHolder) -> None:
+        """Pause after the original input claim or independent BG reservation."""
         from .app_backends import backend_supervisor
 
-        publish_rebuild = completion is not None and not backend_retired
-        target = backend_supervisor.capture_rebuild(app_id) if publish_rebuild else None
+        lease = holder.lease
+        db = self._require_db()
+        row = await db.get_application(lease.app_id)
+        if row is None:
+            raise ApplicationError("Application not found", status_code=404)
+        self.require_writable(row)
+        app_dir = row["app_dir"]
+        if lease.paused:
+            if lease.app_dir != app_dir:
+                raise ApplicationError("Application directory changed during backend handoff", status_code=409)
+            return
+        lease.app_dir = app_dir
+        token = await backend_supervisor.pause_for_build(lease.app_id, app_dir)
+        try:
+            dep_fp = await asyncio.to_thread(_dependency_snapshot, app_dir)
+        except BaseException:
+            backend_supervisor.reopen_after_build(
+                lease.app_id, app_dir, token=token, invalidate_install=False,
+            )
+            raise
+        lease.pause_token = token
+        lease.dep_fingerprint = dep_fp
+        lease.paused = True
+
+    async def acquire_rewind_write_lease(
+        self, app_id: str, app_dir: str, session: Session,
+    ) -> _AppWriteHolder:
+        """Acquire an exclusive write lease before a file-reverting rewind."""
+        from .app_backends import backend_supervisor
+
+        if app_id in self._write_leases:
+            raise ApplicationError(
+                "Another write is currently active for this application", status_code=409,
+            )
+        handoff = self._pending_handoffs.pop(app_id, None)
+        if handoff is not None and handoff.app_dir == app_dir:
+            lease = _AppWriteLease(
+                app_id=app_id,
+                app_dir=app_dir,
+                user_id=session.user_id,
+                sessions=handoff.sessions,
+                root_work_id=None,
+                caller=None,
+                pause_token=handoff.pause_token,
+                dep_fingerprint=handoff.dep_fingerprint,
+                paused=True,
+            )
+            lease.sessions[session.id] = session
+            holder = _AppWriteHolder(lease, session.id, f"rewind-{uuid.uuid4().hex}", None, is_root=True)
+            lease.holders.add(holder)
+            self._write_leases[app_id] = lease
+            return holder
+
+        if handoff is not None and handoff.app_dir != app_dir:
+            backend_supervisor.reopen_after_build(
+                app_id, handoff.app_dir, token=handoff.pause_token, invalidate_install=False,
+            )
+            handoff = None
+
+        lease = _AppWriteLease(
+            app_id=app_id,
+            app_dir=app_dir,
+            user_id=session.user_id,
+            sessions={session.id: session},
+            root_work_id=None,
+            caller=None,
+        )
+        holder = _AppWriteHolder(lease, session.id, f"rewind-{uuid.uuid4().hex}", None, is_root=True)
+        lease.holders.add(holder)
+        self._write_leases[app_id] = lease
+        token: object = None
+        paused = False
+        try:
+            token = await backend_supervisor.pause_for_build(app_id, app_dir)
+            paused = True
+            dep_fp = await asyncio.to_thread(_dependency_snapshot, app_dir)
+        except BaseException:
+            if paused:
+                backend_supervisor.reopen_after_build(
+                    app_id, app_dir, token=token, invalidate_install=False,
+                )
+            lease.holders.discard(holder)
+            holder.released = True
+            if self._write_leases.get(app_id) is lease:
+                del self._write_leases[app_id]
+            self._wake_app_waiters(app_id)
+            raise
+        lease.pause_token = token
+        lease.dep_fingerprint = dep_fp
+        lease.paused = True
+        return holder
+
+    def _has_active_child_work(self, lease: _AppWriteLease) -> bool:
+        if lease.caller is None:
+            return False
+        from .bg_tasks import bg_task_manager
+        from .delegations import delegation_manager
+
+        work_ids = {lease.root_work_id} if lease.root_work_id else set()
+        if delegation_manager.db is self.db:
+            child_ids, writing = delegation_manager.writer_descendants(lease.root_work_id, lease.caller)
+            if writing:
+                return True
+            work_ids.update(child_ids)
+        return bg_task_manager._db is self.db and bg_task_manager.has_active_work(work_ids, lease.caller)
+
+    def _on_work_retired(self, _work_id: str | None) -> None:
+        if self.db is None:
+            return
+
+        for lease in tuple(self._write_leases.values()):
+            if lease.releasing or lease.holders or lease.caller is None:
+                continue
+            if self._has_active_child_work(lease):
+                continue
+            lease.releasing = True
+            task = asyncio.create_task(
+                self._finish_lease_release(lease), name=f"app-write-release-{lease.app_id}",
+            )
+            if self.session_mgr is not None:
+                self.session_mgr._own_task(task)
+
+    async def release_write_holder(self, holder: _AppWriteHolder | None) -> None:
+        """Release one execution holder; finalize pause/reopen only when all work exits."""
+        if holder is None or holder.released:
+            return
+        holder.released = True
+        lease = holder.lease
+        lease.holders.discard(holder)
+        if self._write_leases.get(lease.app_id) is not lease or lease.releasing:
+            return
+        if lease.holders or self._has_active_child_work(lease):
+            return
+        lease.releasing = True
+        await self._finish_lease_release(lease)
+
+    async def _finish_lease_release(self, lease: _AppWriteLease) -> None:
+        try:
+            app_id = lease.app_id
+            if not lease.paused:
+                return
+            successors = self._waiting_writers(lease)
+            if not successors:
+                after_fp = await asyncio.to_thread(_dependency_snapshot, lease.app_dir)
+                # Keep ownership through the scan. Recheck immediately before
+                # unsealing the proxy, with no yield between decision and commit.
+                successors = self._waiting_writers(lease)
+                if not successors:
+                    self._reopen_and_recheck(
+                        app_id, lease.app_dir, lease.pause_token, lease.dep_fingerprint, after_fp,
+                    )
+                    return
+            lease.sessions.update(successors)
+            self._pending_handoffs[app_id] = _PendingBackendHandoff(
+                app_id=app_id,
+                app_dir=lease.app_dir,
+                user_id=lease.user_id,
+                pause_token=lease.pause_token,
+                dep_fingerprint=lease.dep_fingerprint,
+                sessions=lease.sessions,
+            )
+            if self.session_mgr is not None:
+                for session in successors.values():
+                    owner = self.session_mgr._session_owners.get(id(session))
+                    if owner is not None:
+                        owner.wake()
+        finally:
+            if self._write_leases.get(lease.app_id) is lease:
+                del self._write_leases[lease.app_id]
+            lease.released.set()
+            self._wake_app_waiters(lease.app_id)
+
+    def cancel_write_waiter_for_session(
+        self, session_id: str, *, request_id: str | None = None, session: Session | None = None,
+    ) -> None:
+        """Drop cancelled/withdrawn waiters and release any orphaned backend handoff."""
+        affected = set()
+        for app_id in list(self._write_waiters):
+            waiters = self._write_waiters.get(app_id)
+            if not waiters:
+                continue
+            remaining = [
+                w for w in waiters
+                if not (w.session_id == session_id and (request_id is None or w.request_id == request_id))
+            ]
+            if len(remaining) == len(waiters):
+                continue
+            affected.add(app_id)
+            if remaining:
+                self._write_waiters[app_id] = remaining
+            else:
+                self._write_waiters.pop(app_id, None)
+            self._wake_app_waiters(app_id)
+        for app_id, handoff in list(self._pending_handoffs.items()):
+            if app_id not in affected and session_id not in handoff.sessions:
+                continue
+            if session is None or (request_id is None and self._next_writer(session) is not None):
+                # Failed Owner or an explicit refusal despite a queued input
+                # (e.g. quota). That input cannot keep the proxy sealed.
+                handoff.sessions.pop(session_id, None)
+            self._reopen_if_unclaimed(handoff)
+
+    def _reopen_if_unclaimed(self, handoff: _PendingBackendHandoff) -> None:
+        if handoff.reopening or self._waiting_writers(handoff):
+            return
+        handoff.reopening = True
+        task = asyncio.create_task(
+            self._reopen_orphan(handoff), name=f"app-handoff-reopen-{handoff.app_id}",
+        )
+        if self.session_mgr is not None:
+            self.session_mgr._own_task(task)
+
+    async def _run_entry_recheck(self, app_id: str) -> None:
+        try:
+            await self._await_projection_store(self.recheck_application_entry, app_id)
+        except DatabaseLockAdmissionClosed:
+            pass
+        except Exception:
+            logger.exception("Independent entrypoint recheck failed app=%s", app_id)
+
+    def _schedule_entry_recheck(self, app_id: str) -> None:
+        self._entry_observations.discard(app_id)
+        # Never await _build_updates[app_id] on the SessionOwner task:
+        # request_build holds _build_updates while submitting to SessionOwner.
+        task = asyncio.create_task(
+            self._run_entry_recheck(app_id), name=f"app-entry-recheck-{app_id}",
+        )
+        if self.session_mgr is not None:
+            self.session_mgr._own_task(task)
+
+    async def _reopen_orphan(self, handoff: _PendingBackendHandoff) -> None:
+        after_fp = await asyncio.to_thread(_dependency_snapshot, handoff.app_dir)
+        # A newly eligible writer may inherit the pause during the scan.
+        if self._pending_handoffs.get(handoff.app_id) is not handoff:
+            return
+        # The successor may also have accepted a replacement whose Owner
+        # is still reading its input. Keep the token until claim or withdrawal.
+        if self._waiting_writers(handoff):
+            handoff.reopening = False
+            return
+        del self._pending_handoffs[handoff.app_id]
+        self._reopen_and_recheck(
+            handoff.app_id, handoff.app_dir, handoff.pause_token, handoff.dep_fingerprint, after_fp,
+        )
+
+    def _reopen_and_recheck(
+        self, app_id: str, app_dir: str, pause_token: object, before_fp: _DepFingerprint, after_fp: _DepFingerprint,
+    ) -> None:
+        from .app_backends import backend_supervisor
+
+        if before_fp is None or after_fp is None:
+            invalidate = backend_script(app_dir, "install.sh") is not None
+        else:
+            invalidate = before_fp != after_fp
+        backend_supervisor.reopen_after_build(
+            app_id, app_dir, token=pause_token, invalidate_install=invalidate,
+        )
+        self._schedule_entry_recheck(app_id)
+
+    async def recheck_application_entry(self, app_id: str) -> dict[str, Any] | None:
+        """Independently recheck entrypoint/icon without touching build outcome metadata."""
+        if self.db is None:
+            return None
+        db = self.db
+        admission = self.session_mgr.completion_storage_admission if self.session_mgr else None
+        async with self._build_updates.setdefault(app_id, asyncio.Lock()):
+            row = await db.get_application(app_id, lock_admission=admission)
+            if row is None or row.get("deletion") is not None or row["status"] == STATUS_BUILDING:
+                return None
+            built = self.is_built(row)
+            if _is_preparation_failure(row):
+                new_status = row["status"]
+                new_error = row["error"]
+            elif built:
+                new_status = STATUS_READY
+                new_error = None
+            else:
+                new_status = STATUS_FAILED
+                new_error = row["error"] if row["status"] == STATUS_FAILED and row.get("error") else (
+                    f"{row['entrypoint']} is unavailable."
+                )
+            icon_src = row.get("icon_src")
+            try:
+                icon_src = discover_icon_src(row["app_dir"], row["entrypoint"])
+            except Exception:
+                logger.exception("icon discovery failed during entry recheck app=%s", app_id)
+            fields = {
+                "status": new_status,
+                "error": new_error,
+                "icon_src": icon_src,
+                "updated_at": _now(),
+            }
+
+            def require_current_entry() -> None:
+                # A shared writer need not change the bound App row. If it
+                # entered or already finished, its own recheck owns the result.
+                lease = self._write_leases.get(app_id)
+                if (app_id not in self._entry_observations or (lease is not None and lease.paused)
+                        or app_id in self._pending_handoffs or self.is_built(row) != built):
+                    raise ApplicationEntryChanged()
+
+            self._entry_observations.add(app_id)
+            try:
+                updated = await db.recheck_application_entry(
+                    row, fields, before_commit=require_current_entry, lock_admission=admission,
+                )
+            except ApplicationEntryChanged:
+                return None
+            finally:
+                self._entry_observations.discard(app_id)
+        if updated is not None:
+            await self._broadcast_application("application_updated", updated)
+        return updated
+
+    # ------------------------------------------------------------- build eval
+
+    def is_built(self, row: dict[str, Any]) -> bool:
+        return entry_available(row["app_dir"], row["entrypoint"])
+
+    def presentation(self, row: dict[str, Any]) -> dict[str, Any]:
+        """Recheck cached sources for both HTTP and broadcasts without changing the stored outcome."""
+        row = {**row, "writer_exit_unconfirmed": bool(self.db and row["id"] in self.db.blocked_app_writers)}
+        if "latest_build" not in row or row["latest_build"] is None:
+            row = {**row, "latest_build": {"state": "unknown", "request_id": None, "error": None}}
+        if not row["writer_exit_unconfirmed"] and row["status"] == STATUS_READY and row.get("deletion") is None and not self.is_built(row):
+            row = {**row, "status": STATUS_FAILED, "error": row["error"] or f"{row['entrypoint']} is unavailable."}
+        if icon := row.get("icon_src"):
+            # Inline data bypasses the static route. A replacement page at
+            # the same address must declare the cached value itself.
+            if icon.lower().startswith("data:"):
+                visible = entry_icon_src(row["app_dir"], row["entrypoint"]) == icon
+            else:
+                visible = resolve_static_path(row["app_dir"], icon) is not None
+            if not visible:
+                row = {**row, "icon_src": None}
+        return row
+
+    async def _evaluate(
+        self, row: dict[str, Any], *,
+        completion: RequestCompletion | None = None,
+        lock_admission: DatabaseLockAdmission | None = None,
+    ) -> dict[str, Any] | None:
+        """Report entrypoint availability separately from the original request's outcome."""
+        db = self._require_db()
+        app_id = row["id"]
+
+        committed = completion is not None and completion.recording_state == "committed" and completion.outcome is not None
         built = self.is_built(row)
         if built:
             fields = {
@@ -1125,11 +1939,7 @@ class ApplicationManager:
         else:
             fields = {
                 "status": STATUS_FAILED,
-                "error": error
-                or (
-                    f"The build finished but {row['entrypoint']} was never "
-                    f"written. Ask for changes to try again."
-                ),
+                "error": f"{row['entrypoint']} is unavailable.",
             }
         # Re-discover the app's own icon on every evaluation, including a
         # failed one: an agent can write a perfectly good logo in a build that
@@ -1142,29 +1952,17 @@ class ApplicationManager:
             logger.exception("icon discovery failed for application %s", app_id)
 
         fields["updated_at"] = _now()
-        if completion is not None:
+        if committed:
             # The browser can miss the building notification and read only
             # this projection. A confirmed result versions it even when
             # no entrypoint can be served.
             fields["last_built_at"] = fields["updated_at"]
-        updated = await db.project_application_terminal(
+        projection = await db.project_application_terminal(
             row, fields, completion=completion, lock_admission=lock_admission,
         )
-        if updated is None or not publish_rebuild:
-            return updated
-
-        # A build turn rewrote the code, so a backend still running is running
-        # the old one, and its dependencies may have changed
-        # (application-backends.md §6).
-        async def retire_backend() -> None:
-            try:
-                await backend_supervisor.on_rebuild(app_id, row["app_dir"], target=target)
-            except Exception:
-                logger.exception("failed restarting backend for application %s", app_id)
-
-        assert self.session_mgr is not None
-        self.session_mgr._own_task(asyncio.create_task(retire_backend(), name=f"application-rebuild-{app_id}"))
-
+        if projection is None:
+            return None
+        updated, _confirmed = projection
         return updated
 
     async def _on_broadcast(self, msg: dict[str, Any]) -> None:
@@ -1183,6 +1981,7 @@ class ApplicationManager:
         try:
             rows = await self.db.get_applications_for_session(
                 sid, lock_admission=self.session_mgr.completion_storage_admission,
+                include_latest_build=True,
             )
         except DatabaseLockAdmissionClosed:
             return
@@ -1204,11 +2003,23 @@ class ApplicationManager:
 
     async def _project_completion(
         self, app_id: str, session_id: str, completion: RequestCompletion,
-        lock_admission: DatabaseLockAdmission, *, backend_retired: bool = False,
+        lock_admission: DatabaseLockAdmission,
     ) -> dict[str, Any] | None:
         db = self._require_db()
         recover = completion.state == "unavailable" and completion.request_id in completion.ended_owner_inputs
         committed = completion.recording_state == "committed" and completion.outcome is not None
+        assert self.session_mgr is not None
+        # A queued input may receive its failure callback before the same
+        # Owner's active writer retires. Wait outside admission, then reread.
+        retirement = self.session_mgr.active_request_retirement(session_id, completion.request_id)
+        if retirement is not None:
+            await asyncio.shield(retirement)
+        # This observer can wait for dependent writers without blocking the
+        # SessionOwner, its completion receipt or the next input admission.
+        lease = self._write_leases.get(app_id)
+        if (lease and lease.caller and lease.caller.session_id == session_id
+                and lease.caller.request_id == completion.request_id):
+            await lease.released.wait()
         async with self._build_updates.setdefault(app_id, asyncio.Lock()):
             projection = await db.get_application_build_projection(
                 app_id, session_id, unconfirmed_request_id=None if committed else completion.request_id,
@@ -1217,32 +2028,21 @@ class ApplicationManager:
             if projection is None:
                 return None
             row, terminal = projection
-            original_request_id = completion.request_id
             if terminal is not None:
                 request_id, stored_outcome = terminal
+                if request_id != completion.request_id:
+                    retirement = self.session_mgr.active_request_retirement(session_id, request_id)
+                    if retirement is not None:
+                        if not retirement.done():
+                            # The original root still owns its upcoming projection.
+                            return None
+                        retirement.result()
                 completion = replace(
                     completion, input_request_id=request_id, request_id=request_id,
                     state="completed", recording_state="committed", outcome=TurnOutcome.model_validate(stored_outcome),
                     ended_owner_inputs=completion.ended_owner_inputs if request_id == completion.request_id else (),
                 )
-            if completion.recording_state != "committed" or completion.outcome is None:
-                return await db.project_application_terminal(
-                    row, {"status": STATUS_FAILED,
-                          "error": completion.reason or f"The build has no confirmed result ({completion.state}).",
-                          "updated_at": _now()}, completion=completion, lock_admission=lock_admission,
-                )
-            outcome = completion.outcome
-            assert self.session_mgr is not None
-            retirement = self.session_mgr.active_request_retirement(session_id, completion.request_id)
-            if retirement is not None:
-                if completion.request_id != original_request_id and not retirement.done():
-                    # The original root still owns its upcoming projection.
-                    return None
-                await asyncio.shield(retirement)
-            return await self._evaluate(row, error=(
-                outcome.message or "The build turn ended with an error."
-            ) if outcome.status != "success" else None, completion=completion, lock_admission=lock_admission,
-                backend_retired=backend_retired)
+            return await self._evaluate(row, completion=completion, lock_admission=lock_admission)
 
     async def _on_completion(self, session_id: str, completion: RequestCompletion) -> None:
         """Also observe direct chat in the build session when publication fails."""
@@ -1278,149 +2078,62 @@ class ApplicationManager:
             # SQLite can refuse BEGIN even after the process-local lock was
             # acquired. Let that refusal retain this receipt for shutdown.
             for app in await db.get_applications_for_session(session_id, lock_admission=admission):
-                await self._project_completion(app["id"], session_id, completion, admission, backend_retired=True)
+                await self._project_completion(app["id"], session_id, completion, admission)
             del self._shutdown_builds[key]
 
     # ---------------------------------------------------------------- prompts
 
     @staticmethod
-    def compose_build_prompt(
-        *,
-        name: str,
-        description: str,
-        app_dir: str,
-        entrypoint: str = DEFAULT_ENTRYPOINT,
-        instructions: str = "",
-    ) -> str:
-        """The brief handed to the agent on the first build turn.
+    def _maintenance_brief(row: dict[str, Any], *, initialize: bool) -> str:
+        git = (
+            "Only for this untouched new project: unless disabled, after validation run git init at this root and commit the initial version."
+            if initialize else
+            "No local repo: stay unversioned unless explicitly requested. Review files/ignores and commit a confirmed baseline separately before edits."
+        )
+        return f"""Build session for "{row['name']}" (account {row['user_id']}, App {row['id']}).
+Project: {row['app_dir']} | entry: `{row['entrypoint']}` | served at apps/{row['id']}/.
+- Check README or project notes against current source first. Trace entry, resources, storage, scripts and external bindings. Never regenerate from chat.
+- Preserve existing work, links, IDs, keys, data semantics and unrelated behavior. Stop affected writes on conflict or missing evidence. Update notes for facts code cannot convey.
+- Static iframe: no frontend build. Use relative URLs from the actual document base. Reserve app-root api/ and agent/. Never serve from .git or store private material in source.
+- Scope new browser keys by account and App. On read errors stop writes. Real data changes require permission, a consistent backup, trial migration and readback.
+- Optional backend: executable root start.sh must exec a foreground server on 127.0.0.1:$PORT. Browser calls app-root api/ (forwarded to /api/). Data in $APP_DATA_DIR.
+- Optional executable root install.sh: idempotent dependencies in $APP_RUNTIME_DIR. Check and fix execute bits when needed.
+- Agent access if needed: import {{createAgentClient}} from './agent/client.js' at app root. Use const client = createAgentClient(), client.ask({{message}}) or client.chat({{message}}, {{onEvent}}).
+- Reuse conversation_id. Keep request_id and status_url. On timeout/disconnect check observation or client.status(receipt), never auto-resend.
+- Backend Agent calls: $OCTOPUS_AGENT_API with X-Octopus-App-Token: $OCTOPUS_APP_TOKEN. Never expose tokens.
+- Before edits check staged, unstaged and untracked files. Only use a worktree rooted at the real project root. Leave parent/nested repos, layout, config, branches and remotes alone.
+- {git}
+- Recover only authorized files/hunks, including additions. No blanket reset/clean. Without Git preserve affected sources outside the project as needed and repair in place. HEAD changes limit Rewind.
+- Verify entry, references and syntax. Test backend APIs and restart/readback with isolated data. With authorized browser access check original URL, console, old actions and preferences.
+- Review the diff. Commit only separable, verified changes including required assets, lockfiles, executable scripts, tests and notes. Exclude credentials, user content, caches, logs and test output.
+- No push or empty commits. For questions, failed checks, unavailable Git or inseparable edits skip commit. Preserve work and index on failure, never rerun the build for Git.
+- Report changes, actual checks, untested steps and how to verify them, plus short commit ID or reason for no commit."""
 
-        Octopus loads the static entry directly in an iframe without a frontend
-        build step. Optional backend scripts follow application-backends.md.
-        """
-        extra = (instructions or "").strip()
-        extra_block = f"\n\nAdditional instructions from the user:\n{extra}" if extra else ""
+    @classmethod
+    def compose_build_prompt(cls, row: dict[str, Any], instructions: str = "") -> str:
         return (
-            f"Build a web application called \"{name}\".\n\n"
-            f"What the user wants:\n{description}{extra_block}\n\n"
-            f"Build it in this directory (it already exists and is your "
-            f"working directory):\n  {app_dir}\n\n"
-            f"Runtime contract:\n"
-            f"- Octopus serves this directory as STATIC FILES and renders it "
-            f"inside an iframe. The frontend loads directly without a build "
-            f"step or dev server. Optional backend scripts are described below.\n"
-            f"- The entry point MUST be `{entrypoint}` at the root of that "
-            f"directory, loadable directly by a browser.\n"
-            f"- Plain HTML/CSS/JS (ES modules are fine). Any library must come "
-            f"from a CDN <script>/<link> tag or be vendored as a file in the "
-            f"directory. Never require `npm install`, bundling, or a "
-            f"transpile step.\n"
-            f"- For a static app, persist state in the browser (localStorage). "
-            f"For server-side persistence, use the backend's `$APP_DATA_DIR` "
-            f"as described below.\n"
-            f"- It is rendered at whatever size the pane happens to be, so it "
-            f"must look right on both a wide desktop pane and a ~400px phone "
-            f"width.\n"
-            f"- Make it genuinely good: real layout, real styling, real empty "
-            f"states. Not a wireframe.\n"
-            f"\nIf it needs SERVER-SIDE work — running a program, talking to "
-            f"a service that blocks browser requests, or storing more than a "
-            f"few megabytes — it can have a real backend:\n"
-            f"- Write an executable `start.sh` at the root that starts a "
-            f"server in the FOREGROUND on `127.0.0.1:$PORT`. Use `exec` so "
-            f"the server IS the process; a script that backgrounds it and "
-            f"returns looks like a crash to Octopus.\n"
-            f"- Put dependency installation in an executable `install.sh`, "
-            f"installing into `$APP_RUNTIME_DIR`. It runs before the first "
-            f"start and after every rebuild, so keep it idempotent.\n"
-            f"- Keep the app's own data in `$APP_DATA_DIR`. A rebuild rewrites "
-            f"your code and never touches that directory — anything you want "
-            f"to survive goes there, nowhere else.\n"
-            f"- The page reaches the backend at `api/…` relative to itself "
-            f"(Octopus proxies `/apps/<id>/api/*`). Everything else is served "
-            f"as a static file from this directory.\n"
-            f"- No backend? Don't write the scripts. A static app stays "
-            f"static.\n\n"
-            f"It can also TALK TO THE USER'S OWN AGENTS. If the app is about "
-            f"discussing, summarizing, explaining, drafting or deciding "
-            f"anything, use this rather than shipping an API key for some "
-            f"other model — there is no key to configure and the user's "
-            f"agents already have their tools and memory:\n"
-            f"- `POST agent/ask` (relative to the page) with JSON "
-            f"`{{message, context?, conversation_id?, agent?, title?}}` "
-            f"returns `{{conversation_id, reply}}`. `context` is the material "
-            f"— the article, the selection, the row — kept separate from the "
-            f"person's message.\n"
-            f"- `POST agent/chat` takes the same body and streams the answer "
-            f"back as Server-Sent Events: `conversation` (carries the id), "
-            f"`delta` (text as it is written), `message`, `tool`, then one "
-            f"`done` or `error`. Use it for anything chat-shaped; a reply "
-            f"that appears word by word is the difference between fast and "
-            f"broken.\n"
-            f"- Browser clients can import `{{createAgentClient}}` from "
-            f"`./agent/client.js` in an inline ES module and use "
-            f"`const client = createAgentClient()`, `client.ask(body)` or "
-            f"`client.chat(body, {{onEvent}})`. The served helper handles "
-            f"SSE framing and queries the original request once when "
-            f"`code=response_wait_timeout` ends this response. This does not "
-            f"declare the operation finished or stopped: retain its "
-            f"`conversation_id`, `request_id` and `status_url`; show the "
-            f"returned `observation`, or keep uncertainty if that read fails. "
-            f"Use `client.status(receipt)` to explicitly check again. Never "
-            f"automatically POST the operation again after a timeout or "
-            f"disconnect.\n"
-            f"- Keep the `conversation_id` from the first reply and send it "
-            f"back with every later message — that is what makes it a "
-            f"conversation instead of a series of strangers. "
-            f"`GET agent/conversations` and "
-            f"`GET agent/conversations/<id>` restore the panel after a "
-            f"reload; `GET agent/agents` lists who can be addressed by name "
-            f"(omit `agent` to get this application's own).\n"
-            f"- From a backend script, the same API is at "
-            f"`$OCTOPUS_AGENT_API` with the header "
-            f"`X-Octopus-App-Token: $OCTOPUS_APP_TOKEN`.\n"
-            f"- `agent/` and `api/` are reserved prefixes: don't put files "
-            f"there.\n"
-            f"- The agent replies in prose and will not edit this app's code "
-            f"— that happens in this build session, not through the running "
-            f"app.\n\n"
-            f"- Give it an icon: either `icon.svg` at the root (square, and "
-            f"legible at 22px), or a `<link rel=\"icon\">` in "
-            f"`{entrypoint}` pointing at a file in this directory. Octopus "
-            f"picks it up automatically and shows it in the sidebar, so the "
-            f"app isn't anonymous there.\n"
-            f"- Also ship `apple-touch-icon.png` for phone home screens, and "
-            f"link it from `{entrypoint}`:\n"
-            f"    <link rel=\"apple-touch-icon\" href=\"apple-touch-icon.png\">\n"
-            f"  Four rules that are easy to get wrong: it must be a **PNG** "
-            f"(Safari ignores SVG here); **opaque**, with no alpha (iOS "
-            f"composites transparency onto black); **180x180**; and "
-            f"**full-bleed square** with no rounded corners of its own (iOS "
-            f"applies its own mask, and your corners would show as dark "
-            f"notches). Keep the href RELATIVE — an absolute "
-            f"`/apple-touch-icon.png` resolves against Octopus, not your "
-            f"app.\n\n"
-            f"When you're done, verify `{entrypoint}` exists in that directory "
-            f"and end with a one-paragraph summary of what you built."
+            f"Build a web application called \"{row['name']}\".\n\n"
+            f"What the user wants:\n{row['description']}\n{instructions.strip()}\n\n"
+            "Recheck before writing. Initialize only if still empty and untouched. If work appeared, "
+            "inspect and extend it in place, preserving its versioning policy.\n"
+            "Ship responsive STATIC FILES for desktop and phone with finished styling and empty states. "
+            "Use plain HTML/CSS/JS and directly loadable assets. Supply a square icon.svg legible at 22px "
+            "or a local icon link. Also link apple-touch-icon.png using a RELATIVE URL: "
+            "opaque full-bleed 180x180 square PNG, no rounding or SVG.\n\n"
+            + cls._maintenance_brief(row, initialize=True)
         )
 
-    @staticmethod
-    def compose_change_prompt(
-        *, request: str, app_dir: str, entrypoint: str = DEFAULT_ENTRYPOINT
-    ) -> str:
-        """Follow-up turn in the same build session — the agent already has the
-        original brief in its transcript, so this stays short."""
+    @classmethod
+    def compose_change_prompt(cls, row: dict[str, Any], request: str) -> str:
         return (
-            f"Update the application in {app_dir}.\n\n"
-            f"Requested change:\n{request}\n\n"
-            f"The same contract still applies: `{entrypoint}` stays the entry "
-            f"point, the page is served as static files with no build step, "
-            f"and anything server-side goes through the `start.sh` / "
-            f"`install.sh` scripts (data in `$APP_DATA_DIR`). "
-            f"When you're done, verify `{entrypoint}` still exists and briefly "
-            f"say what changed."
+            f"Maintain the existing project in place. Change only what is requested:\n{request}\n\n"
+            + cls._maintenance_brief(row, initialize=False)
         )
 
     # -------------------------------------------------------------- broadcast
+
+    async def broadcast_application(self, kind: str, row: dict[str, Any] | None) -> None:
+        await self._broadcast_application(kind, row)
 
     async def _broadcast_application(self, kind: str, row: dict[str, Any] | None) -> None:
         if self.session_mgr is None or row is None:
@@ -1436,7 +2149,9 @@ class ApplicationManager:
 
         async def publish() -> None:
             try:
-                current = await self._await_projection_store(db.get_application, app_id, lock_admission=lock_admission)
+                current = await self._await_projection_store(
+                    db.get_application, app_id, include_latest_build=True, lock_admission=lock_admission,
+                )
                 last_row = row
                 archive_requested = kind == "application_archived"
                 while True:
@@ -1453,7 +2168,9 @@ class ApplicationManager:
                         # A subscriber may have committed another effect before failing.
                         logger.error("Application notification failed app=%s kind=%s\n%s", app_id, notice,
                                      exception_diagnostic(error, secrets=(settings.auth_token,)))
-                    latest = await self._await_projection_store(db.get_application, app_id, lock_admission=lock_admission)
+                    latest = await self._await_projection_store(
+                        db.get_application, app_id, include_latest_build=True, lock_admission=lock_admission,
+                    )
                     if latest == current:
                         break
                     current = latest
@@ -1475,7 +2192,7 @@ class ApplicationManager:
         if self.session_mgr is None or row is None:
             return
         await self.session_mgr._broadcast(
-            {"type": kind, "application_id": row["id"], "application": row},
+            {"type": kind, "application_id": row["id"], "application": self.presentation(row)},
             # As for agents: the row carries its owner, so the frame says whose
             # it is rather than leaving the bus to guess from a session that
             # is not there (multi-tenancy.md §7).

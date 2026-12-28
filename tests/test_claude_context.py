@@ -22,7 +22,7 @@ from server.routers.sessions import (
     get_submission_status,
 )
 from server.session_results import LiveReply
-from server.sessions import SessionManager, owner_runtime
+from server.sessions import SessionManager, owner_runtime, publication
 from server.sessions.client_submissions import submit_client_message
 from server.sessions.commands import process_command
 from server.sessions.owner import SessionOwner
@@ -1501,10 +1501,60 @@ async def test_held_observation_cannot_extend_live_reply_before_its_business_ter
     assert any(row.content == "Child observation" for row in detail.messages)
 
 
-@pytest.mark.parametrize("body_size,notification_limit", [(24, None), (600_000, None), (24, 2)],
-                         ids=["small", "large", "exhausted"])
+@pytest.mark.parametrize("positions", [0, 1, 3])
+async def test_hidden_position_cannot_take_the_last_visible_publication_slot(claude_runtime, tmp_path, monkeypatch, positions):
+    manager, database, session, _, events = claude_runtime
+    monkeypatch.setattr(publication, "_MAX_PUBLICATIONS", 2)
+    monkeypatch.setattr(owner_runtime, "_MAX_DEFERRED_STREAM_FRAMES", 4)
+    blocked, release = asyncio.Event(), asyncio.Event()
+    fragments = [f"Visible block {i}" for i in range(6)]
+
+    async def hold_first(event):
+        if event.get("content") == fragments[0]:
+            blocked.set()
+            await release.wait()
+
+    manager.on_broadcast("hold-first", hold_first)
+    receipt, current = await hold_next(manager, session, tmp_path, 1)
+    answers = []
+    for i, text in enumerate(fragments):
+        answer = assistant(current, "blocked-prefix", uuid=f"visible-{i}")
+        answer["message"]["content"] = [{"type": "text", "text": text}]
+        answers.append(answer)
+    answers[1]["message"]["content"][:0] = [{"type": "thinking", "thinking": f"Hidden {i}"} for i in range(positions)]
+    try:
+        # Establish the context sample before filling the two delivery slots.
+        sample = assistant(current, "blocked-prefix", uuid="context-sample")
+        inject(tmp_path, sample)
+        async with asyncio.timeout(3):
+            while not any(event.get("type") == "context_state" for event in events):
+                await asyncio.sleep(.01)
+        inject(tmp_path, answers[0])
+        await asyncio.wait_for(blocked.wait(), 3)
+        # One publisher slot and four deferred slots remain for five bodies.
+        inject(tmp_path, *answers[1:])
+        async with asyncio.timeout(3):
+            while not any(row["content"] == fragments[-1] for row in await database.load_messages(session.id)):
+                await asyncio.sleep(.01)
+        inject(tmp_path, terminal(current, reply="\n\n".join(fragments)))
+        async with asyncio.timeout(3):
+            while await database.get_committed_terminal(session.id, receipt.request_id) is None:
+                await asyncio.sleep(.01)
+        await manager.await_session_execution(session.id, timeout=.5)
+        assert receipt.completion is None
+    finally:
+        release.set()
+    completion = await asyncio.wait_for(receipt.wait(), 3)
+    assert completion.notification_state == "delivered"
+    assert sum(event.get("type") == "hidden_record" for event in events) == min(positions, 2)
+    assert ["terminal" if event.get("terminal") else event["content"] for event in events
+            if event.get("terminal") or event.get("content") in fragments] == [*fragments, "terminal"]
+
+
+@pytest.mark.parametrize("body_size,notification_limit,hidden_count", [(24, None, 0), (600_000, None, 0), (24, 2, 0), (24, 4, 5)],
+                         ids=["small", "large", "exhausted", "hidden-prefix"])
 async def test_held_observation_backpressure_preserves_current_root_before_deadline(
-    claude_runtime, tmp_path, monkeypatch, body_size, notification_limit,
+    claude_runtime, tmp_path, monkeypatch, body_size, notification_limit, hidden_count,
 ):
     manager, database, session, _, events = claude_runtime
     first = await manager.start_message(session.id, "Establish held history")
@@ -1546,6 +1596,9 @@ async def test_held_observation_backpressure_preserves_current_root_before_deadl
         later["message"]["content"] = [{"type": "text", "text": "Another original observation"}]
         owner = manager._session_owners[id(session)]
         deadline = owner.runtime.current.settlement.overall_deadline
+        if hidden_count:
+            answers[0]["message"]["content"][:0] = [
+                {"type": "thinking", "thinking": f"Hidden {i}"} for i in range(hidden_count)]
         inject(tmp_path, late, *answers, terminal(current, reply="\n\n".join(fragments)))
         async with asyncio.timeout(3):
             while (outcome := await database.get_committed_terminal(session.id, second.request_id)) is None:
@@ -1572,7 +1625,10 @@ async def test_held_observation_backpressure_preserves_current_root_before_deadl
             published.append("terminal")
         elif event.get("content") in ["Original late observation", *fragments, "Another original observation"]:
             published.append(event["content"])
-    if notification_limit is None:
+    if hidden_count:
+        saved = await database.load_messages(session.id)
+        assert sum(row["type"] == "thinking" for row in saved) == hidden_count
+    if notification_limit is None or notification_limit >= len(fragments):
         assert completion.notification_state == "delivered"
         assert published == ["Original late observation", *fragments, "terminal", "Another original observation"]
     else:
@@ -1853,6 +1909,9 @@ async def test_claude_unsent_steer_does_not_own_build_projection(claude_runtime,
     now = datetime.now(UTC).isoformat()
     await database.save_application(app_id="root-build", name="Root build", app_dir=str(app_dir),
                                     created_at=now, updated_at=now, user_id=session.user_id, session_id=session.id)
+    if retiring:
+        session.origin = "application"
+        session.app_id = "root-build"
     app.bind(manager, database)
     (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
     prepared, release, terminal_committed, release_commit, projected, withdrew = (asyncio.Event() for _ in range(6))
@@ -1906,7 +1965,10 @@ async def test_claude_unsent_steer_does_not_own_build_projection(claude_runtime,
             await release_stop.wait()
         await stop(run)
 
-    async def observe_rebuild(*args, **kwargs):
+    orig_reopen = backend_supervisor.reopen_after_build
+
+    def observe_reopen(app_id, app_dir, **kwargs):
+        orig_reopen(app_id, app_dir, **kwargs)
         assert not rebuilt.is_set()
         rebuilt.set()
 
@@ -1915,7 +1977,7 @@ async def test_claude_unsent_steer_does_not_own_build_projection(claude_runtime,
     if owner_failure:
         if retiring:
             monkeypatch.setattr(HarnessRun, "stop", hold_original_stop)
-            monkeypatch.setattr(backend_supervisor, "on_rebuild", observe_rebuild)
+            monkeypatch.setattr(backend_supervisor, "reopen_after_build", observe_reopen)
         else:
             monkeypatch.setattr(owner_runtime.RuntimeReader, "read", fail_after_output_closed)
         monkeypatch.setattr(database, "record_terminal", mark_terminal)

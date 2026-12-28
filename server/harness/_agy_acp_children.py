@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import secrets
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
@@ -29,6 +31,38 @@ from .events import (
     SubagentUpdate,
     event_payload_size,
 )
+
+
+@dataclass(frozen=True)
+class AcpInvocationPreview:
+    """Last nonempty change per label, independent of the execution input."""
+
+    seen: dict[tuple[str, str], bytes] = field(default_factory=dict)
+    labels: dict[str, str] = field(default_factory=dict)
+
+    def updated(self, wire: dict[str, Any], safe: dict[str, Any]) -> AcpInvocationPreview:
+        seen = self.seen.copy()
+        labels = self.labels.copy()
+        # Resolve a tie only for fields actually changed by both sources.
+        for source in ("rawInput", "args"):
+            original = object_fields(wire.get(source))
+            display = object_fields(safe.get(source))
+            for key, limit in (("Role", 256), ("TypeName", 256), ("Prompt", 1024)):
+                value, label = original.get(key), display.get(key)
+                if not isinstance(value, str) or not isinstance(label, str) or not label.strip():
+                    continue
+                digest = hashlib.sha256(value.encode(errors="surrogatepass")).digest()
+                if seen.get((source, key)) != digest:
+                    seen[source, key] = digest
+                    labels[key] = label.strip()[:limit]
+        return AcpInvocationPreview(seen, labels)
+
+    @property
+    def size(self) -> int:
+        return sum(len(source) + len(key) + len(digest) for (source, key), digest in self.seen.items()) + len(
+            json.dumps(self.labels)
+        )
+
 
 _CHILD_CONTROL_LIMIT = 256
 _CHILD_ID_LIMIT = 1024

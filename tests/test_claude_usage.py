@@ -323,12 +323,15 @@ async def test_multi_model_billing_needs_proof_of_which_item_covers_fast_main(us
     if evidence == "standard":
         assert (row.usd, row.standard_usd, row.coverage[0].priced) == ("0.005735400", "0.005735400", 2)
     elif evidence == "bound":
-        assert root.usd is None and root.unpriced_reasons == ["No price for this service tier"]
+        assert root.usd is None
+        assert root.unpriced_reasons == ["Service tier absent from the local price catalog at collection time"]
         assert (child.label, child.usd, child.standard_usd) == ("claude-haiku-5-5", "0.000002400", "0.000002400")
         assert row.coverage[0].priced == 1
     else:
         assert root.usd is child.usd is row.usd is row.standard_usd is None
         assert (row.coverage[0].observed, row.coverage[0].priced) == (2, 0)
+        for reading in (root, child, row):
+            assert reading.unpriced_reasons == ["Could not determine which model used the service tier"]
 
 
 async def test_combined_model_with_fast_root_has_no_proven_common_price(usage, tmp_path):
@@ -734,7 +737,7 @@ async def test_eof_cold_resume_and_fork_do_not_replay_usage(usage, tmp_path):
     inject(tmp_path, call, start, {"__close_stdout": True})
     _, old, new = await inputs(tmp_path, 3)
     assert old["pid"] != new["pid"] and "--resume" in new["argv"]
-    assert new["input"]["message"]["content"] == "continue"
+    assert "Check existing files and tool outcomes" in new["input"]["message"]["content"]
     assert (await report()).overview[1].total_tokens == 10
     current = result(new["input"]["uuid"], 0, 13, 0, 3)
     current["uuid"] = "after-eof"

@@ -22,12 +22,13 @@ from .profile import ParseOutput
 IMAGE_BYTES = 32 * 1024 * 1024
 NATIVE_LINE_BYTES: int = ((IMAGE_BYTES + 2) // 3) * 4 + 4 * 1024 * 1024
 TEXT_FRAME_BYTES = 4 * 1024 * 1024
+_NON_TOOL_KINDS = ("agentMessage", "reasoning", "contextCompaction", "userMessage")
 
 
 def completion_required(item: dict[str, Any]) -> bool:
     """Pinned producer obligations, never inferred from item-id spelling."""
     kind = item.get("type")
-    if kind in {"agentMessage", "reasoning", "contextCompaction", "userMessage"}:
+    if kind in _NON_TOOL_KINDS:
         return False
     if kind == "webSearch":
         # Core maps even a missing Responses action to explicit Other. The
@@ -42,27 +43,49 @@ def completion_required(item: dict[str, Any]) -> bool:
 @dataclass
 class ItemObservation:
     kind: str
-    start: tuple[bool, str | None, str | None] | None = None
+    started: bool = False
+    required: bool = False
+    operation: str | None = None
+    server: str | None = None
+    receivers: frozenset[str] = frozenset()
+    diagnosed: bool = False
     complete: str | None = None
     spawn_call_id: str | None = None
     commentary: bool = False
     progress_reported: bool = False
+    last_progress: bytes | None = None
 
-    @property
-    def required(self) -> bool:
-        return self.start[0] if self.start else True
+    def can_isolate(self, item: dict[str, Any]) -> bool:
+        # Only a bound tool with a result or an EOF obligation can absorb
+        # noise. A conflicting answer may be the only evidence of a final.
+        return (self.kind not in _NON_TOOL_KINDS and item.get("type") != "agentMessage"
+                and (self.required or self.complete is not None))
 
-    @property
-    def operation(self) -> str | None:
-        return self.start[1] if self.start else None
-
-    @property
-    def server(self) -> str | None:
-        return self.start[2] if self.start else None
+    def matches(self, item: dict[str, Any], *, started: bool) -> bool:
+        if item["type"] != self.kind:
+            return False
+        if self.kind == "mcpToolCall":
+            return (self.server, self.operation) == (item["server"], item["tool"])
+        if self.kind == "collabAgentToolCall":
+            # Both senders must match the outer thread. Only a completion
+            # can add targets to the dispatch captured by the opening.
+            targets = frozenset(item["receiverThreadIds"])
+            if self.operation != item["tool"]:
+                return False
+            if started == self.started:
+                return targets == self.receivers
+            return targets <= self.receivers if started else targets >= self.receivers
+        if self.kind == "dynamicToolCall":
+            return self.operation == item["tool"]
+        return not (started and self.started and self.required != completion_required(item))
 
     @classmethod
-    def started(cls, item: dict[str, Any]) -> ItemObservation:
-        return cls(item["type"], (completion_required(item), item.get("tool"), item.get("server")),
+    def bind(cls, item: dict[str, Any], *, started: bool) -> ItemObservation:
+        kind = item["type"]
+        return cls(kind, started=started, required=started and completion_required(item),
+                   operation=item.get("tool") if kind in {"mcpToolCall", "dynamicToolCall", "collabAgentToolCall"} else None,
+                   server=item.get("server") if kind == "mcpToolCall" else None,
+                   receivers=frozenset(item["receiverThreadIds"]) if kind == "collabAgentToolCall" else frozenset(),
                    commentary=item.get("phase") == "commentary")
 
 
@@ -103,7 +126,7 @@ def diagnostic_frame(obj: dict[str, Any]) -> dict[str, Any]:
     return {**obj, "params": {**params, "item": {**item, "result": "<inline media omitted>"}}}
 
 
-def validate_item(item: dict[str, Any]) -> None:
+def validate_item(item: dict[str, Any], *, completed: bool = False) -> None:
     """Pinned payload shapes, before any completion obligation is discharged.
 
     Nullable provider results may be absent; an empty result is legitimate.
@@ -112,6 +135,8 @@ def validate_item(item: dict[str, Any]) -> None:
     kind = item.get("type")
     if not isinstance(kind, str) or not isinstance(item.get("id"), str) or not item["id"]:
         raise ValueError("Native item has no kind or identity")
+    if item.get("phase") is not None and not isinstance(item["phase"], str):
+        raise ValueError("Native item has invalid phase metadata")
     required_fields: dict[str, dict[str, type]] = {
         "userMessage": {"content": list},
         "commandExecution": {"command": str, "cwd": str, "commandActions": list},
@@ -176,7 +201,10 @@ def validate_item(item: dict[str, Any]) -> None:
                 raise ValueError("Malformed native file change")
     if kind == "mcpToolCall":
         result, error = item.get("result"), item.get("error")
-        if result is not None and not isinstance(result.get("content"), list):
+        if result is not None and (not isinstance(result.get("content"), list) or any(
+                not isinstance(part, dict) or not isinstance(part.get("type"), str)
+                or part["type"] == "text" and not isinstance(part.get("text"), str)
+                for part in result["content"])):
             raise ValueError("Malformed native MCP result")
         if error is not None and not isinstance(error.get("message"), str):
             raise ValueError("Malformed native MCP error")
@@ -189,7 +217,7 @@ def validate_item(item: dict[str, Any]) -> None:
     if kind == "collabAgentToolCall":
         if (item["tool"] not in {"spawnAgent", "sendInput", "resumeAgent", "wait", "closeAgent", "sendMessage",
                                  "followupTask", "interruptAgent", "listAgents"}
-                or any(not isinstance(thread, str) for thread in item["receiverThreadIds"])):
+                or any(not isinstance(thread, str) or not thread for thread in item["receiverThreadIds"])):
             raise ValueError("Malformed native collaboration target")
         for state in item["agentsStates"].values():
             if (not isinstance(state, dict) or state.get("status") not in {"pendingInit", "running", "interrupted",
@@ -215,6 +243,8 @@ def validate_item(item: dict[str, Any]) -> None:
     }
     if kind in statuses and item.get("status") not in statuses[kind]:
         raise ValueError(f"Invalid native {kind} status: {item.get('status')}")
+    if completed and kind in statuses and item["status"] in {"inProgress", "in_progress"}:
+        raise ValueError(f"Native {kind} is still in progress")
     if kind == "imageGeneration":
         path = item.get("savedPath")
         if path is not None and (not isinstance(path, str) or not path.startswith("/")):
@@ -257,10 +287,15 @@ def item_fingerprint(item: dict[str, Any]) -> str:
 
 
 def item_events(method: str, params: dict[str, Any]) -> ParseOutput:
+    validate_item(params["item"], completed=method == "item/completed")
+    return validated_item_events(method, params)
+
+
+def validated_item_events(method: str, params: dict[str, Any]) -> ParseOutput:
+    """Convert a structurally checked frame without repeating payload traversal."""
     item = params["item"]
     kind, identifier = item.get("type"), item["id"]
     started = method == "item/started"
-    validate_item(item)
     if kind == "userMessage":
         return ParseOutput(activity=False)  # Original submission owns the input.
     if kind == "agentMessage":

@@ -125,6 +125,11 @@ the selected Octopus namespaces without rewriting either file. Native extra
 namespaces may remain discoverable. Same-namespace tables merge recursively;
 an inline namespace table or `mcp_servers={}` is not a reliable replacement.
 
+The [turn selection](harness-layer.md#instruction-assembly) determines the
+Octopus mounts and controller guidance for this invocation. Distinct names
+that encode to the same credential environment key also fail preparation.
+Resume applies the current controller instructions before business input.
+
 Codex retains native startup timeouts for all MCP servers. For the current
 invocation, Octopus overrides the user or trusted project's `tool_timeout_sec`
 for two kinds of HTTP entries. Each selected GitHub installation gets
@@ -255,9 +260,19 @@ Command, file-change, MCP and dynamic-tool results remain necessary. A cancelled
 collaboration wait may lack completion without proving every child finished.
 The driver validates identity and supported payload before accounting or proof
 effects, including correlated userMessage acceptance when an ACK is missing.
-Complete snapshots without a start are saved; normalized duplicates are
-idempotent, while kind/body/result conflicts preserve the original and fail
-collection. Observation timestamps and optional defaults do not create conflicts.
+The first valid observation binds the item within its thread and turn.
+MCP calls retain server and tool, dynamic calls retain tool, and collaboration
+calls retain operation, sender and dispatched receivers. A completion can add
+receivers. An in-progress status cannot close a call. A valid terminal tool
+error closes its own call and can coexist with root success.
+
+A required or already completed tool can isolate a malformed or mismatched
+tool frame. The driver logs one bounded diagnostic for that item, leaves
+waiters and receipts untouched and continues collecting the original result.
+An outstanding required item still counts at cutoff. Valid completions can
+arrive without a start. Equivalent duplicates are silent. Conflicting valid
+completions or ambiguous root ownership still fail collection.
+Observation timestamps and optional defaults do not create conflicts.
 Late old starts/deltas cannot regress a completed item. After a trusted terminal,
 the finite window accepts original complete facts and known closure/proof, while
 new root starts and new questions/business RPC remain closed.
@@ -438,7 +453,12 @@ by child work. Main chat projects root output; child cards show collected text
 and actual known work status. A mailbox interaction or completed start tool is
 not a completed child turn. Pending child work binds in place so an already
 captured wait still refers to its original work after the actual turn is known;
-it cannot settle a later turn of that child. Root success can coexist with residual helper
+it cannot settle a later turn of that child. The first direct child terminal
+supersedes the status inferred from a wait, even when both agree. Conflicting
+later terminals produce one diagnostic and leave that decision intact.
+Empty deltas, duplicate observations and unknown extensions cannot renew idle
+time. New output, verified state changes and explicit retry activity on the
+active turn can renew it. Root success can coexist with residual helper
 interruption after proven retirement. The
 [native output contract](native-subagents.md) owns work identities, display
 windows, bounded caches and late-item semantics.

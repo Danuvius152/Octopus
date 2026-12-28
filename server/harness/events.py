@@ -82,10 +82,11 @@ class HarnessPreparationError(RuntimeError):
     """Preparation failed before model execution; no prompt was dispatched."""
 
     def __init__(self, message: str, *, error_code: str | None = None,
-                 error_details: dict[str, Any] | None = None) -> None:
+                 error_details: dict[str, Any] | None = None, failure: FailureClassification = "unclassified") -> None:
         super().__init__(message)
         self.error_code = error_code
         self.error_details = error_details
+        self.failure = failure
 
     @staticmethod
     def pre_send(message: str, code: str) -> HarnessPreSendError:
@@ -247,6 +248,11 @@ class NativeFramePosition:
     wire_bytes: int
 
 
+# Only unclassified events permit the consumer to examine provider fields.
+type FailureKind = Literal["auth", "refused", "stale_session", "transient"]
+type FailureClassification = Literal["unclassified", "checked_no_evidence"] | FailureKind
+
+
 @dataclass(slots=True, kw_only=True)
 class _EventProvenance:
     """Keep internal source evidence outside the serialized event dictionary."""
@@ -255,8 +261,9 @@ class _EventProvenance:
     measurement: Measurement | None = field(default=None, repr=False)
     # A result and its breakdown must win or lose replay admission together.
     result_measurements: UsageGroup[Measurement] | None = field(default=None, repr=False)
-    # Override display content for classification. Empty means raw evidence alone.
-    classification_text: str | None = field(default=None, repr=False)
+    failure: FailureClassification = field(default="unclassified", repr=False, compare=False)
+    # ACP can share the opening input's values with its adjacent patch.
+    shared_input_bytes: int = field(default=0, repr=False, compare=False)
 
 
 @dataclass
@@ -341,6 +348,13 @@ class AcpPromptResult(HarnessEvent):
 
 def event_payload_size(event: HarnessEvent) -> int:
     return sum(len(part) for part in json.JSONEncoder(ensure_ascii=True, default=vars).iterencode(event))
+
+
+def shared_opening_bytes(opening: HarnessEvent, patch: HarnessEvent) -> int:
+    if (patch.shared_input_bytes and opening.type == "tool_use" and opening.tool_call_id == patch.tool_call_id
+            and opening.frame_position is patch.frame_position and opening.observation_budget is None):
+        return patch.shared_input_bytes
+    return 0
 
 
 class HarnessOneshotError(Exception):

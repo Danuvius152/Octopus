@@ -608,14 +608,18 @@ async def test_lifespan_records_the_latest_app_completion_before_closing_storage
     reopened = Database(settings.db_path)
     await reopened.initialize()
     try:
-        application = await reopened.get_application("builder")
-        assert application["status"] == ("failed" if case == "newer_independent" else "ready")
+        application = await reopened.get_application("builder", include_latest_build=True)
+        # Withdrawal changes the request outcome. The saved entry remains usable.
+        assert application["status"] == "ready" and application["error"] is None
+        latest = application["latest_build"]
+        assert latest["request_id"] == (queued.request_id if case == "newer_independent" else root.request_id)
+        assert latest["state"] == ("succeeded" if case == "root" else "interrupted")
         assert (application["last_built_at"] is None) == (case == "newer_independent")
         if queued is not None:
             stored = await reopened.get_submission_for_request(session.id, queued.request_id)
             assert (stored["execution_state"], stored["delivery_state"], stored["terminal"]) == ("withdrawn", "none", None)
         if case == "newer_independent":
-            assert application["error"] == (await queued.wait()).reason
+            assert latest["error"] == "Withdrawn before execution started."
     finally:
         await reopened.close()
 

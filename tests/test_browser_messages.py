@@ -18,6 +18,108 @@ from tests.websocket_client import connection, frame
 CONTROL_SAMPLES = Path(__file__).parents[1] / "web/src/lib/browserProjectionReplay.json"
 
 
+@pytest.mark.parametrize(("backend", "subject"), [
+    ("codex", "root"), ("claude-code", "root"), ("antigravity-cli", "root"),
+    ("antigravity-cli", "child"), ("claude-code", "rejected"),
+])
+async def test_hidden_records_prove_only_the_saved_position_on_socket_and_http(
+    export_runtime, monkeypatch, request, backend, subject,
+):
+    from server.harness import HarnessEvent
+    from server.harness.codex_items import item_events
+    from server.harness.events import SubagentUpdate
+    from server.runtime_records import AcpRecordSource, NativeWorkRef
+
+    db, manager, session, client, _, _ = export_runtime
+    session.backend = backend
+    await db.update_session_field(session.id, backend=backend)
+    progress = backend == "antigravity-cli"
+    reject = subject == "rejected"
+    kind, role = ("tool_progress", "tool") if progress else ("thinking", "assistant")
+    if reject:
+        async with db.transaction(write=True) as tx:
+            await tx.execute("CREATE TRIGGER reject_hidden BEFORE INSERT ON messages "
+                             "WHEN NEW.type = 'thinking' BEGIN SELECT RAISE(ABORT, 'refused'); END")
+
+    class Run(FakeRunBase):
+        async def _start(self, *args, **kwargs):
+            pass
+
+        async def _stream(self):
+            if progress:
+                source = AcpRecordSource(kind="acp", session_id=subject, root_session_id="root")
+                work = NativeWorkRef(card_id="helper") if subject == "child" else None
+                if work:
+                    yield HarnessEvent(type="subagent", observation_source=source, observation_work=work,
+                        subagent=SubagentUpdate(task_id=subject, card_id=work.card_id, status="unknown"))
+                yield HarnessEvent(type="tool_use", tool_name="read_file", tool_use_id="read", tool_call_id="call",
+                    observation_source=source, observation_work=work, tool_input={"_acp": {"version": 1, "kind": "read"}})
+                yield HarnessEvent(type="tool_progress", tool_name="read_file", tool_use_id="read", tool_call_id="call",
+                    observation_source=source, observation_work=work,
+                    tool_input={"_acp": {"kind": "read", "observed_paths": ["private-path"]}})
+            elif backend == "codex":
+                yield item_events("item/completed", {"item": {"id": "reason", "type": "reasoning",
+                    "summary": ["private-summary"], "content": ["private-body"]}}).events[0]
+            else:
+                yield HarnessEvent(type="thinking_delta", content="private-draft")
+                yield HarnessEvent(type="thinking", content="private-body")
+            yield HarnessEvent(type="result")
+
+    monkeypatch.setattr(manager, "_make_run", model_run_factory(lambda *args, **kwargs: Run()))
+    async with connection(manager, client.headers["Authorization"].removeprefix("Bearer ")) as browser:
+        receipt = await manager.start_message(session.id, "Read two files")
+        completion = await asyncio.wait_for(receipt.wait(), 5)
+        if reject:
+            # A failed writer can exit without a terminal frame. Drain the
+            # socket through a later notification after its receipt settles.
+            assert completion.state == "unavailable"
+            await manager._broadcast({"type": "notice", "session_id": session.id, "content": "After rejection"})
+        events = []
+        while not events or events[-1]["type"] != ("notice" if reject else "result"):
+            events.append(await frame(browser[1]))
+    assert "private-" not in json.dumps(events)
+    base = f"/api/sessions/{session.id}"
+    response = await client.get(base)
+    assert response.status_code == 200, response.text
+    if reject:
+        assert all(e["type"] != "hidden_record" for e in events)
+        assert all(row["type"] != kind for row in response.json()["messages"])
+        return
+    raw, = [row for row in response.json()["messages"] if row["type"] == kind]
+    assert "private-" in json.dumps(raw)
+    seq = raw["seq"]
+    assert [e for e in events if e.get("seq") == seq] == [
+        {"type": "hidden_record", "session_id": session.id, "seq": seq, "record_type": kind, "role": role}]
+    for url in (f"{base}?view=browser", f"{base}/messages?before_seq={seq + 1}&view=browser"):
+        row, = [m for m in (await client.get(url)).json()["messages"] if m["seq"] == seq]
+        assert (row["type"], row["role"], row["body_state"]) == (kind, role, "inline")
+        assert all(row.get(key) is None for key in ("content", "tool_input", "runtime_metadata", "detail_ref"))
+        assert "private-" not in json.dumps(row)
+    event, = [e for e in events if e["type"] == "hidden_record"]
+    if subject == "child":
+        assert raw["runtime_metadata"]["record"]["work"]["card_id"] == "helper"
+        return
+    sample = {"event": {**event, "session_id": "s"}, "message": row}
+    samples = json.loads(CONTROL_SAMPLES.read_text())
+    if request.config.getoption("--update-ws-fixtures"):
+        samples[kind] = sample
+        CONTROL_SAMPLES.write_text(json.dumps(samples, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    assert samples[kind] == sample
+
+
+async def test_native_child_thinking_remains_readable_in_browser_details(export_runtime):
+    db, _, session, client, _, _ = export_runtime
+    identity = {"request_id": "r", "attempt_id": "a", "native": {
+        "thread_id": "child", "turn_id": "step", "root_thread_id": "root", "root_turn_id": "turn"}}
+    await db.append_message(session.id, 0, "system", "native_subagent", None, runtime_metadata=identity,
+        tool_input={"task_id": "child", "card_id": "card", "native_thread_id": "child", "native_turn_id": "step",
+                    "status": "completed"})
+    await db.append_message(session.id, 1, "assistant", "thinking", "Child reasoning", runtime_metadata=identity)
+    response = await client.get(f"/api/sessions/{session.id}/native-details/0?view=browser")
+    child, = response.json()["messages"]
+    assert (child["seq"], child["type"], child["content"]) == (1, "thinking", "Child reasoning")
+
+
 @pytest.mark.parametrize("location", ["current", "prior"])
 def test_bulk_acp_form_replies_preserve_terminal_preview_and_saved_detail(location):
     from server.browser_messages import (

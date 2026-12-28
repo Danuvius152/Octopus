@@ -15,7 +15,7 @@ import sqlite3
 import stat
 import tempfile
 import zipfile
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
 from contextlib import AbstractContextManager, ExitStack, closing, nullcontext
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -27,11 +27,12 @@ from pydantic_settings import (
 )
 
 from .agent_memory import retirement_name, verify_pending_agent_paths
-from .application_resources import runtime_dir_for
+from .application_resources import installation_writer_runtime, runtime_dir_for
 from .config import Settings, _file_identity, _pin_dotenv
 from .db.portability import (
     read_account,
     rebind_account,
+    require_retired_application_writers,
     snapshot_account,
     verify_account_archive_rows,
 )
@@ -125,16 +126,39 @@ def _digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _sync_tree(root: Path) -> None:
-    for directory, _folders, files in os.walk(root):
+def _require_traversable(entries: dict, directory: Path) -> None:
+    # Both ends use private staging permissions. Every declared child must
+    # still be reachable by its new owner after restoring the original modes.
+    ancestor = entries.get(directory.as_posix(), {})
+    if ancestor.get("kind") != "directory":
+        raise ValueError("Archive entry traverses an undeclared or non-directory parent")
+    if type(ancestor.get("mode")) is not int or not ancestor["mode"] & stat.S_IXUSR:
+        raise ValueError(f"Cannot traverse restored directory: {directory}")
+
+
+def _verify_archive_parents(entries: dict) -> None:
+    for parent in {Path(name).parent for name in entries} - {Path(".")}:
+        _require_traversable(entries, parent)
+
+
+def _walk_staging(root: Path) -> Iterator[tuple[Path, list[str], list[str]]]:
+    """An unreadable subtree is neither an empty inventory nor a durable copy."""
+    def unavailable(error: OSError) -> None:
+        raise error
+
+    return root.walk(top_down=False, on_error=unavailable)
+
+
+def _sync_tree(root: Path, synced: dict[Path, os.stat_result]) -> None:
+    for directory, _folders, files in _walk_staging(root):
         for name in files:
-            path = Path(directory) / name
+            path = directory / name
+            if path in synced and path.lstat() == synced[path]:
+                continue
             if not path.is_symlink():
                 with path.open("rb") as stream:
                     os.fsync(stream.fileno())
-    directories = [Path(directory) for directory, _, _ in os.walk(root)]
-    for path in reversed(directories):
-        _sync_directory(path)
+        _sync_directory(directory)
 
 
 def _ensure_directory(path: Path, home: Path) -> None:
@@ -185,6 +209,7 @@ def _minimal_roots(paths: list[Path]) -> list[Path]:
 
 def _copy_tree(
     source: Path, destination: Path, home: Path, include: Callable[[Path, os.stat_result], bool],
+    original_modes: dict[str, int],
 ) -> dict[str, str]:
     links: dict[str, str] = {}
 
@@ -200,14 +225,21 @@ def _copy_tree(
             target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             links[relative] = _relative(path.resolve(strict=True), home)
         elif stat.S_ISDIR(metadata.st_mode):
+            # The copy belongs to the exporting user even when the source
+            # was traversable only through its group or other permissions.
+            original_modes[relative] = stat.S_IMODE(metadata.st_mode) & 0o777
             target.mkdir(parents=True, exist_ok=True, mode=0o700)
             for child in sorted(path.iterdir()):
                 copy(child)
-            target.chmod(stat.S_IMODE(metadata.st_mode) & 0o777)
         elif stat.S_ISREG(metadata.st_mode):
             target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             shutil.copy2(path, target)
-            target.chmod(stat.S_IMODE(metadata.st_mode) & 0o777)
+            mode = stat.S_IMODE(metadata.st_mode) & 0o777
+            if not mode & stat.S_IRUSR:
+                # The private copy may change owner. Keep it readable for hashing
+                # and compression, but archive only the original permissions.
+                original_modes[relative] = mode
+            target.chmod(mode | stat.S_IRUSR)
         else:
             raise ValueError(f"Unsupported live or special file in selected data: {path}")
 
@@ -436,6 +468,9 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path, refe
             WHERE s.user_id=? AND b.status IN ('running','pending') LIMIT 1""", (user_id, user_id)).fetchone()
         if active:
             raise ValueError("Selected account has unfinished writes; settle them on the source before exporting")
+        runtime = installation_writer_runtime(str(paths["db_path"]))
+        assert runtime is not None
+        require_retired_application_writers(source, user_id, runtime)
         applications = snapshot_account(source, staging / db_relative, user_id, key=source_key)
         pending_agents = [row[0] for row in source.execute(
             "SELECT id FROM agents WHERE user_id=? AND deletion_pending=1", (user_id,),
@@ -447,7 +482,7 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path, refe
         except NotADirectoryError as error:
             raise ValueError("Unfinished Agent deletion addresses a non-directory") from error
     native_home = antigravity_home_paths(home)
-    excluded = {*environment_files, account / "codex", *(Path(os.environ.get(variable) or Path.home() / default).expanduser().resolve()
+    excluded = {runtime, *environment_files, account / "codex", *(Path(os.environ.get(variable) or Path.home() / default).expanduser().resolve()
                  for variable, default in _PROVIDER_HOMES.values()),
                 *(Path(str(paths["db_path"]) + suffix) for suffix in ("", *_SQLITE_SIDECARS)), paths["master_key_file"]}
     for app in applications:
@@ -512,10 +547,11 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path, refe
         if any(required.is_relative_to(directory) for directory in excluded):
             raise ValueError(f"Required export resource is excluded: {required}")
     links = {}
+    original_modes: dict[str, int] = {}
     for root in _minimal_roots(roots):
         if not root.is_dir():
             raise ValueError(f"Selected resource is not a directory: {root}")
-        links.update(_copy_tree(root, staging, home, include))
+        links.update(_copy_tree(root, staging, home, include, original_modes))
     if wiki:
         target_db = staging / _relative(state / "index.sqlite3", home)
         with _reader(state / "index.sqlite3") as source, closing(sqlite3.connect(target_db)) as copied_db:
@@ -534,16 +570,20 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path, refe
             staged_directory.mkdir(parents=True, mode=0o700)
             roots.append(directory)
     entries = {}
-    for path in sorted(staging.rglob("*")):
+    paths_to_archive = (folder / name for folder, children, files in _walk_staging(staging)
+                        for name in (*children, *files))
+    for path in sorted(paths_to_archive):
         relative = path.relative_to(staging).as_posix()
         metadata = path.stat()
-        entries[relative] = {"kind": "directory" if path.is_dir() else "file", "mode": stat.S_IMODE(metadata.st_mode)}
+        mode = original_modes.get(relative, stat.S_IMODE(metadata.st_mode))
+        entries[relative] = {"kind": "directory" if path.is_dir() else "file", "mode": mode}
         if path.is_file():
             entries[relative].update(size=metadata.st_size, sha256=_digest(path))
     for relative, target in links.items():
         if target not in entries:
             raise ValueError(f"Symlink target is outside the selected data: {relative}")
         entries[relative] = {"kind": "symlink", "target": target}
+    _verify_archive_parents(entries)
     values = config.model_dump(mode="json", include=_PORTABLE_SETTINGS)
     values.update({name: str(path) for name, path in paths.items()})
     resource_roots = [*roots, paths["db_path"], paths["master_key_file"]]
@@ -690,6 +730,8 @@ def _trace_application_address(address: Path, entries: dict, *,
             if not current.parts:
                 raise ValueError(f"Application address steps outside the selected home: {address}")
             if present and current.as_posix() in entries:
+                # Even an empty directory must permit the following '..'.
+                _require_traversable(entries, current)
                 traversal_dirs.add(current)
             current = current.parent
             if present and current.parts and current.as_posix() in entries:
@@ -881,6 +923,9 @@ def _verify_archive_ownership(
         *((wiki_vault_rel,) if wiki_vault_rel is not None else ()),
     }
     business_roots = allowed_trees.union(app_info.absent_paths.values(), (path for _, path in app_info.runtimes))
+    writer_runtime = Path(str(db_rel) + ".runtime")
+    if any(_overlaps(writer_runtime, tree) for tree in business_roots):
+        raise ValueError("Archive business data overlaps installation writer runtime")
     if any(_overlaps(file, tree) for file in _sqlite_files(metrics_rel) for tree in business_roots):
         raise ValueError("Archive business data overlaps instance metrics")
     allowed_files = {db_rel, key_rel}
@@ -902,6 +947,7 @@ def _verify_archive_ownership(
                 )
 
     excluded_prefixes = {
+        writer_runtime,
         *_sqlite_files(metrics_rel),
         account_rel / "codex",
         *(Path(db_rel.as_posix() + suffix) for suffix in (*_SQLITE_SIDECARS, ".service.env", ".import.env", ".importing", ".owner")),
@@ -1055,9 +1101,7 @@ def _read_manifest(package: zipfile.ZipFile) -> dict:
             raise ValueError("Archive contains an unsupported entry type")
         if entry["kind"] != "symlink" and (type(entry.get("mode")) is not int or not 0 <= entry["mode"] <= 0o777):
             raise ValueError("Archive contains an invalid file mode")
-        for parent in Path(name).parents:
-            if str(parent) != "." and manifest["entries"].get(parent.as_posix(), {}).get("kind") != "directory":
-                raise ValueError("Archive entry traverses an undeclared or non-directory parent")
+    _verify_archive_parents(manifest["entries"])
     names = package.namelist()
     if len(names) != len(set(names)) or set(names) != expected:
         raise ValueError("Archive inventory is incomplete or contains undeclared entries")
@@ -1138,7 +1182,14 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
             applications, manifest.get("applications"), manifest["entries"], manifest["roots"], source_home,
         )
         wiki_vault_rel = _verify_archive_ownership(manifest, app_info, lambda name: package.read("files/" + name))
-        roots = manifest["roots"]
+        roots = list(manifest["roots"])
+        writer_runtime = db_relative + ".runtime"
+        if applications:
+            # A new installation has no earlier writers. Publish that local fact
+            # with the database, including it in the interruption inventory.
+            if native_home.write_root_conflicts(home / writer_runtime) or native_home.file_conflicts(home / writer_runtime):
+                raise ValueError("Application writer runtime overlaps the host Antigravity home")
+            roots.append(writer_runtime)
         env_relative = db_relative + ".import.env"
         marker = home / (db_relative + ".importing")
         owner = InstallationOwner(config)
@@ -1158,9 +1209,10 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
         if shutil.disk_usage(existing).free < required:
             raise OSError("Not enough disk space to stage the account import")
         _ensure_directory(home, existing)
-        with tempfile.TemporaryDirectory(prefix=".octopus-import-", dir=home) as directory:
+        with tempfile.TemporaryDirectory(prefix=".octopus-import-", dir=home) as directory, ExitStack() as publication:
             staging = Path(directory)
             entries = manifest["entries"]
+            synced: dict[Path, os.stat_result] = {}
             pending_slots = {
                 _relative(Path(config.users_root) / user_id / "agents" / retirement_name(identifier), home)
                 for identifier in pending_agents
@@ -1177,8 +1229,13 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
                 else:
                     with package.open("files/" + name) as source, path.open("xb") as target:
                         shutil.copyfileobj(source, target)
-                if entry["kind"] != "directory":
-                    path.chmod(entry["mode"] & 0o777)
+                        os.fchmod(target.fileno(), entry["mode"])
+                        if not entry["mode"] & stat.S_IRUSR:
+                            # A file readable by group on the source may no longer
+                            # be reopenable by its new owner. Sync before closing.
+                            target.flush()
+                            os.fsync(target.fileno())
+                            synced[path] = os.fstat(target.fileno())
             for name, entry in entries.items():
                 if entry["kind"] == "symlink":
                     path = staging / name
@@ -1188,7 +1245,14 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
                 verify_pending_agent_paths(staging / _relative(Path(config.users_root), home), user_id, pending_agents)
             app_addresses, absent_app_paths = app_info.addresses, app_info.absent_paths
             staged_database = staging / db_relative
-            rebind_account(staged_database, user_id, map_path, {app_id: str(home / path) for app_id, path in app_addresses.items()})
+            # Persist the registered spelling but inspect only the verified physical
+            # code tree. Neither the old home nor the final address owns these bytes.
+            rebind_account(
+                staged_database, user_id, map_path,
+                {app_id: str(home / path) for app_id, path in app_addresses.items()},
+                {app_id: staging / targets["code"] for app_id, targets in manifest["applications"].items()
+                 if targets["code"] is not None},
+            )
             has_wiki = manifest.get("wiki") is not None
             _verify_staged_wiki_ownership(
                 staging, users_root_rel, user_id, account_wiki_rel, default_wiki_rel, has_wiki=has_wiki,
@@ -1209,6 +1273,10 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
             staged_env.parent.mkdir(parents=True, exist_ok=True)
             staged_env.write_text(_service_environment(config, include=set(values)))
             staged_env.chmod(0o600)
+            if applications:
+                from .app_writers import save_writer_record
+
+                save_writer_record(staging / writer_runtime / "coverage.json", {"handles": True})
             _require_no_database_sidecars(staged_database)
             key = (staging / key_relative).read_text().strip()
             with _reader(staged_database) as reader:
@@ -1221,10 +1289,12 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
                     raise ValueError("Archive is missing its declared account")
                 decrypt(user[0], key)
             _require_no_database_sidecars(staged_database)
-            _sync_tree(staging)
+            _sync_tree(staging, synced)
             owner.acquire_offline()
+            publication.callback(owner.close)
             marker_created = False
             published: list[Path] = []
+            restricted_dirs: list[Path] = []
             complete = False
             try:
                 # The offline lock belongs to the database resolved before
@@ -1239,6 +1309,10 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
                 _require_no_database_sidecars(home / db_relative)
                 for wiki_db_rel in wiki_db_relatives:
                     _require_no_database_sidecars(home / wiki_db_rel)
+                if applications:
+                    publication.enter_context(owner.guard_writer_runtime_import())
+                if antigravity_home_paths(requested_home) != native_home:
+                    raise ValueError("The host Antigravity home changed during account import")
                 _empty_targets(home, [*roots, env_relative, *metrics])
                 # Check the completed staging tree and the ordinary target
                 # directories it will join. Required content was verified
@@ -1250,7 +1324,7 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
                     path, present = _resolve_application_address(address, entries, existing_roots=(staging, home))
                     if any(_overlaps(path, file) for file in metric_files):
                         raise ValueError("Application storage overlaps instance metrics")
-                    if present and address in absent_app_paths:
+                    if present:
                         raise ValueError(f"Undeclared application path already exists: {home / path}")
                 _ensure_directory(marker.parent, home)
                 with marker.open("x") as stream:
@@ -1267,7 +1341,6 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
                         published.append(target)
                         for child in source.iterdir():
                             os.rename(child, target / child.name)
-                        target.chmod(source.stat().st_mode & 0o777)
                         _sync_directory(target)
                     else:
                         os.link(source, target, follow_symlinks=False)
@@ -1275,9 +1348,17 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
                     _sync_directory(target.parent)
                 for name, entry in sorted(entries.items(), key=lambda item: len(Path(item[0]).parts), reverse=True):
                     if entry["kind"] == "directory" and any(Path(name).is_relative_to(Path(root)) for root in roots):
-                        directory = home / name
-                        directory.chmod(entry["mode"])
-                        _sync_directory(directory)
+                        restored_dir = home / name
+                        # Open while the private directory is still readable.
+                        # Restoring its mode can leave only search permission.
+                        fd = os.open(restored_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                        try:
+                            os.fchmod(fd, entry["mode"])
+                            if entry["mode"] & stat.S_IRWXU != stat.S_IRWXU:
+                                restricted_dirs.append(restored_dir)
+                            os.fsync(fd)
+                        finally:
+                            os.close(fd)
                 # All published data is durable. From here the only remaining
                 # operation enables it; failures must never dismantle it.
                 complete = True
@@ -1286,6 +1367,10 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
             except BaseException:
                 if complete:
                     raise
+                # Modes were applied children first. Restore cleanup access
+                # from the top down, only inside roots we just published.
+                for restored_dir in reversed(restricted_dirs):
+                    restored_dir.chmod(0o700, follow_symlinks=False)
                 for path in reversed(published):
                     if path.is_dir() and not path.is_symlink():
                         shutil.rmtree(path)
@@ -1296,6 +1381,4 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
                     marker.unlink()
                     _sync_directory(marker.parent)
                 raise
-            finally:
-                owner.close()
     return config

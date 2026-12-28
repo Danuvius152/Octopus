@@ -96,6 +96,43 @@ assert 'Offline UI execution complete.' in stdout
     assert [json.loads(line)["kind"] for line in audit.read_text().splitlines()] == ["guard_installed"] + (["offline_dispatch"] if asynchronous else [])
 
 
+def test_offline_app_requires_exact_writer_gate_and_fixed_peer_without_arguments(tmp_path):
+    audit = tmp_path / "audit.jsonl"
+    code = """
+import os, subprocess, sys
+from pathlib import Path
+from tests.e2e_boundary import install
+from server.app_writers import _WAIT_FOR_HANDLE
+
+audit = Path(sys.argv[1])
+peer = audit.parent / "peer"
+peer.write_text("#!/bin/sh\\necho ok\\n")
+peer.chmod(0o700)
+install(audit, app_binary=peer)
+read, write = os.pipe()
+os.write(write, b"1")
+os.close(write)
+prefix = [sys.executable, "-I", "-S", "-c"]
+gate = [*prefix, _WAIT_FOR_HANDLE, str(read)]
+for command in ([*gate, str(peer), "extra"], [*gate, "/not-the-peer"],
+                [*prefix, "pass", str(read), str(peer)], [*gate[:-1], "-1", str(peer)]):
+    try:
+        subprocess.run(command, pass_fds=(read,))
+    except RuntimeError as error:
+        assert "process_dispatch" in str(error)
+    else:
+        raise AssertionError("unexpected offline app command accepted")
+assert subprocess.check_output([*gate, str(peer)], pass_fds=(read,)) == b"ok\\n"
+os.close(read)
+"""
+    child = subprocess.run([sys.executable, "-c", code, str(audit)], capture_output=True, text=True, timeout=10)
+    assert child.returncode == 0, child.stderr
+    assert [json.loads(line) for line in audit.read_text().splitlines()] == [
+        {"kind": "guard_installed"}, *[{"kind": "violation", "reason": "process_dispatch"}] * 4,
+        {"kind": "offline_dispatch"},
+    ]
+
+
 def test_offline_backend_refuses_real_mode_before_installing_any_substitute(tmp_path):
     child = subprocess.run(
         [sys.executable, "-c", "import tests.e2e_backend"],

@@ -121,13 +121,14 @@ class AcpReceiptEvidence:
     candidates: dict[str, ToolReceipt] = field(default_factory=dict)
     blocked_tools: frozenset[str] = frozenset()
     complete: bool = True
+    saw_bounded_receipt: bool = False
 
 
-def acp_receipt_candidates(content: Any) -> AcpReceiptEvidence:
+def acp_receipt_candidates(content: Any, *, mask: Callable[[str], str]) -> AcpReceiptEvidence:
     """Summarize one original output field before lossy display processing.
 
-    Keep one representable candidate per tool for identity discovery.
-    Conflicts, oversized IDs and incomplete inspection block verification.
+    Conflicting, oversized or sensitive IDs block only their own tool.
+    An incomplete traversal cannot rule out a conflict for any tool.
     """
     candidates: dict[str, ToolReceipt] = {}
     blocked_tools: set[str] = set()
@@ -144,7 +145,17 @@ def acp_receipt_candidates(content: Any) -> AcpReceiptEvidence:
                     blocked_tools.add(name)
     except _ReceiptStructureLimit:
         complete = False
-    return AcpReceiptEvidence(candidates, frozenset(blocked_tools), complete)
+    # A bounded ID can justify waiting for a late tool name even if masking
+    # or a conflict prevents verification. An oversized ID alone cannot.
+    saw_bounded_receipt = bool(candidates)
+    # Check only the bounded representatives. Never retain the first ID of
+    # a conflicting pair, regardless of which block arrived first.
+    for name, candidate in candidates.items():
+        if any(mask(value) != value for value in (candidate.task_id, candidate.delegation_id, candidate.work_id) if value):
+            blocked_tools.add(name)
+    for name in blocked_tools:
+        candidates.pop(name, None)
+    return AcpReceiptEvidence(candidates, frozenset(blocked_tools), complete, saw_bounded_receipt)
 
 
 def decode_receipt(tool_name: str | None, content: Any, is_error: bool) -> ToolReceipt | None:

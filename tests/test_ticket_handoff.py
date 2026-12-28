@@ -1431,6 +1431,7 @@ async def test_handoffs_and_returns_include_only_the_requirements_for_the_receiv
     await wait_dispatch_idle(manager, chat.id)
     cut = next(message["seq"] for message in await database.load_messages(chat.id) if message["content"] == fork_point)
     branch = await manager.fork_session(chat.id, cut, user_id=chat.user_id)
+    mode[0] = "replay_installed"
     assert (await (await manager.start_message(branch.id, "Continue the fork")).wait()).outcome.status == "success"
     replay = codex_input_text(starts()[-1])
     assert "<fork-history" in replay and "issues/C.md" in replay
@@ -1575,6 +1576,7 @@ async def test_legacy_scope_is_repaired_from_confirmed_input_before_the_next_tic
     cut = next(row["seq"] for row in visible
                if (row["tool_input"] or {}).get("request_context", {}).get("request_id") == callback.request_id)
     branch = await manager.fork_session(chat.id, cut, user_id=chat.user_id)
+    mode[0] = "replay_installed"
     assert (await (await manager.start_message(branch.id, "Continue the older fork")).wait()).outcome.status == "success"
     frame = [f["params"] for f in wire_frames(tmp_path, finished=True) if f.get("method") == "turn/start"][-1]
     replay = codex_input_text(frame)
@@ -1632,6 +1634,7 @@ async def test_legacy_fork_replays_the_batch_request_when_the_old_projection_onl
     cut = next(row["seq"] for row in await database.load_messages(chat.id) if row["content"] == fork_point)
     branch = await manager.fork_session(chat.id, cut, user_id=chat.user_id)
     assert await manager.delete_session(chat.id)
+    mode[0] = "replay_installed"
     assert (await (await manager.start_message(branch.id, "Continue after deletion")).wait()).outcome.status == "success"
     frame = [f["params"] for f in wire_frames(tmp_path, finished=True) if f.get("method") == "turn/start"][-1]
     replay = codex_input_text(frame)

@@ -221,8 +221,9 @@ async def test_acp_checks_binding_once_at_the_final_steer_write(acp_installation
         assert checks == [str(work)]
 
 
+@pytest.mark.parametrize("phase", ["save", "write"])
 @pytest.mark.parametrize("change", ["stop", "revoke", "seal", "directory", "target"])
-async def test_acp_final_steer_write_rejects_a_lost_target(acp_peer, change, monkeypatch):
+async def test_acp_final_steer_write_rejects_a_lost_target(acp_peer, change, phase, monkeypatch):
     from server.harness import RunConfig
 
     run = get_harness(BACKEND).create_run(RunConfig(
@@ -233,13 +234,16 @@ async def test_acp_final_steer_write_rejects_a_lost_target(acp_peer, change, mon
     async def record(item, **kwargs):
         if item.kind == "steer":
             evidence.append(item)
+            if phase == "save" and item.is_send_marker:
+                await asyncio.sleep(0)
+                lose_target()
 
     run.bind_tool_context("main", "attempt")
     run.bind_input_recorder(record)
     original = acp_peer
     marker = None
 
-    async def before_write(write):
+    def lose_target():
         nonlocal original, marker
         if change == "stop":
             run.close_admission(stopped=True)
@@ -255,6 +259,10 @@ async def test_acp_final_steer_write_rejects_a_lost_target(acp_peer, change, mon
             replacement = replace(current, connection_generation="another-connection")
             monkeypatch.setattr(AntigravityDriver, "active_input_target", property(lambda _: replacement))
         marker = evidence[-1]
+
+    async def before_write(write):
+        if phase == "write":
+            lose_target()
         write()
 
     run.bind_steering_write(before_write)
@@ -268,9 +276,9 @@ async def test_acp_final_steer_write_rejects_a_lost_target(acp_peer, change, mon
         with pytest.raises(SteerNotAccepted):
             await run.steer("must not be written", input_id="correction", target=target)
         assert marker is not None and marker.is_send_marker
-        if change == "revoke":
+        if change == "revoke" and phase == "write":
             assert (run.steering_reason, run.steering_failure_stage) == ("authority_revoked", "write")
-        elif change == "directory":
+        elif change == "directory" and phase == "write":
             assert (run.steering_reason, run.steering_failure_stage) == ("configuration_changed", "write")
         assert evidence[-1].state == "rejected"
         assert evidence[-1].input_id == "correction" and evidence[-1].write_order == 1
@@ -2058,6 +2066,21 @@ async def test_acp_group_result_uses_the_last_tool_and_effective_tail(
     acp_installation, monkeypatch, scenario, answer,
 ):
     boot, db, work, agent_id = acp_installation
+    if scenario.startswith("eof-"):
+        # Exercise EOF with a missing response after delivery, independently
+        # of a broken pipe during the final steer write.
+        write = HarnessRun.write_steering_input
+        drained = 0
+        (work / "hold-group-eof").touch()
+
+        async def observe_drain(run, scope, data, **kwargs):
+            nonlocal drained
+            await write(run, scope, data, **kwargs)
+            drained += 1
+            if drained == (3 if scenario == "eof-after-cancel" else 2):
+                (work / "release-group-eof").touch()
+
+        monkeypatch.setattr(HarnessRun, "write_steering_input", observe_drain)
     if scenario == "proof-failed":
         persist = db.record_native_input
 
@@ -2082,6 +2105,8 @@ async def test_acp_group_result_uses_the_last_tool_and_effective_tail(
         events += await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
         result = events[-1]
         request_id = result["request_id"]
+        if scenario.startswith("eof-"):
+            assert (work / "release-group-eof").exists()
         assert [row["prompt"] for row in _wire(work) if "prompt" in row] == [
             opening, "First correction", "Second correction", *later,
         ]
@@ -4586,6 +4611,7 @@ async def test_acp_silence_expires_using_the_limit_captured_before_child_progres
     monkeypatch.setattr(monitor, "record", observations.append)
     monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
     monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 1)
+    monkeypatch.setattr(settings, "turn_idle_max_retries", 1)
     boot, _, work, agent_id = acp_installation
     managers = []
     async with boot(managers.append) as (client, address), connect(address) as socket:
@@ -4604,6 +4630,7 @@ async def test_acp_silence_expires_using_the_limit_captured_before_child_progres
                 frames = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
             assert frames[-1]["content"]["status"] == "failed"
             assert frames[-1]["content"]["code"] == "turn_timeout"
+            assert not any(frames[-1]["content"]["recovery"].values())
             assert "1s" in frames[-1]["content"]["message"]
             await managers[0].await_session_execution(sid)
             metric, = _attempt_metrics(observations, sid)
@@ -4617,12 +4644,15 @@ async def test_acp_silence_expires_using_the_limit_captured_before_child_progres
             (work / "finish-activity-fixture").touch()
 
 
-@pytest.mark.parametrize("expire_during_retry", [False, True])
-async def test_acp_idle_retry_freezes_the_previous_attempt(acp_installation, acp_deadline_clock, monkeypatch, expire_during_retry):
+@pytest.mark.parametrize("policy", ["ordinary", "recoverable", "expire"])
+async def test_acp_idle_retry_freezes_the_previous_attempt(acp_installation, acp_deadline_clock, monkeypatch, policy):
     # Exercise the shared retry path with a recoverable pre-write stall.
     # The ordinary AGY profile does not retry submitted prompts.
     harness = get_harness(BACKEND)
-    monkeypatch.setattr(harness, "profile", replace(harness.profile, retry_unwritten_transient_only=False))
+    if policy != "ordinary":
+        monkeypatch.setattr(harness, "profile", replace(harness.profile, retry_unwritten_transient_only=False))
+    monkeypatch.setattr(settings, "turn_idle_max_retries", 1)
+    expire_during_retry = policy == "expire"
     monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 10)
     monkeypatch.setattr(settings, "turn_max_seconds", 30)
     boot, _, work, agent_id = acp_installation
@@ -4659,6 +4689,11 @@ async def test_acp_idle_retry_freezes_the_previous_attempt(acp_installation, acp
         manager._session_owners[id(manager.get_session(sid))].wake()
         frames = await _events(socket, lambda f: f["type"] == "result" and f.get("terminal"))
         starts = [f for f in frames if f["type"] == "attempt_started"]
+        if policy == "ordinary":
+            outcome = frames[-1]["content"]
+            assert len(starts) == 1 and outcome["code"] == "turn_timeout"
+            assert not original.input_may_have_run and not any(outcome["recovery"].values())
+            return
         recovery, = [f["content"] for f in frames if f.get("code") == "turn_timeout_retry"]
         previous = recovery["activity"]
         assert previous["idle_limit_seconds"] == 10 and previous["attempt_id"] == starts[0]["attempt_id"]

@@ -47,7 +47,8 @@ async def test_early_role_announcements_do_not_consume_the_unbound_output_budget
     request, = [frame for frame in native_tests.wire_frames(tmp_path) if frame.get("method") == "turn/start"]
     label = {"method": "thread/started", "params": {"thread": {
         "id": "child", "parentThreadId": ROOT, "agentRole": "reviewer", "preview": "Private thread preview"}}}
-    inject(tmp_path, *([label] * 257), started_activity(), child_start(),
+    extension = {"method": "item/extension", "params": {"threadId": "unknown", "turnId": "old"}}
+    inject(tmp_path, *([label, extension] * 257), started_activity(), child_start(),
            {"id": request["id"], "result": {"turn": {"id": "turn-1"}}}, child_end(),
            item(ROOT, "turn-1", "final", "Root survives"), terminal())
     await wait_dispatch_idle(manager, session.id)
@@ -55,6 +56,24 @@ async def test_early_role_announcements_do_not_consume_the_unbound_output_budget
     rows = await database.load_messages(session.id)
     assert {row["tool_input"]["name"] for row in rows if row["type"] == "native_subagent"} == {"reviewer"}
     assert "Private thread preview" not in str(rows)
+
+
+async def test_unreadable_media_cannot_steal_an_item_during_ack_replay(native_runtime, tmp_path, monkeypatch):
+    monkeypatch.setattr("server.harness.codex_rpc.RPC_TIMEOUT", 5)
+    manager, database, session, mode, _, events = native_runtime
+    mode[0] = "control_delayed_ack"
+    receipt = await submit_client_message(manager, session.id, "Early wait", [], "early-wait", wiki_mode=None)
+    await until(lambda: (tmp_path / "native-business.jsonl").exists())
+    request, = [frame for frame in native_tests.wire_frames(tmp_path) if frame.get("method") == "turn/start"]
+    invalid = {"method": "item/completed", "params": {"threadId": ROOT, "turnId": "turn-1",
+               "item": {"id": "wait", "type": "imageGeneration", "status": "completed", "result": "!"}}}
+    inject(tmp_path, collaboration("wait", "wait", "inProgress"), invalid,
+           collaboration("wait", "wait", "completed"), {"id": request["id"], "result": {"turn": {"id": "turn-1"}}},
+           item(ROOT, "turn-1", "final", "Root survives"), terminal())
+    await wait_dispatch_idle(manager, session.id)
+    saved = await database.read_session_result(session.id, receipt["request_id"])
+    assert saved.outcome.status == "success" and saved.outcome.recording_integrity == "complete"
+    assert [e["tool_use_id"] for e in events if e["type"] == "tool_result"] == ["wait"]
 
 
 async def test_child_labels_require_matching_creation_and_ignore_late_activity(native_runtime, tmp_path):
@@ -407,6 +426,33 @@ async def test_user_stop_preserves_earlier_wait_interruption_with_an_unanswered_
         assert (result["status"], result["stop_reason"]) == ("interrupted", "native_interrupted")
 
 
+async def test_direct_child_terminal_is_final_even_when_it_confirms_a_wait(native_runtime, tmp_path, caplog):
+    manager, database, session, _, _, events = native_runtime
+    receipt = await start_output(native_runtime)
+
+    def failure(turn, message):
+        frame = child_end(turn=turn)
+        frame["params"]["turn"].update(status="failed", error={"message": message})
+        return frame
+
+    conflict = failure("child-turn", "untrusted reversal")
+    changed = failure("next", "untrusted replacement")
+    inject(tmp_path, child_start(), collaboration("wait", "wait", "inProgress", "child"),
+           collaboration("wait", "wait", "completed", "child", states={"child": {"status": "completed"}}),
+           child_end(), child_end(), conflict, conflict,
+           failure("next", "original cause"), child_start(turn="next"), failure("next", "original cause"),
+           changed, changed, child_end(turn="next"), item(ROOT, "turn-1", "final", "Root answer"), terminal())
+    await wait_dispatch_idle(manager, session.id)
+    result = await database.read_session_result(session.id, receipt["request_id"])
+    assert result.outcome.status == "success" and result.outcome.recording_integrity == "complete"
+    assert [(e["native_turn_id"], e["status"]) for e in events if e["type"] == "subagent"] == [
+        ("child-turn", "running"), ("child-turn", "completed"), ("next", "failed")]
+    rows = await database.load_messages(session.id)
+    assert [row["content"]["message"] for row in rows if row["type"] == "recovery"] == ["original cause"]
+    assert caplog.text.count("Ignored conflicting native child terminal") == 2
+    assert "untrusted" not in caplog.text
+
+
 async def test_direct_child_completion_supersedes_wait_interruption_in_snapshot_and_detail(native_runtime, tmp_path):
     manager, database, session, _, _, _ = native_runtime
     await start_output(native_runtime)
@@ -502,6 +548,73 @@ async def test_overlapping_waits_across_creation_settle_on_the_original_work(nat
         assert detail.child.status == ("interrupted" if detail.child.task_id == "conflict" else "completed")
 
 
+@pytest.mark.parametrize("change", [
+    {"senderThreadId": "other"}, {"tool": "closeAgent"}, {"receiverThreadIds": ["other"]},
+    {"status": "inProgress"},
+])
+async def test_invalid_wait_completion_never_releases_the_original_targets(native_runtime, tmp_path, change):
+    manager, database, session, _, _, events = native_runtime
+    receipt = await start_output(native_runtime)
+    opening = collaboration("wait", "wait", "inProgress", "one", "two")
+    wrong = collaboration("wait", "wait", "completed", "one", "two", states={"one": {"status": "errored"}})
+    wrong["params"]["item"].update(change)
+    valid = collaboration("wait", "wait", "completed", "two", "one", "extra",
+        states={child: {"status": "completed"} for child in ("one", "two", "extra")})
+    inject(tmp_path, child_start("one"), child_start("two"), child_start("extra"), opening, wrong, wrong,
+           valid, valid, item(ROOT, "turn-1", "final", "Done"), terminal())
+    await wait_dispatch_idle(manager, session.id)
+    saved = await database.read_session_result(session.id, receipt["request_id"])
+    assert saved.outcome.status == "success" and saved.outcome.recording_integrity == "complete"
+    result, = [event for event in events if event["type"] == "tool_result"]
+    assert result["tool_input"]["native_item"] == valid["params"]["item"]
+    cards = {e["task_id"]: e["status"] for e in events if e["type"] == "subagent"}
+    assert cards == {"one": "completed", "two": "completed", "extra": "interrupted"}
+
+
+@pytest.mark.parametrize("trusted", [False, True])
+async def test_wait_extension_can_associate_output_but_cannot_create_work(native_runtime, tmp_path, trusted):
+    manager, database, session, _, _, events = native_runtime
+    receipt = await start_output(native_runtime)
+    opening = collaboration("w", "wait", "inProgress", "one")
+    states = {"one": {"status": "completed"}, "extra": {"status": "completed"}}
+    extended = collaboration("w", "wait", "completed", "one", "extra", states=states,
+                             sender=ROOT if trusted else "foreign")
+    original = collaboration("w", "wait", "completed", "one", states={"one": states["one"]})
+    completions = [extended] if trusted else [extended, original]
+    inject(tmp_path, child_start("one"), opening, *completions, item(ROOT, "turn-1", "saved", "Root answer"),
+           item("extra", "early", "excerpt", "Early helper"), terminal())
+    await wait_dispatch_idle(manager, session.id)
+    saved = await database.read_session_result(session.id, receipt["request_id"])
+    assert saved.fragments == ("Root answer",)
+    result, = [event for event in events if event["type"] == "tool_result"]
+    assert result["tool_input"]["native_item"] == completions[-1]["params"]["item"]
+    assert {e["task_id"]: e["status"] for e in events if e["type"] == "subagent"} == {"one": "completed"}
+    helpers = [row for row in await database.load_messages(session.id) if row["content"] == "Early helper"]
+    if trusted:
+        assert saved.outcome.status == "success" and saved.outcome.recording_integrity == "complete"
+        helper, = helpers
+        source = helper["runtime_metadata"]["native"]
+        assert (source["thread_id"], source["turn_id"], source["parent_thread_id"]) == ("extra", "early", None)
+    else:
+        assert saved.outcome.code == "protocol_failed" and saved.outcome.recording_integrity == "incomplete"
+        assert not helpers
+
+
+@pytest.mark.parametrize("status", ["completed", "interrupted"])
+async def test_unsettled_wait_is_excused_only_for_native_interruption(native_runtime, tmp_path, status):
+    manager, database, session, _, starts, events = native_runtime
+    receipt = await start_output(native_runtime)
+    inject(tmp_path, child_start(), collaboration("wait", "wait", "inProgress", "child"),
+           collaboration("wait", "closeAgent", "completed", "child"),
+           item(ROOT, "turn-1", "final", "Keep this answer"), terminal(status))
+    await wait_dispatch_idle(manager, session.id)
+    result = await database.read_session_result(session.id, receipt["request_id"])
+    assert result.fragments == ("Keep this answer",) and len(starts) == 1
+    assert result.outcome.status == ("failed" if status == "completed" else "interrupted")
+    assert result.outcome.recording_integrity == ("incomplete" if status == "completed" else "complete")
+    assert not any(event["type"] == "tool_result" for event in events)
+
+
 async def test_conflicting_creation_does_not_reparent_a_pending_card(native_runtime, tmp_path):
     manager, database, session, _, _, _ = native_runtime
     await start_output(native_runtime)
@@ -517,7 +630,7 @@ async def test_conflicting_creation_does_not_reparent_a_pending_card(native_runt
     rows = await database.load_messages(session.id)
     calls = {row["tool_use_id"]: row["runtime_metadata"]["tool_call_id"] for row in rows if row["type"] == "tool_result"
              and row["tool_name"] == "spawnAgent"}
-    assert len(calls) == 5
+    assert set(calls) == {"original", "other", "later", "repeat"}
     cards = [row for row in rows if row["type"] == "native_subagent" and row["tool_input"]["task_id"] == "child"]
     assert all(row["tool_input"]["parent_thread_id"] == "middle" for row in cards)
     assert all(row["runtime_metadata"]["native"]["parent_thread_id"] == "middle"

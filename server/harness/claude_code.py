@@ -43,6 +43,7 @@ from .claude_usage import ClaudeUsage
 from .driver import InputDispatch, InputTarget, SteerNotAccepted, StreamJsonDriver
 from .driver_host import DriverHost, HostConnection, ObservationBinding
 from .events import (
+    FailureClassification,
     HarnessCredential,
     HarnessEvent,
     HarnessOneshotError,
@@ -56,7 +57,7 @@ from .fork import (
     require_executable_native_session_id,
     require_safe_native_session_id,
 )
-from .harness import Harness
+from .harness import Harness, classify_failure
 from .input_history import read_complete_records
 from .login import LoginMethod, OAuthCompletion, OAuthCredentialWriter
 from .model_settings import ModelOption, ModelSettings
@@ -96,25 +97,15 @@ def _apply_effort(argv: list[str], env: dict[str, str], effort: str | None) -> N
         env["CLAUDE_CODE_EFFORT_LEVEL"] = effort
 
 
-# System-prompt addendum teaching the model about our in-process MCP tools
-# (bg + ask). Appended via --append-system-prompt every turn so it survives
-# --resume.
-_OCTOPUS_SYSTEM_PROMPT = """\
-== Octopus in-app tools ==
+_DISALLOWED_TOOLS_SEPARATOR = ","
 
-You have access to extra tools injected by the Octopus controller. \
-They are first-class — call them whenever appropriate, not as a \
-fallback.
 
-[1] `mcp__bg__run(command, description?, idle_timeout_seconds?, timeout_seconds?)` — fire-and-forget a shell \
-command that runs in the BACKGROUND across turns. Returns a task_id \
-immediately. When the bg task finishes, Octopus injects a follow-up \
-turn into this session with the captured output, and you respond \
-then.
+def _background_instructions(run: str, deny: list[str]) -> str:
+    if "Bash" in deny or "Bash(*)" in deny:
+        return f"Use {run} unconditionally for builds, tests, installs and commands with unpredictable latency."
+    return f"""When to use {run} vs Bash — bright lines, not heuristics:
 
-When to use bg_run vs Bash — bright lines, not heuristics:
-
-  **Use bg_run unconditionally for any of these, no matter how fast \
+  **Use {run} unconditionally for any of these, no matter how fast \
 you think it will be**: test suites (`pytest`, `bun run test`, \
 `bun run test:e2e`, `vitest`, `cargo test`, etc.), builds \
 (`bun run build`, `cargo build`, `npm run build`, `tsc`, …), \
@@ -124,111 +115,32 @@ unpredictable latency, anything you'd start with `&` in a shell. \
 For these, *never* reach for Bash — even synchronously. The \
 Claude Code harness will auto-background long Bash commands and \
 those often get killed silently with empty captured output, which \
-wastes minutes and confuses the user. bg_run is the only safe path.
+wastes minutes and confuses the user. {run} is the only safe path.
 
   **Use Bash only for**: definitely-sub-10s things — `ls`, \
 `git status`, `git log -n 5`, a single Edit's verification grep, \
 one quick file read, a config dump. If you find yourself piping \
 through `| tail -N` because you expect lots of output, that's \
-already the wrong call — switch to bg_run and let the chip render \
+already the wrong call — switch to {run} and let the chip render \
 the full output.
 
-Pattern when you use bg_run:
-  1. Call `bg_run("the command", description="what it is")` — pass a \
+Pattern when you use {run}:
+  1. Call `{run}("the command", description="what it is")` — pass a \
 short human description so the user's UI chip is informative.
   2. In your reply, tell the user briefly what you started ("Running \
 the test suite in the background — I'll report back when it \
 finishes.") — do NOT wait.
   3. End your turn. A new turn will arrive automatically with the \
 result, prefixed `[bg-task-result]`. Treat that prefix as a signal it \
-was auto-injected, not user-typed.
+was auto-injected, not user-typed."""
 
-Related: `mcp__bg__cancel(task_id)` to abort a running task, and \
-`mcp__bg__list()` to see recent bg tasks for this session (useful if \
-the chat history is too long to scroll for the task_id).
-
-Background commands stop by default after 60 seconds of silence following \
-output. For long quiet tests or model calls, explicitly pass \
-`idle_timeout_seconds=0`; a positive value sets this task's silence limit. \
-`timeout_seconds` is a positive total time limit, default 1800 seconds. \
-These task-level choices do not disable cancellation or the total limit.
-
-[2] `mcp__ask__user(questions: list[QuestionSpec])` — ask the user \
-one or more clarification questions and BLOCK until they answer. Use \
-this whenever you'd otherwise have called the built-in \
-`AskUserQuestion` tool — that built-in is DISABLED in this \
-environment; this is its drop-in replacement.
-
+_CLAUDE_ASK = """AskUserQuestion is disabled. Use the Octopus question tool instead.
 Each question is `{question, header?, multiSelect?, options: \
 [{label, description}]}` — same schema as the legacy tool. Pass 1-4 \
 questions per call. 2-4 options per question (the UI auto-adds an \
 "Other" free-text option). Returns the user's answers as a single \
 formatted text string you can read like a tool result.
-
-When to use it: when a real choice depends on the user (auth method, \
-library pick, naming, scope decisions) AND there isn't an obviously \
-right answer. Don't use it for things you can decide yourself or \
-verify from the codebase. Don't use it as a substitute for \
-ExitPlanMode.
-
-[3] `mcp__ask_agent__ask(request, name=…, delegation_id=…, files=…)` \
-— delegate work to another Octopus agent. Bimodal: pass `name` to \
-start a fresh delegation under a target agent, or pass \
-`delegation_id` (from a prior reply) to continue a previous \
-delegation in the same child session — exactly one of the two must \
-be set. Use a fresh delegation when another agent is better placed \
-for the job (different skills, different tool access, a fresh \
-context). Returns a `delegation_id` IMMEDIATELY; the other agent \
-runs in the background and Octopus auto-injects a follow-up turn \
-here when they reply — prefixed `[agent-reply:<name> delegation=<id>]` \
-for a normal reply, `[agent-question:<name> delegation=<id> \
-question_id=<qid>]` if they need an answer, or `[agent-error:<name> \
-delegation=<id> reason=<r>]` on failure / cancel.
-
-When the user says things like "ask <name> to …", "have <name> \
-review …", "delegate this to <name>", or "get <name>'s take on …" \
-— that is a direct call to invoke `mcp__ask_agent__ask`. Do not \
-paraphrase the request yourself, do not try to do the other agent's \
-work; just call the tool with `name="<them>"` and a self-contained \
-`request` string (the other agent does NOT see this session's \
-transcript — write the request as if briefing a teammate who walked \
-in cold). Optionally pass `files=["…"]` to point them at specific \
-files in this session's working directory.
-
-Dispatch independent tasks first and continue work that needs no reply. \
-When waiting, update the user and end your turn to release your slot. \
-Before delivery, read each required `[agent-reply:…]`, even for a completed \
-receipt. End the turn immediately after registering a ticket handoff.
-
-When a `[agent-question:…]` turn arrives, decide: answer directly \
-via `mcp__ask_agent__answer(delegation_id, choice)` if you know \
-the answer; ask the user via `mcp__ask__user` if you don't; cancel \
-via `mcp__ask_agent__cancel` as a last resort. The other agent \
-never talks to anyone except you — questions and replies travel \
-one hop, to the caller.
-
-**Continuing the same line of work with the same agent** (review \
-rounds, iterations on the same artifact, "now apply the same review \
-to file Y") — don't omit the prior delegation_id and start over from \
-scratch. Instead call `mcp__ask_agent__ask` again but pass the \
-PRIOR `delegation_id` (and omit `name`): it reuses the same child \
-session, so the other agent still has the previous turn in their \
-transcript and can build on it without re-reading anything. Use the \
-`name`-only form for fresh / unrelated / parallel work — multiple \
-in-flight delegations to one target need separate sessions to run \
-concurrently. Exactly one of (`name`, `delegation_id`) must be set.
-
-Related: `mcp__ask_agent__cancel(delegation_id, work_id=…)` to stop \
-one round, `mcp__ask_agent__list()` to see all active rounds and the \
-latest 25 terminal rounds from this session.
-
-[4] `mcp__schedule__create(prompt, cron=…|interval_seconds=…|run_at=…, name=…, timezone=…, in_session=True)` — give yourself a schedule. Octopus keeps it durably (it survives restarts) and sends you `prompt` as a new turn each time it fires, prefixed `[scheduled:<name> — <recurrence>]`.
-
-When the user says "every morning…", "every Monday…", "check this hourly", "remind me in two hours", "from now on, at 9am…" — that is this tool, not something to promise and forget. You cannot stay awake between turns: a `sleep`, a bg task that waits, or "I'll check back later" are all ways of not doing it. Set the schedule.
-
-Pass exactly one recurrence: `cron="0 9 * * 1-5"` (5-field crontab, the right choice for clock times), `interval_seconds=1800` (every N seconds, min 60), or `run_at="2026-09-22T15:00"` (once, then it deletes itself). Timezone defaults to the host's; pass `timezone` when the user names another. Write `prompt` self-contained — when it fires, this conversation's context is long gone and nobody is waiting to answer questions.
-
-Related: `mcp__schedule__list()` (ids, next fire times — call it before changing anything), `mcp__schedule__update(schedule_id, enabled=False | cron=… | prompt=…)` (pausing is usually what "stop doing X for now" means), `mcp__schedule__delete(schedule_id)`."""
+Do not use it as a substitute for ExitPlanMode."""
 
 
 _AUTH_TOKENS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
@@ -323,6 +235,8 @@ class ClaudeDriver(StreamJsonDriver):
         # Their UUIDs remain consumed for the same bounded replay window.
         self._root_results: dict[str, None] = {}
         self._has_bound_root_results = False
+        self._reused = False
+        self._rejected_before_write = False
         self._answer_group = 0
         self._answer_message_id: str | None = None
         self._answer_digest = hashlib.sha256()
@@ -357,6 +271,9 @@ class ClaudeDriver(StreamJsonDriver):
 
     def begin_turn(self) -> None:
         super().begin_turn()
+        # Remember reuse even when earlier input IDs later leave the routing window.
+        self._reused = bool(self._input_observations)
+        self._rejected_before_write = False
         self._root_model = None
         self._observation = None
         self._opening_id = None
@@ -408,7 +325,16 @@ class ClaudeDriver(StreamJsonDriver):
 
     async def start_input(self, io: DriverHost, context: TurnContext) -> None:
         self._history_working_dir = context.working_dir
-        await self.send_input(io, context.prompt)
+        await self._send_opening(io, context.prompt)
+
+    async def _send_opening(self, io: DriverHost, text: str, *, input_id: str | None = None) -> None:
+        try:
+            await self.send_input(io, text, input_id=input_id)
+        except SteerNotAccepted as error:
+            # A cold process can reject its credential before stdin. Its
+            # terminal closed this writer and already owns the failure.
+            if not self._rejected_before_write or error.submitted:
+                raise
 
     async def start_compact(self, io: DriverHost, context: TurnContext) -> None:
         if not context.resume_id or context.resume_id != self._session_id or context.operation != "compact":
@@ -418,7 +344,7 @@ class ClaudeDriver(StreamJsonDriver):
         self._history_working_dir = context.working_dir
         self._compact_host = io
         self._compact_command = NativeCompactCommand(input_uuid=str(uuid.uuid4()))
-        await self.send_input(io, "/compact", input_id=self._compact_command.input_uuid)
+        await self._send_opening(io, "/compact", input_id=self._compact_command.input_uuid)
 
     @property
     def steering_open(self) -> bool:
@@ -470,10 +396,9 @@ class ClaudeDriver(StreamJsonDriver):
                 if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str))
             self._compact_reason = text or self._compact_reason
 
-    def _compact_end(self, obj: dict[str, Any], out: ParseOutput) -> None:
+    def _compact_end(self, obj: dict[str, Any], out: ParseOutput, *, associated: bool) -> None:
         local = self._compact_command.local_command_outcome if self._compact_command else None
         local_failed = isinstance(local, dict) and local.get("kind") == "failed"
-        associated = self._matches_input(obj)
         recognized = associated and self._compact_started and self.compaction_available and obj.get("local_command") == "compact"
         success = recognized and obj.get("subtype") == "success" and not obj.get("is_error") and not local_failed
         if associated:
@@ -495,6 +420,8 @@ class ClaudeDriver(StreamJsonDriver):
                     # Failure evidence has no permission to redirect the
                     # admitted history through the common result consumer.
                     event.session_id = None
+                if not associated or not obj.get("is_error"):
+                    event.failure = "checked_no_evidence"
                 event.is_error = not success
                 event.content = self._compact_reason
                 if not success:
@@ -779,9 +706,9 @@ class ClaudeDriver(StreamJsonDriver):
         self._sample = event.context
         return [event]
 
-    def _complete_sample(self, obj: dict[str, Any]) -> list[HarnessEvent]:
+    def _complete_sample(self, obj: dict[str, Any], *, bound: bool) -> list[HarnessEvent]:
         sample = self._sample
-        if (self._compacting or sample is None or not self._matches_input(obj)
+        if (self._compacting or sample is None or not bound
                 or sample.actual_model in {"default", *self.profile.models}):
             return []
         models = obj.get("modelUsage")
@@ -831,6 +758,35 @@ class ClaudeDriver(StreamJsonDriver):
         return self._finish_context()
 
     @staticmethod
+    def _failure_messages(obj: dict[str, Any]) -> Iterable[str]:
+        errors = obj.get("errors")
+        if isinstance(errors, list):
+            yield from (error for error in errors if isinstance(error, str))
+        for key in ("error", "result"):
+            if isinstance(value := obj.get(key), str):
+                yield value
+
+    def _classify_result(self, obj: dict[str, Any]) -> FailureClassification:
+        status = obj.get("api_error_status")
+        if status is None:
+            status = obj.get("error_status")
+        if type(status) is int:
+            if status == 401:
+                return "auth"
+            if status in {400, 403, 404}:
+                return "refused"
+            if status in {500, 502, 503, 504, 529}:
+                return "transient"
+        error = obj.get("error")
+        code = obj.get("error_type")
+        if not isinstance(code, str):
+            code = error.get("type") if isinstance(error, dict) else error
+        if code == "overloaded_error":
+            return "transient"
+        return classify_failure(self.profile, self._failure_messages(obj),
+                                code=code if isinstance(code, str) else None)
+
+    @staticmethod
     def _failure_diagnostic(io: DriverHost, obj: dict[str, Any]) -> str | None:
         errors = obj.get("errors")
         if isinstance(errors, list):
@@ -842,7 +798,8 @@ class ClaudeDriver(StreamJsonDriver):
     def receive_frame(self, io: DriverHost, obj: dict[str, Any], *, raw: str | None = None) -> ParseOutput:
         previous = self.held_work
         opening = self._opening_id
-        out = self.receive(obj, connection=io.connection)
+        supplied = self._supplied_inputs(obj)
+        out = self._receive(obj, supplied, connection=io.connection)
         if self.held_work != previous:
             io.steering_changed()
         if out.end_of_stream and self._observation is not None:
@@ -851,28 +808,27 @@ class ClaudeDriver(StreamJsonDriver):
             io.finish_process_attempt(self._observation, hold=hold)
         if (obj.get("type") == "result" and self._session_id and obj.get("session_id") == self._session_id
                 and obj.get("parent_tool_use_id") is None):
-            self._measure_result(io, obj, opening, out)
+            self._measure_result(io, obj, opening, supplied, out)
         if not out.end_of_stream:
             return out
         for event in out.events:
+            if event.type == "result" and event.is_error and event.failure == "unclassified":
+                event.failure = self._classify_result(obj)
+            if event.failure == "auth" and self._observation is None:
+                self._rejected_before_write = True
             if event.type == "error" and event.content:
-                # A rejected api_retry can arrive before the first input write.
-                # Preserve the parser's 401 explanation for classification.
-                event.classification_text = event.content
                 event.content = io.format_diagnostic((event.content,))
             elif (event.type == "result" and event.is_error and self._observation is not None
                   and self._compact_command is None):
-                # Cleaning display text can join words that the original
-                # frame never presented as a credential rejection.
-                event.classification_text = ""
                 event.content = self._failure_diagnostic(io, obj)
         return out
 
-    def _measure_result(self, io: DriverHost, obj: dict[str, Any], opening: str | None, out: ParseOutput) -> None:
-        supplied = self._supplied_inputs(obj)
+    def _measure_result(self, io: DriverHost, obj: dict[str, Any], opening: str | None,
+                        supplied: set[str] | None, out: ParseOutput) -> None:
         binding = None
+        # A tagged result can close this stream only after its binding matched.
         if (out.end_of_stream and self._compact_command is None and opening and supplied
-                and opening in supplied and self._matches_input(obj) and obj.get("origin") is None):
+                and opening in supplied and obj.get("origin") is None):
             binding = self._observation
         elif (keys := self._source_keys(obj)):
             # A held result may also be routed by an input ID alone. Require
@@ -893,7 +849,8 @@ class ClaudeDriver(StreamJsonDriver):
             self._compact_binding_rejected = True
             self._compact_reason = "Claude resumed a different native session; compaction effects are unconfirmed."
             return ParseOutput(events=[*self._finish_context(), HarnessEvent(type="result", is_error=True,
-                content=self._compact_reason, error_code="native_history_changed", raw=obj)], end_of_stream=True)
+                content=self._compact_reason, error_code="native_history_changed",
+                failure="checked_no_evidence", raw=obj)], end_of_stream=True)
         if self._session_id is None and is_executable_native_session_id(sid):
             self._session_id = sid
         commands = obj.get("slash_commands")
@@ -1011,6 +968,9 @@ class ClaudeDriver(StreamJsonDriver):
                 message_id=message_id if event.answer_group is not None else None)
 
     def receive(self, obj: dict[str, Any], *, connection: HostConnection | None = None) -> ParseOutput:
+        return self._receive(obj, self._supplied_inputs(obj), connection=connection)
+
+    def _receive(self, obj: dict[str, Any], supplied: set[str] | None, *, connection: HostConnection | None) -> ParseOutput:
         if self._compact_binding_rejected:
             return ParseOutput(activity=False)
         kind = obj.get("type")
@@ -1020,7 +980,6 @@ class ClaudeDriver(StreamJsonDriver):
         if self._compact_command is None and sid is not None and sid != "":
             if not is_executable_native_session_id(sid) or self._session_id is not None and sid != self._session_id:
                 return ParseOutput(activity=False)
-        supplied = self._supplied_inputs(obj)
         if kind == "system" and obj.get("subtype") == "init":
             if (rejected := self._init_session(obj, supplied)) is not None:
                 return rejected
@@ -1083,16 +1042,21 @@ class ClaudeDriver(StreamJsonDriver):
             self._remember_root_result(result_key)
         if kind == "result" and awaiting_input and self._observation is not None:
             return self._as_observation(super().receive(obj), self._observation)
+        bound_result = kind == "result" and bool(supplied) and binding is not None and binding is self._observation
         if kind == "result" and (obj.get("parent_tool_use_id")
-                or background_result or awaiting_input or supplied is not None and not self._matches_input(obj)):
+                or background_result or awaiting_input or supplied is not None and not bound_result):
             return ParseOutput(activity=False)
-        bound_result = kind == "result" and self._matches_input(obj)
         if kind == "result" and self._compact_command is None and self._has_bound_root_results and not bound_result:
             # This held producer already identifies its root results. A new
             # unbound callback cannot end the next input on the same process.
             return ParseOutput(activity=False)
-        if kind == "system" and obj.get("subtype") == "api_retry" and (awaiting_input or obj.get("parent_tool_use_id")):
-            return ParseOutput(activity=False)
+        if kind == "system" and obj.get("subtype") == "api_retry":
+            # On a held connection an unlabelled retry may belong to an older
+            # input. Only a fresh process can reject before its first write.
+            if (awaiting_input or obj.get("parent_tool_use_id") or obj.get("origin") is not None
+                    or self._reused and (not supplied or binding is not self._observation)
+                    or self._compact_command is not None and sid is not None and sid != self._session_id):
+                return ParseOutput(activity=False)
         if kind == "stream_event" and obj.get("parent_tool_use_id"):
             return ParseOutput(activity=False)  # Child previews have no separate live text buffer.
         if (kind == "command_lifecycle" and self._compact_command is not None and obj.get("session_id") == self._session_id
@@ -1122,15 +1086,21 @@ class ClaudeDriver(StreamJsonDriver):
         elif kind == "result":
             self._remember_root_result(result_key)
             if self._compact_command is not None:
-                self._compact_end(obj, out)
+                self._compact_end(obj, out, associated=bound_result)
             else:
                 self._has_bound_root_results |= bound_result
                 self._answer_result(obj, out, bound=bound_result)
+                if self._reused and not bound_result:
+                    # Legacy terminals still end the turn, but a new result
+                    # UUID alone cannot attribute a rejection to this input.
+                    for event in out.events:
+                        if event.type == "result" and event.is_error:
+                            event.failure = "checked_no_evidence"
                 # A legacy process may first identify itself at the terminal.
                 # Constrain reuse without certifying an unlabelled answer.
                 if self._session_id is None and is_executable_native_session_id(sid):
                     self._session_id = sid
-            out.events[:0] = self._complete_sample(obj) + self._finish_context()
+            out.events[:0] = self._complete_sample(obj, bound=bound_result) + self._finish_context()
             self._opening_id = None
             self._sample = None
         return out
@@ -1179,7 +1149,7 @@ def build_turn_argv(ctx: TurnContext) -> tuple[list[str], dict[str, Any]]:
         "--include-partial-messages",
         "--dangerously-skip-permissions",
         "--disallowedTools",
-        ",".join(disallowed),
+        _DISALLOWED_TOOLS_SEPARATOR.join(disallowed),
         "--mcp-config",
         mcp_config,
         # …and ONLY those. Without this the CLI also loads whatever MCP servers
@@ -1660,18 +1630,20 @@ class ClaudeEventParser(EventParser):
         timeout. Surface it as an auth error immediately and end the stream;
         the session manager's reactive auth-expiry path then flags the
         credential `needs_reconnect` and prompts a re-authorize
-        (harness-credential-reauth.md §4). The text deliberately contains
-        "API error: 401" so `is_auth_error` matches it.
+        (harness-credential-reauth.md §4).
         """
         status = obj.get("error_status")
-        reason = str(obj.get("error") or "")
-        if status != 401 and reason.strip() != "authentication_failed":
+        reason = obj.get("error")
+        reason = reason if isinstance(reason, str) else ""
+        if not (type(status) is int and status == 401 or
+                status is None and reason.strip() == "authentication_failed"):
             return ParseOutput()
         detail = f" ({reason})" if reason.strip() else ""
         return ParseOutput(
             events=[
                 HarnessEvent(
                     type="error",
+                    failure="auth",
                     content=(
                         f"Claude API error: 401 authentication failed{detail} — "
                         f"the credential was rejected."
@@ -2044,13 +2016,14 @@ CLAUDE_CODE = RuntimeProfile(
     validate_resume_id=_validate_resume_id,
     model_settings=model_settings,
     tool_policy=ToolPolicySupport(deny=True),
+    native_deny_separator=_DISALLOWED_TOOLS_SEPARATOR,
     # The aliases `claude --model` documents. Aliases rather than pinned ids on
     # purpose: they keep meaning the newest model of each tier, so this list
     # does not go stale every release.
     models=("opus", "sonnet", "haiku"),
     backend="claude-code",
     binary="claude",
-    tools_prompt=_OCTOPUS_SYSTEM_PROMPT,
+    tools_prompt="", background_instructions=_background_instructions, ask_instructions=_CLAUDE_ASK,
     credential_style=BACKEND_CREDENTIAL_STYLES["claude-code"],
     premature_exit_recovery=True,
     requires_native_answer_source=True,

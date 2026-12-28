@@ -67,8 +67,8 @@ ANTIGRAVITY_CLI = RuntimeProfile(
     display_name="Antigravity",
     binary="agy",
     turn_binary=ordinary_binary,
-    tools_prompt=("When provided, use Octopus MCP tools for questions, managed background tasks, "
-                  "named agent work, schedules, shared Wiki and connected services."),
+    tools_prompt="",
+    mcp_tool_separator="_",
     credential_style=BACKEND_CREDENTIAL_STYLES["antigravity-cli"],
     premature_exit_recovery=False,
     new_driver=AntigravityDriver,

@@ -207,8 +207,9 @@ Mock chat provisions only its page/context and fails on unmatched API/WS/message
 Headless main projects share one runner-owned Vite server while each native phase owns its backend, account and offline audit. `test:e2e:ui` opens each selected phase once and closes services between phases (every Setup cycle needs a complete offline audit; [`e2eUI.test.ts`](../web/tests/e2eUI.test.ts) tests up to the GUI boundary). Mutable state uses `~/.cache/octopus-tests` with short temp paths (Chromium socket limit); normal teardown cleans up runtime dirs while preserving account cleanup errors. See [offline browser setup](local-wsl.md#离线目录与浏览器).
 
 Browser application proxy stories opt into a runner-owned loopback HTTP peer.
-The process guard admits its fixed launcher with no arguments and audits the
-dispatch. The application's normal authorization, supervisor and proxy handle
+The process guard admits the exact writer registration command with a pipe
+descriptor and the fixed peer as its only target, without peer arguments.
+It audits the dispatch. The application's normal authorization, supervisor and proxy handle
 requests to that peer. Scripts from application directories remain subject to
 the process guard.
 

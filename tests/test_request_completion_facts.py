@@ -245,7 +245,7 @@ async def test_application_build_finishes_from_its_receipt_when_the_prefix_fails
 
 
 async def test_an_unavailable_build_is_not_completed_just_because_its_file_exists(
-    notification_runtime, monkeypatch,
+    notification_runtime, monkeypatch, short_process_shutdown,
 ):
     runtime = notification_runtime
     runtime.controls.enabled = False
@@ -278,10 +278,18 @@ async def test_an_unavailable_build_is_not_completed_just_because_its_file_exist
         receipt = next(receipt for sid, _work, receipt in runtime.receipts if sid == session_id)
         completion = await asyncio.wait_for(receipt.wait(), 2)
         assert completion.state == "unavailable" and completion.outcome is None
-        async with asyncio.timeout(2):
-            while (updated := await applications.get_application(application["id"]))["status"] == "building":
+        assert receipt.execution is not None
+        async with asyncio.timeout(3):
+            assert await receipt.execution.wait_resources() == ("proven",)
+            while True:
+                updated = await applications.get_application(application["id"], include_latest_build=True)
+                if updated["status"] != "building":
+                    break
                 await asyncio.sleep(.005)
-        assert updated["status"] == "failed" and "owner" in updated["error"].lower()
+        assert updated["status"] == "ready" and updated["error"] is None
+        assert updated["last_built_at"] is None
+        assert updated["latest_build"]["request_id"] == receipt.request_id
+        assert updated["latest_build"]["state"] == "unconfirmed"
         assert await runtime.manager.db.get_committed_terminal(session_id, receipt.request_id) is None
         assert index.read_text() == "<p>Existing file is not a terminal.</p>"
         assert len(runtime.starts) == 1
@@ -412,25 +420,25 @@ async def test_late_running_notification_cannot_reopen_a_completed_build(notific
 
 
 async def test_slow_old_build_completion_cannot_finish_the_next_build(notification_runtime, monkeypatch):
-    from server.app_backends import backend_supervisor
-
     runtime = notification_runtime
     runtime.controls.enabled = False
     monkeypatch.setattr(settings, "applications_dir", str(runtime.root / "apps"))
     entered, release, old_finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    rebuild = backend_supervisor.on_rebuild
-    rebuilds = []
+    applications = ApplicationManager()
+    orig_evaluate = applications._evaluate
+    evaluations = 0
 
-    async def hold_first_rebuild(app_id, app_dir, *, target):
-        await rebuild(app_id, app_dir, target=target)
-        rebuilds.append(app_id)
-        if len(rebuilds) == 1:
+    async def hold_first_evaluate(*args, **kwargs):
+        nonlocal evaluations
+        result = await orig_evaluate(*args, **kwargs)
+        evaluations += 1
+        if evaluations == 1:
             entered.set()
             await release.wait()
             old_finished.set()
+        return result
 
-    monkeypatch.setattr(backend_supervisor, "on_rebuild", hold_first_rebuild)
-    applications = ApplicationManager()
+    monkeypatch.setattr(applications, "_evaluate", hold_first_evaluate)
     applications.bind(runtime.manager, runtime.manager.db)
     agent = await AgentManager(runtime.manager.db).create_agent(name="Build order", backend="codex", user_id=runtime.parent.user_id)
     try:

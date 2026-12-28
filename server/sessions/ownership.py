@@ -124,10 +124,8 @@ class OwnershipMixin(SessionManagerBase):
         return tuple(blockers)
 
     def session_owner_failed(self, session_id: str) -> bool:
-        """Read the original owner's permanent failure without installing one."""
-        session = self.sessions.get(session_id)
-        owner = self._session_owners.get(id(session)) if session is not None else None
-        return (owner is not None and owner.failed) or any(
+        """Independent returns retain the original failure across explicit restoration."""
+        return any(
             original.session.id == session_id and original.failed
             for original in self._session_owners.values()
         )
@@ -175,6 +173,7 @@ class OwnershipMixin(SessionManagerBase):
             owner.publisher.offer_dispatch_observation(projection, session.user_id)
         error = SessionOwnerUnavailable("Session owner failed; retained input requires review")
         ended_inputs = owner.runtime.end_completions()
+        owner.ended_input_ids = ended_inputs.request_ids
         for question in session._questions.values():
             if question.state == "pending":
                 question.state = "closed"
@@ -245,6 +244,17 @@ class OwnershipMixin(SessionManagerBase):
         except BaseException as error:
             failure = error
         if failure is None:
+            app_mgr = self._application_manager
+            if app_mgr is not None:
+                app_mgr.cancel_write_waiter_for_session(owner.session.id)
+                execution = owner.runtime.current
+                if execution is not None and execution.app_write_holder is not None:
+                    holder = execution.app_write_holder
+                    execution.app_write_holder = None
+                    try:
+                        await app_mgr.release_write_holder(holder)
+                    except Exception:
+                        logger.exception("Failed releasing app write lease for failed owner session=%s", owner.session.id)
             if (event := owner.runtime.failed_attempt_event()) is not None:
                 monitor.record(event)
             return

@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import sys
+import time
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
@@ -251,6 +252,19 @@ async def start_output(runtime):
     receipt = await submit_client_message(manager, session.id, "Native output", [], "output", wiki_mode=None)
     await until(lambda: session._run.backend is not None and session._run.backend.active_turn is not None)
     return receipt
+
+
+async def arm_idle_timeout(runtime, seconds):
+    """Start the short activity window after root preparation and admission."""
+    manager, _, session, *_ = runtime
+    owner = manager._session_owners[id(session)]
+    await until(lambda: owner.runtime.current is not None and owner.runtime.current.start_ended)
+    attempt = owner.runtime.current.attempt
+    assert attempt.backend.active_turn is not None
+    clock = attempt.clock
+    clock.policy = replace(clock.policy, hard=seconds, soft=None)
+    clock.baseline = time.monotonic()
+    owner.wake()
 
 
 async def wait_until(predicate):

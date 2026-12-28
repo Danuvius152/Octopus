@@ -41,7 +41,10 @@ async function reading(details: Locator, row: Row) {
   }
   if (speed.weighted === null) await expect(parts).toContainText("No response clock for this unit.");
   for (const reason of row.unpriced_reasons) await expect(parts).toContainText(reason);
-  if (row.standard_usd !== null) await expect(summary).toContainText("Includes estimate");
+  if (row.standard_usd !== null) {
+    await expect(summary).toContainText("Includes standard-rate estimates for missing response tiers");
+    await expect(parts).toContainText(`total includes ${money.format(Number(row.standard_usd))} estimated at standard rates`);
+  }
   return details.innerText();
 }
 

@@ -44,9 +44,10 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .aio import await_owned_task, complete_cleanup, drain_cancelled
+from .app_writers import WriterHandle, writer_directory
 from .database import Database
 from .diagnostics import exception_diagnostic, safe_diagnostic
-from .knowledge import OwnedTaskContext, capture, derive, encode
+from .knowledge import OwnedTaskContext, RequestRef, capture, derive, encode
 from .mcp_identity import McpScope, require_live_scope, work_is_open
 from .process_groups import child_environment, drain_process_pipes
 from .process_groups import group_exists as _group_exists
@@ -153,6 +154,7 @@ class BgTaskRecord:
     delivery_disposition: Literal["stopped", "unknown"] | None = None
     delivery_error: str | None = None
     _return_attempt_id: str | None = None
+    _caller: RequestRef | None = None
 
 
 def _now_iso() -> str:
@@ -210,6 +212,7 @@ class _RunningTask:
     ) -> None:
         self.record = record
         self.proc = proc
+        self.account_launch_in_delegate = False
         # start_new_session makes the spawn pid its process-group identity.
         # Keep it even if that leader exits before descendants close the pipes.
         self.pgid = proc.pid
@@ -220,6 +223,7 @@ class _RunningTask:
         self.stop_reason: str | None = None
         self.termination: asyncio.Task[None] | None = None
         self.retired = False
+        self.handle: WriterHandle | None = None
         self.recorded = False
         self.notified = False
         self.delivery_saved = (record.delivery_disposition, record.delivery_error)
@@ -237,8 +241,11 @@ class _StartingTask:
     task_id: str
     work_id: str | None
     session_id: str
+    caller: RequestRef
+    account_launch_in_delegate: bool = False
     stop_reason: str | None = None
     running: _RunningTask | None = None
+    handle: WriterHandle | None = None
     owner: asyncio.Task[Any] | None = None
     preflight_waiter: asyncio.Task[Any] | None = None
     cleanup: asyncio.Task[None] | None = None
@@ -280,6 +287,41 @@ class BgTaskManager:
         self._cleanup_tasks: set[asyncio.Task[None]] = set()
         self._publications = WorkPublications()
         self._closed_sessions: set[str] = set()
+        self._work_retired_listeners: dict[str, Callable[[str | None], None]] = {}
+
+    def on_work_retired(self, key: str, callback: Callable[[str | None], None]) -> None:
+        self._work_retired_listeners[key] = callback
+
+    def remove_work_retired(self, key: str) -> None:
+        self._work_retired_listeners.pop(key, None)
+
+    def _notify_work_retired(self, work_id: str | None) -> None:
+        for callback in tuple(self._work_retired_listeners.values()):
+            try:
+                callback(work_id)
+            except Exception:
+                logger.exception("bg_task work retired listener failed for work_id=%s", work_id)
+
+    def has_active_work(self, work_ids: set[str], caller: RequestRef) -> bool:
+        return (
+            any(item.work_id in work_ids or item.caller == caller for item in self._starting.values())
+            or any(rt.record.work_id in work_ids or rt.record._caller == caller for rt in self._running.values())
+        )
+
+    def require_delegated_account_tasks_finished(self, session_ids: set[str]) -> None:
+        """App deletion owns the delegated round, but not a later human launch.
+
+        Check both sides of spawn handoff. Aborted starts and terminal tasks
+        still need the usual retirement path to retry failed settlement.
+        """
+        if any(
+            item.account_launch_in_delegate and item.session_id in session_ids and item.cleanup is None
+            for item in self._starting.values()
+        ) or any(
+            rt.account_launch_in_delegate and rt.record.session_id in session_ids and rt.record.status == "running"
+            for rt in self._running.values()
+        ):
+            raise BgTaskError("An independent background task in a delegated session is still active")
 
     # ------------------------------------------------------------------ wiring
 
@@ -467,6 +509,7 @@ class BgTaskManager:
             work_id=work_id,
             knowledge_context=encode(owned_context),
             _return_attempt_id=owned_context.return_binding.attempt_id,
+            _caller=owned_context.return_binding.reference,
         )
         if session_mgr is not None:
             assert parent_session is not None
@@ -475,8 +518,31 @@ class BgTaskManager:
             raise BgTaskError("Background task manager is shutting down")
         if session_id in self._closed_sessions:
             raise BgTaskError("Background task session admission is closed")
-        reservation = _StartingTask(task_id, work_id, session_id, owner=asyncio.current_task())
+        reservation = _StartingTask(
+            task_id, work_id, session_id, owned_context.return_binding.reference,
+            account_launch_in_delegate=scope is None and parent_session is not None and parent_session.origin == "delegation",
+            owner=asyncio.current_task(),
+        )
         self._starting[task_id] = reservation
+
+        # Model calls already share the invoking request's write lease. An
+        # account action is an independent writer, even in the same session.
+        if scope is None and session_mgr is not None and session_mgr._application_manager is not None:
+            from .app_backends import BackendPauseError
+            from .applications import ApplicationError
+
+            assert parent_session is not None
+            try:
+                await session_mgr._application_manager.admit_background_write(parent_session, reservation.caller)
+                session_mgr.require_independent_session_admission(parent_session)
+            except BaseException as exc:
+                # Neither a row nor a launch exists at this boundary.
+                self._starting.pop(task_id)
+                reservation.handoff.set_result(None)
+                self._notify_work_retired(work_id)
+                if isinstance(exc, (ApplicationError, BackendPauseError)):
+                    raise SessionConfigurationError(str(exc), 409) from exc
+                raise
 
         def startup_outcome() -> tuple[str, str]:
             reason = reservation.stop_reason or "startup_failed"
@@ -521,7 +587,7 @@ class BgTaskManager:
         # Capture and commit ownership before any OS process can execute.
         # A failed/uncertain commit never falls through to process creation.
         try:
-            await self._db.create_bg_task(
+            application = await self._db.create_bg_task(
                 task_id=task_id, session_id=session_id, command=command,
                 description=description, working_dir=working_dir, started_at=started_at,
                 idle_timeout_seconds=limits.idle_timeout_seconds,
@@ -529,6 +595,11 @@ class BgTaskManager:
                 knowledge_context=record.knowledge_context,
                 before_commit=require_run if scope is not None else None,
             )
+            if application is not None:
+                app_id, app_dir = application
+                directory = writer_directory(self._db.installation_runtime, app_id, app_dir)
+                reservation.handle = WriterHandle(directory / "bg", app_id, "bg", task_id,
+                                                  session_mgr._git_writer_scope if session_mgr else None)
         except BaseException:
             await await_owned_task(compensate_start(None))
             raise
@@ -566,7 +637,8 @@ class BgTaskManager:
             if time.monotonic() >= deadline:
                 reservation.stop_reason = "total_timeout"
                 return None
-            return await asyncio.create_subprocess_exec(
+            launch = reservation.handle.spawn if reservation.handle else asyncio.create_subprocess_exec
+            return await launch(
                 "/bin/sh",
                 "-c",
                 command,
@@ -599,6 +671,8 @@ class BgTaskManager:
 
         creation = replace(record)
         rt = _RunningTask(record, proc, limits, started_monotonic, self._publications.create_scope(task_id))
+        rt.account_launch_in_delegate = reservation.account_launch_in_delegate
+        rt.handle = reservation.handle
         reservation.running = rt
         self._running[task_id] = rt
         rt.task = asyncio.create_task(self._run_task(rt), name=f"bg-task-{task_id}")
@@ -964,6 +1038,7 @@ class BgTaskManager:
             raise BgTaskError(f"Background task {rt.record.id} retirement unconfirmed")
         await self._publish_terminal(rt)
         self._running.pop(rt.record.id, None)
+        self._notify_work_retired(rt.record.work_id)
 
     def _cleanup_done(self, task: asyncio.Task[None]) -> None:
         if not task.cancelled() and task.exception() is None:
@@ -981,7 +1056,10 @@ class BgTaskManager:
     async def _record_aborted_start(self, item: _StartingTask) -> None:
         assert self._db is not None and item.terminal_fields is not None
         await self._db.update_bg_task(item.task_id, **item.terminal_fields)
+        if item.handle is not None:
+            item.handle.retired()
         self._starting.pop(item.task_id)
+        self._notify_work_retired(item.work_id)
 
     def _resume_startup_recording(self, item: _StartingTask) -> None:
         cleanup = item.cleanup
@@ -1015,6 +1093,9 @@ class BgTaskManager:
                 stop_reason=rt.record.stop_reason,
             )
             rt.recorded = True
+        if rt.handle is not None:
+            rt.handle.retired()
+            rt.handle = None
 
         # Preserve started/completed event order while allowing the
         # process and its watchdogs to run independently of notification.

@@ -9,8 +9,7 @@
 root.** That is the whole declaration.
 
 ```
-install.sh    optional — prepare dependencies. Run once, and again after a
-              rebuild. Must be idempotent.
+install.sh    optional — prepare dependencies on demand. Must be idempotent.
 start.sh      required for a backend — start the server in the FOREGROUND,
               listening on 127.0.0.1:$PORT.
 ```
@@ -75,7 +74,7 @@ token, credential material and tunnel config; a backend has no business seeing
 any of it, and inheriting it wholesale is the kind of thing that is invisible
 until it isn't.
 
-A recommended `install.sh`, also shown by the build prompt:
+A recommended `install.sh`:
 
 ```bash
 #!/usr/bin/env bash
@@ -100,14 +99,19 @@ shell that has stopped listening.
 `install.sh` runs:
 
 * before the first start, and
-* after any build turn that touched the app (the agent may have added a
-  dependency), and
+* on the next start after installation was invalidated, and
 * on an explicit "reinstall" from the UI.
 
 It runs with a timeout and captured output. A failed install shows
 `install failed` with the last lines of output in the Backend panel.
 
-Install has network access.
+Install has network access. The App manager compares source fingerprints
+before and after a write interval, skipping Git directories. It hashes small
+scripts, dependency manifests and link targets without following directory
+links. Other files contribute path, size, mode and modification time. A
+change or an unavailable comparison invalidates the
+installation when an installer is present. A conversation with unchanged
+inputs can reuse dependencies even after an interruption.
 
 <a id="6-lifecycle"></a>
 ## Lifecycle
@@ -148,15 +152,21 @@ while a still-absent script clears the installation fact. Script removal itself
 is not a stop API. Real backend and Wiki 202-follower regressions cover removal,
 chmod, active uses, uncertain cleanup, cancellation and restoration.
 
-Build evaluation captures an opaque identity for the existing install/start/
-process lifecycle before committing its projection. Only a successful conditional
-projection grants the rebuild hook. The identity survives that startup and its
-retirement; RUNNING reuse does not replace it. A new accepted resource lifecycle
-does. The hook compares identity and seals retirement without an intervening
-await, then joins the original retirement owner outside App coordination. It can
-cancel a blocked installation promptly and cannot retire a replacement startup
-or process. Capturing no resource is a no-op, not permission to look up one later.
-This identity is process-local and grants neither build outcome nor input authority.
+Before a [project writer](applications.md#lifecycle) starts, the supervisor
+closes proxy, startup and reinstall admission. It interrupts ordinary requests,
+including streams, and waits within a deadline for protected Wiki work, the
+old installation or server group, readers and cleanup. Failure keeps the
+conflicting writer out and retains the cause for retry. No database transaction
+or HTTP submission waits for this handoff.
+
+The pause belongs to the original writer and its children. Cancellation,
+rebinding and a parent terminal alone cannot release it. Waiting successors
+recheck admission and inherit the pause without restarting between turns.
+After the final writer exits, the manager checks for another waiter again
+after scanning dependencies. Only the matching pause can reopen lazy startup.
+The manager rechecks affected entrypoints even for a shared-directory writer
+outside the current binding. Late completion notifications cannot stop a
+replacement instance.
 
 Before reading a body, `BackendSupervisor.acquire` selects and registers the
 original port/process without an intervening await. The same `BackendUse`
@@ -225,8 +235,8 @@ retirement. Consumers already cleaning up are joined without cancelling their
 caller and masking its original error. Timeouts retain the original handle,
 registration and slot with closed admission. A later stop can join cleanup that
 finished late without signalling a process group already proven retired.
-Successful stop reopens ordinary lazy-start rules; rebuild invalidates installation
-before reopening, and deletion remains sealed. Natural drain reads active uses
+Successful ordinary stop reopens lazy startup. A write pause lasts through
+handoff and deletion remains sealed. Natural drain reads active uses
 and does not interrupt them. A captured response may finish after its original
 process exits: consuming those bytes sends nothing to a replacement port.
 
@@ -247,10 +257,6 @@ STARTING processes and a refused fifth proxy request, failed and cancelled
 startup, late spawn handoff, failed retirement, concurrent LRU admission, shared
 startup and admission, installation isolation and mutation re-admission.
 Process-group exit evidence supplements observable HTTP and backend behavior.
-
-**Rebuild restarts.** A build turn rewrites the code; the running process is
-still executing the old one. On build completion: stop, reinstall if needed,
-and let the next request start it fresh.
 
 **Crash recovery.** The observer and requests identify the same ready instance
 under the lifecycle lock. Record autonomous leader exit once, with its code
@@ -419,8 +425,8 @@ cleanup.
 | Application build | `building / ready / failed`; the original committed completion and entrypoint check, as defined in [applications](applications.md#lifecycle) |
 | Backend | `absent / installing / stopped / starting / running / failed`; supervised installation and process lifecycle |
 
-A ready build can have a failed backend. A backend can still serve earlier code
-while a build is running. Neither state substitutes for the other.
+A ready page can have a failed backend. A queued build can coexist with
+the earlier server until the writer acquires execution permission.
 
 <a id="10-security-posture-stated-plainly"></a>
 ## Host execution and account authorization
@@ -439,7 +445,7 @@ independent CPU/memory quota.
 ## Build instructions and current limits
 
 The actual builder instructions live in
-[`ApplicationManager.compose_build_prompt`](../../server/applications.py).
+[`ApplicationManager._maintenance_brief`](../../server/applications.py).
 They describe the static browser entrypoint and optional managed scripts.
 The frontend loads without a build step. Static applications use browser
 storage; optional backends use executable scripts and keep persistent state in

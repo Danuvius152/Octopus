@@ -71,8 +71,11 @@ The rows remain the persistent authority; there is no second resource registry.
   [credential scoped to its application](app-agent-access.md#two-credentials-because-two-callers).
 
 Static reads return `404` for a path containing a NUL byte, including an
-existing entrypoint with that value. The application metadata remains readable
-so the owner can repair the entrypoint through PATCH.
+existing entrypoint with that value. The [shared visibility check](../../server/application_static.py)
+rejects a `.git` component in either the requested or resolved relative path,
+including directory defaults, icons and aliases. Entrypoint checks and staged
+imports use the same containment and readability rules. PATCH can repair a
+broken entrypoint. Keep private material outside the served tree.
 
 The iframe is sandboxed with `allow-scripts allow-same-origin allow-forms
 allow-popups allow-modals allow-downloads`. `allow-same-origin` is deliberate:
@@ -86,12 +89,36 @@ storage and login. The iframe restrictions limit accidental navigation.
 <a id="4-lifecycle"></a>
 ## Lifecycle
 
-| Boundary | Build projection |
-| --- | --- |
-| New input admitted to the current builder | `building` |
-| Completion or outcome unconfirmed, or recording not committed | `failed` with the original diagnostic |
-| Committed outcome available, entrypoint exists | `ready`, including when the turn itself reports an error |
-| Committed outcome available, entrypoint absent | `failed`, using the available turn error |
+Management reads separate the static entrypoint, the latest request and
+permission to reopen. Unfinished deletion keeps the app closed.
+`writer_exit_unconfirmed` blocks mounting a new page, conflicting writes and
+backend startup even for a ready app. See [startup recovery](installation-lifecycle.md#启动与就绪).
+
+| Boundary | App status | Latest independent request |
+| --- | --- | --- |
+| Preparing without an admitted message | `building` | `unknown` |
+| Admitted, queued or running | `building` | `building` |
+| Root outcome committed while finishing | `building` until projection | Recorded outcome |
+| Safe to evaluate | `ready` for a visible entrypoint, otherwise `failed` | `succeeded`, `failed`, `interrupted` or `unconfirmed` |
+| No attributable request, including after detachment | Entry availability or preparation failure | `unknown` |
+
+`latest_build` belongs to the account's current builder binding. Select the
+latest accepted independent message in admission order, including direct chat.
+Exclude refused inputs, compact and carried steers. A steer later accepted
+independently participates under its own ID. Ambiguous admission returns
+`unknown` with no request ID or error, without borrowing an earlier result.
+Only the matching root terminal and delivery evidence establish the outcome.
+A confirmed withdrawal can establish interruption. Missing proof after an
+accepted request ends yields `unconfirmed`. Files may have changed in either
+case. The view shows the entrypoint diagnostic first and a distinct request
+error second. An unavailable page can follow a successful request, for example
+after an entrypoint change. A usable page proves neither functional correctness
+nor backend health.
+
+Detail, live and archived lists and management receipts read the app and
+request evidence in one snapshot. Lists batch the lookups. Static, icon and
+proxy authorization omit build history. HTTP adds current backend information
+separately. Reads never repair persistent state.
 
 Creation is one Manager-owned task shielded from its HTTP waiter. Before any
 resource effect, the existing agent lifecycle owner checks active admission and
@@ -148,9 +175,9 @@ Authoritative storage distrust retains the shared fail-stop boundary.
 completion through `SessionManager.on_request_complete`, including direct
 chat in the build session. An acknowledged business outcome triggers the
 existing entrypoint check: present means ready, absent means failed with the
-turn's error when available. A turn can fail after writing a usable app;
-the entrypoint rule still applies. A failure with no confirmed outcome produces
-failed with an explicit reason. The build observer can recover the exact
+entrypoint diagnostic. A turn can fail after writing a usable app.
+Once writing stops the same entrypoint check applies to an unconfirmed result.
+The build observer can recover the exact
 committed root outcome after Owner failure even when the original receipt
 remains unavailable. The shared ownership and completion
 rules are in the [original completion contract](input-reliability.md#原请求完成与失败交接);
@@ -175,8 +202,9 @@ the view displays the diagnostic while the original document remains open.
 Reload uses the saved entrypoint and shows its failure if it is still unavailable.
 Every confirmed build result advances `last_built_at`, including when the
 entrypoint is missing. After reconnecting, the browser can retire a frame
-from an earlier build using the final row alone. Only a confirmed build
-projection grants the backend rebuild hook.
+from an earlier build using the final row alone. Observing the end of building
+also reopens the page. If both the transition and a time change are absent,
+manual reload remains available.
 The narrow terminal transaction checks the same owner/binding/entrypoint, latest
 independent message and pending/running inputs against their actual committed
 terminal associations. The transaction verifies the committed outcome by
@@ -189,19 +217,17 @@ steer can still block projection as active work. Once its withdrawal
 commits, including during shutdown, the observer rechecks the latest
 independent build's committed terminal if the application is still building
 and the root execution has retired. If the root is still retiring, its own
-completion drives the evaluation. Carried steer completions do not evaluate
-again or grant another backend hook.
+completion drives the evaluation. Carried steer completions do not evaluate again.
 The timestamp remains a build projection, not backend health or deployment proof.
 
-An unavailable or recording-failed completion with no confirmed outcome saves
-a failure diagnostic without build time or a backend hook. The build observer
+Unconfirmed outcomes, entrypoint corrections, detachment and duplicate
+notifications do not advance build time. The build observer
 reads the current application and any recoverable root terminal together.
 Healthy SQLite lock contention keeps the original observer pending and it
 rechecks current eligibility on retry. Session admission can close while
 accepted completions still project. The session drain ends pending observer
-lock waits. An acquired transaction keeps its normal storage deadline,
-and a committed projection still hands off its backend rebuild effect for
-drain to join. The application manager retains interrupted completion
+lock waits. An acquired transaction keeps its normal storage deadline.
+The application manager retains interrupted completion
 observations through service shutdown. After the original writers and
 application backends retire, it rechecks those original completions before
 closing SQLite. Its budget counts time spent acquiring the process-local
@@ -222,7 +248,7 @@ For App Server, completion follows the bound root and its original resource
 retirement. A remaining helper partial neither proves a valid app nor forces a
 build failure. The entrypoint check still decides the artifact status, including
 a usable artifact written before root failure or Stop. This consumer reads no
-final-answer string and adds no result-text query.
+final-answer string.
 
 Queued, dispatch and message-running notifications read the current committed
 App projection; they do not write `building` from delayed progress. Dispatch
@@ -233,9 +259,21 @@ It holds no App projection lock across subscribers, so reentrant new input or
 delete can complete and the final notification reflects their newer fact.
 Healthy contention during the publisher's reread retains the pending notice
 until it can read the current row or observer admission closes.
-Backend retirement is separately owned and does not delay notification; an old
-terminal snapshot is not retained across its hook wait. Captured resource
-identity and retirement rules are in [backend lifecycle](application-backends.md#lifecycle).
+Admission queues input without waiting for shutdown. Before writable execution,
+the App manager serializes independent writers by persistent App ownership,
+including direct chat, shared-directory successors and file-changing Rewind.
+Delegated and background writes can outlive their parent and retain the same
+turn's claim. Independent copies and other apps proceed separately.
+See [backend handoff](application-backends.md#lifecycle).
+
+Deleting a builder session first retires related work, including archived
+writers. Missing exit proof preserves the session and evidence. Under App
+coordination the manager checks the entrypoint outside SQLite. A short
+transaction rechecks the account, binding, directory, entrypoint, deletion and
+status before deleting the session, clearing the current binding and settling
+any eligible leftover build together. A replacement binding survives. Only
+after commit and lock release can a notification publish the new state.
+Session deletion leaves source, local Git history and data intact.
 
 Each transition broadcasts `application_created` / `application_updated` /
 `application_deleted` over the same WS bus every client already listens to, so
@@ -253,7 +291,7 @@ fixtures do not stand in for input-admission proof.
 The same tests cover direct-chat commit before receipt registration, metadata
 during building, rejected/duplicate/compact input, primary plus delivered steer,
 failed Owner with queued input and steer, snapshot-external admissions, blocked
-hooks and reentrant/slow subscribers. They assert final consumer state as well
+writers and reentrant/slow subscribers. They assert final consumer state as well
 as database state; a correct row alone does not prove notification ordering.
 
 <a id="5-rest-surface"></a>
@@ -321,7 +359,10 @@ or move legacy directories.
 
 The operation first closes input/start admission, then joins the original
 development executions, exact delegated rounds and independent BG, application
-conversations, and backend process group/readers. Session archive or deletion
+conversations, and backend process group/readers. Once a captured execution
+retires, deletion can release its write holder without waiting for terminal
+delivery. A subscriber may itself be awaiting deletion. The same release
+remains idempotent when publication completes. Session archive or deletion
 retires a builder's independent work before its association can disappear.
 Git executions from associated rewind, preview and anchor calls must retire
 before file cleanup, including executions whose waiters have already left.
@@ -396,14 +437,26 @@ restored session to its account.
 <a id="6-build-brief-and-ui"></a>
 ## Build brief and UI
 
-`ApplicationManager.compose_build_prompt` specifies the entrypoint, code/data
-ownership, static serving and optional foreground backend/install scripts. A
-follow-up build reuses the conversation. The source prompt is authoritative;
-documentation does not maintain a second copy of runtime instructions.
+Only a first build of an untouched, empty project can receive initialization
+instructions. Iterate reuses the available builder or binds a new session of
+the original Agent to the existing project. It checks account and agent
+availability, exclusive resources, directory identity and the session binding
+before admission. Missing code or conflicting ownership stops the request.
+An absent entrypoint can be repaired in place.
+
+Each Iterate prompt supplies the current request and host conventions.
+The agent checks source and optional non-sensitive project notes even when
+all previous build sessions have been removed. Preserve existing data,
+bindings and unrelated work. Use only a working tree rooted at the actual
+project. Existing unversioned projects need explicit permission to initialize.
+Commit only verified, separable changes locally. A Git failure preserves the
+work and index and does not repeat the build. Report checks, omissions and the
+commit or reason for skipping it. These are instructions to the builder.
+The host never reconstructs a project from conversation history.
 
 The brief directs new App clients to the authenticated host-provided
 `agent/client.js` module and its original-request recovery contract. It supplies
-an inline module example rather than requiring each App to implement SSE or
+the client entry points so each App can avoid implementing its own SSE or
 retry logic; installed applications are not rewritten. The API, timeout receipt
 and client behavior live in [App Agent access](app-agent-access.md).
 

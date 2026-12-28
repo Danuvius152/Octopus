@@ -9,6 +9,35 @@ from typing import Literal
 ResourceRole = Literal["code", "data", "runtime"]
 
 
+def installation_writer_runtime(db_path: str) -> Path | None:
+    if db_path == ":memory:":
+        return None
+    db = Path(db_path).expanduser().resolve()
+    return db.with_name(db.name + ".runtime")
+
+
+class BuildRefused(ValueError):
+    """The proposed application input failed a precondition before admission."""
+
+
+@dataclass(frozen=True)
+class BuildDirectory:
+    """The registered address and physical directory checked for one queued build."""
+
+    app_dir: str
+    identity: os.stat_result
+
+    def require_current(self, working_dir: str) -> None:
+        try:
+            if (os.path.realpath(self.app_dir, strict=True) == working_dir
+                    and os.path.samestat(self.identity, os.stat(working_dir, follow_symlinks=False))
+                    and os.access(working_dir, os.R_OK | os.W_OK | os.X_OK)):
+                return
+        except OSError as error:
+            raise BuildRefused(f"Application directory unavailable: {self.app_dir}") from error
+        raise BuildRefused(f"Application directory changed or is not writable: {self.app_dir}")
+
+
 def data_dir_for(app_dir: str) -> str:
     """Durable state is a sibling of the stored code address, never its target."""
     return app_dir.rstrip("/") + ".data"

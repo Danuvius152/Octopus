@@ -19,7 +19,7 @@ import { connectorInstallations } from "../lib/connectorInstallations";
 import { applications, type ListEventSource } from "../lib/applicationList";
 import { refreshWikiJobs } from "../lib/wikiJobs";
 import type { WikiMessageMode } from "../lib/wikiComposer";
-import { onSessionForgotten, useSessionStore } from "../stores/sessionStore";
+import { hasTranscriptBaseline, isHiddenPosition, onSessionForgotten, useSessionStore } from "../stores/sessionStore";
 import { readAttemptIdentity, sameAttempt } from "../lib/toolIdentity";
 import type { DispatchState } from "../lib/sessionDispatch";
 
@@ -123,12 +123,21 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
   if (seq !== null && sessionId) {
     const known = getState().messages[sessionId]?.find((message) => message.seq === seq);
     if ((!shouldApplyWsEvent(seq, lastAppliedSeq[sessionId]) || known) &&
+        !(isHiddenPosition(known) && type !== "hidden_record") &&
         !(known?.identity_unavailable && data.type === "assistant_text" && data.root_text)) {
       return; // already in snapshot; ignore to avoid duplicate
     }
   }
 
   switch (data.type) {
+    case "hidden_record": {
+      const state = getState();
+      // An archive successor reads its first window before selection.
+      if (!hasTranscriptBaseline(state, sessionId) && (state.messageWindows[sessionId] ||
+          state.activeSessionId !== sessionId && !sessionList.isOpeningTranscript(sessionId))) return;
+      addMessageRaw(sessionId, { role: data.role, type: data.record_type, seq: data.seq, body_state: "inline" });
+      break;
+    }
     case "browser_unavailable":
       addMessage(sessionId || "__global", { role: data.root_text ? "assistant" : "system", type: "notice",
         content: data.message, root_text: data.root_text,

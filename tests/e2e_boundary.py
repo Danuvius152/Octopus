@@ -60,8 +60,7 @@ def install(
     def audit(event, args):
         if event in {"subprocess.Popen", "os.posix_spawn", "os.exec"}:
             executable, argv = args[:2]
-            check_process(executable, argv)
-            if app_binary is not None and os.fsdecode(executable) == str(app_binary):
+            if check_process(executable, argv):
                 record("offline_dispatch")
         elif event in {"os.system", "os.fork", "os.forkpty"}:
             refuse("process_dispatch")
@@ -70,22 +69,29 @@ def install(
         elif event == "urllib.Request":
             check_url(args[0])
 
-    def check_process(executable, argv):
+    def check_process(executable, argv) -> bool:
+        """Return true for the App peer, whose low-level launch is counted by audit."""
         executable = os.fsdecode(executable)
         arguments = list(argv)
         if executable == sys.executable and arguments == OFFLINE_ARGV:
-            return
-        if app_binary is not None and executable == str(app_binary) and arguments == [executable]:
-            return
+            return False
+        if app_binary is not None and executable == sys.executable and len(arguments) == 7:
+            from server.app_writers import _WAIT_FOR_HANDLE
+
+            gate = arguments[5]
+            if (arguments[:5] == [sys.executable, "-I", "-S", "-c", _WAIT_FOR_HANDLE]
+                    and isinstance(gate, str) and gate.isascii() and gate.isdecimal()
+                    and len(gate) <= 10 and 2 < int(gate) < 2**31 and arguments[6] == str(app_binary)):
+                return True
         if (codex_binary is not None and executable == str(codex_binary)
                 and arguments[:2] == [executable, "app-server"] and len(arguments) % 2 == 0
                 and all(flag == "-c" for flag in arguments[2::2])
                 and all(isinstance(value, str) and "=" in value for value in arguments[3::2])):
-            return
+            return False
         if agy_binary is not None and executable == str(agy_binary) and arguments in (
             [str(agy_binary), *command] for command in agy_commands
         ):
-            return
+            return False
         refuse("process_dispatch")
 
     # uvloop can launch without subprocess.Popen's audit event. Intercept the
@@ -94,9 +100,9 @@ def install(
 
     async def guarded_exec(*argv, **kwargs):
         executable = kwargs.get("executable") or argv[0]
-        check_process(executable, argv)
+        app_launch = check_process(executable, argv)
         process = await async_exec(*argv, **kwargs)
-        if app_binary is None or os.fsdecode(executable) != str(app_binary):
+        if not app_launch:
             record("offline_dispatch")
         return process
 

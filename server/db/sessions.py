@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, cast
 import aiosqlite
 from pydantic import ValidationError
 
+from ..application_resources import BuildRefused
 from ..diagnostics import history_diagnostics
 from ..message_relations import (
     ForkMessageClaim,
@@ -130,10 +131,16 @@ from ..submission_models import (
 )
 from .agents import require_agent_not_deleting
 from .applications import (
+    _INPUT_TERMINAL,
+    _MESSAGE_INPUT,
     ApplicationDeleting,
+    _attach_latest_builds,
+    _has_active_build_input,
+    _latest_independent_build_request,
     application_deletion_blocks_session,
     require_application_writable,
     retain_application_session_owner,
+    writer_application,
 )
 from .base import ConfigurationGuard, DatabaseBase
 from .bg_tasks import read_resume_bg_starts
@@ -414,11 +421,19 @@ _SESSION_PROJECTION = ",".join(f"s.{column}" for column in _SESSION_COLUMNS) + (
 _HAS_ADMITTED_INPUT = (
     "EXISTS(SELECT 1 FROM client_submissions WHERE session_id=s.id AND (payload IS NOT NULL OR reason_code IS NOT ?))"
 )
+_HAS_INPUTS = f"(EXISTS(SELECT 1 FROM messages WHERE session_id=s.id) OR {_HAS_ADMITTED_INPUT})"
 _UNRETIRED_REVERT = (
     "origin='fork' AND fork_status='reverting' AND "
     "COALESCE(CASE WHEN json_valid(fork_metadata) "
     "THEN json_extract(fork_metadata, '$.revert_git_retired') END, 0) != 1"
 )
+HAS_REVERTING_FORK = f"SELECT 1 FROM sessions WHERE {_UNRETIRED_REVERT} AND id IN (SELECT value FROM json_each(?)) LIMIT 1"
+
+
+async def require_empty_builder(tx: Transaction, session_id: str) -> None:
+    if await tx.fetch_one(f"SELECT 1 FROM sessions s WHERE s.id=? AND {_HAS_INPUTS}",
+                          (session_id, HANDOFF_ADMISSION_CLOSED)):
+        raise BuildRefused("Another input has already taken over this application")
 
 
 def _decode_session(row: Any) -> dict[str, Any]:
@@ -1485,6 +1500,61 @@ async def can_follow_carrier(
     """, (session_id, request)) is None
 
 
+class ApplicationEntryChanged(Exception):
+    """A bound application's directory or entrypoint changed before session retirement committed."""
+
+
+@dataclass(frozen=True)
+class ApplicationEntryCheck:
+    """Pre-checked filesystem state for converging one building app after retirement."""
+
+    app_id: str
+    user_id: str
+    session_id: str
+    app_dir: str
+    entrypoint: str
+    built: bool
+    icon_src: str | None
+    updated_at: str
+
+    def matches(self, row: dict[str, Any]) -> bool:
+        return (self.app_id == row["id"] and self.user_id == row["user_id"] and self.session_id == row["session_id"]
+                and self.app_dir == row["app_dir"] and self.entrypoint == row["entrypoint"])
+
+    async def apply(self, tx: Transaction, *, unbound: bool) -> None:
+        await tx.execute(
+            "UPDATE applications SET status=?,error=?,icon_src=?,updated_at=? "
+            "WHERE id=? AND session_id IS ? AND deletion IS NULL AND status='building'",
+            ("ready" if self.built else "failed", None if self.built else f"{self.entrypoint} is unavailable.",
+             self.icon_src, self.updated_at, self.app_id, None if unbound else self.session_id),
+        )
+
+
+async def _delete_session_row(tx: Transaction, session_id: str) -> bool:
+    if await tx.fetch_one("SELECT 1 FROM schedules WHERE active_session_id=? LIMIT 1", (session_id,)):
+        raise ScheduleFireDeletionPending("A schedule is still reconciling an original fire in this session")
+    history = await tx.fetch_one(
+        "SELECT 1 FROM schedules WHERE last_run_session_id=? OR last_unknown_session_id=? LIMIT 1",
+        (session_id, session_id),
+    )
+    await preserve_deleted_delegation_admissions(tx, session_id)
+    # ON DELETE SET NULL severs the only ownership edge of a delegated
+    # child. Preserve it in this transaction, including work admitted
+    # since the parent's retirement check. Grandchildren keep their edge.
+    if owner := await writer_application(tx, session_id):
+        await tx.execute(
+            "UPDATE sessions SET app_id=? WHERE parent_session_id=? AND origin='delegation' "
+            "AND app_id IS NULL AND user_id IS (SELECT user_id FROM applications WHERE id=?)",
+            (owner[0], session_id, owner[0]),
+        )
+    deleted = await tx.execute(
+        "DELETE FROM sessions WHERE id=? AND fork_status IS NOT 'reverting'", (session_id,),
+    )
+    if not deleted.rowcount and await tx.fetch_one("SELECT 1 FROM sessions WHERE id=?", (session_id,)):
+        raise ValueError("Cannot delete a fork awaiting Git execution retirement")
+    return history is not None and deleted.rowcount > 0
+
+
 class SessionsMixin(DatabaseBase):
     async def read_rewind_target(self, session_id: str, seq: int, *, preview: bool) -> dict[str, Any] | None:
         """Preview checks the target first. Rewind preserves whole-history error order."""
@@ -1566,7 +1636,7 @@ class SessionsMixin(DatabaseBase):
         self, user_id: str | None = None, *, session_id: str | None = None,
     ) -> set[str]:
         """Read admission and message presence together for a list or one conversation."""
-        clauses = [f"(EXISTS(SELECT 1 FROM messages WHERE session_id=s.id) OR {_HAS_ADMITTED_INPUT})"]
+        clauses = [_HAS_INPUTS]
         params = [HANDOFF_ADMISSION_CLOSED]
         if session_id is not None:
             clauses.append("s.id = ?")
@@ -1782,6 +1852,10 @@ class SessionsMixin(DatabaseBase):
                 defaults_source=defaults_source, model=model,
                 reasoning_effort=reasoning_effort, service_tier=service_tier, fork_metadata=fork_metadata,
             ))
+            if origin == "delegation" and parent_session_id:
+                # Check the new account-scoped edge before commit. A deletion
+                # that already captured the parent cannot admit another child.
+                await require_application_writable(tx, session_id)
 
     async def install_session_history(
         self, record: dict[str, Any], rows: list[tuple[Any, ...]],
@@ -1809,21 +1883,61 @@ class SessionsMixin(DatabaseBase):
     async def delete_session(self, session_id: str) -> bool:
         """Delete the session and report whether a schedule link changed."""
         async with self.transaction(write=True) as tx:
-            if await tx.fetch_one("SELECT 1 FROM schedules WHERE active_session_id=? LIMIT 1", (session_id,)):
-                raise ScheduleFireDeletionPending("A schedule is still reconciling an original fire in this session")
-            history = await tx.fetch_one(
-                "SELECT 1 FROM schedules WHERE last_run_session_id=? OR last_unknown_session_id=? LIMIT 1",
-                (session_id, session_id),
-            )
-            await preserve_deleted_delegation_admissions(tx, session_id)
-            deleted = await tx.execute(
-                "DELETE FROM sessions WHERE id=? AND fork_status IS NOT 'reverting'", (session_id,),
-            )
-            if not deleted.rowcount and await tx.fetch_one("SELECT 1 FROM sessions WHERE id=?", (session_id,)):
-                raise ValueError("Cannot delete a fork awaiting Git execution retirement")
+            linked_schedule_history = await _delete_session_row(tx, session_id)
         for hook in tuple(self._session_delete_hooks):
             hook(session_id)
-        return history is not None and deleted.rowcount > 0
+        return linked_schedule_history
+
+    async def delete_session_and_unbind_applications(
+        self,
+        session_id: str,
+        *,
+        user_id: str,
+        writers_retired: bool,
+        unbind_specs: dict[str, ApplicationEntryCheck],
+    ) -> tuple[bool, list[dict[str, Any]]]:
+        """Atomically delete the session, unbind linked apps and converge legacy building rows."""
+        key = (session_id, user_id)
+        if key in self._pending_unbinds:
+            return self._finish_unbinding(key)
+        async with self.transaction(write=True) as tx:
+            raw_bound = await tx.fetch_all(
+                f"SELECT {self._APPLICATION_COLS} FROM applications WHERE session_id=?",
+                (session_id,),
+            )
+            bound_rows = [self._row_to_application(row) for row in raw_bound]
+            owned_ids: list[str] = []
+            converge: list[ApplicationEntryCheck] = []
+            for row in bound_rows:
+                if row["user_id"] != user_id:
+                    continue
+                owned_ids.append(row["id"])
+                if writers_retired and row["deletion"] is None and row["status"] == "building":
+                    spec = unbind_specs.get(row["id"])
+                    if spec is None or not spec.matches(row):
+                        raise ApplicationEntryChanged()
+                    converge.append(spec)
+            linked_schedule_history = await _delete_session_row(tx, session_id)
+            for spec in converge:
+                await spec.apply(tx, unbound=True)
+            unbound_rows: list[dict[str, Any]] = []
+            if owned_ids:
+                raw_after = await tx.fetch_all(
+                    f"SELECT {self._APPLICATION_COLS} FROM applications "
+                    "WHERE id IN (SELECT value FROM json_each(?)) AND user_id=?",
+                    (json.dumps(owned_ids), user_id),
+                )
+                unbound_rows = [self._row_to_application(row) for row in raw_after]
+                await _attach_latest_builds(tx, unbound_rows)
+        # A retry after a synchronous hook failure cannot rediscover the old
+        # binding. Keep the committed notification targets until hooks finish.
+        self._pending_unbinds[key] = linked_schedule_history, unbound_rows
+        return self._finish_unbinding(key)
+
+    def _finish_unbinding(self, key: tuple[str, str]) -> tuple[bool, list[dict[str, Any]]]:
+        for hook in tuple(self._session_delete_hooks):
+            hook(key[0])
+        return self._pending_unbinds.pop(key)
 
     async def snapshot_fork_messages(self, parent_id: str, after_seq: int) -> ForkMessageSnapshot:
         """Materialize the actual copy projection once for capacity validation."""
@@ -2821,11 +2935,56 @@ class SessionsMixin(DatabaseBase):
         if not session_ids:
             return False
         async with self.transaction(write=False) as tx:
-            row = await tx.fetch_one(
-                f"SELECT 1 FROM sessions WHERE {_UNRETIRED_REVERT} AND id IN ({','.join('?' for _ in session_ids)})",
-                tuple(session_ids),
-            )
+            row = await tx.fetch_one(HAS_REVERTING_FORK, (json.dumps(session_ids),))
         return row is not None
+
+    async def archive_retired_builder(
+        self, session_id: str, app_id: str, ended_inputs: tuple[str, ...], generation: str,
+        *, check: ApplicationEntryCheck | None = None,
+    ) -> dict[str, Any] | None:
+        """Close only this failed Owner's unsettled inputs as its paused queue is retired."""
+        async with self.configuration_write(None) as tx:
+            archived = await tx.fetch_one(
+                "UPDATE sessions SET archived=1 WHERE id=? AND app_id=? AND archived=0 RETURNING user_id",
+                (session_id, app_id),
+            )
+            if archived is None:
+                raise ValueError("Build session changed before archival")
+            retired = await tx.fetch_all(
+                "WITH ended AS (SELECT value FROM json_each(:ids)) "
+                "UPDATE client_submissions AS i SET execution_state='unknown',"
+                "reason_code=COALESCE(reason_code,'session_owner_ended'),"
+                "state_version=state_version+1,updated_at=:now "
+                "WHERE session_id=:sid AND request_id IN (SELECT value FROM ended) "
+                "AND ((execution_state='pending' AND execution_owner IS NULL) OR "
+                "(execution_state='running' AND execution_owner IN (SELECT value FROM ended) "
+                "AND execution_generation=:generation)) "
+                "AND json_extract(receipt,'$.accepted')=1 "
+                f"AND i.payload IS NOT NULL AND {_MESSAGE_INPUT} "
+                f"AND NOT EXISTS (SELECT 1 FROM messages m WHERE {_INPUT_TERMINAL}) RETURNING request_id",
+                {"sid": session_id, "ids": json.dumps(ended_inputs), "generation": generation,
+                 "now": datetime.now(UTC).isoformat()},
+            )
+
+            if check is None or not retired:
+                return None
+            raw = await tx.fetch_one(
+                f"SELECT {self._APPLICATION_COLS} FROM applications WHERE id=? AND user_id=? AND session_id=? "
+                "AND deletion IS NULL AND status='building'", (app_id, archived[0], session_id),
+            )
+            if raw is None:
+                return None
+            row = self._row_to_application(raw)
+            if not check.matches(row):
+                raise ApplicationEntryChanged()
+            _, latest = await _latest_independent_build_request(tx, session_id)
+            if latest is None or latest.request_id not in {item[0] for item in retired}:
+                return None
+            if await _has_active_build_input(tx, session_id):
+                return None
+            await check.apply(tx, unbound=False)
+            # The publisher rereads current state after lifecycle locks are released.
+            return row
 
     async def update_session_field(
         self, session_id: str, *, require_current_directory: Callable[[], None] | None = None,

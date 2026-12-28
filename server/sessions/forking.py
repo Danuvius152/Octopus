@@ -34,6 +34,7 @@ from ..fork_git import (
     worktree_lock,
 )
 from ..harness import BackendForkNotSupported, HarnessRun, get_harness
+from ..harness.assembly import McpMountConflict
 from ..harness.fork import ForkCheckpoint, ForkCwd, ForkHooks, read_fork_checkpoint
 from ..models import MessageContent
 from ..workspace import WorkspaceError, confine
@@ -90,6 +91,8 @@ class ForkingMixin(SessionManagerBase):
             replay = await recheck_replay_scope(self.db, messages, user_id=candidate.user_id)
             get_harness(candidate.backend).validate_replay(
                 config, fork_helpers.wrap_for_fork_replay("x" * 4096, replay), candidate.working_dir, credential)
+        except McpMountConflict as error:
+            raise ForkError(str(error), reason="mcp_mount_conflict", status_code=400) from error
         except ValueError as error:
             raise ForkError(
                 f"Fork history cannot fit with 4096 bytes of new-input reserve: {error}",
@@ -324,31 +327,48 @@ class ForkingMixin(SessionManagerBase):
         execution: asyncio.Task[GitResult] | None, timed_out: bool, file_operation: bool,
         stash: StashObservation | None,
         parent_label: str, message_number: int, metadata: dict[str, Any], record: dict[str, Any],
+        write_holder: Any = None,
     ) -> None:
-        # The partial observation can retain a verified stash identity.
-        # Its file result is still unknown until recovery records the outcome.
-        record.pop("status", None)
-        partial = record.copy()
-        if stash is not None and stash.verify:
-            partial["stash_ref"] = None
-        if file_operation and not partial.get("ran"):
-            partial.pop("ran", None)
         try:
-            await db.update_session_field(fork.id, fork_revert_record=json.dumps(partial))
-        except DatabaseBusy:
-            # Optional partial observation. The original owner still holds
-            # the record for the required terminal commit.
-            pass
-        if execution is not None:
-            observed = await asyncio.shield(execution)
-            fork_helpers.record_git_result(record, replace(observed, timed_out=timed_out),
-                                           file_operation=file_operation, stash=stash)
-        self._record_interrupted_revert(fork.id, record)
-        async with worktree_lock(worktree):
-            await self._install_reverted_fork(
-                db, fork, parent_label=parent_label, message_number=message_number, metadata=metadata, record=record,
-                worktree=worktree, interrupted=True,
-            )
+            # The partial observation can retain a verified stash identity.
+            # Its file result is still unknown until recovery records the outcome.
+            record.pop("status", None)
+            partial = record.copy()
+            if stash is not None and stash.verify:
+                partial["stash_ref"] = None
+            if file_operation and not partial.get("ran"):
+                partial.pop("ran", None)
+            try:
+                await db.update_session_field(fork.id, fork_revert_record=json.dumps(partial))
+            except DatabaseBusy:
+                # Optional partial observation. The original owner still holds
+                # the record for the required terminal commit.
+                pass
+            except Exception:
+                logger.exception("Could not save partial Git observation for fork %s", fork.id)
+            if execution is not None:
+                observed = await asyncio.shield(execution)
+                fork_helpers.record_git_result(record, replace(observed, timed_out=timed_out),
+                                               file_operation=file_operation, stash=stash)
+            self._record_interrupted_revert(fork.id, record)
+            async with worktree_lock(worktree):
+                await self._install_reverted_fork(
+                    db, fork, parent_label=parent_label, message_number=message_number, metadata=metadata, record=record,
+                    worktree=worktree, interrupted=True,
+                )
+        finally:
+            if write_holder is not None and self._application_manager is not None:
+                apps = self._application_manager
+
+                async def release_after_git_exit() -> None:
+                    # Even cancellation during the optional write must join
+                    # the original Git owner. A failed or cancelled execution
+                    # supplies no exit proof and keeps the directory sealed.
+                    if execution is not None:
+                        await asyncio.shield(execution)
+                    await apps.release_write_holder(write_holder)
+
+                await complete_cleanup(release_after_git_exit())
 
     async def fork_session(
         self, parent_id: str, rewind_to_msg_seq: int, *,
@@ -463,8 +483,23 @@ class ForkingMixin(SessionManagerBase):
             await self.db.load_messages(parent_id)
             raise
         reservation_held = True
+        rewind_holder: Any = None
         fork_id = uuid.uuid4().hex[:12]
         try:
+            if revert_files and self._application_manager is not None:
+                from ..app_backends import BackendPauseError
+                from ..applications import ApplicationError
+
+                rewind_app_id = await self._application_manager.resolve_writable_app_id(parent)
+                if rewind_app_id is not None:
+                    try:
+                        rewind_holder = await self._application_manager.acquire_rewind_write_lease(
+                            rewind_app_id, source.working_dir, parent,
+                        )
+                    except ApplicationError as error:
+                        raise ForkError(str(error), reason="application_busy", status_code=error.status_code) from error
+                    except BackendPauseError as error:
+                        raise ForkError(str(error), reason="backend_pause_failed", status_code=409) from error
             assert self.db is not None  # The reservation retains its database binding.
             summary = await fork_helpers.classify_side_effects(self.db, parent_id, M, backend=source.backend)
             metadata: dict[str, Any] = {
@@ -559,6 +594,8 @@ class ForkingMixin(SessionManagerBase):
                         )
                 except (GitRetirementPending, asyncio.CancelledError) as error:
                     pending = error if isinstance(error, (GitRetirementPending, GitRetirementCancelled)) else None
+                    transferred_holder = rewind_holder
+                    rewind_holder = None
                     self._own_task(asyncio.create_task(
                         self._finish_interrupted_revert(
                             self.db, fork, worktree, execution=pending.execution if pending else None,
@@ -566,6 +603,7 @@ class ForkingMixin(SessionManagerBase):
                             file_operation=pending.file_operation if pending else False,
                             stash=pending.stash if pending else None,
                             parent_label=source.name, message_number=M, metadata=metadata, record=progress,
+                            write_holder=transferred_holder,
                         ),
                         name=f"fork-revert-retirement-{fork.id}",
                     ))
@@ -607,6 +645,8 @@ class ForkingMixin(SessionManagerBase):
 
             return parent, fork
         finally:
+            if rewind_holder is not None and self._application_manager is not None:
+                await complete_cleanup(self._application_manager.release_write_holder(rewind_holder))
             if reservation_held and self.sessions.get(parent.id) is parent:
                 await self._release_session_reservation(owner, ReserveFork(False))
 

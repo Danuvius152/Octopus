@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+from typing import Literal
 
 
 def boot_identity() -> str | None:
@@ -12,15 +13,23 @@ def boot_identity() -> str | None:
 
 
 def process_group_exited(group: int | None, boot: str | None) -> bool:
+    return process_group_status(group, boot) == "exited"
+
+
+def process_group_status(group: int | None, boot: str | None) -> Literal["live", "unknown", "exited"]:
+    """Only a known exit allows automatic recovery. A live group also vetoes manual recovery."""
     current = boot_identity()
     if current and boot and current != boot:
-        return True
-    if group is None or group <= 1 or current is None or current != boot:
-        return False
+        return "exited"
+    if type(group) is not int or group <= 1:
+        return "unknown"
     try:
         os.killpg(group, 0)
     except ProcessLookupError:
-        return True
-    except (PermissionError, OSError):
-        return False
-    return False
+        return "exited" if current and current == boot else "unknown"
+    except PermissionError:
+        # EPERM on signal zero establishes existence, even without authority to signal.
+        return "live"
+    except (OSError, OverflowError):
+        return "unknown"
+    return "live"

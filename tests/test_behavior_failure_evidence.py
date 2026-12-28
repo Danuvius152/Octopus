@@ -1,11 +1,8 @@
-"""Classification sees complete attributed evidence, excluding process stderr."""
-
-from types import SimpleNamespace
+"""Classify complete provider fields independently of display limits."""
 
 import pytest
 
 from server.harness import Harness
-from server.sessions.turns import TurnsMixin
 from tests.codex_jsonl import CODEX_JSONL
 
 
@@ -14,12 +11,12 @@ from tests.codex_jsonl import CODEX_JSONL
     ("503 service unavailable", "is_transient_error"),
 ])
 def test_failure_classification_reads_tail(tail, classification):
-    attempt = SimpleNamespace(error_text="prefix " * 1300 + tail, backend=SimpleNamespace(stderr_text=""))
-    blob = TurnsMixin._failure_blob(attempt)
-    assert getattr(Harness(CODEX_JSONL), classification)(blob)
+    assert getattr(Harness(CODEX_JSONL), classification)("prefix " * 1300 + tail)
 
 
-@pytest.mark.parametrize("tail", ["Your authentication token has expired", "503 service unavailable"])
-def test_unattributed_process_stderr_cannot_supply_attempt_failure_evidence(tail):
-    attempt = SimpleNamespace(error_text="Unrelated failure", backend=SimpleNamespace(stderr_text=tail))
-    assert TurnsMixin._failure_blob(attempt) == "Unrelated failure"
+@pytest.mark.parametrize("code", ["invalid_request_error", "model_not_found", "permission_denied", "quota_exceeded"])
+def test_refusal_code_precedes_auth_and_retry_phrases(code):
+    harness = Harness(CODEX_JSONL)
+    text = "Your authentication token has expired. Service unavailable."
+    assert not harness.is_auth_error(text, code=code)
+    assert not harness.is_transient_error(text, code=code)

@@ -16,7 +16,7 @@ import logging
 import os
 import secrets
 import time
-from collections.abc import Awaitable, Callable, Coroutine, Hashable
+from collections.abc import Awaitable, Callable, Coroutine, Hashable, Iterable
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
@@ -25,7 +25,12 @@ from weakref import WeakValueDictionary
 from ..config import settings
 from ..diagnostics import diagnostic_text
 from .assembly import assemble_turn
-from .events import HarnessCredential, HarnessOneshotError, HarnessPreparationError
+from .events import (
+    FailureClassification,
+    HarnessCredential,
+    HarnessOneshotError,
+    HarnessPreparationError,
+)
 from .fork import ForkArtifact, ForkCheckpoint, ForkHooks
 from .launch_limits import LaunchConfigurationError, validate_launch
 from .login import LoginDriver
@@ -159,6 +164,50 @@ class _NativeModelState:
             state = _ModelTargetState()
             self.targets[model] = state
         return state
+
+
+_REFUSAL_CODES = {
+    "invalid_request", "invalid_request_error", "bad_request", "model_not_found", "model_unavailable", "not_found_error",
+    "unsupported_model", "permission_denied", "permission_error", "usage_limit_reached",
+    "usage_limit_exceeded", "quota_exceeded", "insufficient_quota", "billing_error",
+}
+PERSONAL_QUOTA_PHRASES = (
+    "insufficient quota",
+    "insufficient credits", "credit balance is too low", "usage limit reached", "usage limit exceeded",
+    "reached your usage limit", "hit your usage limit", "exceeded your quota", "exceeded your current quota",
+    "insufficient_quota", "out of credits",
+)
+_REFUSAL_PHRASES = (
+    "api error: 400", "invalid_request_error", "invalid request", "model not found", "model is unavailable",
+    "model unavailable", "model is not available", "unsupported model", "does not exist or you do not have access",
+    "api error: 403", "permission denied", "permission_error", *PERSONAL_QUOTA_PHRASES,
+)
+
+
+def classify_failure(profile: RuntimeProfile, messages: Iterable[str | None], *,
+                     code: str | None = None) -> FailureClassification:
+    """Classify one owned provider failure before display formatting or truncation."""
+    if code in {"unauthorized", "auth_error", "authentication_error", "authentication_failed"}:
+        return "auth"
+    if code in _REFUSAL_CODES:
+        return "refused"
+    if code in profile.transient_error_codes:
+        return "transient"
+    # Evaluate each original string in isolation. Never join fragments into evidence.
+    result: FailureClassification = "checked_no_evidence"
+    for message in messages:
+        if not message:
+            continue
+        low = message.lower()
+        if any(p in low for p in profile.auth_error_patterns):
+            return "auth"
+        if any(p in low for p in _REFUSAL_PHRASES):
+            result = "refused"
+        elif result != "refused" and any(p in low for p in profile.stale_session_patterns):
+            result = "stale_session"
+        elif result == "checked_no_evidence" and any(p in low for p in profile.transient_error_patterns):
+            result = "transient"
+    return result
 
 
 class Harness:
@@ -758,49 +807,13 @@ class Harness:
         driver.validate_replay(ctx)
 
     def is_auth_error(self, text: str, *, code: str | None = None) -> bool:
-        """Classify provider failure evidence using typed codes first, then
-        the profile's case-insensitive auth text patterns. Callers supply a
-        failed execution's provider error/stderr, not arbitrary tool content.
-        See docs/implemented/harness-credential-reauth.md; pure, no I/O.
-        """
-        if code in {"unauthorized", "auth_error"}:
-            return True
-        if code in self.profile.transient_error_codes or code in {
-            "usage_limit_reached", "usage_limit_exceeded", "quota_exceeded", "permission_denied",
-        }:
-            return False
-        if not text or not self.profile.auth_error_patterns:
-            return False
-        low = text.lower()
-        return any(p in low for p in self.profile.auth_error_patterns)
+        return classify_failure(self.profile, (text,), code=code) == "auth"
 
     def is_stale_session_error(self, text: str) -> bool:
-        """Whether `text` says the engine has no such conversation — i.e. the
-        session's stored resume id is dangling. Same case-insensitive
-        substring match as the other predicates; pure, no I/O. Callers gate on
-        the turn having failed AND a resume id being set, so a tool echoing
-        the phrase can't trip it."""
-        if not text or not self.profile.stale_session_patterns:
-            return False
-        low = text.lower()
-        return any(p in low for p in self.profile.stale_session_patterns)
+        return classify_failure(self.profile, (text,)) == "stale_session"
 
     def is_transient_error(self, text: str, *, code: str | None = None) -> bool:
-        """Classify owned provider failure facts under the selected profile.
-
-        Typed auth/quota/permission refusals veto reliability codes and phrases.
-        Callers supply source-qualified text and gate on an actual failed attempt;
-        native stderr/tool/child text is not root failure evidence. Continuation
-        also requires the Owner's captured identity and retirement evidence.
-        """
-        if code in {"usage_limit_reached", "usage_limit_exceeded", "quota_exceeded", "unauthorized", "auth_error", "permission_denied"}:
-            return False
-        if code and code in self.profile.transient_error_codes:
-            return True
-        if not text or not self.profile.transient_error_patterns:
-            return False
-        low = text.lower()
-        return any(p in low for p in self.profile.transient_error_patterns)
+        return classify_failure(self.profile, (text,), code=code) == "transient"
 
     @property
     def premature_exit_recovery(self) -> bool:

@@ -289,6 +289,96 @@ def writer_runtime(request):
     return request.param, request.getfixturevalue("claude_runtime" if request.param == "claude" else "native_runtime")
 
 
+async def test_claude_guidance_with_partial_wiki_and_discoverable_send(claude_runtime, tmp_path, monkeypatch):
+    from server.routers import wiki
+    from server.wiki.registry import registry
+
+    manager, db, session, starts, _ = claude_runtime
+    deps.set_user_manager(UserManager(db))
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    registry.configure(session.user_id, vault, session.agent_id)
+    await db.update_agent(session.agent_id, mcp_servers=[], tool_deny="mcp__wiki__retry_job")
+    await db.save_connector_installation(installation_id="123456-mail", user_id=session.user_id,
+        kind="gmail", label="test", auth_type="oauth", secret_encrypted="fixture", created_at="2026-01-01",
+        external_account_id="mail", scopes=["read"])
+    await db.set_owned_agent_connector(session.agent_id, "123456-mail", True, session.user_id)
+    api = await start_callback_api(wiki.router, overrides={deps.get_session_manager: lambda: manager},
+                                   readiness_token=mint("ready", user_id=session.user_id))
+    monkeypatch.setattr(settings, "port", api.port)
+    try:
+        (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+        await manager.start_message(session.id, "A", wiki_mode="auto")
+        frame, = await inputs(tmp_path, 1)
+        await until(lambda: session._steer_open)
+        argv = frame["argv"]
+        prompt = argv[argv.index("--append-system-prompt") + 1]
+        assert "load_guide" in prompt and "cancel_job" in prompt and "重试" not in prompt
+        assert "mcp__wiki__retry_job" in argv[argv.index("--disallowedTools") + 1].split(",")
+        assert "retry_job" not in prompt
+        assert "Do not send" in prompt and "send_draft" not in prompt
+        assert "mcp__gmail_123456__create_draft" in prompt
+        entries = {entry.key: entry for entry in starts[0].mcp_servers}
+        async with client(entries["gmail_123456"]) as tools:
+            assert "send_draft" in {tool.name for tool in (await tools.list_tools()).tools}
+        async with client(entries["wiki"]) as tools:
+            guide = await tools.call_tool("load_guide", {"module": "query"})
+            assert not guide.isError and "guide_digest" in guide.content[0].text
+            denied = await tools.call_tool("retry_job", {"job_id": "unused"})
+            assert denied.isError and "no longer available" in denied.content[0].text
+    finally:
+        await manager.interrupt(session.id)
+        await api.stop()
+
+
+async def test_claude_old_route_cannot_enter_after_configuration_switch(claude_runtime, tmp_path, monkeypatch):
+    manager, db, session, starts, _ = claude_runtime
+    deps.set_user_manager(UserManager(db))
+    await db.update_agent(session.agent_id, mcp_servers=["bg"])
+    effects = []
+
+    def run(command: str):
+        effects.append(command)
+        return "called"
+
+    def load(path, **kwargs):
+        server = FastMCP(path)
+        server.add_tool(run)
+        return server
+
+    monkeypatch.setattr(mcp_http, "_load", load)
+    api = await start_callback_api(readiness_token=mint("ready", user_id=session.user_id))
+    monkeypatch.setattr(settings, "port", api.port)
+    try:
+        (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+        root = await manager.start_message(session.id, "A")
+        first, = await inputs(tmp_path, 1)
+        await until(lambda: session._steer_open)
+        entry, = starts[0].mcp_servers
+        async with client(entry) as tools:
+            assert not (await tools.call_tool("run", {"command": "before"})).isError
+            await db.update_agent(session.agent_id, mcp_servers=[])
+            denied = await tools.call_tool("run", {"command": "after"})
+            assert denied.isError and "no longer available" in denied.content[0].text
+        inject(tmp_path, {"type": "result", "session_id": SID, "subtype": "success", "is_error": False,
+                          "result": "Done", "user_message_uuid": first["input"]["uuid"]})
+        assert (await asyncio.wait_for(root.wait(), 5)).outcome.status == "success"
+        await wait_dispatch_idle(manager, session.id)
+        await manager.start_message(session.id, "B")
+        await inputs(tmp_path, 2)
+        await until(lambda: session._steer_open)
+        assert not starts[1].mcp_servers
+        async with httpx.AsyncClient() as http:
+            response = await http.post(entry.url, headers={"Authorization": f"Bearer {entry.credential}",
+                "Accept": "application/json, text/event-stream"}, json={"jsonrpc": "2.0", "method": "tools/call",
+                "id": 1, "params": {"name": "run", "arguments": {"command": "next"}}})
+            assert response.status_code == 401
+        assert effects == ["before"]
+    finally:
+        await manager.interrupt(session.id)
+        await api.stop()
+
+
 async def test_assembled_schedule_tool_uses_only_its_live_session(writer_runtime, tmp_path, monkeypatch):
     from server.routers import schedules
 

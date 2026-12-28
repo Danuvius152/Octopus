@@ -14,6 +14,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from ..application_resources import BuildDirectory
 from ..config import settings
 from ..context_models import ContextState
 from ..credential_use import CredentialUse
@@ -25,6 +26,7 @@ from ..diagnostics import exception_diagnostic
 from ..fork_git import (
     DirectoryIdentity,
     GitRepositoryIdentity,
+    Worktree,
     WorktreeChanged,
     require_rewind_worktree,
 )
@@ -64,6 +66,7 @@ from .submission import (
 
 if TYPE_CHECKING:
     from ..acp_form import AcpFormInfo
+    from ..applications import ApplicationManager
     from ..db.schedules import ScheduleFire
     from ..harness.events import QuestionRef
     from ..knowledge import KnowledgeContext, OwnedTaskContext
@@ -259,12 +262,18 @@ class RequestIdentity:
 @dataclass(frozen=True)
 class QueuedGitAnchor:
     directory: DirectoryIdentity
+    worktree_root: DirectoryIdentity
     repository: GitRepositoryIdentity | None
     head: str | None
     clean: bool | None
     ignored_baseline: str | None
     # A local steer may already have published its one durable message.
     recorded: tuple[int, str] | None = None
+
+    def matches(self, directory: DirectoryIdentity, worktree: Worktree) -> bool:
+        """Ignored paths are relative to the root, even if the same .git moves."""
+        return (directory == self.directory and worktree.identity == self.worktree_root
+                and worktree.repository == self.repository)
 
 
 @dataclass
@@ -287,6 +296,7 @@ class QueuedPrompt(RequestIdentity):
     handoff_source: ConversationHandoffSource | None = None
     handoff_client_id: str | None = None
     git_anchor: QueuedGitAnchor | None = None
+    build_directory: BuildDirectory | None = None
 
     @property
     def summary(self) -> str:
@@ -324,6 +334,7 @@ class PendingInput:
     delivery_id: str | None = None
     git_anchor: QueuedGitAnchor | None = None
     return_target: InputTarget | None = None
+    build_directory: BuildDirectory | None = None
 
     @property
     def started(self) -> bool:
@@ -405,6 +416,8 @@ class ActiveRun:
     """
 
     request: SessionRequest | None = None
+    # Preparation snapshots retain only the source, not the live request.
+    captured_source: str | None = None
     # Selected before backend initialization and retained for terminal identity.
     settlement: _Settlement | None = None
     backend: HarnessRun | None = field(default=None, repr=False)
@@ -422,6 +435,10 @@ class ActiveRun:
     knowledge_context: KnowledgeContext | None = None
     wiki_task_id: str | None = None
     wiki_mode: str | None = None
+
+    @property
+    def request_source(self) -> str | None:
+        return self.request.source if self.request is not None else self.captured_source
 
     @property
     def work_id(self) -> str | None:
@@ -492,6 +509,15 @@ class Session:
     _message_count: int = field(default=0, repr=False)
     _next_message_seq: int = field(default=0, repr=False)
     _transcript_integrity: Literal["ok", "duplicate_seq"] = field(default="ok", repr=False)
+
+    @property
+    def question_target(self) -> Literal["human", "parent", "none"]:
+        context = self._run.knowledge_context
+        if context is None or context.interaction_policy != "unattended":
+            return "human"
+        if self.parent_session_id and self._run.request_source == "delegation":
+            return "parent"
+        return "none"
 
     def restore_message_state(self, count: int, next_seq: int, duplicates: int) -> None:
         self._message_count = count
@@ -892,6 +918,7 @@ class SessionManagerBase:
         self.sessions: dict[str, Session] = {}
         self._recovered_copy_deliveries: list[tuple[Session, dict[str, Any]]] = []
         self._session_owners: dict[int, SessionOwner] = {}
+        self._application_manager: ApplicationManager | None = None
         # Serialize archive/restoration without retaining historical sessions.
         self._session_lifecycle_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         # A pending permanent deletion can outlive its original live Session.

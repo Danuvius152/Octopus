@@ -38,6 +38,7 @@ from .runtime_record_reads import (
     claims_acp_input_group,
     claims_acp_resume_exit,
 )
+from .runtime_records import child_key
 from .session_operations import is_managed_terminal_return, source_submission_client_id
 
 MESSAGE_BYTES = 64 * 1024
@@ -349,6 +350,20 @@ def _acp_message_input(inputs: dict[str, Any], *, minimal: bool) -> dict[str, An
     return inputs
 
 
+def hidden_record(message: MessageContent) -> bool:
+    """Only these saved positions need no display payload or detail link."""
+    if message.type == "tool_progress":
+        return True
+    if message.type != "thinking" or (message.tool_input or {}).get("provider") == "antigravity-cli":
+        return False
+    metadata = message.runtime_metadata
+    if metadata and metadata.record:
+        record = metadata.record
+        return record.work is None and child_key(record.source) is None
+    native = metadata.native if metadata else None
+    return native is None or native.thread_id == native.root_thread_id
+
+
 def message_view(session_id: str, message: MessageContent, *, minimal: bool = False) -> BrowserMessageContent:
     return _project_message(session_id, message, minimal=minimal)[0]
 
@@ -357,9 +372,7 @@ def _project_message(
     session_id: str, message: MessageContent, *, minimal: bool = False,
 ) -> tuple[BrowserMessageContent, int | None]:
     """Return the exact size only when the per-row check encoded the returned view."""
-    if message.type == "tool_progress":
-        # Keep the sequence for paging and the type for chat filtering. The
-        # browser has no display or detail entry point for this observation.
+    if hidden_record(message):
         return BrowserMessageContent(role=message.role, type=message.type, seq=message.seq, body_state="inline"), None
     source = record_view(message).model_dump(mode="json")
     values = dict(source)
@@ -715,6 +728,9 @@ def event_view(event: dict[str, Any]) -> dict[str, Any]:
 
 
 def _event_view(event: dict[str, Any]) -> dict[str, Any]:
+    if event.get("type") == "hidden_record":
+        # Owner routing fields on the internal bus are not part of the proof.
+        return {key: event[key] for key in ("type", "session_id", "seq", "record_type", "role")}
     if event.get("_dispatch_observation"):
         return {key: value for key, value in event.items() if key != "_dispatch_observation"}
     if event.get("type") == "assistant_delta":

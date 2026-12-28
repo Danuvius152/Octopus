@@ -9,6 +9,7 @@ from server.config import settings
 from tests import native_app_server as native_tests
 from tests.native_app_server import (
     ROOT,
+    arm_idle_timeout,
     child_end,
     child_start,
     inject,
@@ -304,11 +305,11 @@ async def test_root_interrupt_without_cancel_ack_does_not_prove_cancellation(
 async def test_repeated_native_errors_cannot_extend_idle_budget(native_runtime, tmp_path, monkeypatch, noise):
     manager, database, session, mode, starts, _ = native_runtime
     mode[0] = "control_output"
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .5)
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 10)
     monkeypatch.setattr(settings, "turn_idle_max_retries", 0)
     monkeypatch.setattr(settings, "turn_max_seconds", 3)
     receipt = await manager.start_message(session.id, "Keep the original idle deadline")
-    await until(lambda: session._run.backend is not None and session._run.backend.active_turn is not None)
+    await arm_idle_timeout(native_runtime, .5)
     inject(tmp_path, child_start())
     if noise == "ended_child_retry":
         inject(tmp_path, child_end())
@@ -368,6 +369,31 @@ async def test_generic_start_rpc_error_preserves_unknown_input(native_runtime, t
     assert saved["native_inputs"][0]["state"] == "unknown"
     assert completion.outcome.status == "failed" and len(starts) == 1
     assert len((tmp_path / "native-business.jsonl").read_text().splitlines()) == 1
+
+
+async def test_malformed_retries_before_ack_cannot_crowd_out_valid_output(native_runtime, tmp_path, monkeypatch):
+    monkeypatch.setattr("server.harness.codex_rpc.RPC_TIMEOUT", 5)
+    manager, database, session, mode, starts, _ = native_runtime
+    mode[0] = "control_delayed_ack"
+    receipt = await manager.start_message(session.id, "Keep the original turn")
+    await until(lambda: (tmp_path / "native-business.jsonl").exists())
+    request, = [frame for frame in native_tests.wire_frames(tmp_path) if frame.get("method") == "turn/start"]
+    source = {"threadId": ROOT, "turnId": "turn-1", "willRetry": True}
+    malformed = {"method": "error", "params": {**source, "error": {}}}
+    valid = {"method": "error", "params": {**source, "error": {"message": "Recovering response stream"}}}
+    inject(tmp_path, *([malformed] * 257), valid, {"id": request["id"], "result": {"turn": {"id": "turn-1"}}},
+           item(ROOT, "turn-1", "final", "Recovered in this turn"), terminal())
+    completion = await asyncio.wait_for(receipt.wait(), 6)
+    assert completion.outcome.status == "success" and completion.outcome.recording_integrity == "complete"
+    assert len(starts) == 1 and not any(completion.outcome.recovery.values())
+    saved = await database.read_session_result(session.id, receipt.request_id)
+    assert saved.fragments == ("Recovered in this turn",)
+    submission = await database.get_submission_for_request(session.id, receipt.request_id)
+    assert submission["native_inputs"][0]["acceptance_source"] == "start_response"
+    retry, = [row for row in await database.load_messages(session.id) if row["type"] == "recovery"]
+    assert retry["runtime_metadata"]["native"]["turn_id"] == "turn-1"
+    assert retry["runtime_metadata"]["request_id"] == receipt.request_id
+    assert "Recovering response stream" in retry["content"]["message"]
 
 
 async def test_retry_notification_before_ack_is_bound_and_retained_without_becoming_failure(native_runtime, tmp_path):

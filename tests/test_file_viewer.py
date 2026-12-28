@@ -2130,10 +2130,10 @@ async def test_showme_rechecks_the_original_run_at_admission(
         method = "_delete_captured_session" if change == "deleting" else "evict_agent_sessions"
         finish_lifecycle = getattr(session_manager, method)
 
-        async def delay_lifecycle(*args):
+        async def delay_lifecycle(*args, **kwargs):
             lifecycle_waiting.set()
             await release_lifecycle.wait()
-            return await finish_lifecycle(*args)
+            return await finish_lifecycle(*args, **kwargs)
 
         monkeypatch.setattr(session_manager, method, delay_lifecycle)
 

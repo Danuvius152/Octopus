@@ -851,7 +851,9 @@ async def test_acp_timed_out_opening_audits_its_original_cancellation(acp_instal
         async with boot() as (client, address):
             sid = await _conversation(client, work, agent_id)
             terminal = (await _turn(address, sid, "original", prompt))[-1]
-            assert (terminal["content"]["status"], terminal["content"]["code"]) == ("failed", "turn_timeout")
+            # The deadline triggers cancellation, but a lost proof takes precedence at settlement.
+            expected_code = "protocol_incomplete" if condition == "proof write failed" else "turn_timeout"
+            assert (terminal["content"]["status"], terminal["content"]["code"]) == ("failed", expected_code)
             original = await db.get_client_submission(sid, "original")
             opening, = original["native_inputs"]
             assert opening["state"] == original["delivery_state"] == "unknown"
@@ -863,6 +865,7 @@ async def test_acp_timed_out_opening_audits_its_original_cancellation(acp_instal
                 assert terminal["content"]["recording_issues"]["native_input_recording_failed"] == 1
             assert any(frame.get("method") == "session/cancel" for frame in _wire(work))
             saved = next(row for row in await db.load_messages(sid) if row["type"] == "result")
+            assert saved["content"]["code"] == expected_code
             exit_evidence = saved["tool_input"].get("acp_resume_exit")
             if condition == "cancel without response":
                 assert exit_evidence is None
@@ -977,9 +980,10 @@ async def test_acp_legacy_child_budget_stop_audits_its_saved_disposition(acp_ins
         await _assert_resume_mcp_restricted(address, sid, work)
 
 
-@pytest.mark.parametrize("recipe", ["eager", "lazy", "JSON", "conflicting"])
+@pytest.mark.parametrize("recipe", ["eager", "lazy", "JSON", "conflicting", "masked"])
 async def test_acp_duplicate_mcp_output_keeps_one_verified_receipt_on_cold_resume(acp_installation, recipe):
     boot, db, work, agent_id = acp_installation
+    conflict = recipe in ("conflicting", "masked")
     async with boot() as (client, address):
         sid = await _conversation(client, work, agent_id)
         frames = await _turn(address, sid, "duplicate-mcp", f"fixture {recipe} duplicate MCP")
@@ -989,7 +993,7 @@ async def test_acp_duplicate_mcp_output_keeps_one_verified_receipt_on_cold_resum
         receipt, = [row for row in rows if row["type"] == "tool_result"]
         assert receipt["tool_name"] == "mcp__bg__run"
         verified = receipt["runtime_metadata"].get("receipt")
-        if recipe == "conflicting":
+        if conflict:
             assert verified is None
         else:
             assert verified["task_id"] == task["id"]
@@ -1004,10 +1008,10 @@ async def test_acp_duplicate_mcp_output_keeps_one_verified_receipt_on_cold_resum
             assert verify_main(stored) == CURRENT_VERSION
 
     async with boot() as (_, address):
-        frames = await _turn(address, sid, "next", "fixture old tools" if recipe == "conflicting" else "fixture tools")
+        frames = await _turn(address, sid, "next", "fixture old tools" if conflict else "fixture tools")
         assert frames[-1]["content"]["status"] == "success"
-        assert any(event.get("code") == "resume_tools_restricted" for event in frames) is (recipe == "conflicting")
-        expected = ["Duplicate receipt"] if recipe == "conflicting" else ["Duplicate receipt", "current tool"]
+        assert any(event.get("code") == "resume_tools_restricted" for event in frames) is conflict
+        expected = ["Duplicate receipt"] if conflict else ["Duplicate receipt", "current tool"]
         assert sorted(row["description"] for row in await db.list_bg_tasks_for_session(sid)) == expected
 
 
@@ -1018,6 +1022,8 @@ async def test_acp_duplicate_mcp_output_keeps_one_verified_receipt_on_cold_resum
     ("kind only", True), ("kind and raw replacement", True), ("kind restored", True),
     ("kind terminal", True), ("kind terminal", False),
     ("clear before name", False), ("clear before name", True), ("clear at cutoff", False), ("oversized raw", False),
+    ("masked first", False), ("masked last", False), ("masked only", False), ("masked delegation", False),
+    ("masked first", True), ("masked last", True),
 ])
 async def test_acp_settles_log_shaped_mcp_receipt_from_complete_field_evidence(acp_installation, order, conflicting):
     boot, db, work, agent_id = acp_installation
@@ -1032,6 +1038,8 @@ async def test_acp_settles_log_shaped_mcp_receipt_from_complete_field_evidence(a
         assert frames[-1]["content"]["native_stop_reason"] == "refusal"
         task, = await db.list_bg_tasks_for_session(sid)
         rows = await db.load_messages(sid)
+        if order.startswith("masked"):
+            assert (work / "fixture-tool-challenge").read_text() not in json.dumps(rows)
         results = [row for row in rows if row["type"] == "tool_result"]
         result, = [row for row in results if row["tool_name"] != "cutoff_marker"]
         assert result["tool_name"] == ("ACP tool" if unnamed else "mcp__bg__run")
@@ -1217,10 +1225,24 @@ async def test_cold_resume_uses_domain_effect_evidence(acp_installation, monkeyp
         if suffix == "uncertain connector write":
             assert writes == [("POST", "https://api.github.com/repos/owner/project/issues")]
 
+    agent = await db.get_agent(agent_id)
+    await db.save_connector_installation(
+        installation_id="abcdef-mail", kind="gmail", label="Mailbox", auth_type="oauth",
+        secret_encrypted="fixture", user_id=agent["user_id"], created_at="2026-01-01",
+    )
+    await db.set_owned_agent_connector(agent_id, "abcdef-mail", True, agent["user_id"])
+    (work / "trace-tool-guidance").touch()
     async with boot() as (_, address):
         frames = await _turn(address, sid, "next", "fixture probe tools")
         assert frames[-1]["content"]["status"] == "success"
         assert any(frame.get("code") == "resume_tools_restricted" for frame in frames) is restricted
+        launch, = [f for f in _wire(work) if "guidance" in f and "gmail_abcdef" in f["names"]]
+        assert {"ask", "bg", "gmail_abcdef"} <= set(launch["names"])
+        if restricted:
+            assert launch["guidance"] == []
+        else:
+            assert {"mcp_ask_user", "mcp_bg_run", "mcp_gmail_abcdef_send_draft"} <= set(launch["guidance"])
+        assert [f["accepted"] for f in _wire(work) if f.get("mcp") == "current tool"] == [not restricted]
         assert [row["description"] for row in await db.list_bg_tasks_for_session(sid)] == (
             [] if restricted else ["current tool"]
         )

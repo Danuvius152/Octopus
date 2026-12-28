@@ -93,6 +93,10 @@ def _project(text: str, fields: dict, position: int = 0) -> tuple[dict[str, Any]
         elif text[position:position + 1] not in ("{", "["):
             result[key], position = _DECODER.raw_decode(text, position)
         else:
+            if key == "service_tier":
+                # Keep presence without retaining content. Context ignores non-strings,
+                # while response accounting rejects an explicit malformed tier.
+                result[key] = object()
             position = _skip(text, position)
         while position < len(text) and text[position].isspace():
             position += 1
@@ -267,14 +271,20 @@ class CodexResponseMetrics:
         # served a response, nor whether a request for Fast was downgraded.
         model, tier = payload.get("model"), payload.get("service_tier")
         writes = usage.get("cache_write_input_tokens")
+        reason = None
+        if tier is not None and not (isinstance(tier, str) and 0 < len(tier) <= 100 and is_utf8_text(tier)):
+            tier = None
+            reason = "unsupported_tier"
+        if writes is not None and count(writes) is None:
+            reason = "invalid_writes"
         measurement = Measurement(
             source_identity=json.dumps(["codex", self.thread_id, self.turn_id, identifier], separators=(",", ":")),
             unit="response", model=model if isinstance(model, str) and 0 < len(model) <= 200 and is_utf8_text(model) else None,
-            service_tier=tier if isinstance(tier, str) and 0 < len(tier) <= 100 and is_utf8_text(tier) else None,
+            service_tier=tier,
             input_tokens=count(usage.get("input_tokens")), output_tokens=count(usage.get("output_tokens")),
             total_tokens=count(usage.get("total_tokens")), reasoning_tokens=count(usage.get("reasoning_output_tokens")),
             cache_read_tokens=count(usage.get("cached_input_tokens")), cache_write_tokens=count(writes),
-            unpriced_reason="invalid_writes" if writes is not None and count(writes) is None else None,
+            unpriced_reason=reason,
         )
         self._pending = (measurement, identifier, ts)
         return events

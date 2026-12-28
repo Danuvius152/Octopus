@@ -62,9 +62,8 @@ async def test_delayed_rebuild_cannot_retire_a_replacement_backend(tmp_path, sho
         elif original == "starting":
             starting = asyncio.create_task(supervisor.ensure_running("rebuild", str(app)))
             await _wait(lambda: (app / "started").exists())
-        captured = supervisor.capture_rebuild("rebuild")
-        if original != "absent":
-            await supervisor.stop("rebuild")
+        captured = await supervisor.pause_for_build("rebuild", str(app))
+        supervisor.reopen_after_build("rebuild", str(app), token=captured, invalidate_install=True)
         if starting:
             await asyncio.gather(starting, return_exceptions=True)
         (app / "ready").unlink(missing_ok=True)
@@ -73,7 +72,7 @@ async def test_delayed_rebuild_cannot_retire_a_replacement_backend(tmp_path, sho
         await _wait(lambda: (app / "started").exists())
         state = supervisor.get("rebuild")
         process = state.process
-        await supervisor.on_rebuild("rebuild", str(app), target=captured)
+        supervisor.reopen_after_build("rebuild", str(app), token=captured, invalidate_install=True)
         assert process.returncode is None and state.process is process and not replacement.done()
         (app / "ready").touch()
         assert (await asyncio.wait_for(replacement, 3)).state == RUNNING
@@ -82,7 +81,7 @@ async def test_delayed_rebuild_cannot_retire_a_replacement_backend(tmp_path, sho
         await asyncio.gather(*(task for task in (starting, replacement) if task is not None), return_exceptions=True)
 
 
-async def test_captured_rebuild_cancels_original_blocked_install_without_waiting_for_its_lock(
+async def test_build_pause_cancels_original_blocked_install_without_waiting_for_its_lock(
     tmp_path, short_process_shutdown,
 ):
     app = _app(tmp_path, "install-rebuild", ready=True)
@@ -93,9 +92,9 @@ async def test_captured_rebuild_cancels_original_blocked_install_without_waiting
     starting = asyncio.create_task(supervisor.ensure_running("install-rebuild", str(app)))
     try:
         await _wait(lambda: (app / "installing").exists())
-        target = supervisor.capture_rebuild("install-rebuild")
         process = supervisor.get("install-rebuild").process
-        await asyncio.wait_for(supervisor.on_rebuild("install-rebuild", str(app), target=target), 2)
+        token = await asyncio.wait_for(supervisor.pause_for_build("install-rebuild", str(app)), 2)
+        supervisor.reopen_after_build("install-rebuild", str(app), token=token, invalidate_install=True)
         assert starting.cancelled() and process.returncode is not None
         assert not supervisor.get("install-rebuild").installed and not supervisor.drain_blockers()
     finally:
@@ -110,31 +109,32 @@ async def test_rebuild_invalidates_installation_after_the_backend_stops(tmp_path
         state = await supervisor.ensure_running("stopped-before-rebuild", str(app))
         await supervisor.stop("stopped-before-rebuild")
         assert state.installed
+        token = await supervisor.pause_for_build("stopped-before-rebuild", str(app))
         install = app / "install.sh"
         install.write_text("#!/bin/sh\ntouch rebuilt-install\n")
         install.chmod(0o700)
 
-        target = supervisor.capture_rebuild("stopped-before-rebuild")
-        await supervisor.on_rebuild("stopped-before-rebuild", str(app), target=target)
+        supervisor.reopen_after_build("stopped-before-rebuild", str(app), token=token, invalidate_install=True)
         assert (await supervisor.ensure_running("stopped-before-rebuild", str(app))).state == RUNNING
         assert (app / "rebuilt-install").is_file()
     finally:
         await supervisor.shutdown()
 
 
-async def test_captured_startup_keeps_its_identity_after_becoming_a_running_process(tmp_path, short_process_shutdown):
+async def test_build_pause_stops_a_reused_backend_before_install_invalidation(tmp_path, short_process_shutdown):
     app = _app(tmp_path, "same-startup")
     supervisor = BackendSupervisor()
     starting = asyncio.create_task(supervisor.ensure_running("same-startup", str(app)))
     try:
         await _wait(lambda: (app / "started").exists())
-        target = supervisor.capture_rebuild("same-startup")
         (app / "ready").touch()
         state = await asyncio.wait_for(starting, 3)
         process = state.process
         # A quick ensure reuses the same resource rather than changing identity.
         assert await supervisor.ensure_running("same-startup", str(app)) is state
-        await supervisor.on_rebuild("same-startup", str(app), target=target)
+        token = await supervisor.pause_for_build("same-startup", str(app))
+        assert process.returncode is not None and state.process is None and state.installed
+        supervisor.reopen_after_build("same-startup", str(app), token=token, invalidate_install=True)
         assert process.returncode is not None and state.process is None and not state.installed
     finally:
         await supervisor.shutdown()
@@ -667,7 +667,8 @@ async def test_crash_backoff_counts_ready_uptime_and_starts_at_repeated_exit(tmp
         await crash(stable)
         await crash(await start())
         assert (await supervisor.ensure_running("retry", str(app))).state == FAILED
-        await supervisor.on_rebuild("retry", str(app), target=supervisor.capture_rebuild("retry"))
+        token = await supervisor.pause_for_build("retry", str(app))
+        supervisor.reopen_after_build("retry", str(app), token=token, invalidate_install=True)
         await crash(await start())
         assert await start() is not stable
         now += 30
@@ -696,12 +697,11 @@ async def test_lazy_restart_keeps_crashed_instance_until_proxy_closes(tmp_path, 
         await use.finish()
         original_close = pool.aclose
         monkeypatch.setattr(pool, "aclose", close)
-        target = supervisor.capture_rebuild("crash")
         process.kill()
         await asyncio.wait_for(process.wait(), 3)
         waiting = [asyncio.create_task(supervisor.acquire("crash", str(app))) for _ in range(3)]
         await asyncio.wait_for(closing.wait(), 3)
-        assert supervisor.capture_rebuild("crash") == target
+        assert supervisor.get("crash") is use.state
         waiting[0].cancel()
         with pytest.raises(asyncio.CancelledError):
             await waiting[0]
@@ -719,7 +719,7 @@ async def test_lazy_restart_keeps_crashed_instance_until_proxy_closes(tmp_path, 
                 for task in waiting[1:]:
                     with pytest.raises(BackendCapacityError, match="capacity is unavailable"):
                         await task
-                assert supervisor.capture_rebuild("crash") == target
+                assert supervisor.get("crash") is use.state
                 assert (app / "started").read_text() == str(process.pid)
             finally:
                 await competing.finish()
@@ -743,7 +743,6 @@ async def test_lazy_restart_keeps_crashed_instance_until_proxy_closes(tmp_path, 
             release.set()
             first, second = await asyncio.wait_for(asyncio.gather(*waiting[1:]), 3)
             assert first.target.process is second.target.process is not process
-            await supervisor.on_rebuild("crash", str(app), target=target)
             assert first.state.process is first.target.process and first.state.state == RUNNING
             await first.finish()
             await second.finish()
@@ -751,7 +750,7 @@ async def test_lazy_restart_keeps_crashed_instance_until_proxy_closes(tmp_path, 
         if control == "delete":
             supervisor.close_application("crash")
         if control == "rebuild":
-            stop = supervisor.on_rebuild("crash", str(app), target=target)
+            stop = supervisor.pause_for_build("crash", str(app))
         elif control == "shutdown":
             stop = supervisor.shutdown()
         else:
@@ -759,7 +758,7 @@ async def test_lazy_restart_keeps_crashed_instance_until_proxy_closes(tmp_path, 
         stopping = asyncio.create_task(stop)
         await asyncio.sleep(0)
         release.set()
-        await asyncio.wait_for(stopping, 3)
+        token = await asyncio.wait_for(stopping, 3)
         for task in waiting[1:]:
             with pytest.raises(BackendCapacityError):
                 await task
@@ -767,6 +766,7 @@ async def test_lazy_restart_keeps_crashed_instance_until_proxy_closes(tmp_path, 
         if control in ("shutdown", "delete"):
             return
         if control == "rebuild":
+            supervisor.reopen_after_build("crash", str(app), token=token, invalidate_install=True)
             assert use.state.state == app_backends.STOPPED
         replacement = await supervisor.acquire("crash", str(app))
         try:

@@ -16,7 +16,7 @@ afterEach(() => {
   vi.useRealTimers(); vi.unstubAllGlobals();
 });
 
-it.each(["initial socket", "replacement socket", "known socket"] as const)("confirms an unseen App failure against the generation of the %s", async (connection) => {
+it.each(["initial socket", "replacement socket", "known socket"] as const)("keeps the first confirmed App snapshot silent on the %s", async (connection) => {
   vi.useFakeTimers();
   Socket.reset(0);
   vi.stubGlobal("WebSocket", Socket);
@@ -68,7 +68,7 @@ it.each(["initial socket", "replacement socket", "known socket"] as const)("conf
     const currentRows = [failed, ...otherRows];
     await act(async () => { reads.at(-1)!.resolve(Response.json(currentRows)); });
     expect(useSessionStore.getState().applications).toEqual(currentRows);
-    expect(useSessionStore.getState().unseenFailedApplications).toEqual(connection === "known socket" ? [] : [failed.id]);
+    expect(useSessionStore.getState().unseenFailedApplications).toEqual([]);
   } finally { hook.unmount(); }
 });
 

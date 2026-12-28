@@ -353,7 +353,7 @@ test("a mounted sidebar row recovers its file icon on path and build version cha
   expect(await originalRow?.evaluate((element) => element.isConnected)).toBe(true);
 });
 
-test("reconnecting directly to a failed build removes the previous frame", async ({ page, request, account }) => {
+test("reconnecting after a build with a missing entrypoint removes the previous frame", async ({ page, request, account }) => {
   if (!account) throw new Error("Missing test account");
   const app = await createFileApplication(request, account, "Previous application document");
   const url = `${ACCOUNT_API}/applications/${app.id}`;
@@ -383,9 +383,9 @@ test("reconnecting directly to a failed build removes the previous frame", async
   await expect(frame.getByRole("heading")).toHaveText(app.name);
 
   allowConnection = true;
-  await expect(applicationRow(page, app).locator("[aria-label=failed]")).toBeVisible({ timeout: 10_000 });
+  await expect(applicationRow(page, app).locator("[aria-label=unavailable]")).toBeVisible({ timeout: 10_000 });
   await expect(page.locator(".application-frame")).toHaveCount(0);
-  await expect(page.getByText(/index\.html was never written/)).toBeVisible();
+  await expect(page.getByText(/index\.html is unavailable/)).toBeVisible();
 });
 
 for (const outcome of ["offline", "deadline"] as const) {

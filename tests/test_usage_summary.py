@@ -11,6 +11,7 @@ from server.config import settings
 from server.database import Database
 from server.monitor import MetricsStore, UsageObservation
 from server.monitor import store as storage
+from server.usage import pricing
 from tests.accounts import create_account
 
 URL = "/api/usage/summary"
@@ -120,6 +121,76 @@ async def test_usage_gaps_are_private_windowed_and_never_contribute_samples(hist
     longer = (await client.get(URL, params={"window": "7d", "backend": "codex"})).json()
     assert len(longer["overview"][2]["collection_issues"]) == 2
     assert not longer["groups"]
+
+
+async def test_unpriced_history_distinguishes_missing_evidence_from_local_catalog_gaps(history):
+    client, store, owner = history
+    for reason, model, tier in (("missing_model", None, None), ("unknown_model", "unlisted", None),
+                                ("unsupported_tier", "known", "fast")):
+        store.record(sample(owner, reason, model=model, service_tier=tier, total_tokens=10, unpriced_reason=reason))
+    await store.drain()
+    summary = (await client.get(URL)).json()
+    for row in (summary["overview"][0], summary["groups"][0]):
+        assert row["total_tokens"] == 30 and row["usd"] is None
+        assert set(row["unpriced_reasons"]) == {
+            "Model not recorded",
+            "Model absent from the local price catalog at collection time",
+            "Service tier absent from the local price catalog at collection time",
+        }
+
+
+async def test_astra_catalog_change_preserves_historical_prices_and_gaps_on_replay(history):
+    client, store, owner = history
+    old_version = "2026-12-27.2"
+    assert pricing.CATALOG.version != old_version
+    model = "gpt-6.3-astra"
+    counts = dict(input_tokens=100, cache_read_tokens=25, cache_write_tokens=0,
+                  output_tokens=10, total_tokens=110, service_tier="default")
+    store.record(sample(owner, "a", **counts, model="gpt-5.4", catalog_version=old_version,
+                        pricing_status="exact", cost_nanousd=343_750))
+    store.record(sample(owner, "b", **counts, model=model, catalog_version=old_version,
+                        pricing_status="unpriced", unpriced_reason="unknown_model"))
+    await store.drain()
+    for key in ("b", "c"):
+        store.record(pricing.price(sample(owner, key, **counts, model=model)))
+    await store.drain()
+
+    row = (await client.get(URL)).json()["overview"][0]
+    assert row["usd"] == "0.001353750"
+    assert row["coverage"][0]["observed"] == 3 and row["coverage"][0]["priced"] == 2
+    assert row["unpriced_reasons"] == ["Model absent from the local price catalog at collection time"]
+    assert list(await store.conn.execute_fetchall(
+        "SELECT catalog_version, cost_nanousd, unpriced_reason FROM usage_observations ORDER BY source_identity"
+    )) == [
+        (old_version, 343_750, None), (old_version, None, "unknown_model"), (pricing.CATALOG.version, 1_010_000, None),
+    ]
+
+
+async def test_claude_history_keeps_unattributed_and_unlisted_tiers_distinct_on_refresh(history):
+    client, store, owner = history
+    for model, tier in (("unattributed", None), ("unlisted-tier", "fast")):
+        store.record(sample(owner, model, backend="claude-code", unit="result", scope="model_increment",
+                            model=model, service_tier=tier, total_tokens=10, unpriced_reason="unsupported_tier"))
+    store.record(sample(owner, "priced", backend="claude-code", unit="result", scope="model_increment",
+                        model="priced", total_tokens=5, pricing_status="standard_estimate", cost_nanousd=490))
+    await store.drain()
+    unattributed = "Could not determine which model used the service tier"
+    unlisted = "Service tier absent from the local price catalog at collection time"
+    for group in ("backend", "agent", "model"):
+        summary = (await client.get(URL, params={"group": group})).json()
+        rows = summary["groups"]
+        if group == "model":
+            assert {row["label"]: row["unpriced_reasons"] for row in rows} == {
+                "unattributed": [unattributed], "unlisted-tier": [unlisted], "priced": [],
+            }
+        else:
+            combined, = rows
+            assert set(combined["unpriced_reasons"]) == {unattributed, unlisted}
+        overview = summary["overview"][1]
+        assert set(overview["unpriced_reasons"]) == {unattributed, unlisted}
+        assert overview["usd"] == overview["standard_usd"] == "0.000000490"
+        coverage, = overview["coverage"]
+        assert (overview["total_tokens"], coverage["observed"], coverage["priced"]) == (25, 3, 1)
 
 
 async def test_equal_bucket_prices_identify_the_standard_estimate(history):

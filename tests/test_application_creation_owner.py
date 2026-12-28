@@ -1,10 +1,13 @@
 """Application creation keeps the real input owner and resource lifetimes."""
 
 import asyncio
+import sqlite3
+import subprocess
 from pathlib import Path
 
 import pytest
 
+from server import fork_git
 from server.agent_manager import AgentManager
 from server.applications import ApplicationManager
 from server.workspace import paths_for
@@ -203,18 +206,16 @@ async def test_failed_atomic_build_projection_rolls_back_the_original_input(read
 
 
 async def test_waiting_backend_hook_does_not_delay_or_overwrite_new_building(ready_application, monkeypatch):
-    from server.app_backends import backend_supervisor
-
     runtime, apps, _, row = ready_application
     manager = runtime.manager
     hook_entered, hook_release, hook_finished, ready, building = (asyncio.Event() for _ in range(5))
-    on_rebuild = backend_supervisor.on_rebuild
+    orig_recheck = apps.recheck_application_entry
 
     async def hold_hook(*args, **kwargs):
         hook_entered.set()
         await hook_release.wait()
         try:
-            await on_rebuild(*args, **kwargs)
+            return await orig_recheck(*args, **kwargs)
         finally:
             hook_finished.set()
 
@@ -222,14 +223,13 @@ async def test_waiting_backend_hook_does_not_delay_or_overwrite_new_building(rea
         if event.get("type") == "application_updated":
             (ready if event["application"]["status"] == "ready" else building).set()
 
-    monkeypatch.setattr(backend_supervisor, "on_rebuild", hold_hook)
+    monkeypatch.setattr(apps, "recheck_application_entry", hold_hook)
     manager.on_broadcast("hook-independent-app-projection", observe)
     try:
         await apps.request_build(row["id"], "Complete another build")
         await asyncio.wait_for(hook_entered.wait(), 4)
         await asyncio.wait_for(ready.wait(), 2)
         assert not hook_finished.is_set()
-        await manager.await_session_execution(row["session_id"], timeout=4)
         await manager.interrupt(row["session_id"])
         building.clear()
         assert (await manager.start_message(row["session_id"], "A later build", source="bg")).accepted
@@ -277,7 +277,7 @@ async def test_waiting_application_notice_cannot_resurrect_a_deleted_application
 
 
 @pytest.mark.parametrize("later", ["queued", "replacement-builder", "deleted"])
-async def test_old_committed_completion_cannot_change_new_work_or_deleted_application(ready_application, monkeypatch, later):
+async def test_old_committed_completion_cannot_change_new_work_or_deleted_application(ready_application, later):
     from server.app_backends import backend_supervisor
     from server.models import TurnOutcome
     from server.sessions.submission import RequestCompletion
@@ -288,12 +288,6 @@ async def test_old_committed_completion_cannot_change_new_work_or_deleted_applic
     messages = await database.load_messages(row["session_id"])
     outcome = TurnOutcome.model_validate(next(message["content"] for message in messages if message["type"] == "result"))
     original = RequestCompletion(outcome.request_id, outcome.request_id, "completed", outcome=outcome, recording_state="committed")
-    hooks = []
-
-    async def rebuilt(*args, **kwargs):
-        hooks.append(args)
-
-    monkeypatch.setattr(backend_supervisor, "on_rebuild", rebuilt)
     if later == "queued":
         await manager.interrupt(row["session_id"])
         assert (await manager.start_message(row["session_id"], "Later queue", source="bg")).accepted
@@ -308,10 +302,492 @@ async def test_old_committed_completion_cannot_change_new_work_or_deleted_applic
         assert (await apps.get_application(row["id"]))["session_id"] != row["session_id"]
     else:
         await apps.delete_application(row["id"])
-    before, count = await database.get_application(row["id"]), len(hooks)
+    before = await database.get_application(row["id"])
+    paused = backend_supervisor.is_build_paused(row["id"])
     await apps._on_completion(row["session_id"], original)
     assert await database.get_application(row["id"]) == before
-    assert len(hooks) == count
+    assert backend_supervisor.is_build_paused(row["id"]) == paused
+
+
+async def test_alias_retargeted_during_writer_wait_cannot_redirect_the_request(ready_application, monkeypatch, tmp_path):
+    from server.applications import ApplicationError
+
+    runtime, apps, _, row = ready_application
+    root = Path(row["app_dir"])
+    alias = root.with_name("alias")
+    alias.symlink_to(root)
+    other = root.with_name("replacement")
+    other.mkdir()
+    async with runtime.database.transaction(write=True) as tx:
+        await tx.execute("UPDATE applications SET app_dir=? WHERE id=?", (str(alias), row["id"]))
+    admit = runtime.database.admit_client_submission
+    attempted = []
+
+    acquired, waiting = asyncio.Event(), asyncio.Event()
+
+    async def redirect_while_locked():
+        async with runtime.database.transaction(write=True):
+            acquired.set()
+            await waiting.wait()
+            alias.unlink()
+            alias.symlink_to(other)
+
+    async def redirect(*args, **kwargs):
+        attempted.append(args[3])
+        writer = asyncio.create_task(redirect_while_locked())
+        try:
+            await asyncio.wait_for(acquired.wait(), 2)
+            waiting.set()
+            return await admit(*args, **kwargs)
+        finally:
+            waiting.set()
+            await writer
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.database, "admit_client_submission", redirect)
+        with pytest.raises(ApplicationError, match="directory"):
+            await apps.request_build(row["id"], "Wrong project")
+    assert len(attempted) == 1
+    assert await runtime.database.get_submission_for_request(row["session_id"], attempted[0]) is None
+    alias.unlink()
+    alias.symlink_to(root)
+    await apps.request_build(row["id"], "Same physical project")
+    await runtime.manager.await_session_execution(row["session_id"], timeout=5)
+    assert sum(frame.get("method") == "turn/start" for frame in wire_frames(tmp_path)) == 2
+
+
+@pytest.mark.parametrize("change", ["removed", "replaced"])
+async def test_queued_build_neither_recreates_nor_reuses_a_replaced_directory(ready_application, tmp_path, change):
+    runtime, apps, _, row = ready_application
+    sid = row["session_id"]
+    await runtime.manager.interrupt(sid)
+    await apps.request_build(row["id"], "Do not rebuild elsewhere")
+    queued, = runtime.manager.dispatch_snapshot(sid)["items"]
+    root = Path(row["app_dir"])
+    root.rename(root.with_name("original"))
+    if change == "replaced":
+        root.mkdir()
+    await runtime.manager.resume_dispatch(sid)
+    await until(lambda: not runtime.manager.dispatch_snapshot(sid)["items"])
+    await runtime.manager.await_session_execution(sid, timeout=5)
+    assert root.exists() == (change == "replaced")
+    assert sum(frame.get("method") == "turn/start" for frame in wire_frames(tmp_path)) == 1
+    result = (await runtime.database.load_messages(sid))[-1]
+    assert result["type"] == "result" and result["content"]["request_id"] == queued["request_id"]
+    assert result["content"]["code"] == "working_directory_changed"
+
+
+@pytest.mark.parametrize("boundary", ["prepare_spawn", "write_input"])
+async def test_build_losing_its_directory_during_launch_never_writes_or_recreates_it(
+    creation, tmp_path, monkeypatch, boundary,
+):
+    from server.harness import run
+
+    runtime, apps, builder = creation
+    moved = []
+    prepare = run.prepare_spawn
+    write = run.HarnessRun.write_business_input
+
+    def move(path):
+        root = Path(path)
+        root.rename(root.with_name("moved"))
+        moved.append(root)
+
+    def prepare_spawn(argv, kwargs, **options):
+        if boundary == "prepare_spawn" and not moved:
+            move(kwargs["cwd"])
+        return prepare(argv, kwargs, **options)
+
+    async def write_input(self, *args, **kwargs):
+        if boundary == "write_input" and not moved:
+            move(runtime.starts[-1].working_dir)
+        await write(self, *args, **kwargs)
+
+    monkeypatch.setattr(run, "prepare_spawn", prepare_spawn)
+    monkeypatch.setattr(run.HarnessRun, "write_business_input", write_input)
+    row = await apps.create_application(name="Missing at launch", description="Create", agent_id=builder["id"])
+    await until(lambda: bool(moved))
+    await runtime.manager.await_session_execution(row["session_id"], timeout=5)
+    assert moved == [Path(row["app_dir"])] and not moved[0].exists()
+    assert not any(frame.get("method") == "turn/start" for frame in wire_frames(tmp_path))
+    result = (await runtime.database.load_messages(row["session_id"]))[-1]
+    assert result["type"] == "result" and result["content"]["code"] == "preparation_failed"
+    assert result["content"]["provider_code"] == "working_directory_changed"
+
+
+async def test_rename_after_creation_brief_is_a_confirmed_refusal(creation, monkeypatch):
+    runtime, apps, builder = creation
+    original = runtime.manager.start_message
+    attempts = []
+
+    async def rename(sid, *args, **kwargs):
+        attempts.append(sid)
+        await apps.update_application(runtime.manager.get_session(sid).app_id, name="Current name")
+        return await original(sid, *args, **kwargs)
+
+    monkeypatch.setattr(runtime.manager, "start_message", rename)
+    row = await apps.create_application(name="Original name", description="Create", agent_id=builder["id"])
+    assert len(attempts) == 1 and not runtime.starts
+    assert row["status"] == "failed" and row["name"] == "Current name"
+    assert "before admission" in row["error"] and "unconfirmed" not in row["error"]
+    assert row["session_id"] is None and await runtime.database.get_session_binding(attempts[0]) is None
+
+
+async def test_build_rechecks_account_availability_in_the_admission_transaction(ready_application, monkeypatch):
+    from server.applications import ApplicationError
+
+    runtime, apps, _, row = ready_application
+    database = runtime.database
+    admit = database.admit_client_submission
+    attempted = []
+
+    async def close_before_writer(*args, **kwargs):
+        attempted.append(args[3])
+        await database.set_user_disabled(row["user_id"], at="2026-12-28T00:00:00+00:00")
+        return await admit(*args, **kwargs)
+
+    monkeypatch.setattr(database, "admit_client_submission", close_before_writer)
+    try:
+        with pytest.raises(ApplicationError, match="before admission"):
+            await apps.request_build(row["id"], "Race the account change")
+        assert len(attempted) == 1
+        assert await database.get_submission_for_request(row["session_id"], attempted[0]) is None
+        assert (await database.get_application(row["id"]))["status"] == "ready"
+    finally:
+        await database.set_user_disabled(row["user_id"], at=None)
+
+
+async def test_build_cannot_treat_a_replaced_project_as_an_unavailable_git_anchor(
+    ready_application, tmp_path, monkeypatch,
+):
+    runtime, apps, _, row = ready_application
+    sid, root = row["session_id"], Path(row["app_dir"])
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    authorize = runtime.database.authorize_session_git
+    original = root.with_name("original")
+
+    async def replace_project(session_id):
+        app_id = await authorize(session_id)
+        if not original.exists():
+            root.rename(original)
+            root.mkdir()
+        return app_id
+
+    monkeypatch.setattr(runtime.database, "authorize_session_git", replace_project)
+    await apps.request_build(row["id"], "Maintain the original")
+    await runtime.manager.await_session_execution(sid, timeout=5)
+    assert original.exists() and not list(root.iterdir())
+    assert sum(frame.get("method") == "turn/start" for frame in wire_frames(tmp_path)) == 1
+    result = (await runtime.database.load_messages(sid))[-1]
+    assert result["type"] == "result" and result["content"]["code"] == "working_directory_changed"
+
+
+@pytest.mark.parametrize(("swap", "reject"), [
+    ("discovery", False), ("discovery", True), ("write", False), (None, False), (None, True),
+])
+async def test_build_steer_never_pairs_a_replacement_head_with_the_original_repository(
+    creation, tmp_path, monkeypatch, swap, reject,
+):
+    from server.sessions import owner_runtime
+    from tests.native_app_server import wait_until
+
+    runtime, apps, builder = creation
+    runtime.mode[0] = "steer_reject" if reject else "steer_wait"
+    row = await apps.create_application(name="Steer", description="Prepare page", agent_id=builder["id"])
+    sid, root = row["session_id"], Path(row["app_dir"])
+    session = runtime.manager.get_session(sid)
+    original = root.with_name("original-git")
+    alternate = root.with_name("alternate-git")
+
+    def commit(label):
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+                        "commit", "--allow-empty", "-qm", label], cwd=root, check=True)
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+
+    observed = owner_runtime.worktree_for
+    record = runtime.database.record_native_input
+
+    def swap_repository():
+        (root / ".git").rename(original)
+        alternate.rename(root / ".git")
+
+    def swap_after_discovery(path):
+        result = observed(path)
+        if path == str(root) and alternate.exists():
+            swap_repository()
+        return result
+
+    async def swap_after_intent(session_id, request_id, evidence, **kwargs):
+        await record(session_id, request_id, evidence, **kwargs)
+        if evidence.kind == "steer" and evidence.is_send_marker:
+            swap_repository()
+
+    try:
+        await until(lambda: session._steer_open and session._run.backend.steering_open)
+        other_head = commit("Other")
+        (root / ".git").rename(alternate)
+        original_head = commit("Original")
+        assert original_head != other_head
+        with monkeypatch.context() as patch:
+            if swap == "discovery":
+                patch.setattr(owner_runtime, "worktree_for", swap_after_discovery)
+            elif swap == "write":
+                patch.setattr(runtime.database, "record_native_input", swap_after_intent)
+            steer = await runtime.manager.start_message(sid, "Correction", steerable=True, client_request_id="edit")
+            assert steer.disposition == "steered", runtime.manager.dispatch_snapshot(sid)
+
+            async def settled_or_requeued():
+                saved = await runtime.database.get_client_submission(sid, "edit")
+                if swap and not original.exists():
+                    return False
+                if not swap and not saved["native_inputs"]:
+                    return False
+                return saved["execution_state"] == "pending" or saved["delivery_state"] == "confirmed"
+
+            await wait_until(settled_or_requeued)
+        if swap:
+            (root / ".git").rename(alternate)
+            original.rename(root / ".git")
+    finally:
+        runtime.mode[0] = "normal"
+        (tmp_path / "native-finish").touch()
+    done = await asyncio.wait_for(steer.wait(), 5)
+    assert done.outcome.status == "success"
+    assert (tmp_path / "native-steers.jsonl").exists() == (swap is None)
+    assert (done.request_id == steer.request_id) == (reject or swap is not None)
+    correction, = [m for m in await runtime.database.load_messages(sid) if m["content"] == "Correction"]
+    assert correction["git_head"] == original_head
+
+
+@pytest.mark.parametrize("boundary", ["write", "requeue"])
+async def test_build_steer_refuses_a_new_worktree_root_for_the_same_git_directory(
+    creation, tmp_path, monkeypatch, boundary,
+):
+    from tests.native_app_server import wait_until
+
+    runtime, apps, builder = creation
+    runtime.mode[0] = "steer_wait" if boundary == "write" else "steer_reject"
+    row = await apps.create_application(name="Root change", description="Build", agent_id=builder["id"])
+    sid, root = row["session_id"], Path(row["app_dir"])
+    session = runtime.manager.get_session(sid)
+    git_dir = root / ".git"
+    moved = root.parent / ".git"
+    record = runtime.database.record_native_input
+
+    async def move_after_intent(session_id, request_id, evidence, **kwargs):
+        await record(session_id, request_id, evidence, **kwargs)
+        if evidence.kind == "steer" and evidence.is_send_marker:
+            git_dir.rename(moved)
+
+    async def settled_or_requeued():
+        saved = await runtime.database.get_client_submission(sid, "edit")
+        return saved["native_inputs"] and (
+            saved["execution_state"] == "pending" or saved["delivery_state"] == "confirmed"
+        )
+
+    try:
+        await until(lambda: session._steer_open and session._run.backend.steering_open)
+        assert not moved.exists()
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+                        "commit", "--allow-empty", "-qm", "Original"], cwd=root, check=True)
+        original = git_dir.stat()
+        if boundary == "write":
+            monkeypatch.setattr(runtime.database, "record_native_input", move_after_intent)
+        steer = await runtime.manager.start_message(sid, "Correction", steerable=True, client_request_id="edit")
+        assert steer.disposition == "steered"
+        await wait_until(settled_or_requeued)
+        if boundary == "requeue":
+            git_dir.rename(moved)
+        assert moved.stat().st_ino == original.st_ino
+        assert Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], cwd=root, text=True).strip()) == root.parent
+    finally:
+        runtime.mode[0] = "normal"
+        (tmp_path / "native-finish").touch()
+    result = await asyncio.wait_for(steer.wait(), 5)
+    assert (tmp_path / "native-steers.jsonl").exists() == (boundary == "requeue")
+    assert result.request_id == steer.request_id
+    assert (result.outcome.status, result.outcome.code) == ("failed", "working_directory_changed")
+    assert sum(frame.get("method") == "turn/start" for frame in wire_frames(tmp_path)) == 1
+    assert not any(m["content"] == "Correction" for m in await runtime.database.load_messages(sid))
+
+
+async def test_unreadable_git_metadata_allows_maintenance_without_a_rewind_anchor(ready_application, tmp_path):
+    runtime, apps, _, row = ready_application
+    sid, root = row["session_id"], Path(row["app_dir"])
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    subprocess.run(["git", "add", "index.html"], cwd=root, check=True)
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+                    "commit", "-qm", "Initial"], cwd=root, check=True)
+    head = root / ".git" / "HEAD"
+    mode = head.stat().st_mode
+    try:
+        head.chmod(0)
+        await apps.request_build(row["id"], "Maintain the page without Git")
+        await runtime.manager.await_session_execution(sid, timeout=5)
+    finally:
+        head.chmod(mode)
+    assert sum(frame.get("method") == "turn/start" for frame in wire_frames(tmp_path)) == 2
+    messages = await runtime.database.load_messages(sid)
+    request = [m for m in messages if m["role"] == "user"][-1]
+    assert "Maintain the page without Git" in request["content"]
+    assert request["git_head"] is None and request["git_status_clean"] is None
+    assert messages[-1]["content"]["status"] == "success"
+    preview = await runtime.manager.fork_preview(sid, request["seq"])
+    assert not preview["revert"]["available"]
+
+
+async def test_first_build_local_git_commits_leave_next_rewind_anchor_available(creation, tmp_path):
+    runtime, apps, builder = creation
+    runtime.mode[0] = "control_output"
+    row = await apps.create_application(name="Local history", description="Start empty", agent_id=builder["id"])
+    sid, root = row["session_id"], Path(row["app_dir"])
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", *args],
+            cwd=root, text=True,
+        ).strip()
+
+    heads = [None]
+    for number in range(1, 4):
+        if number > 1:
+            await apps.request_build(row["id"], f"Revision {number}")
+        await until(lambda n=number: sum(frame.get("method") == "turn/start" for frame in wire_frames(tmp_path)) == n)
+        message = [m for m in await runtime.database.load_messages(sid) if m["role"] == "user"][-1]
+        assert message["git_head"] == heads[-1]
+        if number == 1:
+            assert "git init" in message["content"] and not (root / ".git").exists()
+            git("init", "-q")
+        else:
+            assert message["git_status_clean"] is True
+        if number <= 2:
+            (root / "index.html").write_text(f"Version {number}")
+            git("add", "index.html")
+            git("commit", "-qm", f"Revision {number}")
+            heads.append(git("rev-parse", "HEAD"))
+        turn = f"turn-{number}"
+        done = terminal()
+        done["params"]["turn"]["id"] = turn
+        inject(tmp_path, item(ROOT, turn, f"answer-{number}", "Complete"), done)
+        await runtime.manager.await_session_execution(sid, timeout=5)
+        assert not await fork_git.application_git_pending(runtime.database, row["id"], [sid])
+    assert heads[1] != heads[2]
+    turns = [m for m in await runtime.database.load_messages(sid) if m["role"] == "user"]
+    preview = await runtime.manager.fork_preview(sid, turns[1]["seq"])
+    assert not preview["revert"]["available"] and "HEAD has moved" in preview["revert"]["refused_reason"]
+    assert not await fork_git.application_git_pending(runtime.database, row["id"], [sid])
+    await apps.delete_application(row["id"])
+    assert not root.exists()
+
+
+async def test_created_application_can_await_its_exact_build_before_dispatch(creation):
+    runtime, apps, builder = creation
+    manager = runtime.manager
+
+    async def pause_before_admission(event):
+        if event["type"] == "application_created":
+            await manager.interrupt(event["application"]["session_id"])
+
+    manager.on_broadcast("pause-created", pause_before_admission)
+    row = await apps.create_application(name="Receipt", description="Await creation", agent_id=builder["id"])
+    sid, request_id = row["session_id"], row["latest_build"]["request_id"]
+    target, receipt = await manager.source_receipt("application", request_id, session_id=sid)
+    assert target == sid and receipt.request_id == request_id and receipt.accepted
+    assert receipt.completion is None
+    await manager.resume_dispatch(sid)
+    async with asyncio.timeout(5):
+        assert (await receipt.wait()).outcome.status == "success"
+        states = await receipt.execution.wait_resources()
+        assert states and all(state == "proven" for state in states)
+    result, = [m for m in await runtime.database.load_messages(sid) if m["type"] == "result"]
+    assert result["content"]["request_id"] == request_id
+
+
+@pytest.mark.parametrize("close_agent", [False, True])
+async def test_creation_cannot_restore_a_builder_deleted_during_notification(creation, close_agent):
+    runtime, apps, builder = creation
+    removed = []
+
+    async def unbind(event):
+        if event["type"] == "application_created":
+            sid = event["application"]["session_id"]
+            await runtime.manager.delete_session(sid)
+            removed.append(sid)
+            if close_agent:
+                await runtime.manager.archive_agent(builder["id"])
+
+    runtime.manager.on_broadcast("unbind", unbind)
+    row = await apps.create_application(name="Unbound reader", description="Old request", agent_id=builder["id"])
+    assert len(removed) == 1 and row["session_id"] is None and not runtime.starts
+    assert await runtime.database.get_session_binding(removed[0]) is None
+
+
+async def test_creation_subscriber_replacing_the_builder_owns_the_only_request(creation):
+    runtime, apps, builder = creation
+    sessions = []
+
+    async def replace(event):
+        if event["type"] == "application_created":
+            row = event["application"]
+            sessions.append(row["session_id"])
+            await runtime.manager.archive_session(row["session_id"], replace=False)
+            replaced = await apps.request_build(row["id"], "New request")
+            sessions.append(replaced["session_id"])
+
+    runtime.manager.on_broadcast("new-builder", replace)
+    row = await apps.create_application(name="Reader", description="Old request", agent_id=builder["id"])
+    assert len(sessions) == 2 and sessions[0] != sessions[1] == row["session_id"]
+    assert row["latest_build"]["request_id"]
+    await runtime.manager.await_session_execution(sessions[1], timeout=5)
+    assert not await runtime.database.session_has_inputs(sessions[0])
+    message, = [m for m in await runtime.database.load_messages(sessions[1]) if m["role"] == "user"]
+    assert "New request" in message["content"] and "Old request" not in message["content"]
+
+
+@pytest.mark.parametrize("takeover", ["files", "direct", "during-submit"])
+async def test_creation_uses_current_project_and_never_initializes_over_a_takeover(creation, monkeypatch, takeover):
+    runtime, apps, builder = creation
+    manager, database = runtime.manager, runtime.database
+    start = manager.start_message
+    direct, attempts = [], []
+
+    async def accept_direct(sid):
+        direct.append(await start(sid, "Keep this original text"))
+
+    async def change(event):
+        if event["type"] != "application_created":
+            return
+        row = event["application"]
+        await apps.update_application(row["id"], name="New reader", entrypoint="reader.html")
+        if takeover == "files":
+            Path(row["app_dir"], "notes.txt").write_text("preserve")
+        if takeover == "direct":
+            await accept_direct(row["session_id"])
+
+    async def interleave(sid, prompt, **kwargs):
+        attempts.append(kwargs["request_id"])
+        if takeover == "during-submit":
+            await accept_direct(sid)
+        return await start(sid, prompt, **kwargs)
+
+    manager.on_broadcast("takeover", change)
+    monkeypatch.setattr(manager, "start_message", interleave)
+    row = await apps.create_application(name="Reader", description="A reading list", agent_id=builder["id"])
+    sid = row["session_id"]
+    assert len(attempts) == 1
+    saved = await database.get_submission_for_request(sid, attempts[0])
+    if takeover == "during-submit":
+        assert saved is None
+    else:
+        prompt = saved["payload"]["operation"]["content"]
+        assert "New reader" in prompt and "reader.html" in prompt
+        assert "Maintain the existing project" in prompt and "git init" not in prompt
+    if direct:
+        original = await database.get_submission_for_request(sid, direct[0].request_id)
+        assert original["payload"]["operation"]["content"] == "Keep this original text"
+    await manager.await_session_execution(sid, timeout=5)
 
 
 async def test_closed_initial_input_retires_only_its_empty_builder_session(creation):
@@ -708,6 +1184,59 @@ async def test_accepted_input_with_pending_completion_keeps_its_original_build(c
     assert sum(frame.get("method") == "turn/start" for frame in wire_frames(tmp_path)) == 1
 
 
+@pytest.mark.parametrize("entry_exists", [True, False])
+async def test_archiving_after_lost_iterate_receipt_rechecks_the_existing_entry(ready_application, monkeypatch, entry_exists):
+    from server.sessions.runtime_types import SessionOwnerUnavailable
+
+    runtime, apps, _, row = ready_application
+    manager, db = runtime.manager, runtime.database
+    sid = row["session_id"]
+    before = await apps.get_application(row["id"], include_latest_build=True)
+    assert before["status"] == "ready" and before["last_built_at"]
+    admit = db.admit_client_submission
+
+    async def lose_receipt(*args, **kwargs):
+        await admit(*args, **kwargs)
+        raise asyncio.CancelledError("Owner ended after committing Iterate")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "admit_client_submission", lose_receipt)
+        with pytest.raises(SessionOwnerUnavailable):
+            await apps.request_build(row["id"], "Update the current files")
+    pending = await apps.get_application(row["id"], include_latest_build=True)
+    rid = pending["latest_build"]["request_id"]
+    assert pending["status"] == "building" and rid and rid != before["latest_build"]["request_id"]
+    if not entry_exists:
+        Path(row["app_dir"], "index.html").unlink()
+    notifications = []
+
+    async def observe(event):
+        if event["type"] == "application_updated" and event["application_id"] == row["id"]:
+            notifications.append(event["application"])
+
+    manager.on_broadcast("archived-iterate", observe)
+    if entry_exists:
+        async with db.transaction(write=True) as tx:
+            await tx.execute("CREATE TEMP TRIGGER refuse_reopen BEFORE UPDATE OF status ON applications "
+                             "WHEN NEW.status='ready' BEGIN SELECT RAISE(ABORT,'reopen refused'); END")
+        with pytest.raises(sqlite3.IntegrityError, match="reopen refused"):
+            await manager.archive_session(sid, replace=False)
+        assert not (await db.get_session_binding(sid))["archived"]
+        assert (await db.get_submission_for_request(sid, rid))["execution_state"] == "pending"
+        assert (await apps.get_application(row["id"]))["status"] == "building"
+        assert not notifications
+        async with db.transaction(write=True) as tx:
+            await tx.execute("DROP TRIGGER refuse_reopen")
+    await manager.archive_session(sid, replace=False)
+    archived = await apps.get_application(row["id"], include_latest_build=True)
+    assert archived["latest_build"]["request_id"] == rid and archived["latest_build"]["state"] == "unconfirmed"
+    assert archived["status"] == ("ready" if entry_exists else "failed")
+    assert archived["error"] == (None if entry_exists else "index.html is unavailable.")
+    assert archived["last_built_at"] == before["last_built_at"] and archived["session_id"] == sid
+    assert notifications[-1]["status"] == archived["status"]
+    assert notifications[-1]["latest_build"] == archived["latest_build"]
+
+
 async def test_accepted_input_without_completion_owner_retains_a_failed_diagnostic(creation, monkeypatch, tmp_path):
     runtime, apps, builder = creation
     manager, database, _, _, starts, _ = runtime
@@ -731,6 +1260,29 @@ async def test_accepted_input_without_completion_owner_retains_a_failed_diagnost
     assert manager.get_session(row["session_id"]) is not None
     assert Path(row["app_dir"]).is_dir()
     assert starts == [] and not any(frame.get("method") == "turn/start" for frame in wire_frames(tmp_path))
+
+    monkeypatch.setattr(database, "admit_client_submission", admit)
+    sid = row["session_id"]
+    await manager.archive_session(sid, replace=False)
+    await manager.unarchive_session(sid, row["user_id"])
+    Path(row["app_dir"], "index.html").write_text("<p>Restored</p>")
+    finished = asyncio.Event()
+
+    async def observe(session_id, completion):
+        await apps._on_completion(session_id, completion)
+        finished.set()
+
+    manager.on_request_complete(apps.BROADCAST_KEY, observe)
+    next_build = await apps.request_build(row["id"], "Continue on this binding")
+    assert next_build["session_id"] == sid
+    rid = next_build["latest_build"]["request_id"]
+    assert rid and rid != identifiers[0]
+    await manager.resume_dispatch(sid)
+    await asyncio.wait_for(finished.wait(), 5)
+    current = await apps.get_application(row["id"], include_latest_build=True)
+    assert current["latest_build"] == {"state": "succeeded", "request_id": rid, "error": None}
+    assert current["status"] == "ready"
+    assert (await database.get_submission_for_request(sid, identifiers[0]))["execution_state"] == "unknown"
 
 
 async def test_primary_and_steer_completions_retire_only_the_original_backend(
@@ -773,7 +1325,11 @@ async def test_primary_and_steer_completions_retire_only_the_original_backend(
         write_backend(Path(row["app_dir"]),
                       "import http.server,os\nhttp.server.HTTPServer(('127.0.0.1',int(os.environ['PORT'])),"
                       "http.server.BaseHTTPRequestHandler).serve_forever()\n")
-        original = (await supervisor.ensure_running(row["id"], row["app_dir"])).process
+        from server.app_backends import BackendCapacityError
+
+        with pytest.raises(BackendCapacityError, match="paused for build"):
+            await supervisor.ensure_running(row["id"], row["app_dir"])
+        await until(lambda: session._steer_open)
         correction = await submit_client_message(manager, session.id, "Adjust the build", [], "app-correction", wiki_mode=None)
         assert correction["disposition"] == "steered"
 
@@ -785,9 +1341,9 @@ async def test_primary_and_steer_completions_retire_only_the_original_backend(
         (tmp_path / "native-finish").touch()
         await asyncio.wait_for(carried_entered.wait(), 4)
         await asyncio.wait_for(ready.wait(), 4)
-        await until(lambda: original.returncode is not None and not supervisor.get(row["id"])._retiring)
+        await until(lambda: not supervisor.is_build_paused(row["id"]))
         replacement = (await supervisor.ensure_running(row["id"], row["app_dir"])).process
-        assert replacement is not original and replacement.returncode is None
+        assert replacement is not None and replacement.returncode is None
         carried_release.set()
         await asyncio.wait_for(carried_finished.wait(), 2)
         assert supervisor.get(row["id"]).process is replacement and replacement.returncode is None
@@ -869,7 +1425,7 @@ async def test_failed_owner_with_confirmed_steer_projects_its_unavailable_build(
     manager, database, _, mode, _, _ = runtime
     mode[0] = "steer_wait"
     consumed = asyncio.Event()
-    completions, hooks = [], []
+    completions = []
 
     async def complete(sid, completion):
         await apps._on_completion(sid, completion)
@@ -877,11 +1433,7 @@ async def test_failed_owner_with_confirmed_steer_projects_its_unavailable_build(
         if len(completions) == (3 if independent_queued else 2):
             consumed.set()
 
-    async def rebuilt(*args, **kwargs):
-        hooks.append(args)
-
     manager.on_request_complete(apps.BROADCAST_KEY, complete)
-    monkeypatch.setattr(backend_supervisor, "on_rebuild", rebuilt)
     row = await apps.create_application(name="Failed steered builder", description="Retain original failure", agent_id=builder["id"])
     session = manager.get_session(row["session_id"])
     await until(lambda: any(event.get("session_id") == session.id and event.get("type") == "tool_use"
@@ -926,17 +1478,28 @@ async def test_failed_owner_with_confirmed_steer_projects_its_unavailable_build(
         assert all(completion.state == "unavailable" for completion in completions)
         original_ids = {completion.input_request_id for completion in completions}
         assert all(set(completion.ended_owner_inputs) == original_ids for completion in completions)
-        current = await apps.get_application(row["id"])
+        current = await apps.get_application(row["id"], include_latest_build=True)
         if outside_handoff:
             assert current["status"] == "building" and current["error"] is None
         else:
-            assert current["status"] == "failed" and "owner failed" in current["error"].lower()
-        assert current["last_built_at"] is None and hooks == []
+            assert current["status"] == "failed" and "index.html" in current["error"]
+            assert current["latest_build"]["state"] == "unconfirmed"
+            assert current["latest_build"]["request_id"] in original_ids
+            if queued is not None:
+                assert current["latest_build"]["request_id"] == queued.request_id
+        assert current["last_built_at"] is None
+        assert not backend_supervisor.is_build_paused(row["id"])
         steer = await database.get_client_submission(session.id, "failed-app-steer")
         carrier = next(completion for completion in completions if completion.input_request_id != completion.request_id)
         assert steer["execution_owner"] == carrier.request_id and steer["terminal"] is None
         if queued is not None:
             assert (await queued.wait()).state == "unavailable"
+        if outside_handoff:
+            key = "later-input" if outside_handoff == "later" else "unregistered-input"
+            before = await database.get_client_submission(session.id, key)
+            await manager.archive_session(session.id, replace=False)
+            assert await database.get_client_submission(session.id, key) == before
+            assert (await apps.get_application(row["id"]))["status"] == "building"
     finally:
         await asyncio.wait_for(asyncio.shield(owner.resource_cleanup), 4)
 
@@ -1103,11 +1666,11 @@ async def test_empty_application_cleanup_retries_failed_deletion(creation, monke
     session = await manager.create_session(builder["id"], working_dir=str(tmp_path),
                                            origin="application", app_id="empty-retry")
 
-    async def unavailable(session_id):
+    async def unavailable(session_id, **kwargs):
         raise OSError("session storage unavailable")
 
     with monkeypatch.context() as outage:
-        outage.setattr(database, "delete_session", unavailable)
+        outage.setattr(database, "delete_session_and_unbind_applications", unavailable)
         with pytest.raises(OSError, match="session storage unavailable"):
             await manager.delete_session(session.id, only_empty_application="empty-retry")
 

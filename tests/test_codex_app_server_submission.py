@@ -46,6 +46,39 @@ async def test_malformed_correlated_user_item_cannot_prove_acceptance(native_run
     assert status["outcome"]["status"] == "failed" and len(starts) == 1
 
 
+async def test_steer_cannot_borrow_the_id_of_an_existing_wait(native_runtime, tmp_path):
+    from tests.native_app_server import ROOT, active_root, inject, terminal, until
+
+    manager, _, session, mode, _, _ = native_runtime
+    mode[0] = "steer_lost"
+    await active_root(native_runtime, tmp_path)
+    reply = await submit_client_message(manager, session.id, "Correction", [], "no-proof", wiki_mode=None)
+    await until(lambda: (tmp_path / "native-steers.jsonl").exists())
+    inject(tmp_path, {"method": "item/completed", "params": {"threadId": ROOT, "turnId": "turn-1",
+           "item": {"type": "userMessage", "id": "native-wait", "content": [], "clientId": reply["request_id"]}}},
+           terminal())
+    await wait_dispatch_idle(manager, session.id)
+    status = await submission_status(manager, session.id, "no-proof")
+    assert status["execution"]["native_inputs"][-1]["state"] == "unknown"
+
+
+async def test_initial_user_proof_cannot_reuse_a_buffered_tool_id(native_runtime, tmp_path):
+    from tests.native_app_server import ROOT, inject, terminal, until
+
+    manager, _, session, mode, _, _ = native_runtime
+    mode[0] = "control_delayed_ack"
+    reply = await submit_client_message(manager, session.id, "No ACK", [], "no-proof", wiki_mode=None)
+    await until(lambda: (tmp_path / "native-business.jsonl").exists())
+    source = {"threadId": ROOT, "turnId": "turn-1"}
+    inject(tmp_path, {"method": "item/started", "params": {**source, "item": {
+               "type": "dynamicToolCall", "tool": "lookup", "status": "inProgress", "id": "busy", "arguments": {}}}},
+           {"method": "item/completed", "params": {**source, "item": {
+               "type": "userMessage", "id": "busy", "content": [], "clientId": reply["request_id"]}}}, terminal())
+    await wait_dispatch_idle(manager, session.id)
+    status = await submission_status(manager, session.id, "no-proof")
+    assert status["execution"]["native_inputs"][0]["state"] == "unknown"
+
+
 async def test_browser_deduplication_and_exact_history_resume(native_runtime, tmp_path):
     manager, database, session, mode, starts, events = native_runtime
     first = await submit_client_message(manager, session.id, "First input", [], "browser-1", wiki_mode=None)

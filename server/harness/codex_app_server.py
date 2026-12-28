@@ -30,8 +30,9 @@ from ..session_operations import CompactResult
 from ..submission_models import CodexNativeInputEvidence
 from . import codex_rpc
 from .codex import (
+    _CODEX_ASK,
+    _CODEX_RUNTIME,
     _CODEX_TRANSIENT_ERROR_PATTERNS,
-    _OCTOPUS_SYSTEM_PROMPT_CODEX,
     _apply_home_dir,
     _apply_mcp_bearers,
     _mcp_config_args,
@@ -42,10 +43,10 @@ from .codex_items import (
     NATIVE_LINE_BYTES,
     ItemObservation,
     diagnostic_frame,
-    item_events,
     item_fingerprint,
     observation_frame,
     validate_item,
+    validated_item_events,
 )
 from .codex_output import CodexNativeOutput
 from .codex_rpc import NativeProtocolError, NativeRpcError, RpcConnection
@@ -69,9 +70,24 @@ from .events import (
     NativeQuestionRef,
     QuestionCleanupTarget,
 )
+from .harness import PERSONAL_QUOTA_PHRASES, classify_failure
 from .profile import ParseOutput, RuntimeProfile, TurnContext
 
 logger = logging.getLogger(__name__)
+
+# Deltas append output. Only agent text also has a live display projection.
+_DELTA_KINDS = {
+    "item/agentMessage/delta": "agentMessage",
+    "item/commandExecution/outputDelta": "commandExecution",
+    "item/fileChange/outputDelta": "fileChange",
+    "item/reasoning/summaryTextDelta": "reasoning",
+    "item/reasoning/textDelta": "reasoning",
+    "item/plan/delta": "plan",
+}
+_OUTPUT_NOTIFICATIONS = {
+    "turn/started", "turn/completed", "item/started", "item/completed", "error",
+    "item/mcpToolCall/progress", *_DELTA_KINDS,
+}
 
 
 def turn_start_params(prompt: str, thread_id: str, request_id: str,
@@ -142,12 +158,19 @@ def profile() -> RuntimeProfile:
         oneshot=OneshotAdapter.strict(build_oneshot_argv, parse_oneshot_stdout),
         new_driver=AppServerDriver, build_turn_argv=build_argv,
         select_transport=select_transport, turn_binary=ordinary_binary,
-        can_steer=True, native_input_transport="codex-app-server", tools_prompt=_OCTOPUS_SYSTEM_PROMPT_CODEX,
+        can_steer=True, native_input_transport="codex-app-server",
+        tools_prompt=_CODEX_RUNTIME, ask_instructions=_CODEX_ASK,
         injects_memory_prompt=True, can_fork=True, can_continue=True, can_observe_context=True, can_compact=True,
         transient_error_patterns=_CODEX_TRANSIENT_ERROR_PATTERNS,
         transient_error_codes=("server_overloaded", "native_provider_transient"), inline_large_inputs=True,
         fork_copy=fork_copy, fork_cleanup=fork_cleanup,
     )
+
+
+def _provider_messages(error: dict[str, Any]) -> Iterable[str]:
+    for key in ("message", "additionalDetails"):
+        if isinstance(value := error.get(key), str):
+            yield value
 
 
 def _provider_error_code(error: dict[str, Any]) -> str:
@@ -164,12 +187,8 @@ def _provider_error_code(error: dict[str, Any]) -> str:
     if info == "usageLimitExceeded":
         return "usage_limit_exceeded"
     # Explicit personal quota evidence wins over coincident capacity words.
-    message = "\n".join(str(error.get(field) or "") for field in ("message", "additionalDetails")).lower()
-    if any(phrase in message for phrase in (
-        "insufficient_quota", "insufficient quota", "insufficient credits", "out of credits",
-        "exceeded your current quota", "usage limit exceeded", "usage limit reached",
-        "you have hit your usage limit", "you've hit your usage limit",
-    )):
+    messages = (value.lower() for value in _provider_messages(error))
+    if any(phrase in message for message in messages for phrase in PERSONAL_QUOTA_PHRASES):
         return "usage_limit_exceeded"
     if info == "internalServerError":
         return "native_provider_transient"
@@ -180,6 +199,12 @@ def _provider_error_code(error: dict[str, Any]) -> str:
             if not isinstance(details, dict):
                 continue
             status = details.get("httpStatusCode")
+            if status == 400:
+                return "invalid_request"
+            if status == 403:
+                return "permission_denied"
+            if status == 404:
+                return "not_found_error"
             if status == 429:
                 return "rate_limit_exceeded"
             if status is None or isinstance(status, int) and (500 <= status < 600 or status == 408):
@@ -303,6 +328,7 @@ class AppServerDriver(RunDriver):
         # never compete with unbound execution frames for buffer capacity.
         self._child_roles: dict[tuple[str, str], str] = {}
         self._items: dict[tuple[str, str, str], ItemObservation] = {}
+        self._foreign_child_reported = False
         self._items_changed = asyncio.Event()
         self._started_turns: set[tuple[str, str]] = set()
         self._metrics: dict[str, CodexActivityObserver] = {}
@@ -878,12 +904,15 @@ class AppServerDriver(RunDriver):
                 await self._record(controller="confirmed")
         except Exception as error:
             io.retire()
-            code = _provider_error_code(error.provider_error) if isinstance(error, NativeRpcError) else "native_turn_failed"
+            provider = error.provider_error if isinstance(error, NativeRpcError) else {}
+            code = _provider_error_code(provider)
             if code == "unauthorized":
                 # A preparation RPC can refuse this request, but has no bound
                 # root provider evidence that could revoke the main login.
                 code = "permission_denied"
-            raise HarnessPreparationError(str(error), error_code=
+            # The display diagnostic can include unrelated RPC data.
+            failure = classify_failure(self.profile, _provider_messages(provider), code=code)
+            raise HarnessPreparationError(str(error), failure=failure, error_code=
                 "native_preparation_failed" if code == "native_turn_failed" else code) from error
         self._prepared_at = time.monotonic()
         if context.operation == "compact":
@@ -919,7 +948,7 @@ class AppServerDriver(RunDriver):
         # malformed item fails through the stream without discarding partials.
         buffered, self._buffer = self._buffer, []
         self._buffer_bytes = 0
-        output = ParseOutput()
+        output = ParseOutput(activity=False)
         for frame, request in buffered:
             try:
                 if request is not None:
@@ -939,13 +968,45 @@ class AppServerDriver(RunDriver):
                 output.end_of_stream = True
                 continue  # Preserve later parseable facts in this finite prefix.
             output.events.extend(parsed.events)
+            if parsed.activity or (parsed.activity is None and parsed.events):
+                output.activity = True
             output.end_of_stream |= parsed.end_of_stream
         self._flush_measurements()
         return output
 
+    def _buffered_items(self, params: dict[str, Any]) -> Iterable[tuple[str, dict[str, Any]]]:
+        for frame, _ in self._buffer:
+            if frame["method"] not in {"item/started", "item/completed"}:
+                continue
+            origin = frame["params"]
+            if (origin.get("threadId") == params["threadId"] and origin.get("turnId") == params["turnId"]
+                    and origin["item"].get("id") == params["item"]["id"]):
+                yield frame["method"], origin["item"]
+
     def receive(self, obj: dict[str, Any]) -> ParseOutput:
         try:
-            obj = observation_frame(obj)
+            try:
+                obj = observation_frame(obj)
+            except ValueError:
+                # Media projection runs before ordinary item validation so
+                # neither the correlation buffer nor logs retain inline bytes.
+                if obj.get("method") in {"item/started", "item/completed"} and "id" not in obj:
+                    params = obj["params"]
+                    if params["item"].get("type") == "agentMessage":
+                        raise
+                    key = params["threadId"], params["turnId"], params["item"]["id"]
+                    previous = self._items.get(key)
+                    if previous and previous.can_isolate(params["item"]):
+                        self._ignore_item(previous, "invalid projection")
+                        return ParseOutput(activity=False)
+                    if any(self._buffered_items(params)):
+                        # Preserve only the address of the unreadable payload.
+                        # Ordered replay decides whether the earlier frame
+                        # actually established a usable item at this address.
+                        self._buffer_frame({"method": obj["method"], "params": {
+                            "threadId": key[0], "turnId": key[1], "item": {"id": key[2]}}})
+                        return ParseOutput(activity=False)
+                raise
             params = obj.get("params") or {}
             if (self._input is not None and obj.get("method") == "turn/started"
                     and isinstance(params.get("threadId"), str)):
@@ -1150,34 +1211,36 @@ class AppServerDriver(RunDriver):
             else:
                 self._resolve_question(params)
             return ParseOutput()
+        if obj["method"] not in _OUTPUT_NOTIFICATIONS:
+            return ParseOutput(activity=False)
+        if obj["method"] == "error" and params.get("willRetry") is True:
+            # Invalid retry notices must not consume pre-ACK buffer space
+            # or become activity once the turn is bound.
+            error = params.get("error")
+            if not isinstance(error, dict) or not isinstance(error.get("message"), str):
+                return ParseOutput(activity=False)
         if obj["method"] == "turn/started" and self._input.rpc_id is None:
             raise NativeProtocolError("Native root began before this input was submitted")
-        if params.get("threadId") != self._input.thread_id and not self._input.turn_id:
-            if obj["method"].startswith(("item/", "turn/")) or obj["method"] == "error":
-                self._buffer_frame(obj)
-            return ParseOutput()
-        if (params.get("threadId") == self._input.thread_id and obj["method"] == "item/completed"
-                and (params.get("item") or {}).get("type") == "userMessage"):
-            # Correlation cannot promote malformed content into durable input
-            # acceptance. Validate before either start or steer proof is saved.
-            validate_item(params["item"])
-            client_id = params["item"].get("clientId")
-            for rpc_id, evidence in self._steers.items():
-                if client_id == evidence.input_id:
-                    if params.get("turnId") != evidence.target_turn_id:
-                        raise NativeProtocolError("Native steer observation does not name its original root")
-                    self._accept_steer(rpc_id, evidence, "user_message")
-                    break
         if not self._input.turn_id:
-            if obj["method"] not in {"turn/started", "turn/completed", "item/started", "item/completed", "item/agentMessage/delta", "error"}:
-                return ParseOutput()
+            if obj["method"] in _DELTA_KINDS and params.get("delta") == "":
+                return ParseOutput(activity=False)
+            item = params.get("item") or {}
+            proof = (params.get("threadId") == self._input.thread_id and obj["method"] == "item/completed"
+                     and item.get("type") == "userMessage" and item.get("clientId") == self._input.input_id)
+            if proof:
+                validate_item(item)
+                # Start proof precedes replay. A collision must wait for an
+                # independent ACK or a different valid input item.
+                for stage, prior in self._buffered_items(params):
+                    if (prior.get("type") != "userMessage" or prior.get("clientId") not in (None, item["clientId"])
+                            or stage == "item/completed" and item_fingerprint(prior) != item_fingerprint(item)):
+                        proof = False
+                        break
             self._buffer_frame(obj)
             if (self._input.kind == "compact" and self._input.rpc_id is not None
                     and params.get("threadId") == self._input.thread_id and obj["method"] == "turn/started"):
                 return self._bind((params.get("turn") or {}).get("id"), "compact_started")
-            item = params.get("item") or {}
-            if (obj["method"] == "item/completed" and item.get("type") == "userMessage"
-                    and item.get("clientId") == self._input.input_id):
+            if proof:
                 return self._bind(params.get("turnId"), "user_message")
             return ParseOutput()
         return self._event(obj)
@@ -1288,86 +1351,134 @@ class AppServerDriver(RunDriver):
             if self._io is not None:
                 self._io.questions_changed()
 
+    @staticmethod
+    def _ignore_item(previous: ItemObservation, reason: str) -> None:
+        if not previous.diagnosed:
+            previous.diagnosed = True
+            logger.warning("Ignored inconsistent native item (%s, %s)", previous.kind, reason)
+
+    def _observe_item(self, method: str, params: dict[str, Any], turn_id: str) -> tuple[ItemObservation, ParseOutput] | None:
+        """Only a newly admitted item may update waiters, work cards or the live stream."""
+        assert self._input is not None
+        item = params["item"]
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"]:
+            raise NativeProtocolError("Native item has no identity")
+        key = params["threadId"], turn_id, item["id"]
+        previous = self._items.get(key)
+        started = method == "item/started"
+        if item.get("type") == "collabAgentToolCall" and item.get("senderThreadId") != params["threadId"]:
+            if previous and previous.can_isolate(item):
+                self._ignore_item(previous, "foreign sender")
+                return None
+            if params["threadId"] == self._input.thread_id:
+                raise NativeProtocolError("Unverified native root collaboration sender")
+            # An unsolicited child observation has no root obligation or
+            # authority to register receivers. Bound noise per attempt.
+            if not self._foreign_child_reported:
+                self._foreign_child_reported = True
+                logger.warning("Ignored native child collaboration from a foreign sender")
+            return None
+        try:
+            validate_item(item, completed=not started)
+            if previous and not previous.matches(item, started=started):
+                raise ValueError("Conflicting native item kind or operation")
+        except (ValueError, TypeError):
+            if previous and previous.can_isolate(item):
+                self._ignore_item(previous, "invalid payload or operation")
+                return None
+            raise
+        observed = previous or ItemObservation.bind(item, started=started)
+        digest = None
+        if started:
+            if previous is not None:
+                return None
+            if self._terminal and params["threadId"] == self._input.thread_id:
+                raise NativeProtocolError("New root item started after terminal")
+        else:
+            digest = item_fingerprint(item)
+            if previous is not None and previous.complete is not None:
+                if previous.complete == digest:
+                    return None
+                raise NativeProtocolError("Conflicting complete native item")
+        if previous is None and len(self._items) >= 16384:
+            raise NativeProtocolError("Native item identity capacity exceeded")
+        output = validated_item_events(method, params)
+        if not started and observed.kind == "userMessage" and params["threadId"] == self._input.thread_id:
+            for rpc_id, evidence in self._steers.items():
+                if item.get("clientId") == evidence.input_id:
+                    if turn_id != evidence.target_turn_id:
+                        raise NativeProtocolError("Native steer observation does not name its original root")
+                    self._accept_steer(rpc_id, evidence, "user_message")
+                    break
+        if observed.kind == "collabAgentToolCall" and observed.operation == "spawnAgent":
+            # The opening, settlement and any receiver observations
+            # share the canonical call assigned to this exact item.
+            observed.spawn_call_id = observed.spawn_call_id or uuid.uuid4().hex
+        observed.complete = digest
+        self._items[key] = observed
+        self._items_changed.set()
+        return observed, output
+
     def _event(self, obj: dict[str, Any]) -> ParseOutput:
         assert self._output is not None and self._input is not None
         method, params = obj["method"], obj.get("params") or {}
-        if not method.startswith(("turn/", "item/")) and method != "error":
-            return ParseOutput()
         turn_id = (params.get("turn") or {}).get("id") if method in {"turn/started", "turn/completed"} else params.get("turnId")
         if not isinstance(turn_id, str) or not turn_id:
             raise NativeProtocolError("Native output has no turn identity")
         if params["threadId"] == self._input.thread_id and turn_id != self._input.turn_id:
             raise NativeProtocolError(f"Unexpected root turn: {turn_id}")
-        if not isinstance(params.get("threadId"), str):
+        if not isinstance(params.get("threadId"), str) or not params["threadId"]:
             raise NativeProtocolError("Native output has no thread identity")
-        if method in {"item/started", "item/completed"}:
-            candidate = params.get("item")
-            if not isinstance(candidate, dict) or not isinstance(candidate.get("id"), str) or not candidate["id"]:
-                raise NativeProtocolError("Native item has no identity")
-            validate_item(candidate)
         if not self._output.accepts(params.get("threadId"), params.get("turn") or {}):
             raise NativeProtocolError("Native output has no original root/child association")
         observer = self._metrics_observer(params["threadId"])
-        if method == "item/agentMessage/delta" and (not isinstance(params.get("itemId"), str) or not params["itemId"]):
-            raise NativeProtocolError("Native delta has no item identity")
         if method == "turn/started":
             if params["threadId"] == self._input.thread_id and self._terminal:
                 raise NativeProtocolError("Native root restarted after terminal")
             turn_key = params["threadId"], turn_id
-            if turn_key in self._started_turns:
+            if turn_key in self._started_turns or (
+                    params["threadId"] != self._input.thread_id and self._output.contains_turn(*turn_key)):
                 return ParseOutput(activity=False)
             self._started_turns.add(turn_key)
             if len(self._started_turns) > 16384:
                 raise NativeProtocolError("Native turn identity capacity exceeded")
         tracked: ItemObservation | None = None
-        if method == "item/agentMessage/delta":
-            if not isinstance(params.get("delta"), str):
-                raise NativeProtocolError("Native message delta has no text")
-            tracked = self._items.get((params["threadId"], turn_id, params["itemId"]))
-            if tracked is not None and tracked.complete is not None:
-                return ParseOutput(activity=False)
         item = params["item"] if method in {"item/started", "item/completed"} else {}
         spawn_call_id = None
-        if method in {"item/started", "item/completed"}:
-            if not isinstance(item.get("id"), str) or not item["id"]:
-                raise NativeProtocolError("Native item has no identity")
-            key = params["threadId"], turn_id, item["id"]
-            previous = self._items.get(key)
-            observed = ItemObservation.started(item)
-            if previous is not None and previous.kind != observed.kind:
-                raise NativeProtocolError("Conflicting native item kind")
-            if method == "item/started":
-                if previous is not None:
-                    if previous.start is not None and previous.start != observed.start:
-                        raise NativeProtocolError("Conflicting native item source or operation")
+        if method in _DELTA_KINDS or method == "item/mcpToolCall/progress":
+            if not isinstance(params.get("itemId"), str) or not params["itemId"]:
+                raise NativeProtocolError("Native delta has no item identity")
+            tracked = self._items.get((params["threadId"], turn_id, params["itemId"]))
+            if tracked and (tracked.complete is not None or tracked.kind != _DELTA_KINDS.get(method, "mcpToolCall")):
+                return ParseOutput(activity=False)
+            active = self._output.active_turn(params["threadId"], turn_id) and not self._terminal
+            if method == "item/mcpToolCall/progress":
+                message = params.get("message")
+                if not active or not tracked or not isinstance(message, str) or not message:
                     return ParseOutput(activity=False)
-                if self._terminal and params["threadId"] == self._input.thread_id:
-                    raise NativeProtocolError("New root item started after terminal")
-                self._items[key] = observed
-            else:
-                digest = item_fingerprint(item)
-                if previous is not None and previous.complete is not None:
-                    if previous.complete == digest:
-                        return ParseOutput(activity=False)
-                    raise NativeProtocolError("Conflicting complete native item")
-                observed = previous or ItemObservation(item["type"])
-                observed.complete = digest
-                self._items[key] = observed
-            if item["type"] == "collabAgentToolCall" and item.get("tool") in {"spawnAgent", "spawn_agent"}:
-                if observed.operation not in {None, "spawnAgent", "spawn_agent"}:
-                    raise NativeProtocolError("Conflicting native spawn operation")
-                # The opening, settlement and any receiver observations
-                # share the canonical call assigned to this exact item.
-                observed.spawn_call_id = observed.spawn_call_id or uuid.uuid4().hex
-                spawn_call_id = observed.spawn_call_id
-            elif observed.spawn_call_id is not None:
-                raise NativeProtocolError("Conflicting native spawn operation")
-            tracked = observed
-            self._items_changed.set()
-        if len(self._items) > 16384:
-            raise NativeProtocolError("Native item identity capacity exceeded")
-        output = self._raw_event(obj)
+                progress_digest = hashlib.sha256(message.encode()).digest()
+                changed = progress_digest != tracked.last_progress
+                tracked.last_progress = progress_digest
+                return ParseOutput(activity=changed)
+            if not isinstance(params.get("delta"), str):
+                raise NativeProtocolError("Native message delta has no text")
+            if not params["delta"]:
+                return ParseOutput(activity=False)
+            if method != "item/agentMessage/delta":
+                return ParseOutput(activity=active)
+            output = ParseOutput(events=[HarnessEvent(type="text_delta", content=params["delta"])], activity=active)
+        elif method in {"item/started", "item/completed"}:
+            admitted = self._observe_item(method, params, turn_id)
+            if admitted is None:
+                return ParseOutput(activity=False)
+            tracked, output = admitted
+            spawn_call_id = tracked.spawn_call_id
+        else:
+            output = self._turn_event(method, params, turn_id)
         if params["threadId"] == self._input.thread_id:
+            if self._first_output_at is None and (method == "item/agentMessage/delta" and params.get("delta")
+                    or method == "item/completed" and item["type"] in {"agentMessage", "reasoning"}):
+                self._first_output_at = time.monotonic()
             if item.get("type") == "contextCompaction":
                 if method == "item/started":
                     self._context_items[item["id"]] = None
@@ -1452,35 +1563,22 @@ class AppServerDriver(RunDriver):
         self._child_roles.clear()
         self._output = None
 
-    def _raw_event(self, obj: dict[str, Any]) -> ParseOutput:
+    def _turn_event(self, method: str, params: dict[str, Any], turn_id: str) -> ParseOutput:
         assert self._input is not None
-        method, params = obj["method"], obj.get("params") or {}
-        turn_id = (params.get("turn") or {}).get("id") if method in {"turn/started", "turn/completed"} else params.get("turnId")
         root = params.get("threadId") == self._input.thread_id
-        if root and (method.startswith(("turn/", "item/")) or method == "error") and turn_id != self._input.turn_id:
-            raise NativeProtocolError(f"Unexpected root turn: {turn_id}")
-        if root and method == "turn/started" and self._terminal:
-            raise NativeProtocolError("Native root restarted after terminal")
-        if root and self._first_output_at is None and (method == "item/agentMessage/delta" and params.get("delta")
-                or method == "item/completed" and (params.get("item") or {}).get("type") in {"agentMessage", "reasoning"}):
-            self._first_output_at = time.monotonic()
         if method == "error":
-            if not isinstance(params.get("willRetry"), bool) or not isinstance(params.get("error"), dict):
+            error = params.get("error")
+            if not isinstance(params.get("willRetry"), bool) or not isinstance(error, dict):
                 raise NativeProtocolError("Malformed native error notification")
-            error = params["error"]
             return ParseOutput(events=[HarnessEvent(type="error", content=error.get("message"),
                 error_code="native_provider_retry" if params["willRetry"] else "native_provider_error" if root else "native_child_error",
                 error_details={**error, "willRetry": params["willRetry"], "connection_generation": self._rpc.generation})],
                 activity=bool(params["willRetry"] and not self._terminal and self._output
-                    and isinstance(turn_id, str) and self._output.active_turn(params["threadId"], turn_id)
+                    and self._output.active_turn(params["threadId"], turn_id)
                     and self._io and self._io.admission_closed_at is None))
         if method == "turn/completed":
             if not root:
-                error = (params.get("turn") or {}).get("error")
-                if error:
-                    return ParseOutput(events=[HarnessEvent(type="error", content=error.get("message"),
-                        error_code="native_child_error", error_details=error)], activity=False)
-                return ParseOutput()
+                return ParseOutput(activity=False)  # The child work owns its terminal and diagnostic together.
             turn = params["turn"]
             status = turn.get("status")
             if status not in {"completed", "failed", "interrupted"}:
@@ -1503,12 +1601,7 @@ class AppServerDriver(RunDriver):
                 is_error=status != "completed", error_code=None if status == "completed" else
                     _provider_error_code(turn.get("error") or {}) if status == "failed" else "native_turn_interrupted",
                 content=(turn.get("error") or {}).get("message"), error_details=turn.get("error"))])
-        if method == "item/agentMessage/delta":
-            return ParseOutput(events=[HarnessEvent(type="text_delta", content=params.get("delta", ""))],
-                               activity=bool(params.get("delta")))
-        if method in {"item/started", "item/completed"}:
-            return item_events(method, params)
-        return ParseOutput(activity=method.startswith(("turn/", "item/")))
+        return ParseOutput(activity=method == "turn/started")
 
     def _constrain_summary(self, turn: dict[str, Any]) -> None:
         if turn.get("itemsView") == "notLoaded" or "items" not in turn:

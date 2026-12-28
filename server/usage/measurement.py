@@ -53,7 +53,7 @@ class Measurement:
 
 
 def observation(binding: UsageBinding, measurement: Measurement, completed_at: float) -> UsageObservation | None:
-    """Reject contradictory totals. Invalid subsets only lose their own coverage."""
+    """Reject contradictory totals. Preserve independent counts and timing on subset conflicts."""
     if (not binding.user_id or not measurement.source_identity
             or not isinstance(completed_at, (int, float))
             or isinstance(completed_at, bool) or not math.isfinite(completed_at) or completed_at <= 0):
@@ -85,8 +85,10 @@ def observation(binding: UsageBinding, measurement: Measurement, completed_at: f
             reads = None
         if writes is not None and writes > inputs:
             writes = None
+    reason = measurement.unpriced_reason
     reasoning = count(measurement.reasoning_tokens)
     if reasoning is not None and output is not None and reasoning > output:
+        reason = reason or "conflicting_counts"
         reasoning = None
     elapsed = measurement.response_ms
     if output is None or elapsed is None or not 0 < elapsed < 1e12:
@@ -100,6 +102,6 @@ def observation(binding: UsageBinding, measurement: Measurement, completed_at: f
         first_output_ms=measurement.first_output_ms, turn_ms=measurement.turn_ms,
         cache_write_5m_tokens=count(measurement.cache_write_5m_tokens),
         cache_write_1h_tokens=count(measurement.cache_write_1h_tokens),
-        unpriced_reason="invalid_writes" if invalid_writes else measurement.unpriced_reason,
+        unpriced_reason="invalid_writes" if invalid_writes else reason,
     )
     return price(sample)

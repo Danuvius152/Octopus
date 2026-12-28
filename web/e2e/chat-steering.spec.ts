@@ -9,12 +9,12 @@ import { test, expect, type Page, type APIRequestContext } from "./test";
 const sessions = "http://localhost:8765/api/sessions";
 type Submission = components["schemas"]["ClientSubmissionStatus"];
 
-async function openChat(page: Page, request: APIRequestContext, backend: "codex" | "antigravity-cli") {
+async function openChat(page: Page, request: APIRequestContext, backend: "codex" | "antigravity-cli" | "claude-code", model?: string) {
   const headers = { Authorization: `Bearer ${accountToken()}` };
   const name = `Steering ${backend} ${Date.now()}`;
   const created = await request.post(sessions, { headers, data: {
     agent_id: await systemAgentId(request, sessions, headers), name, backend,
-    model: backend === "codex" ? "fixture-steering" : undefined,
+    model,
   } });
   expect(created.status()).toBe(201);
   const session: { id: string; working_dir: string } = await created.json();
@@ -50,9 +50,73 @@ async function openChat(page: Page, request: APIRequestContext, backend: "codex"
   return { name, send, sent, composer, input, file, readFrames, headers, url: `${sessions}/${session.id}` };
 }
 
+for (const [backend, summary, tools] of [
+  ["codex", "Ran 4 commands", ["Bash", "Bash", "Bash", "Bash"]],
+  ["claude-code", "Read 1 · Listed 1 · Searched 1", ["Read", "Glob", "Grep"]],
+  ["antigravity-cli", "Read 1 · Searched 1", ["read_file", "search_file"]],
+] as const) {
+  test(`native ${backend} steps fold live and reopen on the original request`, async ({ page, request }) => {
+    const frames: { type: string; session_id: string; seq: number }[] = [];
+    page.on("websocket", socket => {
+      if (new URL(socket.url()).pathname === "/ws") {
+        socket.on("framereceived", frame => frames.push(JSON.parse(frame.payload.toString())));
+      }
+    });
+    const { name, send, url } = await openChat(page, request, backend);
+    const path = new URL(url).pathname;
+    const refreshes: string[] = [];
+    page.on("request", req => {
+      if (req.method() === "GET" && new URL(req.url()).pathname === path) refreshes.push(req.url());
+    });
+    const lookup = await send("fixture fold steps", "Send message");
+    await expect.poll(async () => (await lookup()).execution.state).toBe("done");
+    const { request_id, session_id, outcome } = await lookup();
+    expect(outcome).toMatchObject({ request_id, status: "success", recording_integrity: "complete" });
+    const events = (type: string) => frames.filter(f => f.session_id === session_id && f.type === type);
+    await expect.poll(() => events("result")).toMatchObject([{ request_id }]);
+    const hidden = events("hidden_record");
+    const acp = backend === "antigravity-cli";
+    expect(hidden).toHaveLength(tools.length - 1);
+    for (const [i, proof] of hidden.entries()) {
+      expect(proof).toEqual({ type: "hidden_record", session_id, seq: expect.any(Number),
+        record_type: acp ? "tool_progress" : "thinking", role: acp ? "tool" : "assistant" });
+      expect(proof.seq).toBeGreaterThan(events("tool_result")[i].seq);
+      expect(proof.seq).toBeLessThan(events("tool_use")[i + 1].seq);
+    }
+    const checkGroup = async () => {
+      const group = page.getByRole("button", { name: summary });
+      await expect(group).toHaveAttribute("aria-expanded", "false");
+      await group.click();
+      const members = page.locator(".chat-messages .step-heading.tool-header");
+      await expect(members).toHaveCount(tools.length);
+      for (const [i, tool] of tools.entries()) {
+        const member = members.nth(i);
+        await expect(member).toContainText(tool);
+        await member.click();
+        await expect(member.locator("..")).toContainText(`Passage ${i}`);
+      }
+    };
+    await checkGroup();
+    expect(refreshes).toEqual([]);
+    await page.reload();
+    const row = page.locator(".session-item", { hasText: name });
+    if (!await row.isVisible()) await page.locator(".agent-item", { hasText: "Octo" }).click();
+    const restored = page.waitForResponse(r => new URL(r.url()).pathname === path && r.request().method() === "GET");
+    await row.click();
+    const { messages } = await (await restored).json() as components["schemas"]["BrowserSessionDetail"];
+    expect(messages.filter(m => m.type === "result")).toMatchObject([{ content: { request_id, status: "success" } }]);
+    expect(messages.filter(m => m.type === "tool_use")).toMatchObject(tools.map((tool_name, i) => ({
+      tool_name, seq: events("tool_use")[i].seq, runtime_metadata: { request_id },
+    })));
+    expect(messages.filter(m => m.type === (acp ? "tool_progress" : "thinking")).map(m => m.seq))
+      .toEqual(hidden.map(f => f.seq));
+    await checkGroup();
+  });
+}
+
 const touchTest = test.extend({ hasTouch: true });
 touchTest("Codex composer sends an ordinary Wiki query to the active root and queues maintenance", async ({ page, request }) => {
-  const { send, sent, composer, input, file, readFrames } = await openChat(page, request, "codex");
+  const { send, sent, composer, input, file, readFrames } = await openChat(page, request, "codex", "fixture-steering");
   await inspectComposer(page, "Send message", "Send a message…", "Send message");
   expect(sent).toHaveLength(0);
   const opening = await send("Wait for the helper", "Send message");

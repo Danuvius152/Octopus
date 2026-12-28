@@ -438,7 +438,7 @@ async def test_handoff_retirement_stops_reading_at_the_first_inconclusive_batch(
 
     async def read_batch(cursor, size):
         rows = await fetchmany(cursor, size)
-        if rows and str(rows[0][0]).startswith("generation-"):
+        if rows and any(str(value).startswith("generation-") for value in rows[0]):
             reads.append(("batch", len(rows)))
             fetchall, close = cursor.fetchall, cursor.close
 
@@ -740,7 +740,10 @@ async def test_draft_keeps_the_earlier_effect_gap_after_a_new_success(acp_instal
             await tx.execute("DELETE FROM messages WHERE session_id=? AND terminal_request_id=?",
                              (original, blocking["request_id"]))
         missing = (await client.get(endpoint, params=params)).json()["prompt"]
-        assert "terminal omitted" not in missing and "outcome unverified" in missing
+        # A bounded read can omit the later request's terminal independently.
+        request = f"Request `{blocking['request_id']}`"
+        assert f"{request}: terminal omitted" not in missing
+        assert any(request in line and "outcome unverified" in line for line in missing.splitlines())
 
 
 @pytest.mark.parametrize("source_starts_first", [True, False])

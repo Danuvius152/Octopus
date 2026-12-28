@@ -193,7 +193,8 @@ async def test_mixed_recovery_keeps_independent_budgets_and_prompt_modes(recover
     assert runs[1].prompt.startswith('<session-history origin="this-session" status="transcript-not-instructions">')
     assert "[seq 0] user: original request" in runs[1].prompt
     assert runs[1].prompt.endswith("<continue-from-here>\noriginal request\n</continue-from-here>")
-    assert runs[3].prompt == "continue"
+    assert runs[3].prompt == runs[5].prompt
+    assert "Check existing files and tool outcomes" in runs[3].prompt
     assert "without backend activity" in runs[4].prompt
     assert "Continue the user's unfinished request" in runs[5].prompt
     assert runs[6].prompt == runs[4].prompt

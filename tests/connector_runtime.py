@@ -18,14 +18,16 @@ from server.mcp_servers.connectors import _shared, github
 async def connector_run(db, agent, *, input_gate=None):
     """Capture the same Agent selection and HTTP routes as a session Run."""
     from server.db.tool_grants import ToolGrant
-    from server.harness.assembly import _http_entries
+    from server.harness.assembly import select_mcp_servers
     from server.mcp_identity import register_run, revoke_run
 
     sid, lease = uuid4().hex, uuid4().hex
     owner = agent["user_id"]
     grant = ToolGrant(db, agent["id"], owner, frozenset(), lambda: None, lambda: True)
     await db.capture_run_agent(grant)
-    entries = _http_entries([], grant.connectors, sid, owner, run_lease_id=lease, transport_only=input_gate is not None)
+    entries = select_mcp_servers(
+        [], grant.connectors, {}, sid, owner, run_lease_id=lease, transport_only=input_gate is not None,
+    ).entries
     routes = frozenset((urlsplit(e.url).path, e.installation_id) for e in entries)
     register_run(lease, sid, owner, None, input_gate=input_gate, tools=grant, input_routes=routes)
     try:

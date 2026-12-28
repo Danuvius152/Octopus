@@ -19,7 +19,7 @@ from server.wiki.portability import inspect_wiki
 from server.wiki.registry import WikiRegistry
 from server.wiki.store import MAX_DOCUMENT_BYTES, DocumentTooLarge
 from tests.accounts import create_account
-from tests.installation_settings import installation_settings
+from tests.installation_settings import installation_settings, seed_writer_coverage
 
 
 async def test_recovery_restores_redirected_retirement_and_export_refuses_to_drop_it(tmp_path, monkeypatch):
@@ -540,6 +540,7 @@ async def test_import_refuses_wiki_rebind_at_an_absent_application_address(trans
     marker.unlink()
     database = Database(config.db_path)
     await database.initialize()
+    seed_writer_coverage(config.db_path)
     try:
         await database.save_application(app_id="removed", name="Removed", app_dir=str(marker), status="ready",
                                         created_at="time", updated_at="time", user_id=owner["id"])
@@ -1538,6 +1539,7 @@ async def test_export_refuses_registered_vault_outside_allowed_resources(tmp_pat
     vault.mkdir(parents=True)
     database = Database(config.db_path)
     await database.initialize()
+    seed_writer_coverage(config.db_path)
     try:
         agent = await database.get_system_agent(owner["id"])
         await database.save_application(app_id="demo", name="Demo", app_dir=str(application),

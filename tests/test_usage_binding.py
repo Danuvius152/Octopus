@@ -1,13 +1,15 @@
 """Per-input accounting through a retained Harness host, independent of wire format."""
 import asyncio
 import json
+from datetime import UTC, datetime
 from time import time
 
 import pytest
 
 from server import monitor
 from server.harness import HarnessEvent, RunConfig, get_harness
-from server.monitor import MetricsStore
+from server.harness.codex_metrics import CodexResponseMetrics
+from server.monitor import MetricsStore, query
 from server.usage.measurement import Measurement, UsageBinding
 from tests.claude_runtime import SID, inject, inputs
 from tests.claude_runtime import claude_runtime as claude_runtime
@@ -69,6 +71,51 @@ async def test_late_measurement_uses_original_writer_across_host_reuse(claude_ru
     assert list(await store.conn.execute_fetchall(
         "SELECT COUNT(*) FROM events WHERE kind='test_result'"
     )) == [(3,)]
+
+
+@pytest.mark.parametrize("tier, stored_tier, status, cost", [
+    ("default", "default", "exact", 1_010_000),
+    ("standard", "standard", "unpriced", None),
+    (None, None, "standard_estimate", 1_010_000),
+    ("new-tier", "new-tier", "unpriced", None),
+    pytest.param("x" * 101, None, "unpriced", None, id="oversize-tier"),
+    pytest.param({}, None, "unpriced", None, id="malformed-tier"),
+])
+async def test_astra_63_response_evidence_overrides_requested_fast_and_model_selection(
+    store, tier, stored_tier, status, cost,
+):
+    model = "gpt-6.3-astra"
+    timestamp = datetime.now(UTC).isoformat()
+    for request, selection in (("automatic", None), ("manual", model)):
+        binding = UsageBinding("alice", None, "codex", "session", request, "attempt")
+        run = get_harness("codex").create_run(RunConfig(
+            session_id=binding.session_id, user_id="alice", model=selection, service_tier="fast",
+        ))
+        run.bind_tool_context(request, binding.attempt_id, usage=binding)
+        metrics = CodexResponseMetrics("thread", request, 0)
+        records = [
+            ("event_msg", {"type": "task_started", "turn_id": request}),
+            ("turn_context", {"turn_id": request, "model": selection, "service_tier": "fast"}),
+            ("turn_context", {"turn_id": request, "service_tier": {}}),
+            ("token_usage_record", {"response_id": "r", "model": model, "service_tier": tier,
+                                    "usage": {"input_tokens": 100, "cached_input_tokens": 25,
+                                              "cache_write_input_tokens": 0, "output_tokens": 10}}),
+        ]
+        for kind, payload in records:
+            line = json.dumps({"type": kind, "timestamp": timestamp, "payload": payload})
+            metrics.feed_line(line.encode(), time())
+        event, = metrics.finish()
+        run.record_measurement(event, request_id=request, attempt_id=binding.attempt_id)
+    await store.drain()
+    assert list(await store.conn.execute_fetchall(
+        "SELECT request_id, model, service_tier, pricing_status, cost_nanousd "
+        "FROM usage_observations ORDER BY request_id"
+    )) == [
+        ("automatic", model, stored_tier, status, cost),
+        ("manual", model, stored_tier, status, cost),
+    ]
+    turns = await query.codex_turns(store.conn)
+    assert {row["request_id"]: row["service_tier"] for row in turns} == {"automatic": "fast", "manual": "fast"}
 
 
 async def test_shared_login_does_not_merge_owners_or_reassign_replayed_evidence(store):

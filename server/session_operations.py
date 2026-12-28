@@ -1,6 +1,7 @@
 """Submitted session operations, separate from the effective execution context."""
 
 import hashlib
+import json
 import re
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
@@ -287,7 +288,9 @@ def adopted_ticket_batch(payload: dict[str, Any]) -> str | None:
 
 def permits_input_recovery(payload: dict[str, Any]) -> bool:
     """Keep historical receipts readable without turning them into new work."""
-    return payload.get("source") not in {"handoff", "research"} and payload["operation"]["kind"] == "message"
+    # A saved build brief belongs to its original project checks. Only Iterate
+    # can compose a new one from the current application and directory.
+    return payload.get("source") not in {"application", "handoff", "research"} and payload["operation"]["kind"] == "message"
 
 
 def source_submission_client_id(source: str, delivery_id: str) -> str:
@@ -300,6 +303,15 @@ def is_managed_terminal_return(source: str, delivery_id: str | None) -> bool:
         source == "bg" and delivery_id.startswith("bg:")
         or source == "delegation" and delivery_id.startswith("agent-terminal:")
     ))
+
+
+def is_compact_submission(raw: str) -> bool:
+    """Only a decodable compact operation can be skipped in a build history."""
+    try:
+        value = json.loads(raw)
+        return isinstance(value, dict) and decode_payload(value)["operation"]["kind"] == "compact"
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return False
 
 
 def decode_payload(value: dict[str, Any]) -> dict[str, Any]:

@@ -81,10 +81,11 @@ notice does not disable the watchdog, and no activity resets the overall start.
   recovery observations. Delegations, app conversations and application builds
   keep waiting through these events; only the unique final outcome ends them.
 - Exhausted/unsafe idle recovery or the overall cap surfaces a durable
-  `code:"turn_timeout"` error. Timeout classification still runs before the
-  auth/transient/premature-exit dispatch and uses its own retry budget. Known
-  native nonrecoverable facts, including auth/quota received during idle-close
-  collection, veto retry without erasing an earlier timeout cause.
+  `code:"turn_timeout"` error when the watchdog determines the outcome.
+  [Attempt settlement](harness-transient-retry.md#recovery-evidence-in-the-original-owner)
+  checks protocol ownership, attributed rejection and recording constraints
+  before using the idle budget. A coincident idle deadline cannot turn a
+  provider refusal into a continuation.
 
 Idle limit precedence is an explicit backend setting
 (`OCTOPUS_TURN_IDLE_TIMEOUT_BY_BACKEND`, a JSON object such as

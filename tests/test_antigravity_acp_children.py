@@ -531,6 +531,34 @@ async def test_acp_reader_uses_original_pascal_case_fields_on_a_status_patch(res
         await run.stop()
 
 
+async def test_acp_corrected_invocation_survives_late_dispatch_restart_and_paging(acp_installation, monkeypatch):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {
+        "subagents": {}, "_meta": {"octopus.dev/dispatch": True}})
+    boot, _, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "preview", "fixture dual preview dispatch")
+        assert frames[-1]["content"]["status"] == "success"
+        cards = [event for event in frames if event.get("acp_subagent_invocation")]
+        assert [card["description"] for card in cards] == ["Old", "New", "New", "New", "Third"]
+        child = next(event["card_id"] for event in frames if event.get("task_id") == "beta")
+        assert [card["acp_dispatch"] for card in cards] == [[], [], [], [child], [child]]
+        assert [event["content"]["raw_input"]["Prompt"] for event in frames
+                if event["type"] == "tool_patch" and "raw_input" in event["content"]] == ["Old", "New"]
+    async with boot() as (client, _):
+        path = f"/api/sessions/{sid}"
+        snapshot = (await client.get(path, params={"view": "browser"})).json()
+        saved = [row for row in snapshot["messages"] if row.get("acp_subagent_invocation")]
+        assert [row["tool_input"]["description"] for row in saved] == ["Old", "New", "New", "New", "Third"]
+        for card in cards[-2:]:
+            page = await client.get(f"{path}/messages", params={
+                "view": "browser", "before_seq": card["seq"] + 1, "limit": 1,
+            })
+            row, = page.json()["messages"]
+            assert row["tool_input"]["description"] == card["description"]
+            assert row["tool_input"]["acp_dispatch"] == [child]
+
+
 @pytest.mark.parametrize("corrected", [False, True])
 async def test_acp_dispatch_requires_explicit_work_and_parent_reference(acp_installation, monkeypatch, corrected):
     monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {
@@ -984,6 +1012,187 @@ def _write_prompt(run, driver, attempt="attempt"):
         connection_generation=driver._connection.generation,
     )
     run.input_may_have_run = True
+
+
+async def test_parallel_acp_calls_keep_one_body_per_pair_and_settle():
+    run, driver, update = _child_driver()
+    run.bind_tool_context("request", "attempt")
+    driver._output = antigravity_acp._OutputStream(antigravity_acp.AcpOutputRedactor(()))
+    _write_prompt(run, driver)
+    try:
+        for number, call in enumerate(("a", "b"), 1):
+            body = {"text": call * 300_000, "options": [False, 1]}
+            frame = update("root", "tool_call", toolCallId=call, name="read", status="in_progress",
+                           args=body, rawInput={"options": [False, 1], "text": call * 300_000})
+            assert any(event.type == "tool_use" for event in frame.events)
+            size = driver.output_capacity_observation()["resident_tool_bytes"]
+            assert 300_000 * number < size < 310_000 * number
+        for call in ("a", "b"):
+            frame = update("root", "tool_call_update", toolCallId=call, status="completed")
+            assert [event.type for event in frame.events] == ["tool_result"]
+        assert run.collection_error is None
+    finally:
+        await run.stop()
+
+
+@pytest.mark.parametrize("left,right", [
+    ([True], [1]), ([False], [0.0]), ([1, 2], [2, 1]), ({"password": "one"}, {"password": "two"}),
+])
+async def test_acp_distinct_inputs_cost_two_bodies_even_after_masking(left, right):
+    run, driver, update = _child_driver()
+    run.bind_tool_context("request", "attempt")
+    driver._output = antigravity_acp._OutputStream(antigravity_acp.AcpOutputRedactor(()))
+    _write_prompt(run, driver)
+    try:
+        frame = update("root", "tool_call", toolCallId="a", name="read", status="in_progress",
+                       args={"nested": left, "text": "x" * 20_000}, rawInput={"nested": right, "text": "x" * 20_000})
+        opening, patch = frame.events
+        expected = {"password": "[redacted]"} if isinstance(right, dict) else right
+        assert json.dumps(opening.tool_input["nested"]) == json.dumps(expected)
+        assert json.dumps(patch.tool_patch["raw_input"]["nested"]) == json.dumps(expected)
+        assert driver.output_capacity_observation()["resident_tool_bytes"] > 40_000
+    finally:
+        await run.stop()
+
+
+@pytest.mark.parametrize("first,second", [("args", "rawInput"), ("rawInput", "args")])
+async def test_acp_equal_late_source_shares_until_a_masked_correction(first, second):
+    run, driver, update = _child_driver()
+    run.bind_tool_context("request", "attempt")
+    driver._output = antigravity_acp._OutputStream(antigravity_acp.AcpOutputRedactor(()))
+    _write_prompt(run, driver)
+    try:
+        body = {"text": "a" * 20_000, "password": "one"}
+        opening = update("root", "tool_call", toolCallId="a", name="read", status="in_progress", **{first: body})
+        assert opening.events[0].tool_input["password"] == "[redacted]"
+        echo = update("root", "tool_call_update", toolCallId="a", **{second: dict(reversed(body.items()))})
+        assert [e.type for e in echo.events] == (["tool_patch"] if second == "rawInput" else [])
+        assert 20_000 < driver.output_capacity_observation()["resident_tool_bytes"] < 21_000
+        for password in ("two", "one"):
+            correction = update("root", "tool_call_update", toolCallId="a", **{second: {**body, "password": password}})
+            assert not correction.events
+            assert driver.output_capacity_observation()["resident_tool_bytes"] > 40_000
+    finally:
+        await run.stop()
+
+
+async def test_acp_unretained_terminal_still_settles_without_dispatching_a_card():
+    run, driver, update = _child_driver()
+    run.bind_tool_context("request", "attempt")
+    driver._dispatch_evidence = True
+    driver._output = antigravity_acp._OutputStream(antigravity_acp.AcpOutputRedactor(()))
+    _write_prompt(run, driver)
+    try:
+        update("root", "tool_call", toolCallId="busy", status="in_progress", args={"data": "a" * 800_000})
+        terminal = update("root", "tool_call", toolCallId="reader", name="invoke_subagent", status="completed",
+                          args={"data": "b" * 300_000}, content=[{"type": "session", "sessionId": "beta"}])
+        assert [e.type for e in terminal.events] == ["tool_use", "tool_patch", "tool_result"]
+        late = update("root", "subagent_update", sessionId="beta", state={"state": "running"},
+                      _meta={"octopus.dev/dispatch": {"toolCallId": "reader", "segment": 1}})
+        assert late.events and not any((e.tool_input or {}).get("acp_dispatch_call") for e in late.events)
+        assert driver.output_capacity_observation()["resident_tools"] == 1
+        assert run.collection_error is None
+    finally:
+        await run.stop()
+
+
+async def test_acp_late_raw_input_preserves_type_after_masked_key_collision():
+    run, driver, update = _child_driver()
+    run.bind_tool_context("request", "attempt")
+    driver._output = antigravity_acp._OutputStream(antigravity_acp.AcpOutputRedactor(()))
+    _write_prompt(run, driver)
+    try:
+        args = {"password=first": True, "password=second": 1}
+        opening, = update("root", "tool_call", toolCallId="a", name="read", status="in_progress", args=args).events
+        assert type(opening.tool_input["password=[redacted]"]) is int
+        patch, = update("root", "tool_call_update", toolCallId="a", rawInput=dict(reversed(args.items()))).events
+        assert patch.tool_patch["raw_input"]["password=[redacted]"] is True
+    finally:
+        await run.stop()
+
+
+async def test_acp_split_overflow_preserves_other_work_pending_result_and_last_preview():
+    run, driver, update = _child_driver()
+    run.bind_tool_context("request", "attempt")
+    driver._output = antigravity_acp._OutputStream(antigravity_acp.AcpOutputRedactor(()))
+    _write_prompt(run, driver)
+    try:
+        body = {"data": "a" * 300_000, "Prompt": "Old"}
+        update("root", "tool_call", toolCallId="reader", status="in_progress",
+               name="invoke_subagent", args=body, rawInput=body)
+        pending = update("root", "tool_call", toolCallId="waiting", status="completed",
+                         args=body, rawInput=body, rawOutput="Started bg task `unknown`.")
+        assert not any(event.type == "tool_result" for event in pending.events)
+        before = driver.output_capacity_observation()
+        assert before["resident_tools"] == 2
+        rejected = update("root", "tool_call_update", toolCallId="reader",
+                          rawInput={"data": "b" * 500_000, "Prompt": "Rejected"})
+        assert run.collection_error is not None
+        assert not rejected.events
+        after = driver.output_capacity_observation()
+        assert after["resident_tools"] == 2 and after["resident_tool_bytes"] == before["resident_tool_bytes"]
+        final = update("root", "tool_call_update", toolCallId="reader", status="completed")
+        assert [event.subagent.description for event in final.events if event.subagent] == ["Old"]
+        tail = driver.connection_eof(run, clean=False)
+        assert [event.tool_call_id for event in tail.events if event.type == "tool_result"] == [
+            pending.events[0].tool_call_id,
+        ]
+    finally:
+        await run.stop()
+
+
+@pytest.mark.parametrize("prefix", ["x" * 1024, "password="], ids=["truncated", "redacted"])
+async def test_acp_changed_original_prompt_can_reclaim_preview_with_same_display(prefix):
+    run, driver, update = _child_driver()
+    run.bind_tool_context("request", "attempt")
+    driver._output = antigravity_acp._OutputStream(antigravity_acp.AcpOutputRedactor(()))
+    _write_prompt(run, driver)
+    try:
+        old = {"Prompt": prefix + "first"}
+        events = update("root", "tool_call", toolCallId="reader", name="invoke_subagent",
+                        status="in_progress", args=old, rawInput=old).events
+        events += update("root", "tool_call_update", toolCallId="reader", rawInput={"Prompt": "New"}).events
+        events += update("root", "tool_call_update", toolCallId="reader", args={"Prompt": prefix + "second"}).events
+        labels = [e.subagent.description for e in events if e.subagent]
+        displayed = prefix + ("[redacted]" if prefix == "password=" else "")
+        assert labels == [displayed, "New", displayed]
+    finally:
+        await run.stop()
+
+
+async def test_invocation_preview_uses_each_sources_last_real_change():
+    run, driver, update = _child_driver()
+    run.bind_tool_context("request", "attempt")
+    driver._output = antigravity_acp._OutputStream(antigravity_acp.AcpOutputRedactor(()))
+    _write_prompt(run, driver)
+    try:
+        old = {"Role": "Reader", "TypeName": "read", "Prompt": "Old", "data": "x" * 20_000}
+        events = update("root", "tool_call", toolCallId="reader", name="invoke_subagent",
+                        status="in_progress", args=old, rawInput=old).events
+
+        def patch(**fields):
+            return update("root", "tool_call_update", toolCallId="reader", **fields).events
+
+        new = {**old, "Role": "Writer", "Prompt": "New"}
+        events += patch(rawInput=new)
+        assert driver.output_capacity_observation()["resident_tool_bytes"] > 40_000
+        assert events[-1].subagent.description == "New"
+        for fields in ({"args": old}, {"args": {}}, {"args": {"Prompt": " "}}, {"rawInput": None},
+                       {"status": "in_progress"}, {"args": {**old, "data": "changed"}}):
+            assert not patch(**fields)
+        events += patch(args={**old, "TypeName": "edit"})
+        events += patch(args={**old, "Prompt": "Third", "TypeName": "edit"})
+        events += patch(args={**old, "Prompt": "Fourth"}, rawInput={**new, "Role": "Editor", "Prompt": "Other"})
+        events += patch(args=old, rawInput=old, status="completed")
+        assert driver.output_capacity_observation()["resident_tool_bytes"] > 40_000
+        assert [(e.subagent.name, e.tool_input["acp_type"], e.subagent.description) for e in events if e.subagent] == [
+            ("Reader", "read", "Old"), ("Writer", "read", "New"), ("Writer", "edit", "New"),
+            ("Writer", "edit", "Third"), ("Editor", "read", "Fourth"), ("Reader", "read", "Old"),
+        ]
+        assert [e.tool_patch["raw_input"]["Prompt"] for e in events if e.tool_patch] == ["Old", "New", "Other", "Old"]
+        assert sum(e.type == "tool_result" for e in events) == 1
+    finally:
+        await run.stop()
 
 
 async def test_invocation_card_tracks_visible_changes_per_call_and_attempt():

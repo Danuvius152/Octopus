@@ -1,5 +1,6 @@
 import * as api from "../api/applications";
 import { useSessionStore, type Application } from "../stores/sessionStore";
+import { applicationAlertKey } from "./applicationFeedback";
 import { observeSession } from "./hydrateSession";
 import { pinnedInOrder } from "./sidebarPins";
 import { ListWriteError, unreadList, type ListReadState, type RefreshResult } from "./listState";
@@ -40,17 +41,21 @@ interface ObservedAt {
   scope: Scope;
   order: number;
 }
-interface CreationRead {
-  scope: Scope;
-  deadline: RequestDeadline;
-  fields: Partial<Application>;
-}
 interface CreationWatch {
   scope: Scope;
   lifetime: AbortSignal;
   id: string | null;
   facts: Map<string, Partial<Record<CreationObservation, ObservedAt>>>;
-  read?: CreationRead;
+  read?: RequestDeadline;
+}
+interface ItemRead {
+  id: string;
+  scope: Scope;
+  listChange: number;
+  view: View;
+  order: number;
+  controller: AbortController;
+  timer: ReturnType<typeof setTimeout>;
 }
 interface RowObservation {
   order?: number;
@@ -67,10 +72,18 @@ export class ApplicationList {
   private socket: object | null = null;
   private socketGeneration: string | null = null;
   private connection = 0;
+  /** Bumps on every list, item, or write change so full-list reads and write receipts stay ordered. */
   private change = 0;
+  /** Bumps only on non-targeted invalidations so sibling item GETs stay valid across invalidateItem. */
+  private listChange = 0;
   private observationOrder = 0;
   private dirty = new Set<View>();
   private active: Read | null = null;
+  private dirtyItems = new Map<string, View>();
+  private activeItems = new Map<string, ItemRead>();
+  private failedItems = new Map<string, View>();
+  private failedLists = new Set<View>();
+  private seenAlertKeys = new Map<string, string>();
   private last: View = "archived";
   private archivedRequested = false;
   private scheduled = false;
@@ -78,7 +91,6 @@ export class ApplicationList {
   private engaged = false;
   private closed = false;
   private metadataReads = new Set<ReturnType<typeof observeSession>>();
-  private pendingFailureIds = new Set<string>();
   private unsubscribe: () => void;
   private deletionListeners = new Set<(id: string) => void>();
   private creationWatches = new Set<CreationWatch>();
@@ -87,20 +99,26 @@ export class ApplicationList {
   constructor() {
     this.unsubscribe = useSessionStore.subscribe((state, before) => {
       const open = state.activeApplicationId;
-      if (state.mainView === "application" && open && this.pendingFailureIds.has(open) &&
-        state.applications.some((app) => app.id === open && app.status === "failed")) {
-        this.pendingFailureIds.delete(open);
+      if (state.mainView === "application" && open) {
+        const opened = state.applications.find((app) => app.id === open);
+        if (opened) {
+          const key = applicationAlertKey(opened);
+          if (key !== null) this.seenAlertKeys.set(open, key);
+        }
       }
       const accountChanged = state.accountGeneration !== before.accountGeneration || state.token !== before.token;
       if (!accountChanged && state.dispatchGeneration === before.dispatchGeneration) return;
       this.confirmedDeletionRows = new WeakMap();
-      if (accountChanged) for (const watch of this.creationWatches) watch.read?.deadline.finish();
-      // A new socket can deliver App events before proving which generation it serves.
-      const awaitingSocketGeneration = !accountChanged && this.socket !== null && this.socketGeneration === null;
-      this.retireEventObservations(awaitingSocketGeneration);
+      if (accountChanged) {
+        this.seenAlertKeys.clear();
+        for (const watch of this.creationWatches) watch.read?.finish();
+      }
+      this.retireEventObservations();
       this.retire({ state: "obsolete" });
+      this.retireItems();
       this.dirty.clear();
       this.change++;
+      this.listChange++;
       this.intent = null;
       if (accountChanged) {
         this.engaged = false;
@@ -108,6 +126,7 @@ export class ApplicationList {
         this.socket = null;
         this.socketGeneration = null;
         this.archivedRequested = false;
+        this.failedLists.clear();
         useSessionStore.setState({ applications: [], archivedApplications: [],
           applicationReads: { live: unreadList(), archived: unreadList() },
           applicationOrdering: false, applicationPinOrder: null });
@@ -123,10 +142,9 @@ export class ApplicationList {
     return { account: state.accountGeneration, generation: state.dispatchGeneration, token: state.token, socket: this.socket, connection: this.connection };
   }
 
-  private retireEventObservations(preserveFailureHints = false): void {
+  private retireEventObservations(): void {
     for (const read of this.metadataReads) read.cancel();
     this.metadataReads.clear();
-    if (!preserveFailureHints) this.pendingFailureIds.clear();
   }
 
   private current(scope: Scope): boolean {
@@ -153,7 +171,8 @@ export class ApplicationList {
 
   private deleted(id: string, scope = this.scope()): void {
     if (scope.generation === this.scope().generation) this.observeCreation(id, "deleted");
-    this.pendingFailureIds.delete(id);
+    this.seenAlertKeys.delete(id);
+    this.retireItem(id);
     for (const listener of this.deletionListeners) listener(id);
   }
 
@@ -164,6 +183,7 @@ export class ApplicationList {
       this.retireEventObservations();
       this.connection++;
       this.retire({ state: "obsolete" });
+      this.retireItems();
       this.socket = source.socket;
       this.socketGeneration = null;
       this.intent = null;
@@ -177,7 +197,6 @@ export class ApplicationList {
     if (this.closed || source.socket !== scope.socket || source.accountGeneration !== scope.account) return;
     if (generation !== scope.generation && this.socketGeneration !== null) return;
     this.socketGeneration = generation;
-    if (generation !== scope.generation) this.pendingFailureIds.clear();
   }
 
   disconnect(source: ListEventSource): void {
@@ -187,7 +206,9 @@ export class ApplicationList {
     this.socket = null;
     this.socketGeneration = null;
     this.change++;
+    this.listChange++;
     this.retire({ state: "obsolete" });
+    this.retireItems();
     this.dirty.clear();
     this.intent = null;
     useSessionStore.setState({ applicationOrdering: false, applicationPinOrder: null });
@@ -214,11 +235,40 @@ export class ApplicationList {
     if (this.archivedRequested) this.setRead("archived", { stale: true });
   }
 
+  private retireItem(id: string): void {
+    this.dirtyItems.delete(id);
+    this.failedItems.delete(id);
+    const read = this.activeItems.get(id);
+    if (!read) return;
+    this.activeItems.delete(id);
+    clearTimeout(read.timer);
+    read.controller.abort();
+  }
+
+  private retireItems(view?: View): void {
+    for (const [id, pending] of this.dirtyItems) if (!view || pending === view) this.dirtyItems.delete(id);
+    for (const [id, failed] of this.failedItems) if (!view || failed === view) this.failedItems.delete(id);
+    for (const [id, read] of this.activeItems) if (!view || read.view === view) this.retireItem(id);
+  }
+
+  private hasReadError(view: View): boolean {
+    return this.failedLists.has(view) || [...this.failedItems.values()].includes(view);
+  }
+
   private invalidate(): void {
     this.change++;
+    this.listChange++;
+    this.retireItems();
     this.dirty.add("live");
     if (this.archivedRequested) this.dirty.add("archived");
     this.markStale();
+    this.kick();
+  }
+
+  private invalidateItem(id: string, view: View): void {
+    this.change++;
+    this.dirtyItems.set(id, view);
+    this.setRead(view, { stale: true });
     this.kick();
   }
 
@@ -229,7 +279,11 @@ export class ApplicationList {
   }
 
   private startNext(): Read | null {
-    if (this.closed || this.active || !this.scope().token || !this.dirty.size) return this.active;
+    if (this.closed || this.active || !this.scope().token) return this.active;
+    if (!this.dirty.size) {
+      this.startNextItems();
+      return this.active;
+    }
     const view: View = this.last === "live" && this.dirty.has("archived") ? "archived"
       : this.dirty.has("live") ? "live" : "archived";
     this.last = view;
@@ -243,11 +297,78 @@ export class ApplicationList {
       controller: new AbortController(), promise, finish,
       timer: setTimeout(() => this.fail(read, new Error("Application list timed out after 30 seconds")), 30_000),
     };
+    this.retireItems(view);
     this.active = read;
     this.setRead(view, { loading: true, stale: true, error: null });
     void api.fetchApplications(read.scope.token, { archived: view === "archived", signal: read.controller.signal })
       .then((rows) => this.accept(read, rows), (error) => this.fail(read, error));
     return read;
+  }
+
+  private startNextItems(): void {
+    if (!this.dirtyItems.size || this.closed || this.active || this.dirty.size || !this.scope().token) return;
+    const scope = this.scope();
+    for (const [id, view] of this.dirtyItems) {
+      if (this.activeItems.has(id)) continue;
+      this.dirtyItems.delete(id);
+      const read: ItemRead = {
+        id,
+        scope,
+        listChange: this.listChange,
+        view,
+        order: ++this.observationOrder,
+        controller: new AbortController(),
+        timer: setTimeout(() => this.failItem(read, new Error("Application refresh timed out after 30 seconds")), 30_000),
+      };
+      this.activeItems.set(id, read);
+      this.setRead(view, this.hasReadError(view) ? { stale: true } : { stale: true, error: null });
+      void api.fetchApplication(scope.token, id, read.controller.signal)
+        .then((row) => this.acceptItem(read, row), (error) => this.failItem(read, error));
+    }
+  }
+
+  private acceptItem(read: ItemRead, confirmed: Application | "missing"): void {
+    if (this.activeItems.get(read.id) !== read) return;
+    this.activeItems.delete(read.id);
+    clearTimeout(read.timer);
+    if (!this.current(read.scope)) return;
+    if (read.listChange !== this.listChange || this.dirtyItems.has(read.id)) {
+      this.dirtyItems.set(read.id, read.view);
+      this.kick();
+      return;
+    }
+    this.failedItems.delete(read.id);
+    if (confirmed === "missing" || !confirmed || confirmed.id !== read.id || typeof confirmed.archived !== "boolean") {
+      this.invalidate();
+      return;
+    }
+    const state = useSessionStore.getState();
+    const collection = read.view === "live" ? state.applications : state.archivedApplications;
+    const prior = collection.find((item) => item.id === read.id);
+    if (!prior || confirmed.archived !== prior.archived || confirmed.pinned !== prior.pinned || confirmed.pin_order !== prior.pin_order) {
+      this.invalidate();
+      return;
+    }
+    const next = collection.map((item) => item.id === read.id ? confirmed : item);
+    this.change++;
+    this.commit(read.view === "live" ? next : state.applications,
+      read.view === "archived" ? next : state.archivedApplications, { order: read.order });
+    if (this.active?.view !== read.view && !this.dirty.has(read.view) && !this.hasReadError(read.view) &&
+      ![...this.dirtyItems.values()].includes(read.view) && ![...this.activeItems.values()].some(other => other.view === read.view)) {
+      this.setRead(read.view, { loading: false, stale: false, error: null });
+    }
+    this.kick();
+  }
+
+  private failItem(read: ItemRead, error: unknown): void {
+    if (this.activeItems.get(read.id) !== read) return;
+    this.activeItems.delete(read.id);
+    clearTimeout(read.timer);
+    if (!this.current(read.scope)) return;
+    this.failedItems.set(read.id, read.view);
+    const message = errorMessage(error, "Could not load application");
+    this.setRead(read.view, { stale: true, error: message });
+    this.kick();
   }
 
   private retire(result: RefreshResult): void {
@@ -277,8 +398,9 @@ export class ApplicationList {
       const archived = read.view === "archived" ? [] : state.archivedApplications.filter((row) => !ids.has(row.id));
       for (const row of rows) (row.archived ? archived : live).push(row);
       this.commit(live, archived, { order: read.order, snapshot: read.view });
-      if (read.view === "live") this.confirmFailures(live);
+      this.failedLists.delete(read.view);
       this.change++;
+      this.listChange++;
       if (read.intent && this.intent === read.intent && !useSessionStore.getState().applicationOrdering) {
         this.intent = null;
         useSessionStore.setState({ applicationPinOrder: null });
@@ -289,22 +411,28 @@ export class ApplicationList {
     this.kick();
   }
 
-  private confirmFailures(live: Application[]): void {
-    if (!this.pendingFailureIds.size) return;
-    const state = useSessionStore.getState();
-    const open = state.mainView === "application" ? state.activeApplicationId : null;
-    for (const app of live) {
-      if (app.status === "failed" && app.id !== open && this.pendingFailureIds.has(app.id)) {
-        state.noteApplicationFailed(app.id);
-      }
+  private recordAlert(prior: Application | undefined, next: Application, silent: boolean): void {
+    const nextKey = applicationAlertKey(next);
+    if (nextKey === null) {
+      this.seenAlertKeys.delete(next.id);
+      return;
     }
-    this.pendingFailureIds.clear();
+    if (silent) {
+      this.seenAlertKeys.set(next.id, nextKey);
+      return;
+    }
+    const priorKey = prior ? applicationAlertKey(prior) : null;
+    if (nextKey !== priorKey && nextKey !== this.seenAlertKeys.get(next.id)) {
+      useSessionStore.getState().noteApplicationFailed(next.id);
+    }
+    this.seenAlertKeys.set(next.id, nextKey);
   }
 
   private fail(read: Read, error: unknown): void {
     if (this.active !== read) return;
     if (!this.current(read.scope)) { this.retire({ state: "obsolete" }); return; }
     const message = errorMessage(error, "Could not load applications");
+    this.failedLists.add(read.view);
     this.retire({ state: "failed", message });
     this.setRead(read.view, { error: message });
     if (read.intent && this.intent === read.intent && !useSessionStore.getState().applicationOrdering) {
@@ -321,6 +449,7 @@ export class ApplicationList {
     const before = useSessionStore.getState();
     const previous = new Map([...before.applications, ...before.archivedApplications].map((row) => [row.id, row]));
     const order = observation.order ?? ++this.observationOrder;
+    const changed: [Application | undefined, Application][] = [];
     const project = (row: Application) => {
       const prior = previous.get(row.id);
       previous.delete(row.id);
@@ -328,6 +457,7 @@ export class ApplicationList {
       // A stale snapshot or update cannot clear this generation's deletion marker.
       const priorMark = row.deletion == null && prior?.deletion != null ? this.confirmedDeletionRows.get(prior) : undefined;
       const accepted = priorMark === undefined ? row : { ...row, deletion: prior?.deletion };
+      if (!accepted.archived) changed.push([prior, accepted]);
       const proofOrder = priorMark ?? order;
       if (accepted.deletion != null) this.confirmedDeletionRows.set(accepted, proofOrder);
       if (!observation.fieldsOnly || row.deletion != null) this.observeCreation(row.id, creationState(accepted), proofOrder);
@@ -360,6 +490,12 @@ export class ApplicationList {
         (state.activeApplicationId === observation.removed || state.applications.some((row) => row.id === state.activeApplicationId))
         ? { activeApplicationId: null, mainView: "chat" as const } : {}),
     }));
+    const open = before.mainView === "application" ? before.activeApplicationId : null;
+    for (const [prior, next] of changed) {
+      // The first snapshot is the baseline. A delayed hint cannot date a failure.
+      const baseline = !before.applicationReads.live.loaded && !prior;
+      this.recordAlert(prior, next, baseline || next.id === open);
+    }
   }
 
   private row(row: Application, observation?: RowObservation): void {
@@ -378,6 +514,7 @@ export class ApplicationList {
     const archived = replace(state.archivedApplications, !!merged.archived);
     this.commit(live, archived, { ...observation, removed: merged.archived ? merged.id : undefined });
     this.change++;
+    this.listChange++;
   }
 
   receive(event: ApplicationEvent, source?: ListEventSource): void {
@@ -390,26 +527,24 @@ export class ApplicationList {
       const row = event.application;
       if (row?.id) {
         const before = useSessionStore.getState();
-        const live = before.applications.find((item) => item.id === row.id);
-        const update = type === "application_updated" && !row.archived && live;
-        // HTTP observations supply list membership and sidebar placement.
-        if (update) {
-          this.observeCreationFields(row);
-          this.row({ ...row, archived: update.archived, pinned: update.pinned, pin_order: update.pin_order }, { fieldsOnly: true });
-        } else if (row.deletion != null) this.observeCreation(row.id, "deleting");
+        const view = row.archived ? "archived" : "live";
+        const known = (row.archived ? before.archivedApplications : before.applications).find(item => item.id === row.id);
+        const sameMembership = type === "application_updated" && known != null && row.archived === known.archived &&
+          row.pinned === known.pinned && row.pin_order === known.pin_order;
+        if (row.deletion != null) this.observeCreation(row.id, "deleting");
         else if (type === "application_created") this.observeCreation(row.id, "created");
-        else this.observeCreation(row.id, row.archived ? "archiveHint" : "hint");
-        if (!row.archived) {
-          if (row.status === "failed" && live?.status !== "failed" &&
-            !(before.mainView === "application" && before.activeApplicationId === row.id)) {
-            if (type === "application_updated" && live) before.noteApplicationFailed(row.id);
-            else this.pendingFailureIds.add(row.id);
-          }
-        }
+        // A creation retry may have captured the previous build even if the
+        // update leaves membership and pin order unchanged.
+        else this.observeCreation(row.id, row.archived && !known ? "archiveHint" : "hint");
         if (row.session_id && before.token && ![...before.sessions, ...before.archivedSessions].some((session) => session.id === row.session_id)) {
           const read = observeSession(row.session_id, "metadata");
           this.metadataReads.add(read);
           void read.done.catch(() => {}).finally(() => this.metadataReads.delete(read));
+        }
+        if (sameMembership) {
+          // WS notifies change only; never overwrite confirmed build fields directly.
+          this.invalidateItem(row.id, view);
+          return;
         }
       }
     } else if (type === "application_deleted") {
@@ -438,18 +573,19 @@ export class ApplicationList {
     // Start invalidates reads but does not require another GET immediately;
     // refreshes and events may still read during a long write.
     this.change++;
+    this.listChange++;
     this.markStale();
     const change = this.change;
     let applied = false;
     try {
       const value = await call(scope.token);
       if (this.current(scope) && this.change === change) { apply(value); applied = true; }
-      // A confirmed write from a retired connection still changed this
-      // account. Confirm with a current read without applying its old row.
-      else if (!this.current(scope) && this.sameAccount(scope)) this.invalidate();
       return value;
     } catch (error) {
-      if (!this.current(scope)) throw new ListWriteError("The operation belongs to an earlier connection", "obsolete");
+      if (!this.current(scope)) {
+        if (this.sameAccount(scope) && error instanceof ListWriteError && error.outcome === "refused") throw error;
+        throw new ListWriteError("The operation belongs to an earlier connection", "obsolete");
+      }
       if (intent === this.intent && intent) {
         this.intent = null;
         useSessionStore.setState({ applicationPinOrder: null });
@@ -465,8 +601,10 @@ export class ApplicationList {
           // clear this intent or block its post-write confirmation.
           this.retire({ state: "pending" });
         } else if (intent && !this.intent) useSessionStore.setState({ applicationOrdering: false });
-        this.invalidate();
       }
+      // Even a lost response can follow a committed write. A reconnect
+      // read may have finished before that commit, so confirm again now.
+      if (this.sameAccount(scope)) this.invalidate();
     }
   }
 
@@ -476,7 +614,7 @@ export class ApplicationList {
       if (!this.sameAccount(watch.scope) || watch.id !== null && watch.id !== id) continue;
       this.recordCreation(watch, id, state, { scope, order });
       // Until removal is known, the dedicated read can still confirm a 404.
-      if (watch.id === id && state === "deleted") watch.read?.deadline.finish();
+      if (watch.id === id && state === "deleted") watch.read?.finish();
     }
   }
 
@@ -486,20 +624,6 @@ export class ApplicationList {
     if (previous && this.current(previous.scope) && previous.order > observation.order) return;
     facts[state] = observation;
     watch.facts.set(id, facts);
-  }
-
-  private observeCreationFields(row: Application): void {
-    if (!this.creationWatches.size) return;
-    const fields: Partial<Application> = { ...row };
-    delete fields.archived;
-    delete fields.pinned;
-    delete fields.pin_order;
-    delete fields.deletion;
-    for (const watch of this.creationWatches) {
-      const read = watch.read;
-      if (watch.id !== row.id || !read || !this.current(read.scope)) continue;
-      Object.assign(read.fields, fields);
-    }
   }
 
   private creationEvidence(watch: CreationWatch, id: string) {
@@ -569,8 +693,7 @@ export class ApplicationList {
     const scope = this.scope();
     const order = ++this.observationOrder;
     const deadline = new RequestDeadline();
-    const read = { scope, deadline, fields: {} };
-    watch.read = read;
+    watch.read = deadline;
     try {
       const row = await deadline.wait(api.fetchApplication(scope.token, id, deadline.signal)).catch(() => null);
       const { blocked, memberOrder, membership, deleted, deleting } = this.creationEvidence(watch, id);
@@ -587,7 +710,7 @@ export class ApplicationList {
         const view = row.archived ? "archived" : "live";
         const canApply = !newer && blocked[view] <= order && (row.deletion != null ? deleting <= order : deleting < 0);
         if (canApply) {
-          return this.admitCreationRow(watch, { ...row, ...read.fields }, order);
+          return this.admitCreationRow(watch, row, order);
         }
         if (row.deletion != null) {
           if (deleting <= order) this.admitCreationDeletion(id, row.deletion, scope, order);
@@ -616,6 +739,7 @@ export class ApplicationList {
     this.creationWatches.add(watch);
     this.engaged = true;
     this.change++;
+    this.listChange++;
     this.markStale();
     let result: ApplicationCreation | undefined;
     try {
@@ -705,10 +829,11 @@ export class ApplicationList {
         useSessionStore.getState().archivedApplications.filter((row) => !rows.some((item) => item.id === row.id)),
         { snapshot: "live" });
       this.change++;
+      this.listChange++;
     }, { ids });
   }
 
-  dispose(): void { this.retireEventObservations(); this.closed = true; this.unsubscribe(); this.dirty.clear(); this.retire({ state: "obsolete" }); }
+  dispose(): void { this.retireEventObservations(); this.closed = true; this.unsubscribe(); this.dirty.clear(); this.retireItems(); this.retire({ state: "obsolete" }); }
 }
 
 export const applications = new ApplicationList();

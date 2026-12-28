@@ -288,12 +288,12 @@ async def test_control_closes_admission_and_retires_original_request(proxy, phas
         if control == "delete":
             supervisor.close_application("a")
         if control == "rebuild":
-            stopping = asyncio.create_task(supervisor.on_rebuild("a", str(directory), target=supervisor.capture_rebuild("a")))
+            stopping = asyncio.create_task(supervisor.pause_for_build("a", str(directory)))
         elif control == "shutdown":
             stopping = asyncio.create_task(supervisor.shutdown())
         else:
             stopping = asyncio.create_task(supervisor.stop("a"))
-        await asyncio.wait_for(stopping, 3)
+        token = await asyncio.wait_for(stopping, 3)
         assert original.returncode is not None
         assert not supervisor.drain_blockers()
         assert supervisor.get("a").process is None
@@ -302,6 +302,8 @@ async def test_control_closes_admission_and_retires_original_request(proxy, phas
             assert not (directory / "received").exists()
         elif phase == "streaming":
             assert serving.cancelled()
+        if control == "rebuild":
+            supervisor.reopen_after_build("a", str(directory), token=token, invalidate_install=True)
         if control in {"stop", "rebuild"}:
             assert (await supervisor.ensure_running("a", str(directory))).process is not original
         else:

@@ -66,6 +66,7 @@ class Transaction:
         self.cancelled: asyncio.CancelledError | None = None
         self.receipt: CommitReceipt | None = None
         self.tool_agents: set[str] = set()
+        self.blocked_app_writers: set[str] = set()
         self.tool_installations: set[str] = set()
         self.tool_kinds: set[str] = set()
         self.tool_users: set[str] = set()

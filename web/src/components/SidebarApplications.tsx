@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { IconPin, IconPinnedOff, IconPlus } from "@tabler/icons-react";
 import { applications as applicationList, orderedApplicationPins } from "../lib/applicationList";
+import { applicationStatusMeta, hasBuildAlert, writerExitMessage } from "../lib/applicationFeedback";
 import { sidebarApplications } from "../lib/sidebarPins";
 import { useSessionStore, type Application } from "../stores/sessionStore";
 import { SidebarSectionHeader } from "./SidebarSectionHeader";
@@ -17,7 +18,7 @@ import { AppIcon } from "./AppIcon";
  * Only *pinned* applications are listed, in the user's order (sidebar-pins.md);
  * the Applications page's All tab (the "+", then All) has the rest. An
  * unpinned app joins the list, dimmed, while it's open, building, or has
- * failed a build nobody has looked at yet. A sidebar row is a shortcut, so
+ * an unseen alert. A sidebar row is a shortcut, so
  * what you remove from here is the shortcut; archiving is on that page.
  */
 export function SidebarApplications() {
@@ -71,6 +72,7 @@ export function SidebarApplications() {
     const isActive =
       mainView === "application" && app.id === activeApplicationId;
     const isPinned = app.pinned !== false;
+    const building = app.status === "building" && !app.writer_exit_unconfirmed;
     return (
       <div
         {...handle}
@@ -80,7 +82,7 @@ export function SidebarApplications() {
             : "border border-transparent hover:bg-gray-100"
         }${isPinned ? "" : " unpinned"}`}
         onClick={() => openApplication(app.id)}
-        title={app.description ? `${app.name} — ${app.description}` : app.name}
+        title={app.writer_exit_unconfirmed ? writerExitMessage(app) : app.description ? `${app.name} — ${app.description}` : app.name}
       >
         <AppIcon app={app} className="application-icon shrink-0" />
         <span
@@ -90,12 +92,12 @@ export function SidebarApplications() {
         >
           {app.name}
         </span>
-        {app.status !== "ready" && (
+        {(app.status !== "ready" || hasBuildAlert(app)) && (
           <span
-            className={`app-status-dot app-status-${app.status} ml-auto inline-block size-[7px] shrink-0 rounded-full ${
-              app.status === "building" ? "bg-primary animate-pulse" : "bg-warn"
+            className={`app-status-dot app-status-${building ? "building" : "failed"} ml-auto inline-block size-[7px] shrink-0 rounded-full ${
+              building ? "bg-primary animate-pulse" : "bg-warn"
             }`}
-            aria-label={app.status}
+            aria-label={app.writer_exit_unconfirmed ? "Writer exit unconfirmed" : applicationStatusMeta(app).shortLabel.toLowerCase()}
           />
         )}
         <button
@@ -103,7 +105,7 @@ export function SidebarApplications() {
           className={`${
             isPinned ? "btn-application-unpin" : "btn-application-pin"
           } inline-flex size-5 shrink-0 items-center justify-center rounded-md text-gray-600 opacity-0 transition-opacity hover:bg-gray-200 hover:text-gray-900 group-hover/app:opacity-100 ${
-            app.status === "ready" ? "ml-auto" : ""
+            app.status === "ready" && !hasBuildAlert(app) ? "ml-auto" : ""
           }`}
           onClick={(e) => {
             e.stopPropagation();

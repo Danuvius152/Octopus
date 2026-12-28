@@ -462,6 +462,7 @@ async def test_private_ask_and_empty_acp_parameters_preserve_run_routes(
     await db.update_agent(agent_id, mcp_servers=[] if selection == "empty" else ["ask"])
     owner = (await db.get_agent(agent_id))["user_id"]
     installations = ["abcdef-1", "123456-2"] if selection in {"installations", "resume"} else []
+    (work / "trace-tool-guidance").touch()
     for account_id, key in enumerate(installations, start=1):
         await db.save_connector_installation(
             installation_id=key, user_id=owner, kind="github", auth_type="oauth", label=key,
@@ -521,6 +522,9 @@ async def test_private_ask_and_empty_acp_parameters_preserve_run_routes(
             tail = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
             assert tail[-1]["content"]["status"] == "success"
             opening, = [frame for frame in _wire(work)[offset:] if "prompt" in frame]
+            launch, = [f for f in _wire(work)[offset:] if "guidance" in f and f["pid"] == opening["pid"]]
+            assert launch["names"].count("ask") == (selection != "empty")
+            assert ("mcp_ask_user" in launch["guidance"]) == (selection != "empty")
             eager, = [frame["eager_mcp"] for frame in _wire(work) if "eager_mcp" in frame and frame["pid"] == opening["pid"]]
             assert eager == (["wiki"] if selection == "resume" else [])
         finally:

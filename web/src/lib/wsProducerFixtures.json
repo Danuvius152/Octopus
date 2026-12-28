@@ -45,13 +45,19 @@
       "icon_src": null,
       "id": "application",
       "last_built_at": null,
+      "latest_build": {
+        "error": null,
+        "request_id": null,
+        "state": "unknown"
+      },
       "name": "Contract application",
       "pin_order": 1,
       "pinned": true,
       "session_id": null,
       "status": "building",
       "updated_at": "2026-01-01T00:00:00+00:00",
-      "user_id": "owner"
+      "user_id": "owner",
+      "writer_exit_unconfirmed": false
     },
     "application_id": "application",
     "type": "application_updated"

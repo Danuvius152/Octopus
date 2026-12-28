@@ -81,6 +81,9 @@ while True:
             send(init)
         if plan.get("hold"):
             continue
+        if current["message"]["content"] == "fixture append order":
+            with (root / "orders.jsonl").open("a") as orders:
+                orders.write(json.dumps({"order": "book", "pgid": os.getpgrp()}) + "\n")
         identity = {"session_id": sid, "parent_tool_use_id": None,
                     "user_message_uuid": current["uuid"], "user_message_uuids": [current["uuid"]]}
         if plan.get("save_input_history"):

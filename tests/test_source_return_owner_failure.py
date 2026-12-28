@@ -35,14 +35,21 @@ async def test_background_result_is_retained_and_delivery_retires_when_destinati
     submit = manager.start_message
     submissions = []
 
+    async def restore():
+        await manager.archive_session(session.id, replace=False)
+        await manager.unarchive_session(session.id, session.user_id)
+
     async def lose_ack(*args, **kwargs):
         receipt = await submit(*args, **kwargs)
         submissions.append(receipt.request_id)
         await fail_destination_owner(manager, session, monkeypatch)
+        await restore()
         raise SessionOwnerUnavailable("Destination owner is unavailable after accepting the result")
 
     if accepted_before_failure:
         monkeypatch.setattr(manager, "start_message", lose_ack)
+    else:
+        await restore()
 
     async def deliver(record):
         result = await manager.deliver_bg_result(record)

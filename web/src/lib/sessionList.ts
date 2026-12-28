@@ -34,7 +34,7 @@ interface ReadMembership {
 }
 interface ObservationTarget {
   id: string | undefined;
-  archiveReceipt: boolean;
+  purpose: "detail" | "archive" | "transcript";
   activity?: { result: SessionArchiveResult; connection: number };
 }
 interface CreatedOptions {
@@ -158,11 +158,18 @@ export class SessionList {
   }
   // Without a target, track only the scope lifetime (including its first
   // generation); membership changes must not retire navigation after restore.
-  observe(id?: string, start = useSessionStore.getState(), purpose: "detail" | "archive" = "detail") {
+  observe(id?: string, start = useSessionStore.getState(), purpose: ObservationTarget["purpose"] = "detail") {
     const observation = this.capture(start);
-    const target: ObservationTarget = { id, archiveReceipt: purpose === "archive" };
+    const target: ObservationTarget = { id, purpose };
     this.observations.set(observation, target);
     return { observation, finish: () => { this.observations.delete(observation); } };
+  }
+  isOpeningTranscript(id: string): boolean {
+    for (const [observation, target] of this.observations) {
+      if (target.id === id && target.purpose === "transcript" &&
+          (this.current(observation) || this.initialGenerationCurrent(observation))) return true;
+    }
+    return false;
   }
   onDeleted(listener: (id: string, wasActive: boolean) => void): () => void {
     this.deletionListeners.add(listener);
@@ -170,7 +177,7 @@ export class SessionList {
   }
   private invalidateTarget(id: string, retainArchiveReceipts = false): void {
     for (const [observation, target] of this.observations) {
-      if (target.id === id && !(retainArchiveReceipts && target.archiveReceipt)) {
+      if (target.id === id && !(retainArchiveReceipts && target.purpose === "archive")) {
         observation.invalidated = true; this.observations.delete(observation);
       }
     }
@@ -399,7 +406,7 @@ export class SessionList {
       // Broadcast activity is a fact from this connection. A foreground
       // observer can receive it after reconnect without renewing POST rights.
       for (const [observation, target] of this.observations) {
-        if (target.id === activity.old_session_id && target.archiveReceipt && this.archiveReceiptCurrent(observation)) {
+        if (target.id === activity.old_session_id && target.purpose === "archive" && this.archiveReceiptCurrent(observation)) {
           target.activity = { result: activity, connection: this.connection };
         }
       }
@@ -646,7 +653,7 @@ export class SessionList {
   }
   archiveActivityCurrent(id: string, observation: SessionObservation): boolean {
     const target = this.observations.get(observation);
-    return target?.id === id && target.archiveReceipt && this.archiveReceiptCurrent(observation);
+    return target?.id === id && target.purpose === "archive" && this.archiveReceiptCurrent(observation);
   }
   archiveReceiptCurrent(observation: SessionObservation): boolean {
     const generation = this.scope().generation;

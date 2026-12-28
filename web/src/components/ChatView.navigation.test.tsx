@@ -245,6 +245,8 @@ it.each(["restore", "restore and archive again"])("drops the old archive feedbac
     if (change === "restore and archive again") handleWsMessage(archive);
     else api.setRows([a, b, child]);
   });
+  act(() => handleWsMessage({ type: "hidden_record", session_id: child.id, seq: 10, record_type: "thinking", role: "assistant" }));
+  expect(useSessionStore.getState().messages[child.id]?.some(row => row.seq === 10)).not.toBe(true);
   await api.confirmDetail();
 
   if (change === "restore") expect(screen.getByRole("textbox")).toBeEnabled();
@@ -402,6 +404,33 @@ it("can still confirm the original uncertain archive after attaching a file", as
   await waitFor(() => expect(useSessionStore.getState().archivedSessions.map((row) => row.id)).toEqual([a.id]));
   expect(useSessionStore.getState().activeSessionId).toBe(a.id);
   expect(api.fetcher.mock.calls.filter(([url]) => new URL(url).pathname.endsWith("/archive"))).toHaveLength(1);
+});
+
+it("folds live commands received while the archive successor's first detail is pending", async () => {
+  const api = server();
+  api.holdDetail(child.id);
+  mount();
+  command("/archive");
+  await api.complete();
+  await waitFor(() => expect(api.detailPending()).toBe(true));
+  expect(useSessionStore.getState().activeSessionId).toBe(a.id);
+  const session_id = child.id;
+  const sendCommand = (seq: number) => {
+    const id = String(seq);
+    const runtime_metadata = { request_id: "r", attempt_id: "a", tool_call_id: id,
+      native: { thread_id: "root", root_thread_id: "root", turn_id: "t", root_turn_id: "t", item_id: id } };
+    handleWsMessage({ type: "tool_use", session_id, seq, tool: "Bash", input: { command: "pwd" }, runtime_metadata });
+    handleWsMessage({ type: "tool_result", session_id, seq: seq + 1, output: "/tmp", is_error: false, runtime_metadata,
+      tool_input: { native_item: { id, type: "commandExecution", status: "completed", exitCode: 0 } } });
+  };
+  act(() => {
+    sendCommand(8);
+    handleWsMessage({ type: "hidden_record", session_id, seq: 10, record_type: "thinking", role: "assistant" });
+    sendCommand(11);
+  });
+  await api.confirmDetail();
+  await waitFor(() => expect(useSessionStore.getState().activeSessionId).toBe(child.id));
+  expect(screen.getByRole("button", { name: "Ran 2 commands" })).toBeVisible();
 });
 
 it("keeps the source readable when the waiting successor is archived", async () => {

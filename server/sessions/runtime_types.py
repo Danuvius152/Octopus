@@ -11,6 +11,7 @@ from ..config import settings
 from ..context_models import ContextBinding
 from ..db.transaction import CommitReceipt
 from ..harness import Harness, HarnessCredential, HarnessEvent, HarnessRun
+from ..harness.events import FailureClassification
 from ..models import (
     AttemptActivity,
     IdlePolicySource,
@@ -202,9 +203,8 @@ class _Attempt:
     # Observed on this attempt, rather than inherited from an earlier request.
     conversation_id: str | None = None
     # Error notifications are diagnostic until the final result is known.
-    saw_error_event: bool = False
     error_code: str | None = None
-    error_text: str = ""  # Classifier evidence, including private raw frames.
+    failure: FailureClassification = "unclassified"
     error_diagnostic: str = ""  # Visible error events if no terminal arrives.
     preparation_failed: bool = False
     pre_send_refusal: bool = False

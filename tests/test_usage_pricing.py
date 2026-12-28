@@ -89,6 +89,37 @@ def test_haiku_model_item_needs_a_provable_input_band():
     assert price(replace(row, model="haiku")).cost_nanousd is None
 
 
+def test_astra_63_prices_the_entire_response_by_input_including_cache_reads():
+    # At the short limit: 270k uncached, 2k cached, 100 output including reasoning.
+    # One more uncached token switches all three prices to the long band.
+    row = observation(model="gpt-6.3-astra", input_tokens=272_000, cache_read_tokens=2_000,
+                      output_tokens=100, reasoning_tokens=40, cache_write_tokens=0)
+    for tier, status, short, long in (
+        (None, "standard_estimate", 2_164_800_000, 4_327_616_000),
+        ("default", "exact", 2_164_800_000, 4_327_616_000),
+        ("priority", "exact", 4_329_600_000, 8_655_232_000),
+        ("fast", "exact", 4_329_600_000, 8_655_232_000),
+    ):
+        for inputs, expected in ((272_000, short), (272_001, long)):
+            result = price(replace(row, input_tokens=inputs, service_tier=tier))
+            assert (result.pricing_status, result.cost_nanousd) == (status, expected)
+
+
+def test_astra_63_needs_consistent_counts_and_write_lifetime_evidence():
+    row = observation(model="gpt-6.3-astra", input_tokens=100, cache_read_tokens=25)
+    for changes, reason in (
+        ({"cache_write_tokens": None}, "missing_counts"),
+        ({"cache_write_tokens": None, "cache_write_5m_tokens": 0, "cache_write_1h_tokens": 0}, "missing_counts"),
+        ({"cache_write_tokens": 1}, "missing_write_split"),
+        ({"cache_write_tokens": 76}, "conflicting_counts"),
+        ({"total_tokens": 99}, "conflicting_counts"),
+        ({"output_tokens": 10, "reasoning_tokens": 11}, "conflicting_counts"),
+        ({"service_tier": "ultrafast"}, "unsupported_tier"),
+    ):
+        result = price(replace(row, **changes))
+        assert (result.pricing_status, result.cost_nanousd, result.unpriced_reason) == ("unpriced", None, reason)
+
+
 def test_catalog_selects_explicit_models_tiers_and_integer_rates_only():
     row = observation(model="gpt-5.4-2026-03-05", input_tokens=100, cache_read_tokens=25, output_tokens=10)
     assert price(row).cost_nanousd == 343_750
@@ -99,5 +130,5 @@ def test_catalog_selects_explicit_models_tiers_and_integer_rates_only():
         assert price(replace(row, output_tokens=invalid)).cost_nanousd is None
         assert price(replace(row, cache_read_tokens=invalid)).cost_nanousd is None
     assert price(replace(row, total_tokens=333)).cost_nanousd is None
-    for model in ("gpt-5.4-preview", "gpt-6.3-astra", "gemini-4-hydrogen", None):
+    for model in ("gpt-5.4-preview", "gpt-6.3-astra-fictional", "gemini-4-hydrogen", None):
         assert price(replace(row, model=model)).pricing_status == "unpriced"

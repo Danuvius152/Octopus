@@ -358,6 +358,10 @@ for line in frames():
             selected_path.write_text(json.dumps(selected))
         with business.open("a") as handle:
             handle.write(json.dumps(params) + "\n")
+        prompt = params["input"][0].get("text") if params.get("input") else None
+        if mode == "normal" and prompt == "fixture append order":
+            with (root / "orders.jsonl").open("a") as orders:
+                orders.write(json.dumps({"order": "book", "pgid": os.getpgrp()}) + "\n")
         turn_id = "turn-" + str(len(business.read_text().splitlines()))
         if metrics_enabled:
             metric_record(thread_id, "event_msg", {"type": "task_started", "turn_id": turn_id})
@@ -377,6 +381,17 @@ for line in frames():
         if mode == "wrong_root":
             turn_id = "another-root"
         send({"method": "turn/started", "params": {"threadId": thread_id, "turn": {"id": turn_id}}})
+        if mode == "offline_ui" and prompt == "fixture fold steps":
+            scope = {"threadId": thread_id, "turnId": turn_id}
+            for i in range(4):
+                if i:
+                    send({"method": "item/completed", "params": {**scope, "item": {
+                        "id": f"thought-{i}", "type": "reasoning", "summary": ["Private fixture thought"]}}})
+                command = {"id": f"step-{i}", "type": "commandExecution", "command": f"echo step-{i}",
+                           "cwd": str(root), "commandActions": []}
+                send({"method": "item/started", "params": {**scope, "item": {**command, "status": "inProgress"}}})
+                send({"method": "item/completed", "params": {**scope, "item": {
+                    **command, "status": "completed", "aggregatedOutput": f"Passage {i}", "exitCode": 0}}})
         if mode in {"replay_installed", "replay_installed_failure", "replay_installed_hold", "control_replay_installed"}:
             # Shape observed from unmodified0.167.0 with a loopback400 provider.
             with history.open("a") as handle:

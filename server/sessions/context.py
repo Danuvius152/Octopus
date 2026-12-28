@@ -96,12 +96,11 @@ class ContextMixin(SessionManagerBase):
         async with self.db.configuration_lock:
             target = await read_session_context_target(self.db, session)
             state = session.context_state
-            pending = state is not None and (
-                state.binding_target != target or self.session_owner_failed(session.id))
-        if pending and target is not None:
             owner = self._session_owners.get(id(session))
-            if owner is not None:
-                owner.refresh_context()
+            pending = state is not None and (
+                state.binding_target != target or (owner is not None and owner.failed))
+        if pending and target is not None and owner is not None:
+            owner.refresh_context()
         return state, pending
 
     async def _save_context(self, session: Session, state: ContextState | None) -> None:

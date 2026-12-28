@@ -4,6 +4,7 @@ import { captureStreamingRead, useSessionStore, type Message } from "../stores/s
 import { deferred } from "../test-support/deferred";
 import { applyTranscript, observeOlderMessages } from "./transcript";
 import { handleWsMessage } from "../hooks/useWebSocket";
+import projections from "./browserProjectionReplay.json";
 
 const msg = (seq: number): Message => ({
   role: "user",
@@ -275,6 +276,37 @@ describe("loadOlderMessages", () => {
       expect(state.messages.s1).toBe(before);
       expect(state.oldestSeq.s1).toBe(8);
       expect(state.hasMoreMessages.s1).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("lets a real overlapping row replace a hidden position without counting it as newly paged", async () => {
+    const proof = { ...projections.thinking.message, seq: 10 };
+    const snapshot = { messages: [proof, msg(11)], next_message_seq: 12, oldest_loaded_seq: 10, has_more_messages: true };
+    const state = useSessionStore.getState;
+    state().setMessages("s1", []);
+    applyTranscript("s1", snapshot);
+    expect(state().messages.s1[0].type).toBe("thinking");
+    const { promise, resolve } = deferred<Response>();
+    vi.stubGlobal("fetch", vi.fn(() => promise));
+    try {
+      const reading = loadOlderMessages("s1");
+      handleWsMessage({ ...projections.thinking.event, session_id: "s1", seq: 9 });
+      expect(state().oldestSeq.s1).toBe(10);
+      resolve(Response.json({ messages: [msg(9), msg(10)], oldest_loaded_seq: 9, has_more_messages: false }));
+      expect(await reading).toMatchObject({ state: "merged", added: 1 });
+      expect(state().messages.s1.map(row => row.content)).toEqual(["msg-9", "msg-10", "msg-11"]);
+      applyTranscript("s1", snapshot);
+      expect(state().messages.s1.map(row => row.content)).toEqual(["msg-9", "msg-10", "msg-11"]);
+      state().setMessages("s1", []);
+      applyTranscript("s1", snapshot);
+      vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+        messages: [msg(10)], oldest_loaded_seq: 10, has_more_messages: false,
+      })));
+      expect(await loadOlderMessages("s1")).toEqual({ state: "merged", added: 0, replaced: true });
+      expect(state().messages.s1.map(row => row.content)).toEqual(["msg-10", "msg-11"]);
+      expect(state().oldestSeq.s1).toBe(10);
     } finally {
       vi.unstubAllGlobals();
     }

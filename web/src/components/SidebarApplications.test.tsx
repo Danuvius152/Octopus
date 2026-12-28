@@ -227,6 +227,22 @@ describe("SidebarApplications", () => {
     expect(useSessionStore.getState().unseenFailedApplications).toEqual([]);
   });
 
+  it("shows a warning dot for a ready app whose latest_build failed or is unconfirmed", () => {
+    useSessionStore.setState({
+      applications: [
+        application({
+          id: "a1", name: "Warn Ready", pinned: false, status: "ready",
+          latest_build: { state: "unconfirmed", request_id: "r1", error: "lost" },
+        }),
+      ],
+      unseenFailedApplications: ["a1"],
+    });
+    const { container } = render(<SidebarApplications />);
+    const dot = container.querySelector(".app-status-dot");
+    expect(dot).toBeTruthy();
+    expect(dot?.getAttribute("aria-label")).toBe("unconfirmed");
+  });
+
   it("the + opens the Create tab", () => {
     useSessionStore.setState({ pageTab: "all" });
     render(<SidebarApplications />);

@@ -79,9 +79,18 @@ async def test_live_app_build_uses_the_host_client_and_retains_original_request_
                         "never automatically submit the operation again. Write only index.html with an inline ES module. "
                         "Do not run the page, call the agent, install dependencies, use network or create helpers.")
         session = manager.get_session(app["session_id"])
-        await manager.await_session_execution(session.id, timeout=240)
+        # Creation can return before the Owner starts the first execution.
+        request_id = app["latest_build"]["request_id"]
+        assert request_id, app
+        target, receipt = await manager.source_receipt("application", request_id, session_id=session.id)
+        assert target == session.id and receipt.accepted and receipt.request_id == request_id
+        async with asyncio.timeout(240):
+            completion = await receipt.wait()
+            assert completion.outcome and completion.outcome.status == "success", completion
+            await assert_retired(receipt)
         rows = await database.load_messages(session.id)
         result, = [row for row in rows if row["type"] == "result"]
+        assert result["content"]["request_id"] == request_id
         assert result["content"]["status"] == "success", result
         # Driver retirement and the App completion consumer are independent.
         async with asyncio.timeout(15):

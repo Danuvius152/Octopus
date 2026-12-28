@@ -6,8 +6,10 @@ import errno
 import fcntl
 import json
 import os
+import socket
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -21,6 +23,7 @@ from typing import TYPE_CHECKING, BinaryIO, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .account_baseline import persistent_database_file
+from .application_resources import installation_writer_runtime
 from .fs_sync import sync_directory as _sync_directory
 from .service_health import ServiceHealth, file_effect
 from .service_scope import GitWriterScope, ScopeError, check_prestart, current_scope
@@ -39,6 +42,7 @@ _DIRECTORIES = (
     "default_working_dir",
 )
 _FILES = ("db_path", "metrics_db_path", "master_key_file")
+_WRITER_LOCK = ".octopus-writers.lock"
 _PROVIDER_HOMES = {
     "codex_default_home": ("CODEX_HOME", ".codex"),
     "claude_default_home": ("CLAUDE_CONFIG_DIR", ".claude"),
@@ -148,6 +152,18 @@ def _paths(config: Settings) -> dict[str, str]:
         paths["metrics_db_path"] = os.path.realpath(Path(config.metrics_db_path).expanduser())
     paths.update({name: str(Path(os.environ.get(variable) or Path.home() / default).expanduser().resolve())
                   for name, (variable, default) in _PROVIDER_HOMES.items()})
+    if runtime := installation_writer_runtime(config.db_path):
+        if runtime.is_symlink() or (runtime.exists() and not runtime.is_dir()):
+            raise InstallationError(f"Invalid writer runtime directory: {runtime}")
+        for name, raw in paths.items():
+            # The installation itself can be the default shell cwd.
+            if name == "default_working_dir" and Path(raw) in runtime.parents:
+                continue
+            if _overlaps(runtime, Path(raw)):
+                raise InstallationError(f"Application writer runtime overlaps {name}")
+        if any(_overlaps(runtime, source.resolved_path) for source in config.dotenv_sources):
+            raise InstallationError("Application writer runtime overlaps service configuration")
+        paths["writer_runtime"] = str(runtime)
     return paths
 
 
@@ -179,7 +195,8 @@ def _service_environment(config: Settings, *, include: set[str] | None = None) -
 
 
 def _ownership_markers(paths: dict[str, str]) -> dict[str, Path]:
-    markers = {name: Path(paths[name]) / ".octopus-installation" for name in _DIRECTORIES if name in paths}
+    markers = {name: Path(paths[name]) / ".octopus-installation"
+               for name in (*_DIRECTORIES, "writer_runtime") if name in paths}
     for name in ("metrics_db_path", "master_key_file", *_PROVIDER_HOMES):
         if name in paths:
             path = Path(paths[name])
@@ -334,6 +351,25 @@ def _claim_range(path: Path, *, directory: bool = True):
             os.close(descriptor)
 
 
+def _check_writer_lock(path: Path) -> None:
+    # A standalone owner takes this lock under the same short range claim
+    # as registration. The inode can outlive the owner, including a crash.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    except OSError as error:
+        raise InstallationError(f"Cannot verify writer runtime ownership: {path}") from error
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise InstallationError(f"Invalid writer runtime lock: {path}")
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError as error:
+        raise InstallationError("An overlapping resource claim is held by a standalone writer runtime") from error
+    finally:
+        os.close(fd)
+
+
 def _descendant_markers(root: Path):
     if not root.is_dir():
         return
@@ -342,6 +378,8 @@ def _descendant_markers(root: Path):
         raise error
 
     for directory, _, files in os.walk(root, followlinks=False, onerror=unavailable):
+        if _WRITER_LOCK in files and Path(directory) != root:
+            _check_writer_lock(Path(directory) / _WRITER_LOCK)
         for name in files:
             if name == ".octopus-installation" or name.endswith(".installation"):
                 yield Path(directory) / name
@@ -362,6 +400,8 @@ def _vault_markers(root: Path):
 
 
 def _check_installation_range(root: Path, target: Path | None, *, directory=True):
+    for current in (root, *root.parents) if directory else root.parents:
+        _check_writer_lock(current / _WRITER_LOCK)
     markers = list(_resource_markers(root))
     if directory:
         markers.extend(_descendant_markers(root))
@@ -408,6 +448,11 @@ def read_service_profile(config: Settings) -> ServiceProfile | None:
         profile = ServiceProfile.model_validate_json(expected.read_text())
     except (OSError, ValidationError) as error:
         raise InstallationError(f"Managed installation configuration is unavailable: {expected}") from error
+    # Pre-handle profiles bind the same DB. Claim its derived directory
+    # under the installation lock when first opening the upgraded service.
+    if "writer_runtime" not in profile.paths:
+        paths.pop("writer_runtime", None)
+        ownership_markers.pop("writer_runtime", None)
     differences = sorted(name for name in paths.keys() | profile.paths.keys() if paths.get(name) != profile.paths.get(name))
     differences.extend(name for name in ("host", "port", "enable_tunnel") if getattr(config, name) != getattr(profile, name))
     if config.debug:
@@ -438,6 +483,7 @@ def _claim_vault(config: Settings, root: Path, state: Path, target: Path | None,
     if target is not None:
         check_wiki_installation_paths(state, root=root)
     with _claim_range(root):
+        _require_separate_writer_runtime(config, [(root, state)])
         _check_registrations(list(_registered_vaults(config)), root=root, state=state)
         references = _check_installation_range(root, target)
         for marker in _vault_markers(root):
@@ -500,6 +546,26 @@ def _registered_vaults(config: Settings, *, require_verified: bool = False):
 
 def _overlaps(first: Path, second: Path) -> bool:
     return first == second or first in second.parents or second in first.parents
+
+
+def _require_separate_writer_runtime(config: Settings, registrations: list[tuple[Path, Path]]) -> None:
+    runtime = installation_writer_runtime(config.db_path)
+    if runtime is not None and any(_overlaps(runtime, root) for root, _ in registrations):
+        raise InstallationError("Application writer runtime overlaps a Wiki vault")
+
+
+def _check_writer_vaults(config: Settings, registrations: list[tuple[Path, Path]]) -> None:
+    _require_separate_writer_runtime(config, registrations)
+    runtime = installation_writer_runtime(config.db_path)
+    if runtime is not None:
+        _check_writer_markers(runtime)
+
+
+def _check_writer_markers(runtime: Path) -> None:
+    # Another installation can register a vault after discovery. Recheck
+    # its on-disk authority under the same range lock as the actual claim.
+    if any(_vault_markers(runtime)):
+        raise InstallationError("Application writer runtime overlaps a retained Wiki vault")
 
 
 def _check_antigravity_file(path: Path, native_home: AntigravityHomePaths) -> None:
@@ -649,6 +715,7 @@ def configure_service(config: Settings, *, unit: str, manager: Literal["user", "
         for path in claimed.values():
             markers.update(_resource_markers(Path(path)))
         registrations = list(_registered_vaults(config))
+        _check_writer_vaults(config, registrations)
         _check_registrations(registrations)
         vaults = set()
         for root, state in registrations:
@@ -668,9 +735,12 @@ def configure_service(config: Settings, *, unit: str, manager: Literal["user", "
             directory = name not in _FILES
             with _claim_range(resource, directory=directory):
                 _check_installation_range(resource, target, directory=directory)
-                for vault_marker in _vault_markers(resource) if directory else ():
-                    if not _references([vault_marker]) <= {state for _, state in vaults}:
-                        raise InstallationError("Resource overlaps another authoritative Wiki state")
+                if name == "writer_runtime":
+                    _check_writer_markers(resource)
+                elif directory:
+                    for vault_marker in _vault_markers(resource):
+                        if not _references([vault_marker]) <= {state for _, state in vaults}:
+                            raise InstallationError("Resource overlaps another authoritative Wiki state")
                 _claim(service_marker, target)
         for root, state in vaults:
             _claim_vault(config, root, state, target, bind=True)
@@ -772,18 +842,90 @@ def main() -> int:
         return 78
 
 
+def _confirmation_address(profile: ServiceProfile) -> str:
+    # Linux abstract sockets disappear with the CLI, including after a crash.
+    identity = json.dumps([os.geteuid(), profile.paths["db_path"], profile.manager, profile.unit])
+    return "\0octopus-confirm-" + sha256(identity.encode()).hexdigest()
+
+
+def _same_user(peer: socket.socket) -> bool:
+    credentials = struct.Struct("iII")
+    _, uid, _ = credentials.unpack(peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, credentials.size))
+    return uid == os.geteuid()
+
+
+def start_with_confirmation(config: Settings, profile: ServiceProfile, command: list[str], apps: frozenset[str]) -> None:
+    """Hand one confirmation to the next locked service, never a saved unit option."""
+    payload = json.dumps(sorted(apps)).encode()
+    if len(payload) > 65535:
+        raise InstallationError("Too many applications for one confirmation")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+        owner = InstallationOwner(config)
+        try:
+            owner.acquire_offline()
+            if owner.profile != profile:
+                raise InstallationError("Managed installation changed before confirmation")
+            listener.bind(_confirmation_address(profile))
+            listener.listen(1)
+        finally:
+            owner.close()
+        subprocess.run(command, check=True)
+        listener.settimeout(90)
+        peer, _ = listener.accept()
+        listener.close()
+        with peer:
+            if not _same_user(peer):
+                raise InstallationError("Run confirmation as the service process owner")
+            peer.settimeout(90)
+            peer.sendall(payload)
+            if peer.recv(16) != b"confirmed":
+                raise InstallationError("Writer exit was not confirmed. Check the service startup log.")
+        print("Confirmed application writer exit for " + ", ".join(sorted(apps)))
+
+
 class InstallationOwner:
     def __init__(self, config: Settings):
         self.config = config
         self.db_path = None if config.db_path == ":memory:" else Path(config.db_path).expanduser().resolve()
         self._lock: BinaryIO | None = None
+        self._writer_lock: BinaryIO | None = None
         self._offline = False
         self.profile: ServiceProfile | None = None
         self.git_writer_scope: GitWriterScope | None = None
         self.offline_request: str | None = None
+        self._confirmation_peer: socket.socket | None = None
 
     def acquire(self) -> None:
         self._acquire(service_process=True)
+
+    def startup_confirmation(self) -> frozenset[str]:
+        if self.profile is None:
+            return frozenset()
+        if self._lock is None or self._offline:
+            raise InstallationError("Only the serving installation owner can consume a confirmation")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
+            peer.settimeout(10)
+            try:
+                peer.connect(_confirmation_address(self.profile))
+            except ConnectionRefusedError:
+                return frozenset()
+            if not _same_user(peer):
+                return frozenset()
+            apps = json.loads(peer.recv(65536))
+            if not isinstance(apps, list) or not apps or not all(isinstance(app, str) and app for app in apps):
+                raise InstallationError("Invalid application writer confirmation")
+            self._confirmation_peer = peer.dup()
+            return frozenset(apps)
+
+    def finish_confirmation(self, *, ready: bool) -> None:
+        peer, self._confirmation_peer = self._confirmation_peer, None
+        if peer is not None:
+            with peer:
+                if ready:
+                    try:
+                        peer.sendall(b"confirmed")
+                    except OSError:
+                        pass  # Losing the CLI cannot undo recovery.
 
     def acquire_offline(self) -> None:
         """Own stopped storage without impersonating systemd's server process."""
@@ -795,6 +937,17 @@ class InstallationOwner:
         if not self._offline or self._lock is None or self.db_path is None:
             raise InstallationError("An offline owner of the persistent database is required")
         return self.db_path
+
+    @contextmanager
+    def guard_writer_runtime_import(self) -> Iterator[None]:
+        """Keep overlapping claims out until publication or rollback finishes."""
+        runtime = installation_writer_runtime(str(self.offline_database()))
+        assert runtime is not None
+        with _claim_range(runtime):
+            target = profile_path(self.config) if self.profile is not None else None
+            _check_installation_range(runtime, target)
+            _check_writer_markers(runtime)
+            yield
 
     def require_completed_publication(self) -> None:
         """Only the original release can settle a reserved first start."""
@@ -817,9 +970,26 @@ class InstallationOwner:
                 if incomplete.exists() or incomplete.is_symlink():
                     raise InstallationError(f"Incomplete account import; inspect its owned-path inventory before cleanup: {incomplete}")
             self.profile = read_service_profile(self.config)
+            if self.db_path is not None:
+                _check_writer_vaults(self.config, list(_registered_vaults(self.config)))
+            if service_process and self.profile is not None:
+                self.git_writer_scope = _verify_service(self.profile)
+            if service_process and self.db_path is not None:
+                # Both upgrade and standalone runtime claims can create a
+                # directory before Database.initialize opens the main writer.
+                from .db.schema import require_current_main_format
+
+                require_current_main_format(str(self.db_path))
             if self.profile is not None:
                 if service_process:
-                    self.git_writer_scope = _verify_service(self.profile)
+                    if "writer_runtime" not in self.profile.paths and self.db_path is not None:
+                        runtime = installation_writer_runtime(str(self.db_path))
+                        assert runtime is not None
+                        target = profile_path(self.config)
+                        with _claim_range(runtime):
+                            _check_installation_range(runtime, target)
+                            _check_writer_markers(runtime)
+                            _claim(runtime / ".octopus-installation", target)
                 else:
                     command = ["systemctl", *(["--user"] if self.profile.manager == "user" else []),
                                "show", "--no-pager", "--property=MainPID,ActiveState,Job", "--", self.profile.unit]
@@ -832,9 +1002,22 @@ class InstallationOwner:
                     path = Path(raw)
                     with _claim_range(path, directory=name not in _FILES):
                         _check_installation_range(path, None, directory=name not in _FILES)
+                        if name == "writer_runtime":
+                            _check_writer_markers(path)
+                            if service_process:
+                                self._reserve_writer_runtime(path)
         except BaseException:
             self.close()
             raise
+
+    def _reserve_writer_runtime(self, path: Path) -> None:
+        # Holding ancestor locks for the service lifetime would also prevent
+        # unrelated installations from claiming missing sibling paths.
+        path.mkdir(mode=0o700, exist_ok=True)
+        self._writer_lock = open(
+            path / _WRITER_LOCK, "a+b", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW, 0o600),
+        )
+        fcntl.flock(self._writer_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     @property
     def lock_path(self) -> Path | None:
@@ -862,8 +1045,12 @@ class InstallationOwner:
         self._lock = handle
 
     def close(self) -> None:
+        self.finish_confirmation(ready=False)
         self._offline = False
         self.git_writer_scope = None
+        if self._writer_lock is not None:
+            self._writer_lock.close()
+            self._writer_lock = None
         if self._lock is not None:
             self._lock.close()
             self._lock = None

@@ -47,6 +47,21 @@ settings. A profile renders that context into its protocol. MCP entries retain
 namespace, transport and identity; changing a namespace changes model-visible
 tool names. Connector and built-in tools share this assembly path.
 
+Each call to `assemble_turn` selects built-ins, task-scoped Wiki and connector
+installations once. The default includes all built-ins. An explicit empty
+list selects none, and unknown legacy keys are ignored. Duplicate mount
+names fail before credential issuance. Backend encoding can introduce
+additional collisions, checked separately during preparation.
+
+Mounts, framework guidance and reuse checks share that selection. Guidance
+respects the backend's operation policy and the dependencies of each action.
+For example, delegation requires a request and either a target name or an
+existing delegation ID. A parent answering a question cannot provide human
+send confirmation. Without that channel, Gmail guidance permits only available
+draft operations for outgoing mail. Restricted resume can retain transport
+routes for rejecting calls without recommending those tools. Preflight,
+launch and execution each check their own authority.
+
 MCP configuration is specific to each execution mode:
 
 | Mode | Configuration boundary |
@@ -241,7 +256,8 @@ The run masks its captured credentials in each field and checks the cleaned,
 joined text again before limiting the diagnostic to 2,000 characters plus an
 ellipsis for truncated text. An accepted `api_retry` authentication error gets
 the same protection even before the first input write.
-The Owner uses the original frame for [failure classification](harness-transient-retry.md#three-dispositions-for-a-failed-turn).
+The driver supplies the [failure classification](harness-transient-retry.md#detection-behind-the-harness-contract)
+from attributed provider fields before formatting the diagnostic.
 Display cleanup cannot trigger credential rejection or a retry. A retry records
 the safe attempt diagnostic. At settlement the Owner combines any recovery
 guidance with that attempt's diagnostic once, using the generic failure message
@@ -448,6 +464,22 @@ and structured receipts. There is no tail concatenation or incremental
 string-growth accounting. One legal oversized necessary event may occupy an
 empty queue under the native line limit only for a driver without a strict
 event budget.
+
+ACP tool snapshots retain both `args` and `rawInput` identities. Equal original
+values can share one masked body. Comparison preserves nested scalar types
+and array order. Equal masked output alone cannot establish equality.
+A one-sided change that separates the values retains the other side and
+charges both independently for the rest of the call. The input fingerprint,
+preview, pending settlement and receipts count against the existing limits.
+Admission checks the entire replacement before publishing it. An oversized
+update leaves the previous snapshot intact and cannot evict in-flight work.
+
+Child invocation previews remember the last nonempty change to `Role`,
+`TypeName` and `Prompt` per source. When both sources change a field together,
+`args` wins for that field. Repeating an unchanged value cannot undo a newer
+correction from the other source, including when dispatch arrives late.
+Execution still prefers `rawInput` when present. Preview changes confer no
+authority over receipts, patches or cancellation.
 
 The ACP driver admits up to 32 work cards per run using the serialized shapes
 of their required observations. When presentation reaches that allowance, the

@@ -4055,6 +4055,22 @@ export interface components {
             /** Error */
             error?: string | null;
         };
+        /**
+         * ApplicationLatestBuild
+         * @description Read-only projection of the latest admitted independent request.
+         */
+        ApplicationLatestBuild: {
+            /**
+             * State
+             * @default unknown
+             * @enum {string}
+             */
+            state: "building" | "succeeded" | "failed" | "interrupted" | "unconfirmed" | "unknown";
+            /** Request Id */
+            request_id?: string | null;
+            /** Error */
+            error?: string | null;
+        };
         /** ApplicationRead */
         ApplicationRead: {
             /** Id */
@@ -4087,6 +4103,12 @@ export interface components {
             /** Error */
             error?: string | null;
             deletion?: components["schemas"]["ApplicationDeletion"] | null;
+            /**
+             * Writer Exit Unconfirmed
+             * @default false
+             */
+            writer_exit_unconfirmed: boolean;
+            latest_build: components["schemas"]["ApplicationLatestBuild"];
             /**
              * Archived
              * @default false

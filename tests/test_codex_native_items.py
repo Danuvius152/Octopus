@@ -63,6 +63,75 @@ def test_user_image_detail_keeps_all_pinned_legal_values(variant, detail):
     assert output.events == []
 
 
+@pytest.mark.parametrize("defect", [
+    {"server": "other"}, {"tool": "write"}, {"status": "inProgress"},
+    {"result": {"content": [{"type": "text", "text": 42}]}},
+    {"phase": []},
+    {"type": "imageGeneration", "result": "not-base64!"},
+])
+async def test_only_valid_original_mcp_result_can_settle_a_bound_call(native_runtime, tmp_path, caplog, defect):
+    manager, database, session, _, starts, events = native_runtime
+    receipt = await start_output(native_runtime)
+    opening = {"type": "mcpToolCall", "id": "lookup", "server": "original", "tool": "read",
+               "arguments": {}, "status": "inProgress"}
+    correct = native_item({**opening, "status": "completed"})
+    wrong = native_item({**opening, "status": "completed", "error": {"message": "401 private-untrusted-result"}, **defect})
+    inject(tmp_path, native_item(opening, "started"), wrong, wrong, correct, correct,
+           item(ROOT, "turn-1", "final", "Saved answer"), terminal())
+    await wait_dispatch_idle(manager, session.id)
+    result = await database.read_session_result(session.id, receipt["request_id"])
+    assert result.outcome.status == "success" and result.fragments == ("Saved answer",)
+    assert result.outcome.recording_integrity == "complete" and len(starts) == 1
+    use, saved = [row for row in await database.load_messages(session.id) if row["type"] in {"tool_use", "tool_result"}]
+    live, = [event for event in events if event.get("type") == "tool_result"]
+    assert saved["tool_input"]["native_item"] == live["tool_input"]["native_item"] == correct["params"]["item"]
+    assert use["runtime_metadata"]["tool_call_id"] == saved["runtime_metadata"]["tool_call_id"]
+    assert caplog.text.count("Ignored inconsistent native item") == 1
+    assert "private-untrusted-result" not in caplog.text
+
+
+@pytest.mark.parametrize("conflicting_result", [False, True])
+async def test_result_first_keeps_its_tool_identity_without_a_synthetic_opening(
+    native_runtime, tmp_path, caplog, conflicting_result,
+):
+    manager, database, session, _, _, events = native_runtime
+    receipt = await start_output(native_runtime)
+    payload = {"type": "dynamicToolCall", "id": "only", "tool": "lookup", "arguments": {},
+               "status": "failed", "success": False}
+    wrong = {**payload, "tool": "other"}
+    inject(tmp_path, native_item(payload), native_item(payload), native_item(payload, "started"),
+           native_item(wrong, "started"), native_item(wrong), item(ROOT, "turn-1", "final", "Saved final"),
+           native_item({**payload, "status": "completed", "success": True} if conflicting_result else payload),
+           terminal())
+    await wait_dispatch_idle(manager, session.id)
+    saved = await database.read_session_result(session.id, receipt["request_id"])
+    assert saved.fragments == ("Saved final",)
+    assert saved.outcome.status == ("failed" if conflicting_result else "success")
+    assert saved.outcome.recording_integrity == ("incomplete" if conflicting_result else "complete")
+    result, = [e for e in events if e["type"] in {"tool_use", "tool_result"}]
+    assert result["type"] == "tool_result" and result["is_error"] and result["runtime_metadata"]["tool_call_id"]
+    assert result["tool_input"]["native_item"] == payload
+    assert caplog.text.count("Ignored inconsistent native item") == 1
+
+
+@pytest.mark.parametrize("opening", [
+    {"type": "imageGeneration", "status": "in_progress", "fileId": "file"},
+    {"type": "mcpToolCall", "status": "inProgress", "tool": "lookup", "arguments": {}, "server": "original"},
+    {"type": "dynamicToolCall", "status": "inProgress", "tool": "lookup", "arguments": {}},
+    {"type": "commandExecution", "status": "inProgress", "command": "test", "cwd": "/", "commandActions": []},
+    {"type": "fileChange", "status": "inProgress", "changes": []},
+    {"type": "collabAgentToolCall", "status": "inProgress", "tool": "wait", "senderThreadId": ROOT,
+     "receiverThreadIds": [], "agentsStates": {}},
+])
+def test_in_progress_status_is_only_valid_on_opening(opening):
+    from server.harness.codex_items import item_events
+
+    params = {"item": {"id": "call", **opening}}
+    assert item_events("item/started", params).events[0].type == "tool_use"
+    with pytest.raises(ValueError, match="still in progress"):
+        item_events("item/completed", params)
+
+
 async def test_complete_duplicates_compare_payload_facts_with_optional_defaults(native_runtime, tmp_path):
     manager, database, session, _, _, _ = native_runtime
     receipt = await start_output(native_runtime)
@@ -130,6 +199,22 @@ async def test_empty_reasoning_and_command_metadata_survive_recording(native_run
     assert result["content"] == "" and result["tool_input"]["output_capture"] == {
         "state": "inline", "received_chars": 0, "omitted_chars": 0,
     }
+
+
+@pytest.mark.parametrize("previous", [
+    {"type": "reasoning", "summary": []},
+    {"type": "mcpToolCall", "server": "A", "tool": "read", "arguments": {}, "status": "completed"},
+])
+async def test_conflicting_root_answer_identity_fails_collection(native_runtime, tmp_path, previous):
+    manager, database, session, _, starts, _ = native_runtime
+    receipt = await start_output(native_runtime)
+    inject(tmp_path, item(ROOT, "turn-1", "saved", "Saved answer"), native_item({"id": "reuse", **previous}),
+           item(ROOT, "turn-1", "reuse", "Unverified answer"), terminal())
+    await wait_dispatch_idle(manager, session.id)
+    saved = await database.read_session_result(session.id, receipt["request_id"])
+    assert saved.outcome.status == "failed" and saved.outcome.code == "protocol_failed"
+    assert saved.outcome.recording_integrity == "incomplete"
+    assert saved.fragments == ("Saved answer",) and len(starts) == 1
 
 
 @pytest.mark.parametrize("kind", ["commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall"])

@@ -247,6 +247,29 @@ targets are excluded. If a runtime exclusion overlaps required code or data, or
 removes a required link or traversal directory, export reports the conflicting
 applications and paths and refuses to publish a partial archive.
 
+Before snapshotting away session history, export checks the source account's
+active inputs, delegated and background work and [writer exit evidence](implemented/installation-lifecycle.md#启动与就绪)
+under the offline lock. Resolve uncertain writers on the source first. If the
+installation holds a managed exit proof awaiting an application receipt, restart
+the source under the matching service scope to finish recovery. Export does not
+publish deferred receipts or carry source service scopes to the target. Ordinary
+apps still marked `building` require source recovery even after writers stop.
+Unfinished deletions require the same exit proof and retain their phase.
+
+A self-contained local `.git/` travels with the code, index, uncommitted
+files and executable modes. Unversioned projects can also move. External
+worktree pointers, shared object stores and source-host absolute paths do
+not guarantee a standalone restore. Transfer does not follow Git configuration
+to collect extra objects, run hooks, check out files or initialize a repository.
+
+Import binds the final address but checks the actual staged code target with
+its restored permissions and the [static visibility rules](implemented/applications.md#serving-the-app).
+Missing required code stops publication. For ordinary apps a visible entrypoint
+gives `ready`, a missing one gives a repairable `failed`. Only the copy receives
+updated entrypoint and icon diagnostics. Without build sessions the latest
+request is unknown. The destination publishes local writer coverage with the
+database and excludes source runtime handles. No application scripts run.
+
 Collection, resource exclusion checks and deletion share the application
 resource interpretation. Stored paths retain `..` until real symlink traversal;
 runtime exclusion includes its own content and access chain while preserving

@@ -22,6 +22,8 @@ function application(overrides: Partial<Application> = {}): Application {
   return {
     id: "a1",
     name: "Habit Tracker",
+    writer_exit_unconfirmed: false,
+    latest_build: { state: "unknown", request_id: null, error: null },
     description: "Track habits",
     icon: "✅",
     agent_id: "ag1",
@@ -107,6 +109,12 @@ afterEach(() => {
 });
 
 describe("ApplicationView", () => {
+  it("keeps a ready app closed and explains how to verify writer exit", () => {
+    const { container } = mount(application({ writer_exit_unconfirmed: true }));
+    expect(container.querySelector("iframe")).toBeNull();
+    expect(container.textContent).toContain("serve --confirm-app-writers-exited a1");
+    expect(container.querySelector<HTMLButtonElement>(".btn-application-iterate")?.disabled).toBe(true);
+  });
   it("renders the app in an iframe when ready", () => {
     const { container } = mount(application());
     const frame = container.querySelector("iframe.application-frame");
@@ -139,6 +147,18 @@ describe("ApplicationView", () => {
     expect(screen.getByText("index.html was never written")).toBeTruthy();
   });
 
+  it.each(["succeeded", "unknown"] as const)("does not blame a %s build for an unavailable page", (state) => {
+    const { container } = mount(application({
+      status: "failed",
+      error: "missing.html is unavailable.",
+      entrypoint: "missing.html",
+      latest_build: { state, request_id: state === "unknown" ? null : "r1", error: null },
+    }));
+    expect(screen.getByText("missing.html is unavailable.")).toBeVisible();
+    expect(container.querySelector(".app-status-label-short")).toHaveTextContent("Unavailable");
+    expect(screen.queryByText(/Build failed|didn't produce a page/i)).toBeNull();
+  });
+
   it("reload re-navigates the frame", () => {
     const { container } = mount(application());
     const before = container
@@ -164,16 +184,32 @@ describe("ApplicationView", () => {
     expect(screen.getByText("unavailable.html is missing.")).toBeVisible();
   });
 
-  it("a finished rebuild swaps the frame without a manual reload", () => {
-    const { container, rerender } = mount(application());
+  it("a finished rebuild swaps the frame without a manual reload", async () => {
+    const rebuilt = application({ last_built_at: "2026-02-02T00:00:00Z", session_id: null });
+    fetchMock.mockImplementation(async (url: unknown, init?: RequestInit) => {
+      if (String(url).endsWith("/api/applications/a1")) {
+        return new Response(JSON.stringify(rebuilt), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify(init?.method === "POST" ? rebuilt : [rebuilt]), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    const { container } = mount(application());
     const before = container
       .querySelector("iframe.application-frame")!
       .getAttribute("src");
-    act(() => applicationList.receive({ type: "application_updated", application: application({ last_built_at: "2026-02-02T00:00:00Z", session_id: null }) }));
-    rerender(<ApplicationView onToggleSidebar={() => {}} />);
-    expect(
-      container.querySelector("iframe.application-frame")!.getAttribute("src")
-    ).not.toEqual(before);
+    act(() => applicationList.receive({ type: "application_updated", application: rebuilt }));
+    // WS alone does not swap the frame before HTTP confirmation.
+    expect(container.querySelector("iframe.application-frame")!.getAttribute("src")).toEqual(before);
+    await waitFor(() => {
+      expect(
+        container.querySelector("iframe.application-frame")!.getAttribute("src")
+      ).not.toEqual(before);
+    });
   });
 
   it("a change request POSTs to the build route and clears the box", async () => {
@@ -256,6 +292,19 @@ describe("ApplicationView", () => {
     });
     fireEvent.click(screen.getByLabelText("Send the change request"));
     await waitFor(() => expect(screen.getByText("agent is gone")).toBeTruthy());
+  });
+
+  it("removes the open build link and previous warning after confirming an unbind", async () => {
+    const unbound = application({ session_id: null });
+    fetchMock.mockImplementation(async () => Response.json(unbound));
+    mount(application({ latest_build: { state: "failed", request_id: "old", error: "Old failure" } }));
+    openIterate();
+    expect(screen.getByTitle("Open the build session with Octo")).toBeVisible();
+    act(() => applicationList.receive({ type: "application_updated", application: unbound }));
+    expect(screen.getByTitle("Open the build session with Octo")).toBeVisible();
+    await waitFor(() => expect(screen.queryByTitle("Open the build session with Octo")).toBeNull());
+    expect(screen.queryByText("Old failure")).toBeNull();
+    expect(useSessionStore.getState().applications[0].latest_build.state).toBe("unknown");
   });
 
   it("opening the build session switches the pane back to chat", async () => {
@@ -403,5 +452,94 @@ describe("ApplicationView", () => {
     });
     render(<ApplicationView onToggleSidebar={() => {}} />);
     expect(screen.getByText(/no longer available/)).toBeTruthy();
+  });
+
+  it("keeps the iframe open with a non-blocking alert when status is ready and latest_build is failed/interrupted/unconfirmed", () => {
+    for (const [state, label, msg] of [
+      ["failed", "Build failed", "Syntax error in script"],
+      ["interrupted", "Interrupted", "Withdrawn before execution started."],
+      ["unconfirmed", "Unconfirmed", "The build ended without a confirmed result."],
+    ] as const) {
+      const { container, unmount } = mount(application({
+        status: "ready",
+        error: null,
+        latest_build: { state, request_id: `req-${state}`, error: msg },
+      }));
+      expect(container.querySelector("iframe.application-frame")).toBeTruthy();
+      expect(screen.getByRole("alert").textContent).toContain(msg);
+      expect(container.querySelector(".app-status-label")?.textContent).toBe(label);
+      unmount();
+    }
+  });
+
+  it("reports entrypoint error first, distinct build error second, and deduplicates identical errors", () => {
+    const distinct = mount(application({
+      status: "failed",
+      error: "index.html is unavailable.",
+      latest_build: { state: "failed", request_id: "r1", error: "Syntax error" },
+    }));
+    expect(distinct.container.querySelector(".application-error")?.textContent).toBe(
+      "index.html is unavailable. · Syntax error"
+    );
+    distinct.unmount();
+
+    const duplicate = mount(application({
+      status: "failed",
+      error: "index.html is unavailable.",
+      latest_build: { state: "failed", request_id: "r1", error: "index.html is unavailable." },
+    }));
+    expect(duplicate.container.querySelector(".application-error")?.textContent).toBe(
+      "index.html is unavailable."
+    );
+    duplicate.unmount();
+  });
+
+  it("keeps iframe closed with finishing copy while retiring a committed terminal", () => {
+    const { container } = mount(application({
+      status: "building",
+      latest_build: { state: "succeeded", request_id: "r1", error: null },
+    }));
+    expect(container.querySelector("iframe.application-frame")).toBeNull();
+    expect(screen.getByText(/Finishing Habit Tracker/)).toBeTruthy();
+  });
+
+  it("removes the Build session link immediately when session unbind updates the app", () => {
+    mount(application({ session_id: "s1" }));
+    openIterate();
+    expect(screen.getByRole("button", { name: "Build session" })).toBeTruthy();
+    act(() => {
+      useSessionStore.setState({
+        applications: [application({ session_id: null, latest_build: { state: "unknown", request_id: null, error: null } })],
+      });
+    });
+    expect(screen.queryByRole("button", { name: "Build session" })).toBeNull();
+  });
+
+  it("reloads the iframe on building to ready transition even when last_built_at is unchanged", () => {
+    const { container } = mount(application({
+      status: "ready",
+      last_built_at: "2026-01-01T00:00:00Z",
+    }));
+    const initialSrc = container.querySelector("iframe.application-frame")!.getAttribute("src");
+    act(() => {
+      useSessionStore.setState({
+        applications: [application({
+          status: "building",
+          last_built_at: "2026-01-01T00:00:00Z",
+        })],
+      });
+    });
+    expect(container.querySelector("iframe.application-frame")).toBeNull();
+    act(() => {
+      useSessionStore.setState({
+        applications: [application({
+          status: "ready",
+          last_built_at: "2026-01-01T00:00:00Z",
+        })],
+      });
+    });
+    const reopenedSrc = container.querySelector("iframe.application-frame")!.getAttribute("src");
+    expect(reopenedSrc).toBeTruthy();
+    expect(reopenedSrc).not.toEqual(initialSrc);
   });
 });

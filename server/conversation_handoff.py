@@ -516,14 +516,20 @@ async def require_handoff_source(
 async def unconfirmed_history_writers(
     tx: Transaction, manager: SessionManagerBase, source_id: str, *, preparing_request: str | None = None,
 ) -> bool:
+    from .app_writers import input_key
+    from .db.applications import writer_blocked
+
     # A spent generation is installation evidence only if initialization
     # verified retirement. Standalone runs must prove each relevant exit.
     # A receiving ticket has already claimed its own input before observing
     # history. Only that claim, without a process or delivery, is not a writer.
     try:
         async with tx.optional_read(_HANDOFF_READ_SECONDS) as expired:
+            if await writer_blocked(tx, source_id):
+                return True
+            receipts = manager.input_database().retired_app_inputs
             cursor = await tx.execute(
-                "SELECT DISTINCT execution_generation,execution_boot,process_group FROM client_submissions "
+                "SELECT request_id,execution_generation,execution_boot,process_group FROM client_submissions "
                 "WHERE session_id=? AND execution_owner=request_id AND execution_generation IS NOT NULL "
                 "AND (execution_generation!=? OR execution_state='unknown' "
                 "OR (execution_state='running' AND request_id IS NOT ?) "
@@ -532,9 +538,11 @@ async def unconfirmed_history_writers(
             )
             try:
                 while writers := await cursor.fetchmany(32):
-                    for generation, boot, group in writers:
+                    for request_id, generation, boot, group in writers:
                         if expired():
                             raise OptionalReadBudgetExceeded()
+                        if receipts and input_key(source_id, request_id, generation, boot, group) in receipts:
+                            continue
                         if generation not in manager._retired_dispatch_generations and not process_group_exited(group, boot):
                             return True
             finally:

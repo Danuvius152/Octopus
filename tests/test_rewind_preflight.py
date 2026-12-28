@@ -87,6 +87,7 @@ async def test_encoded_reserve_boundary_and_first_turn_after_restart(native_runt
     manager, db, parent, mode, _, _ = native_runtime
     mode[0] = "replay_installed"
     # This boundary measures replay encoding, independently of tool prose size.
+    await db.update_agent(parent.agent_id, mcp_servers=[])
     harness = get_harness("codex")
     monkeypatch.setattr(harness, "profile", replace(harness.profile, tools_prompt="Replay boundary fixture."))
 

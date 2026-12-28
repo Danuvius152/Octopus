@@ -436,6 +436,9 @@ async def test_resume_with_compacted_line_exceeding_native_line_bytes(native_run
 
     monkeypatch.setattr("server.harness.codex_rpc.RPC_TIMEOUT", 10.0)
     manager, database, session, _, starts, _ = native_runtime
+    # Keep the controller constant across the scheduled turn below. Human
+    # confirmation instructions would change when leaving an attended turn.
+    await database.update_agent(session.agent_id, mcp_servers=["bg"])
     await submit_client_message(manager, session.id, "Establish history", [], "first", wiki_mode=None)
     await wait_dispatch_idle(manager, session.id)
     first = await submission_status(manager, session.id, "first")

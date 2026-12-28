@@ -126,6 +126,9 @@ class SessionOwner:
         self.task = asyncio.create_task(self._run(), name=f"session-owner-{session.id}")
         self.cleanup: asyncio.Task[None] | None = None
         self.resource_cleanup: asyncio.Task[None] | None = None
+        # Explicit archive retires the failed writer's retained queue. Keep
+        # the original receipt membership, never reconstruct it from storage.
+        self.ended_input_ids: tuple[str, ...] = ()
         self.state_cleanup: asyncio.Task[None] | None = None
 
     @property

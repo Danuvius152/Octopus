@@ -6,7 +6,7 @@ environment variables, runs the script, waits for the port to accept, and
 proxies `/apps/{id}/api/…` to it. It never learns what Python or Node is —
 `install.sh` does that, and the agent that wrote the app wrote it.
 
-This module owns install, lazy start, readiness, idle stop, restart on rebuild,
+This module owns install, lazy start, readiness, idle stop, build pauses,
 crash reporting and logs. Routing lives in `routers/applications.py`; directory
 ownership and the host trust boundary are in docs/implemented/application-backends.md.
 """
@@ -30,6 +30,7 @@ import anyio
 import httpx
 
 from .aio import await_owned_task, complete_cleanup, drain_cancelled
+from .app_writers import EXIT_MESSAGE, WriterHandle
 from .applications import (
     app_scope_token,
     backend_script,
@@ -39,11 +40,12 @@ from .applications import (
 from .config import settings
 from .process_groups import drain_process_pipes, wait_group_exit
 from .service_health import ServiceUnavailable
+from .service_scope import GitWriterScope
 
 logger = logging.getLogger(__name__)
 
 # Backend state is independent of build status: a completed build may have a
-# failed backend, and an old backend may still serve during a rebuild.
+# failed backend, and a queued build may still await the backend pause.
 ABSENT = "absent"
 INSTALLING = "installing"
 STOPPED = "stopped"
@@ -141,12 +143,10 @@ class _BackendProtocol(asyncio.subprocess.SubprocessStreamProtocol):
         super().process_exited()
 
 
-async def _spawn_backend(protocol: _BackendProtocol, script: str, **kwargs: Any) -> asyncio.subprocess.Process:
-    # Equivalent stream ownership and inherited stdin to create_subprocess_exec,
-    # with a per-process exit notification independent of Process.wait().
-    loop = asyncio.get_running_loop()
-    transport, _ = await loop.subprocess_exec(lambda: protocol, script, stdin=None, **kwargs)
-    return asyncio.subprocess.Process(transport, protocol, loop)
+async def _spawn_backend(
+    protocol: _BackendProtocol, script: str, handle: WriterHandle, **kwargs: Any,
+) -> asyncio.subprocess.Process:
+    return await handle.spawn(script, protocol=protocol, **kwargs)
 
 
 @dataclass(frozen=True)
@@ -178,6 +178,7 @@ class BackendUse:
         self.on_retired: Callable[[], None] | None = None
         self._sending: anyio.CancelScope | None = None
         self.dispatched = False
+        self.protected = False
 
     def require_running(self) -> None:
         self.supervisor.require_running(self.state.app_id, self.target)
@@ -201,6 +202,24 @@ class BackendUse:
         # first socket write. Revoke this send in the same turn as exit.
         if self._sending is not None:
             self._sending.cancel()
+
+    def abort_ordinary(self) -> None:
+        """Actively cancel non-protected proxy requests during a build pause.
+
+        Protected Wiki mutations finish through bounded retirement waiting so
+        their journal and cross-process lock settle consistently.
+        """
+        if self.protected:
+            return
+        self.withdraw_send()
+        if self._finishing is not None:
+            return
+        owner = self.owner
+        if owner is not None and owner is not asyncio.current_task() and not owner.done():
+            if not owner.cancelling():
+                owner.cancel("Application backend paused for build")
+        elif owner is None:
+            self._start_finish()
 
     async def _check_dispatch(self, event: str, info: dict[str, Any]) -> None:
         if event in {"connection.connect_tcp.started", "http11.send_request_headers.started"}:
@@ -227,7 +246,9 @@ class BackendUse:
         # Consuming the captured response sends nothing to the backend port.
         # Its bytes remain valid even if that original process has exited.
         if (self.retired or self._finishing is not None or self.state._retiring
-                or self.supervisor._shutting_down or self.state.app_id in self.supervisor._blocked_apps):
+                or self.state._pause_failed
+                or self.supervisor._shutting_down or self.state.app_id in self.supervisor._blocked_apps
+                or self.state.app_id in self.supervisor._build_paused):
             raise BackendCapacityError("Application request has retired")
         self.owner = asyncio.current_task()
 
@@ -344,7 +365,7 @@ class BackendState:
     error: str | None = None
     started_at: float | None = None
     last_used: float = field(default_factory=time.monotonic)
-    # Set once install has succeeded for the current code; cleared by a rebuild.
+    # Reuse successful installation across pauses with unchanged inputs.
     installed: bool = False
     failed_at: float | None = None
     _crashed: bool = field(default=False, repr=False)
@@ -363,6 +384,7 @@ class BackendState:
     _leader_exit: asyncio.Future[float] | None = field(default=None, repr=False)
     _operation: asyncio.Task[Any] | None = field(default=None, repr=False)
     _spawn: asyncio.Task[asyncio.subprocess.Process] | None = field(default=None, repr=False)
+    _handle: WriterHandle | None = field(default=None, repr=False)
     _uses: set[BackendUse] = field(default_factory=set, repr=False)
     # Active control seals even captured responses. A crash starts only
     # process retirement until the last successful request cleanup.
@@ -378,6 +400,7 @@ class BackendState:
     _resource_identity: object | None = field(default=None, repr=False)
     _proxy_transport: httpx.AsyncHTTPTransport | None = field(default=None, repr=False)
     _proxy_close: asyncio.Task[None] | None = field(default=None, repr=False)
+    _pause_failed: bool = field(default=False, repr=False)
 
     def stable_at(self, observed: float) -> bool:
         return self.started_at is not None and observed - self.started_at >= RETRY_BACKOFF_S
@@ -397,12 +420,6 @@ class BackendState:
         }
 
 
-@dataclass(frozen=True)
-class BackendRebuildTarget:
-    state: BackendState
-    identity: object
-
-
 class BackendSupervisor:
     """App-lifetime singleton owning every application's backend process."""
 
@@ -411,6 +428,11 @@ class BackendSupervisor:
         self._reaper: asyncio.Task[None] | None = None
         self._shutting_down = False
         self._blocked_apps: set[str] = set()
+        self.writer_blocks: set[str] = set()
+        self.writer_scope: GitWriterScope | None = None
+        # Separate from _blocked_apps (permanent deletion). A write lease owns
+        # one token here while pausing admission across consecutive builds.
+        self._build_paused: dict[str, object] = {}
         # Event-loop-owned reservations. Selection/insertion/release contain
         # no await; each original state keeps its slot until cleanup confirms
         # its process, readers, requests and proxy pool have all retired.
@@ -421,11 +443,15 @@ class BackendSupervisor:
     def get(self, app_id: str) -> BackendState | None:
         return self._backends.get(app_id)
 
+    def is_build_paused(self, app_id: str) -> bool:
+        return app_id in self._build_paused
+
     def require_running(self, app_id: str, target: BackendTarget) -> BackendState:
         """Readmit the original backend after a managed writer waits for its lock."""
         state = self.get(app_id)
-        if (self._shutting_down or app_id in self._blocked_apps or state is None
-                or state._retiring or state.state != RUNNING or state.port != target.port or state.process is not target.process
+        if (self._shutting_down or app_id in self._blocked_apps or app_id in self._build_paused
+                or state is None or state._retiring or state._pause_failed or state.state != RUNNING
+                or state.port != target.port or state.process is not target.process
                 or target.process is None or target.process.returncode is not None):
             raise BackendCapacityError("Application backend stopped or changed while waiting for write admission")
         return state
@@ -539,12 +565,18 @@ class BackendSupervisor:
         `failed` with the tail of the output, because "it doesn't work" with no
         log is the exact failure this feature exists to avoid.
         """
+        if app_id in self.writer_blocks:
+            raise BackendPauseError(EXIT_MESSAGE)
         if self._shutting_down or app_id in self._blocked_apps:
             raise RuntimeError("Application backend supervisor is shutting down")
+        if app_id in self._build_paused:
+            raise BackendPauseError("Application backend is paused for build")
         st = self._state_for(app_id, app_dir)
         async with st.lock:
             if self._shutting_down or app_id in self._blocked_apps or st._retiring:
                 raise RuntimeError("Application backend supervisor is shutting down")
+            if app_id in self._build_paused or st._pause_failed:
+                raise BackendPauseError("Application backend is paused for build")
             if id(st) in self._slots:
                 raise BackendCapacityError("Original application backend has not retired")
             st._operation = asyncio.current_task()
@@ -559,9 +591,11 @@ class BackendSupervisor:
     async def _spawn_owned(
         self, st: BackendState, script: str, *, protocol: _BackendProtocol | None = None, **kwargs: Any,
     ) -> asyncio.subprocess.Process:
+        st._handle = WriterHandle.backend(runtime_dir_for(st.app_dir), st.app_id,
+                                         "install" if protocol is None else "start", self.writer_scope)
         spawn = asyncio.create_task(
-            asyncio.create_subprocess_exec(script, **kwargs) if protocol is None
-            else _spawn_backend(protocol, script, **kwargs)
+            st._handle.spawn(script, **kwargs) if protocol is None
+            else _spawn_backend(protocol, script, st._handle, **kwargs)
         )
         st._spawn = spawn
         adopted = False
@@ -645,8 +679,12 @@ class BackendSupervisor:
 
     async def ensure_running(self, app_id: str, app_dir: str) -> BackendState:
         """Join only an unattended crash. Active control invalidates earlier opens."""
+        if app_id in self.writer_blocks:
+            raise BackendCapacityError(EXIT_MESSAGE)
         if self._shutting_down or app_id in self._blocked_apps:
             raise BackendCapacityError("Application backend supervisor is shutting down")
+        if app_id in self._build_paused:
+            raise BackendCapacityError("Application backend is paused for build")
         st = self._state_for(app_id, app_dir)
         control = st._control
         original = st._resource_identity
@@ -672,6 +710,8 @@ class BackendSupervisor:
     def _check_admission(self, st: BackendState, control: int) -> None:
         if self._shutting_down or st.app_id in self._blocked_apps:
             raise BackendCapacityError("Application backend supervisor is shutting down")
+        if st.app_id in self._build_paused or st._pause_failed:
+            raise BackendCapacityError("Application backend is paused for build")
         if self.get(st.app_id) is not st or st._retiring or st._control != control:
             raise BackendCapacityError("Application backend is retiring or has changed")
         if st._process_retirement is not None and st._uses:
@@ -800,7 +840,9 @@ class BackendSupervisor:
                 await self._stop_state(st)
                 return
             if await asyncio.to_thread(_port_accepts, port) and proc.returncode is None:
-                if st._retiring or self._shutting_down or st.app_id in self._blocked_apps:
+                if (st._retiring or st._pause_failed or self._shutting_down
+                        or st.app_id in self._blocked_apps
+                        or st.app_id in self._build_paused):
                     raise BackendCapacityError("Application backend is retiring")
                 st.state = RUNNING
                 st.started_at = time.monotonic()
@@ -842,7 +884,8 @@ class BackendSupervisor:
         self, st: BackendState, identity: object | None, proc: asyncio.subprocess.Process, observed: float,
     ) -> None:
         """Commit one autonomous exit under the original lifecycle lock."""
-        if (st.state != RUNNING or st._retiring or self._shutting_down or st.app_id in self._blocked_apps
+        if (st.state != RUNNING or st._retiring or st._pause_failed or self._shutting_down
+                or st.app_id in self._blocked_apps or st.app_id in self._build_paused
                 or self.get(st.app_id) is not st or st._resource_identity is not identity
                 or st.process is not proc or proc.returncode is None):
             return
@@ -875,6 +918,10 @@ class BackendSupervisor:
         if st is None:
             return
         await complete_cleanup(self._join_retirement(self._begin_retirement(st)))
+        if st._pause_failed:
+            st._pause_failed = False
+            if st.state != FAILED:
+                st.error = None
 
     async def _join_retirement(self, task: asyncio.Task[None]) -> None:
         if not task.done():
@@ -925,6 +972,12 @@ class BackendSupervisor:
 
     async def _retire(self, st: BackendState) -> None:
         assert st._process_retirement is not None
+        if st.app_id in self._build_paused:
+            # Actively cancel ordinary SSE/long-poll proxy streams before
+            # waiting on process retirement; protected Wiki mutations stay
+            # bounded by the retirement wait below.
+            for use in tuple(st._uses):
+                use.abort_ordinary()
         process_error = None
         try:
             await self._join_retirement(st._process_retirement)
@@ -957,6 +1010,83 @@ class BackendSupervisor:
     def close_application(self, app_id: str) -> None:
         """Seal install/start before joining their original state in stop()."""
         self._blocked_apps.add(app_id)
+
+    async def pause_for_build(
+        self, app_id: str, app_dir: str, *, timeout: float | None = None,
+    ) -> object:
+        """Seal admission and stop the backend before a writable turn runs.
+
+        Preserves `st.installed`; callers invalidate install only after
+        detecting dependency/script changes at lease release.
+        """
+        if self._shutting_down or app_id in self._blocked_apps:
+            raise BackendPauseError("Application backend supervisor is shutting down or deleting")
+        if app_id in self._build_paused:
+            raise BackendPauseError("Application backend is already paused for another build")
+        token = object()
+        self._build_paused[app_id] = token
+        st = self._backends.get(app_id)
+        if st is None:
+            return token
+        effective_timeout = (
+            _process_stop_timeout() + 2 * _TASK_DRAIN_SECONDS
+            if timeout is None else timeout
+        )
+        try:
+            for use in tuple(st._uses):
+                use.abort_ordinary()
+            task = self._begin_retirement(st)
+            await asyncio.wait_for(self._join_retirement(task), timeout=effective_timeout)
+        except BaseException as exc:
+            if isinstance(exc, TimeoutError):
+                diagnostic = f"Backend pause timed out after {effective_timeout:.1f}s"
+            elif isinstance(exc, asyncio.CancelledError):
+                diagnostic = "Backend pause cancelled"
+            else:
+                diagnostic = f"Backend pause failed: {exc}"
+            st.error = diagnostic
+            st._pause_failed = True
+            self._log(st, diagnostic)
+            if self._build_paused.get(app_id) is token:
+                del self._build_paused[app_id]
+            if isinstance(exc, BackendPauseError):
+                raise
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            raise BackendPauseError(diagnostic) from exc
+        if st._pause_failed:
+            st.error = None
+            st._pause_failed = False
+        return token
+
+    def reopen_after_build(
+        self, app_id: str, app_dir: str, *, token: object, invalidate_install: bool,
+    ) -> None:
+        """Release a build pause token and optionally invalidate install cache."""
+        if self._build_paused.get(app_id) is not token:
+            return
+        del self._build_paused[app_id]
+        if app_id in self._blocked_apps:
+            return
+        st = self._backends.get(app_id)
+        if st is None or st.app_dir != app_dir:
+            return
+        if invalidate_install:
+            st.installed = False
+            st.failed_at = None
+            st._crashed = False
+            if st._pause_failed or st.state != FAILED:
+                st.error = None
+            st._pause_failed = False
+            if not st._retiring and st.process is None and not st._uses:
+                st.state = STOPPED if backend_script(app_dir, "start.sh") else ABSENT
+            return
+        if not st._retiring and st.process is None and not st._uses:
+            has_script = backend_script(app_dir, "start.sh") is not None
+            if not has_script:
+                st.state = ABSENT
+            elif st.state in (STOPPED, ABSENT):
+                st.state = STOPPED
 
     async def _stop_state(self, st: BackendState) -> None:
         already_retiring = st._retiring
@@ -1018,6 +1148,9 @@ class BackendSupervisor:
                         task.cancel()
                 raise RuntimeError(f"Application {st.app_id} process exit unconfirmed")
             st._group_exited = True
+        if st._group_exited and st._handle is not None:
+            st._handle.retired()
+            st._handle = None
         # Confirmed process exit can precede consumption of buffered output.
         # Give readers their EOF window before requesting cancellation.
         if st._readers:
@@ -1077,24 +1210,6 @@ class BackendSupervisor:
         if st.state not in (FAILED, ABSENT):
             st.state = STOPPED
 
-    def capture_rebuild(self, app_id: str) -> BackendRebuildTarget | None:
-        st = self._backends.get(app_id)
-        if st is None or st._resource_identity is None:
-            return None
-        return BackendRebuildTarget(st, st._resource_identity)
-
-    async def on_rebuild(self, app_id: str, app_dir: str, *, target: BackendRebuildTarget | None) -> None:
-        """A build turn rewrote the code; the running process is still executing
-        the old one, and its dependencies may have changed."""
-        if target is None:
-            return
-        st = target.state
-        # No await between the identity check and sealing admission. Waiting
-        # for st.lock first would let an installation run for its full timeout.
-        if self._backends.get(app_id) is not st or st._resource_identity is not target.identity:
-            return
-        await complete_cleanup(self._join_retirement(self._begin_retirement(st, rebuild_dir=app_dir)))
-
     async def stop_all(self) -> int:
         stopped = 0
         for app_id in list(self._backends):
@@ -1109,7 +1224,9 @@ class BackendSupervisor:
     def _reclaimable(self, st: BackendState) -> bool:
         # Deletion seals admission before it can join the original process.
         # Leave it to that owner and consider other idle instances instead.
-        return (not self._shutting_down and st.app_id not in self._blocked_apps and st.state == RUNNING
+        return (not self._shutting_down and st.app_id not in self._blocked_apps
+                and st.app_id not in self._build_paused and not st._pause_failed
+                and st.state == RUNNING
                 and not st.lock.locked() and not st._uses and not st._retiring)
 
     async def _reclaim(self, st: BackendState, reason: str) -> asyncio.Task[None]:
@@ -1251,6 +1368,10 @@ class BackendCapacityError(RuntimeError):
 
 class BackendAbsentError(RuntimeError):
     """The application does not declare a backend."""
+
+
+class BackendPauseError(RuntimeError):
+    """Pausing the application backend before a write failed or timed out."""
 
 
 def _kill_group(proc: asyncio.subprocess.Process, sig: int = signal.SIGKILL) -> None:

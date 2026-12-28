@@ -70,6 +70,7 @@ from .diagnostics import exception_diagnostic, safe_diagnostic
 from .knowledge import (
     AdmittedRequest,
     OwnedTaskContext,
+    RequestRef,
     capture,
     decode_owned,
     derive,
@@ -310,6 +311,7 @@ class DelegationRunState:
     _terminal_command: asyncio.Task[Any] | None = field(default=None, repr=False)
     _retirement_command: asyncio.Task[DelegationRunState] | None = field(default=None, repr=False)
     _selected_cancellation: tuple[str, str] | None = field(default=None, repr=False)
+    _closing_writers: bool = False
     _retiring_with_parent: bool = False
     # Question recording needs only the original child.
     _question_recording_closed: bool = False
@@ -369,9 +371,51 @@ class DelegationManager:
         self._publications = WorkPublications()
         self._closed_parents: set[str] = set()
         self._completion_handoffs: dict[asyncio.Future[RequestCompletion], _CompletionHandoff] = {}
+        self._work_retired_listeners: dict[str, Callable[[str | None], None]] = {}
         self.session_mgr: SessionManager | None = None
         self.db: Database | None = None
         self._closing = False
+
+    def on_work_retired(self, key: str, callback: Callable[[str | None], None]) -> None:
+        self._work_retired_listeners[key] = callback
+
+    def remove_work_retired(self, key: str) -> None:
+        self._work_retired_listeners.pop(key, None)
+
+    def _notify_work_retired(self, work_id: str | None) -> None:
+        for callback in tuple(self._work_retired_listeners.values()):
+            try:
+                callback(work_id)
+            except Exception:
+                logger.exception("delegation work retired listener failed for work_id=%s", work_id)
+
+    def is_descendant_work(self, work_id: str, root_work_id: str | None, caller: RequestRef) -> bool:
+        """Match the immediate original input even for a non-delegated root."""
+        current: str | None = work_id
+        seen: set[str] = set()
+        while current and current not in seen:
+            if current == root_work_id:
+                return True
+            seen.add(current)
+            rec = self._rounds.get(current)
+            if rec is None:
+                return False
+            if rec.owned_context and rec.owned_context.return_binding.reference == caller:
+                return True
+            current = rec.parent_work_id
+        return False
+
+    def writer_descendants(self, root_work_id: str | None, caller: RequestRef) -> tuple[set[str], bool]:
+        # Execution holders protect actual writes after a business result.
+        # A reusable idle host or a pending notification is not a writer.
+        ids: set[str] = set()
+        for rec in self._rounds.values():
+            if rec.work_id == root_work_id or not self.is_descendant_work(rec.work_id, root_work_id, caller):
+                continue
+            if rec.state == "running" or rec._closing_writers:
+                return ids, True
+            ids.add(rec.work_id)
+        return ids, False
 
     # ------------------------------------------------------------ wiring
 
@@ -762,6 +806,7 @@ class DelegationManager:
         assert self.db is not None and self.session_mgr is not None
         parent = self.session_mgr.get_session(rec.parent_session_id)
         user_id = parent.user_id if parent else await self.db.get_session_owner(rec.parent_session_id)
+        previous_state = rec.state
         async with rec._save_lock:
             if self._records.get(rec.delegation_id) is not rec:
                 # A follow-up can still restore this record after a confirmed
@@ -811,6 +856,8 @@ class DelegationManager:
             for name, value in changes.items():
                 setattr(rec, name, value)
             rec._persisted_state = snapshot
+        if previous_state in {"pending", "queued", "running"} and rec.state not in {"pending", "queued", "running"}:
+            self._notify_work_retired(rec.work_id)
         return _SavedRound(user_id)
 
     async def confirm_recording(self, *, return_session_id: str | None = None) -> None:
@@ -1128,6 +1175,7 @@ class DelegationManager:
                     rec._question_recording_closed = True
                     self._records.pop(child.id, None)
                     self._rounds.pop(rec.work_id, None)
+                    self._notify_work_retired(rec.work_id)
                     saved = None
             else:
                 if saved is None:
@@ -1318,6 +1366,7 @@ class DelegationManager:
                                    return_session_id=rec.parent_session_id)
         self._commands[task].local_settled = asyncio.get_running_loop().create_future()
         rec._retirement_command = task
+        rec._closing_writers = True
         if previous is not None:
             recording = self._commands.get(previous)
             # The replacement owns this round's cleanup. A failed disposition
@@ -1347,6 +1396,8 @@ class DelegationManager:
         affected = await self.session_mgr.close_work(rec.work_id)
         await bg_task_manager.cancel_work(rec.work_id)
         await self.session_mgr.finish_work_cancellation([affected])
+        rec._closing_writers = False
+        self._notify_work_retired(rec.work_id)
         if children:
             await asyncio.wait(set(children))
             for child in children:
@@ -1447,6 +1498,7 @@ class DelegationManager:
                 _metric_recorded=False, _terminal_injecting=False, _withdraw_on_confirmation=False,
                 _question_deliveries={},
                 _terminal_command=None, _retirement_command=None, _selected_cancellation=None, _retiring_with_parent=False,
+                _closing_writers=False,
                 _question_recording_closed=False,
                 _relationship_deleted=False,
                 _child_work_ids=set(), request=request, _candidate_request_id=None,
@@ -1514,6 +1566,7 @@ class DelegationManager:
                         restored_previous = True
                     close_work(rec.work_id)
                     self._rounds.pop(rec.work_id, None)
+                    self._notify_work_retired(rec.work_id)
                     rec._close_round_recording()
                     rec._question_recording_closed = True
                     rolled_back = True

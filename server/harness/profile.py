@@ -257,7 +257,7 @@ class RuntimeProfile:
 
     backend: str                 # persisted backend kind
     binary: str                  # default CLI executable name
-    tools_prompt: str            # in-app-tools blurb (per-framework wording)
+    tools_prompt: str            # runtime notes independent of MCP selection
     credential_style: CredentialStyle
     # Internal Claude-CLI bug workaround flag (not a product capability):
     # the session_manager run loop respawns with "continue" after a
@@ -312,13 +312,17 @@ class RuntimeProfile:
     # Native history maintenance through this profile's normal owned Run.
     can_compact: bool = False
     tool_policy: ToolPolicySupport = field(default_factory=ToolPolicySupport)
+    background_instructions: Callable[[str, list[str]], str] | None = None
+    ask_instructions: str = ""
+    mcp_tool_separator: str = "__"
+    # Native argument syntax is internal, unlike the public tool_policy capabilities.
+    native_deny_separator: str | None = None
     # Request instructions have a native per-turn channel on some adapters;
     # otherwise they are fixed in the process's composed system prompt.
     separate_turn_instructions: bool = False
     # Lowercased substrings that identify an auth-credential rejection in
-    # THIS backend's CLI error output (harness-credential-reauth.md §3). A
-    # failed turn whose combined error text contains any of them is treated
-    # as an expired/invalid credential; `Harness.is_auth_error` matches them.
+    # this backend's owned failure fields (harness-credential-reauth.md §3).
+    # Match each original string separately after checking structured evidence.
     # Empty tuple disables text matching; typed auth codes still apply.
     auth_error_patterns: tuple[str, ...] = ()
     transient_error_codes: tuple[str, ...] = ()
@@ -371,3 +375,12 @@ class RuntimeProfile:
     # native transcript yet. None on a backend with no native-copy strategy
     # (callers then fall back to replay).
     fork_copy: ForkCopy | None = None
+
+    def guidance_denials(self, deny: list[str] | None) -> list[str]:
+        """Keep host rules intact and also exclude operations denied by native argument parsing."""
+        rules = deny or []
+        separator = self.native_deny_separator
+        if not separator:
+            return rules
+        extra = [rule.strip() for line in rules if separator in line for rule in line.split(separator)]
+        return rules + extra

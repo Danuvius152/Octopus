@@ -433,7 +433,8 @@ async def test_wiki_held_process_reuses_transport_with_fresh_turn_authority(runt
     from server.wiki.store import WikiError
     from server.wiki.tasks import tasks
 
-    manager, _, parent, _, starts, events = runtime
+    manager, database, parent, _, starts, events = runtime
+    await database.update_agent(parent.agent_id, mcp_servers=[])
     release = tmp_path / "release-wiki-turn"
     def argv(context):
         starts.put_nowait(context)
@@ -448,6 +449,8 @@ async def test_wiki_held_process_reuses_transport_with_fresh_turn_authority(runt
     session = await manager.create_session(parent.agent_id, "Wiki held", str(tmp_path), backend="claude-code")
     first = await manager.start_message(session.id, "first", wiki_mode="read")
     context = await asyncio.wait_for(starts.get(), 5)
+    assert [entry.key for entry in context.mcp_servers] == ["wiki"]
+    assert "load_guide" in context.system_prompt and "mcp__ask__user" not in context.system_prompt
     scope = verify(next(entry.credential for entry in context.mcp_servers if entry.key == "wiki"))
     await wait_until(lambda: any(e.get("type") == "assistant_text" and e.get("session_id") == session.id for e in events))
     old_task = tasks.require(scope)

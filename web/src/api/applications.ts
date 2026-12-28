@@ -6,6 +6,7 @@ import { accountFetch as fetch } from "../lib/accountFetch";
 
 import type { ApplicationCreate, ApplicationRead, ApplicationUpdate } from ".";
 import { ListWriteError } from "../lib/listState";
+import { RequestDeadline } from "../lib/requestDeadline";
 
 const API = window.location.origin;
 
@@ -159,13 +160,20 @@ export async function buildApplication(
   id: string,
   prompt: string
 ): Promise<ApplicationRead> {
-  return json(
-    await fetch(`${API}/api/applications/${encodeURIComponent(id)}/build`, {
+  const deadline = new RequestDeadline();
+  try {
+    const response = fetch(`${API}/api/applications/${encodeURIComponent(id)}/build`, {
       method: "POST",
       headers: authHeaders(token),
       body: JSON.stringify({ prompt }),
-    })
-  );
+      signal: deadline.signal,
+    });
+    const row = await deadline.wait(response.then(json<ApplicationRead>));
+    if (!row) throw new ListWriteError("Build response timed out or missing", "unknown");
+    return row;
+  } finally {
+    deadline.finish();
+  }
 }
 
 /** URL of an application's entry document. `v` busts the iframe cache on an

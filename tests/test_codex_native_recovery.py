@@ -9,7 +9,15 @@ from server.config import settings
 from server.harness import get_harness
 from server.harness.codex_app_server import _provider_error_code
 from server.runtime_records import CodexAnswerSource
-from tests.native_app_server import ROOT, inject, item, start_output, terminal, until
+from tests.native_app_server import (
+    ROOT,
+    arm_idle_timeout,
+    inject,
+    item,
+    start_output,
+    terminal,
+    until,
+)
 from tests.native_app_server import codex_catalog_peer as codex_catalog_peer
 from tests.native_app_server import native_runtime as native_runtime
 from tests.session_runtime import wait_dispatch_idle
@@ -55,10 +63,11 @@ async def test_late_recovery_observer_uses_the_publishing_attempt(
 async def test_repeated_native_reconnect_activity_can_finish_in_the_original_attempt(native_runtime, tmp_path, monkeypatch, info, scope):
     from tests.native_app_server import child_end, child_start
     manager, database, session, _, starts, _ = native_runtime
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .5)
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 10)
     monkeypatch.setattr(settings, "turn_idle_max_retries", 0)
     monkeypatch.setattr(settings, "turn_max_seconds", 3)
     receipt = await start_output(native_runtime)
+    await arm_idle_timeout(native_runtime, .5)
     if scope == "child":
         inject(tmp_path, child_start())
     error = {"message": "The selected model is at capacity. Reconnecting..."}
@@ -163,6 +172,8 @@ async def test_classified_provider_failure_resumes(native_runtime, tmp_path, mon
     ({"message": "The selected model is at capacity",
       "codexErrorInfo": {"responseTooManyFailedAttempts": {"httpStatusCode": 503}},
       "additionalDetails": "insufficient_quota: account usage limit exceeded"}, 0),
+    ({"message": "Credit balance is too low. Selected model is at capacity",
+      "codexErrorInfo": "serverOverloaded"}, 0),
 ])
 async def test_bound_root_additional_details_participate_in_failure_classification(
     native_runtime, tmp_path, monkeypatch, error, retries,
@@ -178,6 +189,25 @@ async def test_bound_root_additional_details_participate_in_failure_classificati
     result = await database.read_session_result(session.id, receipt["request_id"])
     assert result.outcome.status == ("success" if retries else "failed")
     assert result.outcome.recovery["transient"] == retries and len(starts) == retries + 1
+    if not retries:
+        assert result.outcome.provider_code == "usage_limit_exceeded"
+        assert not any(result.outcome.recovery.values())
+
+
+@pytest.mark.parametrize("field", ["unrelated", "message", "additionalDetails"])
+async def test_preparation_recovery_uses_only_original_provider_fields(native_runtime, tmp_path, monkeypatch, field):
+    manager, _, session, _, starts, _ = native_runtime
+    monkeypatch.setattr(manager, "_TRANSIENT_RETRY_BASE_DELAY", .001)
+    error = {"code": -32603, "message": "Provider failed", "data": {"codexErrorInfo": "other"}}
+    target = error if field == "message" else error["data"]
+    target[field] = "Selected model is at capacity"
+    (tmp_path / "native-preparation-error.json").write_text(json.dumps(error))
+    receipt = await manager.start_message(session.id, "Submit only after a trusted capacity failure")
+    outcome = (await asyncio.wait_for(receipt.wait(), 4)).outcome
+    retries = int(field != "unrelated")
+    assert len(starts) == 1 + retries and outcome.recovery["transient"] == retries
+    assert outcome.status == ("success" if retries else "failed")
+    assert (tmp_path / "native-business.jsonl").exists() is bool(retries)
 
 
 @pytest.mark.parametrize("effort", ["low", None])
@@ -247,6 +277,8 @@ async def test_transient_preparation_refusal_keeps_the_first_resolved_native_con
 
 
 @pytest.mark.parametrize("info,message", [
+    ({"httpConnectionFailed": {"httpStatusCode": 400}}, "Invalid model: overloaded"),
+    ({"responseStreamConnectionFailed": {"httpStatusCode": 403}}, "Service unavailable"),
     ("usageLimitExceeded", "Selected model is at capacity"),
     ("unauthorized", "Selected model is at capacity"),
     ("other", "insufficient_quota: selected model is at capacity"),
@@ -349,9 +381,10 @@ async def test_unknown_input_cannot_use_an_old_thread_to_authorize_continuation(
 
 async def test_a_single_retry_notice_does_not_disable_idle_timeout(native_runtime, tmp_path, monkeypatch):
     manager, database, session, _, starts, _ = native_runtime
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .5)
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 10)
     monkeypatch.setattr(settings, "turn_idle_max_retries", 0)
     receipt = await start_output(native_runtime)
+    await arm_idle_timeout(native_runtime, .5)
     inject(tmp_path, {"method": "error", "params": {
         "threadId": ROOT, "turnId": "turn-1", "willRetry": True, "error": {"message": "Reconnecting..."}}})
     await wait_dispatch_idle(manager, session.id)
@@ -395,10 +428,11 @@ async def test_stop_while_the_failed_writer_is_retiring_prevents_continuation(na
 
 async def test_native_activity_cannot_extend_the_overall_logical_deadline(native_runtime, tmp_path, monkeypatch):
     manager, database, session, _, starts, _ = native_runtime
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .5)
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 10)
     monkeypatch.setattr(settings, "turn_idle_max_retries", 0)
     monkeypatch.setattr(settings, "turn_max_seconds", .8)
     receipt = await start_output(native_runtime)
+    await arm_idle_timeout(native_runtime, .5)
     for _ in range(24):
         inject(tmp_path, {"method": "error", "params": {
             "threadId": ROOT, "turnId": "turn-1", "willRetry": True, "error": {"message": "Reconnecting..."}}})
@@ -442,26 +476,34 @@ async def test_overall_deadline_in_backoff_survives_blocked_notifications(native
     await wait_dispatch_idle(manager, session.id)
 
 
-@pytest.mark.parametrize("info", ["unauthorized", "usageLimitExceeded", "rateLimitExceeded"])
-async def test_nonrecoverable_provider_fact_in_the_idle_tail_prevents_continuation(native_runtime, tmp_path, monkeypatch, info):
+@pytest.mark.parametrize(("info", "provider", "code"), [
+    ("unauthorized", "unauthorized", "auth_failed"),
+    ("usageLimitExceeded", "usage_limit_exceeded", None),
+    ("rateLimitExceeded", "rate_limit_exceeded", "turn_timeout"),
+])
+async def test_nonrecoverable_provider_fact_in_the_idle_tail_prevents_continuation(
+    native_runtime, tmp_path, monkeypatch, info, provider, code,
+):
     manager, database, session, mode, starts, events = native_runtime
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .5)
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 10)
     monkeypatch.setattr(settings, "turn_idle_max_retries", 2)
     mode[0] = "control_stop_tail"
     receipt = await manager.start_message(session.id, "Retain the original effects")
-    await until(lambda: session._run.backend is not None and session._run.backend.active_turn is not None)
+    await arm_idle_timeout(native_runtime, .5)
     failure = terminal("failed")
     failure["params"]["turn"]["error"] = {"codexErrorInfo": info, "message": "Provider refused this request"}
     (tmp_path / "native-stop-tail.json").write_text(json.dumps([failure]))
     mode[0] = "normal"  # A mistaken continuation would succeed and hide the refusal.
     inject(tmp_path, item(ROOT, "turn-1", "prefix", "Known effect before idle"))
     completion = await asyncio.wait_for(receipt.wait(), 4)
-    assert completion.outcome.status == "failed" and completion.outcome.code == "turn_timeout"
+    assert completion.outcome.status == "failed" and completion.outcome.code == code
+    assert completion.outcome.provider_code == provider
     assert completion.outcome.recovery["idle"] == 0 and len(starts) == 1
     assert len([event for event in events if event.get("type") == "result"]) == 1
 
 
 @pytest.mark.parametrize("message,info,expected_code", [
+    ("Provider failed", "other", "native_preparation_failed"),
     ("insufficient credits: overloaded", None, "usage_limit_exceeded"),
     ("selected model is at capacity", "usageLimitExceeded", "usage_limit_exceeded"),
     ("selected model is at capacity", "unauthorized", "permission_denied"),
@@ -497,7 +539,8 @@ async def test_preparation_quota_failure_preserves_classification_before_transie
             clock.offset = 12
             return retire(run, reason)
         monkeypatch.setattr(HarnessRun, "retire", expired_close)
-    error = {"code": -32603, "message": message, **({"data": {"codexErrorInfo": info}} if info else {})}
+    error = {"code": -32603, "message": message,
+             "data": {"codexErrorInfo": info, "unrelated": "Selected model is at capacity"}}
     peer = '''import json,sys
 for line in sys.stdin:
  frame=json.loads(line)

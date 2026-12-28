@@ -23,7 +23,7 @@ from .. import monitor as _monitor
 from ..agent_configuration import AgentConfigurationError
 from ..config import settings
 from ..credential_bindings import CredentialBindingError
-from ..db.applications import ApplicationDeleting
+from ..db.applications import ApplicationDeleting, BuildAdmission
 from ..db.base import DatabaseBusy
 from ..db.schedules import (
     ScheduleAdmission,
@@ -40,6 +40,7 @@ from ..harness import (
     get_harness,
 )
 from ..harness.events import HarnessPreparationError
+from ..harness.harness import classify_failure
 from ..harness.model_settings import (
     ModelAdmission,
     NativeModelEvidence,
@@ -75,7 +76,7 @@ from .base import (
     _split_tool_list,
     logger,
 )
-from .events import prepare_stream_observation, unbound_answer_text
+from .events import hidden_record_frame, prepare_stream_observation, unbound_answer_text
 from .observation import RequestObservation
 from .owner import RetainResultNotice, SessionOwner, SessionOwnerUnavailable
 from .owner_runtime import (
@@ -534,6 +535,7 @@ class TurnsMixin(SessionManagerBase):
         before_submit: Callable[[], None] | None = None,
         handoff_source: ConversationHandoffSource | None = None,
         expected_wiki_registration: tuple[str, str] | None = None,
+        build: BuildAdmission | None = None,
     ) -> SubmissionReceipt:
         self.input_database()
         session = self.sessions.get(session_id)
@@ -564,6 +566,7 @@ class TurnsMixin(SessionManagerBase):
             question_id=question_id, trusted_request=trusted_request, knowledge_context=knowledge_context,
             request_id=request_id or uuid.uuid4().hex,
             handoff_source=handoff_source,
+            build_directory=build.directory if build is not None else None,
         )
         owner = self._session_owners.get(id(session)) or self._session_owner(session)
         if before_submit is not None:
@@ -571,7 +574,7 @@ class TurnsMixin(SessionManagerBase):
             before_submit()
         return await owner.call_runtime(Submit(queued, steerable, client_request_id, tuple(files), recovery_of_client_id,
                                               schedule, return_parent=return_parent, expected_backend=expected_backend,
-                                              expected_wiki_registration=expected_wiki_registration))
+                                              expected_wiki_registration=expected_wiki_registration, build=build))
 
     async def start_compact(
         self, session_id: str, *, client_request_id: str, expected_backend: str | None = None,
@@ -806,6 +809,11 @@ class TurnsMixin(SessionManagerBase):
         """Return the original resource barrier while this exact request is still owned."""
         session = self.sessions.get(session_id)
         owner = self._session_owners.get(id(session)) if session is not None else None
+        if owner is not None and request_id in owner.ended_input_ids:
+            # All failed receipts, including queued ones, share the original
+            # writer's cleanup. Archive joins this task before removing it.
+            assert owner.resource_cleanup is not None
+            return owner.resource_cleanup
         current = owner.runtime.current if owner is not None else None
         if current is not None and current.request.request_id == request_id:
             return current.retired
@@ -1105,23 +1113,23 @@ class TurnsMixin(SessionManagerBase):
             await self._remember_resume_id(session, event.session_id)
 
     @staticmethod
-    def _capture_error_text(attempt: _Attempt, event: HarnessEvent) -> None:
-        """Keep a failed turn's own words for the classifiers that run after it
-        (harness-credential-reauth.md §4). `tool_result` errors never get here
-        — a tool failing isn't the turn failing."""
-        attempt.saw_error_event = True
+    def _capture_failure(attempt: _Attempt, event: HarnessEvent) -> None:
+        """Accept an owned error or failed root result, never a tool or stderr."""
         if event.error_code:
             attempt.error_code = event.error_code
         if event.type == "error" and event.content:
             attempt.error_diagnostic += event.content + "\n"
-        text = event.content if event.classification_text is None else event.classification_text
-        if text:
-            attempt.error_text += text + "\n"
-        if event.raw:
-            try:
-                attempt.error_text += json.dumps(event.raw) + "\n"
-            except (TypeError, ValueError):
-                pass
+        failure = event.failure
+        if failure == "unclassified":
+            detail = (event.error_details or {}).get("additionalDetails")
+            # Legacy streams can emit the owned error separately and then an
+            # empty failure marker. An explicit driver verdict always replaces it.
+            if (attempt.failure != "unclassified" and not attempt.backend.profile.native_input_transport
+                    and not event.content and not detail and not event.error_code):
+                return
+            failure = classify_failure(attempt.backend.profile,
+                (event.content, detail if isinstance(detail, str) else None), code=event.error_code)
+        attempt.failure = failure
 
     async def _handle_stream_event(
         self, session: Session, attempt: _Attempt, event: HarnessEvent
@@ -1233,7 +1241,7 @@ class TurnsMixin(SessionManagerBase):
         if event.type == "result":
             await self._handle_result_event(session, attempt, event)
             if event.is_error:
-                self._capture_error_text(attempt, event)
+                self._capture_failure(attempt, event)
                 if (event.runtime_metadata or {}).get("native") and (event.content or event.error_details):
                     frames.append(await self._recovery_frame(
                         session, code=event.error_code or "backend_diagnostic", phase="diagnostic",
@@ -1244,7 +1252,7 @@ class TurnsMixin(SessionManagerBase):
             # Native notifications (including internal retries and children)
             # are diagnostics. Only the bound root terminal selects failure.
             if not (event.runtime_metadata or {}).get("native"):
-                self._capture_error_text(attempt, event)
+                self._capture_failure(attempt, event)
             frames.append(await self._recovery_frame(
                 session, code=event.error_code or "backend_diagnostic", phase="diagnostic",
                 message=event.content or "Backend notification", source=(attempt.backend, event),
@@ -1311,6 +1319,8 @@ class TurnsMixin(SessionManagerBase):
             if block is not None:
                 ws_event["tool_input"] = msg_content.tool_input
             self._tag_persisted(ws_event, msg_seq, msg_content)
+        elif msg_content is not None:
+            ws_event = hidden_record_frame(session.id, msg_seq, msg_content)
         if ws_event is not None:
             frames.append(ws_event)
         if msg_content is not None and msg_seq is not None:
@@ -1321,23 +1331,6 @@ class TurnsMixin(SessionManagerBase):
     # ------------------------------------------------------------------ #
     # What a finished attempt means: stop, or run the CLI again
     # ------------------------------------------------------------------ #
-
-    @staticmethod
-    def _failure_blob(attempt: _Attempt) -> str:
-        """Only attributed provider events can classify the current attempt.
-
-        A held process's stderr can arrive after its original turn ended.
-        Neither a read offset nor clearing a buffer establishes attribution.
-        """
-        if getattr(getattr(attempt.backend, "profile", None), "native_input_transport", None):
-            # Native retry classification consumes only the original root's
-            # provider failure (or preparation refusal), never stderr, tools
-            # or child diagnostics. A native notification alone is not failure.
-            if attempt.result is None:
-                return attempt.error_text
-            detail = (attempt.result.error_details or {}).get("additionalDetails")
-            return (attempt.result.content or "") + ("\n" + detail if isinstance(detail, str) else "")
-        return attempt.error_text
 
     async def _timeout_decision(
         self, session: Session, turn: _Turn, attempt: _Attempt
@@ -1364,32 +1357,34 @@ class TurnsMixin(SessionManagerBase):
             )
         )
 
-    @classmethod
-    def _recovery_prompt(cls, turn: _Turn, attempt: _Attempt, *, idle: bool = False) -> str | None:
+    @staticmethod
+    def _recovery_prompt(turn: _Turn, attempt: _Attempt, *, idle: bool = False) -> str | None:
         """No output is never evidence of no effect.
 
         A preparation refusal proves no input submission. Otherwise only a
         captured conversation and the adapter's continuation contract permit
         another input, with no exactly-once claim for external operations.
         """
-        if turn.operation == "compact":
+        if (turn.operation == "compact" or turn.settlement.interruption_cause is not None
+                or turn.settlement.overall_expired_at(time.monotonic())):
             return None
-        native = getattr(getattr(attempt.backend, "profile", None), "native_input_transport", None)
+        native = attempt.backend.profile.native_input_transport
         if turn.harness.profile.retry_unwritten_transient_only and (attempt.backend.input_may_have_run
                 or attempt.failure_code not in turn.harness.profile.transient_error_codes):
             return None
         if native and (attempt.preparation_failed or attempt.backend.native_terminal_status == "failed"):
-            failure = cls._failure_blob(attempt)
-            if not turn.harness.is_transient_error(failure, code=attempt.failure_code):
+            if attempt.failure != "transient":
                 # Known nonrecoverable facts veto every recovery path, including
                 # a preparation refusal whose close crossed the idle deadline.
                 return None
-        if attempt.preparation_failed or getattr(attempt.backend, "input_may_have_run", True) is False:
+        if not attempt.backend.input_may_have_run:
             return attempt.prompt
+        if attempt.backend.retirement_state != "proven":
+            return None
         if native:
             root = attempt.backend.observed_root
             if (root is None or root.attempt_id != attempt.attempt_id or root.thread_id != turn.continuation_id
-                    or attempt.backend.retirement_state != "proven" or attempt.backend.native_terminal_status == "completed"
+                    or attempt.backend.native_terminal_status == "completed"
                     or attempt.backend.protocol_issues):
                 return None
         if not (turn.harness.profile.can_continue and turn.continuation_id):
@@ -1403,14 +1398,14 @@ class TurnsMixin(SessionManagerBase):
         )
 
     async def _auth_decision(
-        self, session: Session, turn: _Turn, attempt: _Attempt, blob: str, *, error_code: str | None = None
+        self, session: Session, turn: _Turn, attempt: _Attempt
     ) -> _Decision | None:
         """Stop on attributed rejection; conditionally revoke adopted material.
 
         Only the original resolver evidence can match the current authorization.
         Obsolete or unproven adoption keeps the current login unchanged.
         """
-        if not turn.harness.is_auth_error(blob, code=error_code):
+        if attempt.failure != "auth":
             return None
         return _Decision.stop(
             await self._surface_auth_expiry(
@@ -1420,18 +1415,17 @@ class TurnsMixin(SessionManagerBase):
         )
 
     async def _stale_session_decision(
-        self, session: Session, turn: _Turn, attempt: _Attempt, blob: str
+        self, session: Session, turn: _Turn, attempt: _Attempt
     ) -> _Decision | None:
         """Lost history permits fresh preparation only before submission."""
         recovery = turn.settlement.recovery
         if not (
             session.claude_session_id
             and recovery["stale_session"] < 1
-            and turn.harness.is_stale_session_error(blob)
+            and attempt.failure == "stale_session"
         ):
             return None
-        if (not attempt.preparation_failed and getattr(attempt.backend, "input_may_have_run", True)
-                or turn.continuation_id is not None):
+        if attempt.backend.input_may_have_run or turn.continuation_id is not None:
             return _Decision.stop({
                 "code": "recovery_unproven",
                 "message": "Native conversation history is unavailable. The request may have changed external state; "
@@ -1468,10 +1462,10 @@ class TurnsMixin(SessionManagerBase):
         )
 
     async def _transient_decision(
-        self, session: Session, turn: _Turn, attempt: _Attempt, blob: str, *, error_code: str | None = None
+        self, session: Session, turn: _Turn, attempt: _Attempt
     ) -> _Decision | None:
         """Transient classification supplies a budget, never replay permission."""
-        if not turn.harness.is_transient_error(blob, code=error_code):
+        if attempt.failure != "transient":
             return None
         recovery = turn.settlement.recovery
         next_prompt = self._recovery_prompt(turn, attempt)
@@ -1533,40 +1527,36 @@ class TurnsMixin(SessionManagerBase):
             return _Decision.stop()
         if not attempt.saw_tool_use:
             return _Decision.stop()
-        if not (turn.harness.profile.can_continue and turn.continuation_id):
-            # No resume id captured (init never arrived) — we can't respawn
-            # into the same conversation.
+        next_prompt = self._recovery_prompt(turn, attempt)
+        if not attempt.backend.input_may_have_run or next_prompt is None:
             return _Decision.stop()
 
         recovery["premature_exit"] += 1
         logger.warning(
             "Session %s: detected CLI premature-exit after tool_use; "
-            "auto-respawning with 'continue' (attempt %d/%d)",
+            "continuing the original conversation (attempt %d/%d)",
             session.id, recovery["premature_exit"], self._MAX_RECOVERY_ATTEMPTS,
         )
         marker_event = await self._recovery_frame(
             session, code="premature_exit", message="(auto-resumed after CLI exited mid-turn)",
             attempt=recovery["premature_exit"], maximum=self._MAX_RECOVERY_ATTEMPTS,
         )
-        return _Decision.again("continue", marker_event)
+        return _Decision.again(next_prompt, marker_event)
+
+    @staticmethod
+    def _preparation_stop(attempt: _Attempt) -> _Decision:
+        message = attempt.failure_message if attempt.backend.profile.report_preparation_detail else None
+        return _Decision.stop({"code": "preparation_failed", **({"message": safe_diagnostic(message)} if message else {})})
 
     async def _after_attempt(
         self, session: Session, turn: _Turn, attempt: _Attempt
     ) -> _Decision:
-        """Classify a finished CLI invocation.
-
-        The order is the design, not a preference. A watchdog timeout is read
-        first so it uses its own budget rather than a transient retry. Auth comes
-        before the retries because re-auth won't fix itself. A dangling resume
-        id comes before transient because it looks transient and is not.
-        Premature-exit recovery is last and always answers, because "the CLI
-        just stopped" is only knowable once nothing else claimed the failure.
-        """
-        auth = None
-        if attempt.failed:
-            auth = await self._auth_decision(session, turn, attempt, self._failure_blob(attempt),
-                                             error_code=attempt.failure_code)
-        if auth is None and getattr(attempt.backend, "protocol_issues", {}).get("fatal_protocol_error"):
+        """Settle hard stops before selecting any recovery budget."""
+        # Credential rejection is a separate effect even if protocol ownership
+        # failure must determine the outcome of the original request.
+        auth = await self._auth_decision(session, turn, attempt) if attempt.failed else None
+        issues = attempt.backend.protocol_issues
+        if issues.get("fatal_protocol_error"):
             collection = getattr(attempt.backend, "collection_error", None)
             detail = attempt.backend.format_diagnostic((collection.content,)) if collection and collection.content else None
             return _Decision.stop({"code": "protocol_failed", "message":
@@ -1574,51 +1564,40 @@ class TurnsMixin(SessionManagerBase):
                  if attempt.result is not None and not attempt.result.is_error else
                  "Backend protocol ownership could not be established; execution stopped.")
                 + (f" {detail}" if detail else "")})
-        if (session.fork_needs_replay and getattr(attempt.backend, "input_may_have_run", True)
-                and (attempt.failed or attempt.timeout is not None)):
-            return auth or _Decision.stop({"code": "replay_installation_unknown", "message":
-                "History replay installation is unknown; inspect this original input and existing effects "
-                "before continuing. Automatic recovery was stopped."})
-        decision = await self._timeout_decision(session, turn, attempt)
-        if decision is not None:
-            return decision
-
-        if turn.operation == "compact":
-            # Preserve the common deadline decision above, while refusing every
-            # message continuation/replay path for this original maintenance.
-            return auth or _Decision.stop({"code": "compact_unconfirmed"}
-                if attempt.backend.compact_result.unconfirmed else {})
-
         if auth is not None:
             return auth
+        if attempt.failed and attempt.failure == "refused":
+            return self._preparation_stop(attempt) if attempt.preparation_failed else _Decision.stop()
+        if session.fork_needs_replay and attempt.backend.input_may_have_run:
+            return _Decision.stop({"code": "replay_installation_unknown", "message":
+                "History replay installation is unknown; inspect this original input and existing effects "
+                "before continuing. Automatic recovery was stopped."})
+        if turn.operation == "compact":
+            # Maintenance observes deadlines but never sends a chat continuation.
+            return await self._timeout_decision(session, turn, attempt) or _Decision.stop({"code": "compact_unconfirmed"}
+                if attempt.backend.compact_result.unconfirmed else {})
 
         from .mcp_questions import resolved_input_gap
-        if getattr(attempt.backend, "protocol_issues", None) and (
-                attempt.failed or getattr(getattr(attempt.backend, "profile", None), "native_input_transport", None)):
+        if issues and (attempt.failed or attempt.timeout is not None or attempt.backend.profile.native_input_transport):
             if not turn.settlement.protocol_issues and resolved_input_gap(attempt):
                 return _Decision.stop({"code": "input_cancelled_recording_gap"})
             return _Decision.stop({"code": "protocol_incomplete"})
 
-        if attempt.failed:
-            blob = self._failure_blob(attempt)
-            if attempt.preparation_failed:
-                decision = await self._stale_session_decision(session, turn, attempt, blob)
-                if decision is not None:
-                    return decision
-                decision = await self._transient_decision(session, turn, attempt, blob, error_code=attempt.failure_code)
-                if decision is not None:
-                    return decision
-                return _Decision.stop({"code": "preparation_failed", **({"message": safe_diagnostic(attempt.failure_message)}
-                    if attempt.backend.profile.report_preparation_detail and attempt.failure_message else {})})
-            decision = await self._stale_session_decision(session, turn, attempt, blob)
+        decision = await self._timeout_decision(session, turn, attempt)
+        if decision is not None:
+            return decision
+        if (not attempt.failed or turn.settlement.interruption_cause is not None
+                or turn.settlement.overall_expired_at(time.monotonic())):
+            return _Decision.stop()
+        if not turn.harness.profile.retry_unwritten_transient_only:
+            decision = await self._stale_session_decision(session, turn, attempt)
             if decision is not None:
                 return decision
-            decision = await self._transient_decision(
-                session, turn, attempt, blob, error_code=attempt.failure_code,
-            )
-            if decision is not None:
-                return decision
-
+        decision = await self._transient_decision(session, turn, attempt)
+        if decision is not None:
+            return decision
+        if attempt.preparation_failed:
+            return self._preparation_stop(attempt)
         return await self._premature_exit_decision(session, turn, attempt)
 
     async def _load_agent(self, session: Session) -> dict[str, Any] | None:
@@ -1771,6 +1750,7 @@ class TurnsMixin(SessionManagerBase):
             user_id=session.user_id,
             wiki_task_id=session._run.wiki_task_id,
             wiki_mode=session._run.wiki_mode,
+            question_target=session.question_target,
             work_id=session._run.work_id,
             system_prompt=system_prompt,
             turn_instructions=knowledge_instructions,

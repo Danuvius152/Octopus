@@ -786,7 +786,8 @@ async def test_events_after_a_turn_reach_the_session(held_subagent_transport):
     env.emit_late([
         {"type": "system", "subtype": "task_notification", "task_id": TASK_ID,
          "tool_use_id": TOOL_USE_ID, "status": "completed", "summary": "2 files"},
-        {"type": "assistant", "message": {"content": [{"type": "text", "text": body}]}},
+        {"type": "assistant", "message": {"content": [
+            {"type": "thinking", "thinking": "Private late reasoning"}, {"type": "text", "text": body}]}},
     ])
     await asyncio.wait_for(delivered.wait(), 3)
     kinds = [message["type"] for message in env.owner_events]
@@ -795,6 +796,10 @@ async def test_events_after_a_turn_reach_the_session(held_subagent_transport):
     # The report is persisted, so it's still there after a reload — unlike
     # the progress that produced it.
     detail = (await env.client.get(f"/api/sessions/{env.session.id}")).json()
+    hidden, = [row for row in detail["messages"] if row["type"] == "thinking"]
+    proof, = [event for event in env.owner_events if event["type"] == "hidden_record"]
+    assert proof["seq"] == hidden["seq"] and proof["record_type"] == "thinking"
+    assert "Private late reasoning" not in json.dumps(proof)
     assert any(
         m["type"] == "text" and "background agent found 2 files" in (m["content"] or "")
         for m in detail["messages"]

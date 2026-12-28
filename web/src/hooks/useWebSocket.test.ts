@@ -7,6 +7,76 @@ import { handleWsMessage, shouldApplyWsEvent, useWebSocket } from "./useWebSocke
 import { useSessionStore, type Agent, type Application, type SessionInfo } from "../stores/sessionStore";
 import { applyTranscript } from "../lib/transcript";
 import { sessions as sessionList } from "../lib/sessionList";
+import projections from "../lib/browserProjectionReplay.json";
+
+it("keeps the selected chat's live tail across its first snapshot and rejects a withdrawn window", () => {
+  const { event } = projections.thinking;
+  const state = useSessionStore.getState;
+  useSessionStore.setState(useSessionStore.getInitialState(), true);
+  try {
+    state().setActiveSessionId("s");
+    handleWsMessage(event);
+    handleWsMessage({ type: "assistant_text", session_id: "s", seq: 2, content: "Later" });
+    applyTranscript("s", { messages: [{ role: "assistant", type: "text", seq: 0, content: "Earlier" }],
+      next_message_seq: 1, oldest_loaded_seq: 0, has_more_messages: false });
+    expect(state().messages.s.map(row => row.seq)).toEqual([0, 1, 2]);
+    expect([state().lastAppliedSeq.s, state().oldestSeq.s, state().hasMoreMessages.s]).toEqual([0, 0, false]);
+    handleWsMessage({ type: "question_request", session_id: "s", seq: 1, question_id: "q",
+      request_id: "r", attempt_id: "a", questions: [{ question: "Choose" }] });
+    handleWsMessage(event);
+    expect(state().messages.s[1].type).toBe("question_request");
+    expect(state().pendingQuestions.s.map(q => q.question_id)).toEqual(["q"]);
+    state().setMessages("s", []);
+    handleWsMessage({ ...event, seq: 3 });
+    expect(state().messages.s).toEqual([]);
+  } finally {
+    useSessionStore.setState(useSessionStore.getInitialState(), true);
+  }
+});
+
+it("fills just the late hidden position in the current window and yields to visible records", () => {
+  const state = useSessionStore.getState;
+  const { event } = projections.thinking;
+  const session_id = event.session_id;
+  const proof = { ...event, seq: 6536 };
+  const text = (seq: number) => ({ type: "assistant_text", session_id, seq, content: "Visible" });
+  const source = { socket: {}, accountGeneration: state().accountGeneration };
+  sessionList.connect(source);
+  try {
+    useSessionStore.setState({ activeSessionId: session_id });
+    applyTranscript(session_id, { messages: [{ role: "assistant", type: "text", seq: 6534, content: "Earlier" }],
+      next_message_seq: 6535, oldest_loaded_seq: 6534, has_more_messages: true });
+    const window = state().messageWindows.s;
+    handleWsMessage(text(6537), source);
+    const before = state();
+    handleWsMessage(proof, { ...source, socket: {} });
+    handleWsMessage(proof, { ...source, accountGeneration: source.accountGeneration - 1 });
+    handleWsMessage({ ...proof, session_id: "unknown" }, source);
+    handleWsMessage({ ...proof, seq: 6533 }, source);
+    handleWsMessage({ ...proof, seq: 9000, record_type: "result" }, source);
+    handleWsMessage({ ...proof, seq: 6537 }, source);
+    expect(state()).toBe(before);
+    handleWsMessage(proof, source);
+    const filled = state();
+    expect(filled.messages.s.map(row => row.seq)).toEqual([6534, 6536, 6537]);
+    expect(filled.messages.s[1]).toMatchObject({ type: "thinking", role: "assistant", body_state: "inline" });
+    expect(filled.messageWindows.s).toBe(window);
+    expect([filled.oldestSeq.s, filled.lastAppliedSeq.s, filled.hasMoreMessages.s]).toEqual([6534, 6534, true]);
+    handleWsMessage(proof, source);
+    expect(state()).toBe(filled);
+    handleWsMessage(text(6536), source);
+    handleWsMessage(text(9000), source);
+    expect(state().messages.s.map(row => row.content)).toEqual(["Earlier", "Visible", "Visible", "Visible"]);
+    applyTranscript(session_id, { messages: [{ role: "assistant", type: "text", seq: 9100, content: "New" }],
+      next_message_seq: 9101, oldest_loaded_seq: 9100, has_more_messages: true });
+    expect(state().messageWindows.s).not.toBe(window);
+    handleWsMessage({ ...proof, seq: 6535 }, source);
+    expect(state().messages.s.map(row => row.seq)).toEqual([9100]);
+  } finally {
+    sessionList.disconnect(source);
+    useSessionStore.setState(useSessionStore.getInitialState(), true);
+  }
+});
 
 it("merges an unseen delayed steer before a higher sequence without repeating either row", () => {
   useSessionStore.setState({ messages: {}, lastAppliedSeq: {}, streamingText: {}, streamingItems: {} });
@@ -459,6 +529,8 @@ describe("agent and application events", () => {
     ...o,
   });
   const appRow = (o: Partial<Application> = {}): Application => ({
+    writer_exit_unconfirmed: false,
+    latest_build: { state: "unknown", request_id: null, error: null },
     id: "a1",
     name: "Tracker",
     status: "building",
@@ -545,22 +617,42 @@ describe("agent and application events", () => {
     expect(useSessionStore.getState().applications).toEqual([appRow()]);
   });
 
-  it("a build failing out of sight is remembered until opened", () => {
-    useSessionStore.setState({ applications: [appRow()] });
-    handleWsMessage({
-      type: "application_updated",
-      application: appRow({ status: "failed" }),
+  it("a build failing out of sight is remembered once confirmed until opened", async () => {
+    const failed = appRow({ status: "failed", error: "boom" });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/applications/a1")) return Response.json(failed);
+      return Response.json([failed]);
     });
-    expect(useSessionStore.getState().unseenFailedApplications).toEqual(["a1"]);
-    // Still failed on the next event: noted once, not twice.
-    handleWsMessage({
-      type: "application_updated",
-      application: appRow({ status: "failed", name: "Renamed" }),
-    });
-    expect(useSessionStore.getState().unseenFailedApplications).toEqual(["a1"]);
+    try {
+      useSessionStore.setState({ token: "test-token" });
+      useSessionStore.setState({
+        applications: [appRow()],
+        applicationReads: {
+          live: { loaded: true, loading: false, stale: false, error: null },
+          archived: { loaded: false, loading: false, stale: false, error: null },
+        },
+      });
+      handleWsMessage({
+        type: "application_updated",
+        application: failed,
+      });
+      await vi.waitFor(() => {
+        expect(useSessionStore.getState().unseenFailedApplications).toEqual(["a1"]);
+      });
+      // Still failed on the next confirmed update: noted once, not twice.
+      handleWsMessage({
+        type: "application_updated",
+        application: appRow({ status: "failed", name: "Renamed", error: "boom" }),
+      });
+      await Promise.resolve();
+      expect(useSessionStore.getState().unseenFailedApplications).toEqual(["a1"]);
 
-    useSessionStore.getState().openApplication("a1");
-    expect(useSessionStore.getState().unseenFailedApplications).toEqual([]);
+      useSessionStore.getState().openApplication("a1");
+      expect(useSessionStore.getState().unseenFailedApplications).toEqual([]);
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 
   it("a failure you're watching isn't 'unseen'", () => {

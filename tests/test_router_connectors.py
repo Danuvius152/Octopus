@@ -525,7 +525,7 @@ async def test_custom_http_mcp_uses_each_owned_installations_definition_concurre
 
     from server.config import settings
     from server.connectors.base import ConnectorInstallation
-    from server.harness.assembly import _http_entries
+    from server.harness.assembly import select_mcp_servers
     from server.mcp_identity import mint
     from tests.callback_api import start_callback_api
 
@@ -586,9 +586,9 @@ async def test_custom_http_mcp_uses_each_owned_installations_definition_concurre
         assert sorted(destinations) == sorted(expected)
         # Standalone diagnostics cannot read a token or contact its provider
         # even with an owned account and an installation claim.
-        stolen = _http_entries([], [(await manager.get(installations[0]["kind"]), ConnectorInstallation(
+        stolen = select_mcp_servers([], [(await manager.get(installations[0]["kind"]), ConnectorInstallation(
             id=installations[0]["id"], kind=installations[0]["kind"], label="other",
-        ))], "other-session", other["id"])[0]
+        ))], {}, "other-session", other["id"]).entries[0]
         assert "requires an active Run" in await call(stolen)
         assert len(destinations) == 2
     finally:

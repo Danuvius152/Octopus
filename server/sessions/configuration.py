@@ -123,15 +123,15 @@ class ConfigurationMixin(SessionManagerBase):
         """Recheck that an independent request can still start on its original session."""
         if self.get_session(session.id, session.user_id) is not session:
             raise SessionConfigurationError("Session not found", 404)
-        if session._archive_reservation is not None or self.session_owner_failed(session.id):
+        if session._archive_reservation is not None:
             raise SessionOwnerUnavailable("Session owner is unavailable; retained input requires review")
+        owner = self._session_owners.get(id(session))
+        if owner is not None:
+            owner.require_available()
         if self._admission_closed or session._admission_closed or self.session_deleting(session.id):
             raise SessionConfigurationError("Session admission is closed", 409)
         if session.agent_id is not None and session.agent_id in self._closed_agents:
             raise SessionConfigurationError("Agent admission is closed", 409)
-        owner = self._session_owners.get(id(session))
-        if owner is not None:
-            owner.require_available()
 
     async def capture_request_configuration(
         self, context: Session, *, tools: ToolGrant | None = None,
@@ -140,7 +140,7 @@ class ConfigurationMixin(SessionManagerBase):
         defaults = self.get_session(context.id, context.user_id)
         if defaults is None:
             raise SessionConfigurationError("Session not found", 404)
-        if defaults._archive_reservation is not None or self.session_owner_failed(defaults.id):
+        if defaults._archive_reservation is not None:
             raise SessionOwnerUnavailable("Session owner is unavailable; retained input requires review")
         owner = self._session_owners.get(id(defaults))
         if owner is not None:

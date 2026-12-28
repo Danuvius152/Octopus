@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -11,6 +13,8 @@ from ..models import NativeSource, RuntimeMetadata
 from ..runtime_output_capture import CapturedText
 from .codex_items import ItemObservation
 from .events import MAX_SUBAGENT_STEPS, HarnessEvent, SubagentUpdate
+
+logger = logging.getLogger(__name__)
 
 # A thread path repeats on every turn's status rows. The creation item
 # retains the full original for audit, including the omitted middle.
@@ -50,6 +54,10 @@ class _Work:
     source: NativeSource
     parent_turn: str | None = None
     waits: _Waits = field(default_factory=_Waits)
+    # Even a direct terminal that confirms the wait owns the final status.
+    # Keep only a digest of its optional provider error for replay checks.
+    direct_error_digest: bytes | None = None
+    conflict_reported: bool = False
     # Last thread labels included in this turn's own observation.
     label_version: int = 0
 
@@ -380,10 +388,22 @@ class CodexNativeOutput:
             # A terminal may be the first evidence of a child turn. Validate
             # it before consuming pending work or admitting rollout responses.
             status = turn.get("status", "")
-            if method == "turn/completed" and status not in {"completed", "failed", "interrupted"}:
-                raise ValueError("Unknown native child terminal status")
             key = thread, identifier
             work = self._work.get(key)
+            error = turn.get("error")
+            if method == "turn/completed":
+                digest = hashlib.sha256(json.dumps(error, sort_keys=True).encode()).digest()
+                if work and work.direct_error_digest is not None:
+                    if not work.conflict_reported and (work.update.status != status or work.direct_error_digest != digest):
+                        work.conflict_reported = True
+                        logger.warning("Ignored conflicting native child terminal")
+                    return []
+                if status not in {"completed", "failed", "interrupted"}:
+                    raise ValueError("Unknown native child terminal status")
+                if error is not None and (not isinstance(error, dict) or not isinstance(error.get("message"), str)):
+                    raise ValueError("Malformed native child error")
+            elif work is not None:
+                return []
             new_turn = work is None
             if work is None:
                 work = self._pending.pop(thread, None)
@@ -402,6 +422,10 @@ class CodexNativeOutput:
                 self._first.setdefault(thread, work)
                 self._current[thread] = work
             if method == "turn/completed":
+                work.direct_error_digest = digest
+                if error:
+                    events.append(HarnessEvent(type="error", content=error["message"], error_code="native_child_error",
+                        error_details=error, runtime_metadata=self.metadata(work.source)))
                 if work.update.status != status:
                     reason = interrupt_reason if status == "interrupted" else None
                     work.update = replace(work.update, status=status, stop_reason=reason)

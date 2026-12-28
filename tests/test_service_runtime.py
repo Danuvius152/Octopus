@@ -936,3 +936,189 @@ def test_service_setup_does_not_claim_a_vault_from_invalid_registration(tmp_path
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "development-provider-home"))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "development-claude-home"))
     assert registry.configure(None, vault, "other-curator")["root"] == str(vault)
+
+
+@pytest.mark.parametrize("path", ["main.db.runtime", "main.db.runtime/coverage.json"])
+def test_writer_runtime_cannot_overlap_an_installation_resource(tmp_path, path):
+    from server.service_installation import (
+        InstallationError,
+        InstallationOwner,
+        configure_service,
+    )
+
+    config, _ = installation_settings(tmp_path)
+    runtime = tmp_path / "main.db.runtime"
+    runtime.mkdir()
+    existing = runtime / "coverage.json"
+    existing.write_text("another resource")
+    config.master_key_file = str(tmp_path / path)
+    owner = InstallationOwner(config)
+    try:
+        with pytest.raises(InstallationError, match="writer runtime"):
+            owner.acquire()
+    finally:
+        owner.close()
+    with pytest.raises(InstallationError, match="writer runtime"):
+        configure_service(config, unit="octopus-test.service", manager="user")
+    assert existing.read_text() == "another resource"
+    assert list(runtime.iterdir()) == [existing]
+
+
+def test_old_managed_profile_claims_writer_directory_before_first_recovery(tmp_path, monkeypatch):
+    from server import service_installation as installation
+
+    config, _ = installation_settings(tmp_path)
+    profile = installation.configure_service(config, unit="octopus-test.service", manager="user")
+    runtime = Path(profile.paths.pop("writer_runtime"))
+    marker = runtime / ".octopus-installation"
+    target = installation.profile_path(config)
+    target.write_text(profile.model_dump_json())
+    marker.unlink()
+    monkeypatch.setattr(installation, "_verify_service", lambda profile: None)
+    owner = installation.InstallationOwner(config)
+    try:
+        owner.acquire()
+        assert marker.read_text().strip() == str(target)
+    finally:
+        owner.close()
+    other, _ = installation_settings(tmp_path / "other")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "other-codex"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "other-claude"))
+    other.attachments_dir = str(runtime / "apps")
+    with pytest.raises(installation.InstallationError, match="another managed installation"):
+        installation.InstallationOwner(other).acquire()
+
+
+def test_managed_unit_cannot_save_writer_confirmation(tmp_path, monkeypatch):
+    from server import cli, config, main
+    from server.service_installation import configure_service
+
+    isolated, _ = installation_settings(tmp_path)
+    configure_service(isolated, unit="octopus-test.service", manager="user")
+    monkeypatch.setattr(config, "settings", isolated)
+    monkeypatch.setattr(main, "run", lambda: pytest.fail("unit accepted persistent confirmation"))
+    args = cli.build_parser().parse_args(["serve", "--service-process", "--confirm-app-writers-exited", "legacy"])
+    with pytest.raises(SystemExit) as error:
+        cli.do_serve(args)
+    assert error.value.code == 78
+
+
+@pytest.mark.parametrize("operation", ["setup", "standalone", "upgrade", "register"])
+def test_vault_and_writer_runtime_cannot_claim_each_other(tmp_path, monkeypatch, operation):
+    from server import service_installation as installation
+
+    config, _ = installation_settings(tmp_path)
+    runtime = tmp_path / "main.db.runtime"
+    if operation == "upgrade":
+        profile = installation.configure_service(config, unit="octopus-test.service", manager="user")
+        profile.paths.pop("writer_runtime")
+        installation.profile_path(config).write_text(profile.model_dump_json())
+        (runtime / ".octopus-installation").unlink()
+        monkeypatch.setattr(installation, "_verify_service", lambda profile: None)
+    runtime.mkdir(exist_ok=True)
+    saved = runtime / "coverage.json"
+    saved.write_text("original vault file")
+    state = Path(config.wiki_dir)
+    state.mkdir(exist_ok=True)
+    if operation != "register":
+        (state / "config.json").write_text(json.dumps({
+            "root": str(runtime), "curator_agent_id": "curator",
+            "vault_id": "00000000-0000-0000-0000-000000000001",
+            "registration_protocol": 1, "registration_generation": "00000000000000000000000000000002",
+        }))
+    owner = installation.InstallationOwner(config)
+    try:
+        with pytest.raises(installation.InstallationError, match="writer runtime"):
+            if operation == "register":
+                installation.guard_vault(config, runtime, state, bind=True)
+            elif operation == "setup":
+                installation.configure_service(config, unit="octopus-test.service", manager="user")
+            else:
+                owner.acquire()
+    finally:
+        owner.close()
+    assert list(runtime.iterdir()) == [saved]
+    assert saved.read_text() == "original vault file"
+
+
+def test_old_profile_cannot_claim_a_vault_registered_after_discovery(tmp_path, monkeypatch):
+    from server import service_installation as installation
+
+    managed, _ = installation_settings(tmp_path / "managed")
+    other, _ = installation_settings(tmp_path / "standalone")
+    profile = installation.configure_service(managed, unit="octopus-test.service", manager="user")
+    runtime = Path(profile.paths.pop("writer_runtime"))
+    installation.profile_path(managed).write_text(profile.model_dump_json())
+    marker = runtime / ".octopus-installation"
+    marker.unlink()
+    original = runtime / "coverage.json"
+    original.write_text("vault body")
+    state = Path(other.wiki_dir)
+    state.mkdir()
+
+    def register_between_scan_and_claim(_profile):
+        with monkeypatch.context() as env:
+            env.setenv("CODEX_HOME", str(tmp_path / "other-codex"))
+            env.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "other-claude"))
+            installation.guard_vault(other, runtime, state, bind=True)
+        assert not marker.exists()
+
+    monkeypatch.setattr(installation, "_verify_service", register_between_scan_and_claim)
+    owner = installation.InstallationOwner(managed)
+    try:
+        with pytest.raises(installation.InstallationError, match="writer runtime.*Wiki vault"):
+            owner.acquire()
+    finally:
+        owner.close()
+    assert (runtime / ".octopus-vault").read_text().strip() == str(state)
+    assert not marker.exists()
+    assert original.read_text() == "vault body"
+
+
+@pytest.mark.parametrize("location", ["root", "ancestor", "descendant"])
+def test_standalone_reserves_writer_runtime_until_close(tmp_path, location):
+    from server import service_installation as installation
+
+    config, _ = installation_settings(tmp_path / "first")
+    other, _ = installation_settings(tmp_path / "second")
+    state = Path(other.wiki_dir)
+    state.mkdir()
+    runtime = Path(config.db_path + ".runtime")
+    sibling = runtime.parent / "unrelated"
+    sibling.mkdir()
+    if location != "root":
+        runtime.mkdir()
+    original = runtime / "coverage.json"
+    if location == "ancestor":
+        original.write_text("original evidence")
+    with closing(installation.InstallationOwner(config)) as owner:
+        owner.acquire()
+        # A competing registration occurs after discovery and before recovery.
+        runtime.mkdir(exist_ok=True)
+        root = {"root": runtime, "ancestor": runtime.parent, "descendant": runtime / "bg"}[location]
+        root.mkdir(exist_ok=True)
+        with pytest.raises(installation.InstallationError, match="overlapping resource claim"):
+            installation.guard_vault(other, root, state, bind=True)
+        assert not (root / ".octopus-vault").exists()
+        if location == "ancestor":
+            assert original.read_text() == "original evidence"
+        else:
+            assert not original.exists()
+            installation.guard_vault(other, sibling, state, bind=True)
+    installation.guard_vault(other, root, state, bind=True)
+    assert (root / ".octopus-vault").read_text().strip() == str(state)
+    with closing(installation.InstallationOwner(config)) as successor:
+        with pytest.raises(installation.InstallationError, match="writer runtime"):
+            successor.acquire()
+
+
+def test_standalone_writer_claim_allows_independent_installation_with_missing_sibling_roots(tmp_path, monkeypatch):
+    from server.service_installation import InstallationOwner
+
+    first, _ = installation_settings(tmp_path / "first")
+    second, _ = installation_settings(tmp_path / "second")
+    with closing(InstallationOwner(first)) as a, closing(InstallationOwner(second)) as b:
+        for name, owner in (("first", a), ("second", b)):
+            monkeypatch.setenv("CODEX_HOME", str(tmp_path / f"{name}-codex"))
+            monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / f"{name}-claude"))
+            owner.acquire()

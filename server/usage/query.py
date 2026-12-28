@@ -24,8 +24,8 @@ BACKENDS = (BackendKind.codex, BackendKind.claude_code, BackendKind.antigravity_
 _COLUMNS = ", ".join(field.name for field in fields(UsageObservation))
 _PRICING_REASONS = {
     "missing_model": "Model not recorded",
-    "unknown_model": "No published price for this model",
-    "unsupported_tier": "No price for this service tier",
+    "unknown_model": "Model absent from the local price catalog at collection time",
+    "unsupported_tier": "Service tier absent from the local price catalog at collection time",
     "missing_counts": "Missing token breakdown",
     "missing_write_split": "Cache write durations not recorded",
     "unsupported_writes": "No applicable cache write price",
@@ -221,6 +221,9 @@ class _Aggregate:
             coverage.priced += 1
             if row.pricing_status == "standard_estimate":
                 self.sums["standard"] += cost
+        elif row.unpriced_reason == "unsupported_tier" and unit == "model_item" and row.service_tier is None:
+            # Claude also records this reason before pricing when the main loop cannot be matched to a model.
+            self.unpriced.add("Could not determine which model used the service tier")
         else:
             self.unpriced.add(_PRICING_REASONS.get(row.unpriced_reason or "", "No applicable price or breakdown"))
 

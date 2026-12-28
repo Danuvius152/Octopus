@@ -14,6 +14,14 @@ import { applicationUrl } from "../api/applications";
 import { selectSession } from "../lib/selectSession";
 import { applications as applicationList } from "../lib/applicationList";
 import { applicationDraft } from "../lib/applicationDrafts";
+import {
+  applicationDiagnostics,
+  applicationStatusMeta,
+  hasBuildAlert,
+  isCommittedTerminal,
+  latestBuild,
+  writerExitMessage,
+} from "../lib/applicationFeedback";
 import { isImeComposing } from "../lib/composerKeys";
 import { useSessionStore } from "../stores/sessionStore";
 import { PageHeader } from "./PageHeader";
@@ -79,18 +87,28 @@ function ApplicationPane({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const dialog = useRef<symbol | null>(null);
   useEffect(() => () => { dialog.current = null; }, []);
   const closeIterate = () => { dialog.current = null; setIterateOpen(false); };
-  // Manual reload and a fresh build timestamp both change the iframe URL.
+  // Manual reload, a fresh build timestamp, and building -> ready transitions
+  // all change the iframe URL so newly written files are never stale.
   const [nonce, setNonce] = useState(0);
+  const [prevStatus, setPrevStatus] = useState(app?.status);
   const lastBuiltAt = app?.last_built_at ?? null;
+  let effectiveNonce = nonce;
+  if (app && app.status !== prevStatus) {
+    setPrevStatus(app.status);
+    if (prevStatus === "building" && app.status === "ready") {
+      effectiveNonce = nonce + 1;
+      setNonce(effectiveNonce);
+    }
+  }
 
   const src = useMemo(
-    () => (app ? applicationUrl(app.id, `${lastBuiltAt ?? ""}:${nonce}`) : ""),
-    [app, lastBuiltAt, nonce]
+    () => (app ? applicationUrl(app.id, `${lastBuiltAt ?? ""}:${effectiveNonce}`) : ""),
+    [app, lastBuiltAt, effectiveNonce]
   );
   // Keep the current document if a metadata change makes its entrypoint
   // unavailable. Reload, build admission and deletion end that presentation.
   const [openedFrame, setOpenedFrame] = useState<string | null>(null);
-  const showFrame = app && !app.deletion &&
+  const showFrame = app && !app.deletion && !app.writer_exit_unconfirmed &&
     (app.status === "ready" || (app.status === "failed" && openedFrame === src));
   const frameSrc = showFrame ? src : null;
   if (frameSrc !== openedFrame) setOpenedFrame(frameSrc);
@@ -119,41 +137,34 @@ function ApplicationPane({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   };
 
   const askForChanges = async () => {
+    if (app.writer_exit_unconfirmed) return;
     const originalDialog = dialog.current;
     if (await draft.build() && originalDialog && dialog.current === originalDialog) closeIterate();
   };
 
+  const statusMeta = applicationStatusMeta(app, agent?.name);
+  const diagnostics = applicationDiagnostics(app);
+  const build = latestBuild(app);
+  const showNonBlockingAlert = Boolean(frameSrc && hasBuildAlert(app));
   const statusBadge = (
     <span
       className={`app-status-badge app-status-${app.status} pill ${
-        app.status === "building"
+        statusMeta.tone === "building"
           ? "pill-neutral text-primary"
-          : app.status === "failed"
+          : statusMeta.tone === "warn"
           ? "pill-warn"
           : "pill-success"
       }`}
     >
       <span
-        className={`dot ${app.status === "building" ? "animate-pulse" : ""}`}
+        className={`dot ${statusMeta.tone === "building" ? "animate-pulse" : ""}`}
       />
       {/* Two labels, one shown at a time (mobile.md §4). A phone header has
         * room for the app's name OR "Built by Octo", and the name is what
         * you came for — but "Building" still has to be legible, so the short
         * form says the state rather than dropping it. */}
-      <span className="app-status-label">
-        {app.status === "building"
-          ? "Building"
-          : app.status === "failed"
-          ? "Build failed"
-          : `Built by ${agent?.name ?? "an agent"}`}
-      </span>
-      <span className="app-status-label-short">
-        {app.status === "building"
-          ? "Building"
-          : app.status === "failed"
-          ? "Failed"
-          : "Ready"}
-      </span>
+      <span className="app-status-label">{statusMeta.label}</span>
+      <span className="app-status-label-short">{statusMeta.shortLabel}</span>
     </span>
   );
 
@@ -173,12 +184,13 @@ function ApplicationPane({ onToggleSidebar }: { onToggleSidebar: () => void }) {
               onClick={() => setNonce((n) => n + 1)}
               title="Reload the app"
               aria-label="Reload the app"
+              disabled={app.writer_exit_unconfirmed}
             >
               <IconRefresh size={16} />
             </button>
             <a
               className="btn-application-open-tab inline-flex size-8 items-center justify-center rounded-lg text-gray-700 transition-colors hover:bg-gray-100 hover:text-gray-950"
-              href={applicationUrl(app.id)}
+              href={app.writer_exit_unconfirmed ? undefined : applicationUrl(app.id)}
               target="_blank"
               rel="noreferrer"
               title="Open in a new tab"
@@ -191,7 +203,7 @@ function ApplicationPane({ onToggleSidebar }: { onToggleSidebar: () => void }) {
               onClick={archive}
               title="Archive this application"
               aria-label="Archive this application"
-              disabled={busy}
+              disabled={busy || app.writer_exit_unconfirmed}
             >
               <IconArchive size={16} />
             </button>
@@ -235,6 +247,7 @@ function ApplicationPane({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                   variant="outline"
                   size="sm"
                   className="btn-application-iterate"
+                  disabled={app.writer_exit_unconfirmed}
                   onClick={() => {
                     dialog.current = iterateOpen ? null : Symbol();
                     setIterateOpen(!iterateOpen);
@@ -279,7 +292,7 @@ function ApplicationPane({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                   className="btn-application-request"
                   size="sm"
                   onClick={askForChanges}
-                  disabled={busy || !request.trim()}
+                  disabled={busy || !request.trim() || app.writer_exit_unconfirmed}
                   title="Send the change request"
                   aria-label="Send the change request"
                 >
@@ -302,16 +315,23 @@ function ApplicationPane({ onToggleSidebar }: { onToggleSidebar: () => void }) {
       </div>}
 
       <div className="application-frame-wrap flex flex-col flex-1 min-h-0 bg-background relative">
-        {frameSrc && app.status === "failed" && (
+        {showNonBlockingAlert && (
           <p role="alert" className="px-3 py-2 text-xs text-destructive">
-            {app.error || `${app.entrypoint} is missing.`}
+            {diagnostics.map((item) => item.text).join(" · ") || `${app.entrypoint} is missing.`}
+            {app.status === "ready" ? " Showing the current saved files; changes may be partial." : ""}
           </p>
         )}
         {app.deletion ? (
           <div className="p-6 space-y-3" role="alert">
             <p>Application deletion is unfinished.</p>
             <p className="text-sm text-muted-foreground">{app.deletion.error || "Stopping work and cleaning up files…"}</p>
-            <Button disabled={busy} onClick={() => void draft.remove(app.deletion!.keep_files)}>Retry deletion</Button>
+            {app.writer_exit_unconfirmed ? <p>{writerExitMessage(app)}</p> :
+              <Button disabled={busy} onClick={() => void draft.remove(app.deletion!.keep_files)}>Retry deletion</Button>}
+          </div>
+        ) : app.writer_exit_unconfirmed ? (
+          <div role="alert" className="p-6 space-y-3">
+            <p className="max-w-xl text-sm break-words">{writerExitMessage(app)}</p>
+            {app.session_id && <Button variant="outline" onClick={openBuildSession}>View build session</Button>}
           </div>
         ) : frameSrc ? (
           <iframe
@@ -329,11 +349,14 @@ function ApplicationPane({ onToggleSidebar }: { onToggleSidebar: () => void }) {
           <div className="application-building absolute inset-0 flex flex-col items-center justify-center gap-3 text-center px-6">
             <span className="inline-block size-6 rounded-full border-2 border-primary/30 border-t-primary animate-spin" />
             <p className="text-sm font-medium text-foreground">
-              {agent ? `${agent.name} is building ${app.name}…` : "Building…"}
+              {isCommittedTerminal(build.state)
+                ? `Finishing ${app.name} (${build.state})…`
+                : agent ? `${agent.name} is building ${app.name}…` : "Building…"}
             </p>
             <p className="text-xs text-muted-foreground max-w-sm leading-relaxed">
-              It'll appear here the moment the entry page lands. You can watch
-              the work in the build session.
+              {isCommittedTerminal(build.state)
+                ? "The build finished and background work is still wrapping up before reopening."
+                : "It'll appear here the moment the entry page lands. You can watch the work in the build session."}
             </p>
             {app.session_id && (
               <Button
@@ -351,14 +374,16 @@ function ApplicationPane({ onToggleSidebar }: { onToggleSidebar: () => void }) {
           <div className="application-failed absolute inset-0 flex flex-col items-center justify-center gap-3 text-center px-6">
             <IconAlertTriangle size={22} className="text-destructive" />
             <p className="text-sm font-medium text-foreground">
-              This build didn't produce a page yet
+              {build.state === "succeeded"
+                ? "The latest build succeeded, but the page is unavailable"
+                : "The app can’t open right now"}
             </p>
             <p className="application-error text-xs text-muted-foreground max-w-md leading-relaxed">
-              {app.error || `${app.entrypoint} is missing.`}
+              {diagnostics.map((item) => item.text).join(" · ") || `${app.entrypoint} is missing.`}
             </p>
             <p className="text-xs text-muted-foreground">
               Ask for a fix from <strong className="font-semibold">Iterate</strong>{" "}
-              up top — it runs in the same session.
+              up top.
             </p>
           </div>
         )}

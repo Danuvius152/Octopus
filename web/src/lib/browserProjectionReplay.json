@@ -1061,6 +1061,60 @@
     },
     "prefix": []
   },
+  "thinking": {
+    "event": {
+      "record_type": "thinking",
+      "role": "assistant",
+      "seq": 1,
+      "session_id": "s",
+      "type": "hidden_record"
+    },
+    "message": {
+      "attachments": [],
+      "body_state": "inline",
+      "content": null,
+      "cost": null,
+      "created_at": null,
+      "detail_ref": null,
+      "identity_unavailable": false,
+      "is_error": null,
+      "role": "assistant",
+      "runtime_metadata": null,
+      "seq": 1,
+      "session_id": null,
+      "tool_input": null,
+      "tool_name": null,
+      "tool_use_id": null,
+      "type": "thinking"
+    }
+  },
+  "tool_progress": {
+    "event": {
+      "record_type": "tool_progress",
+      "role": "tool",
+      "seq": 2,
+      "session_id": "s",
+      "type": "hidden_record"
+    },
+    "message": {
+      "attachments": [],
+      "body_state": "inline",
+      "content": null,
+      "cost": null,
+      "created_at": null,
+      "detail_ref": null,
+      "identity_unavailable": false,
+      "is_error": null,
+      "role": "tool",
+      "runtime_metadata": null,
+      "seq": 2,
+      "session_id": null,
+      "tool_input": null,
+      "tool_name": null,
+      "tool_use_id": null,
+      "type": "tool_progress"
+    }
+  },
   "unavailable_question": {
     "event": {
       "detail_ref": "/api/sessions/sample-session/messages/0",

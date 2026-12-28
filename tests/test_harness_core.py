@@ -275,7 +275,7 @@ def test_callback_env_has_session_id_when_present():
 
 def test_select_mcp_servers_all_by_default():
     env = assembly.build_callback_env("s")
-    entries = assembly.select_mcp_servers(None, [], env)
+    entries = assembly.select_mcp_servers(None, [], env).entries
     assert [e.key for e in entries] == ["bg", "ask", "ask_agent", "schedule"]
     bg = next(e for e in entries if e.key == "bg")
     assert bg.env["OCTOPUS_SESSION_ID"] == "s"
@@ -286,7 +286,7 @@ def test_select_mcp_servers_all_by_default():
 
 def test_select_mcp_servers_subset():
     env = assembly.build_callback_env("s")
-    entries = assembly.select_mcp_servers(["ask"], [], env)
+    entries = assembly.select_mcp_servers(["ask"], [], env).entries
     assert [e.key for e in entries] == ["ask"]
 
 
@@ -295,7 +295,7 @@ def test_select_mcp_servers_silently_drops_unknown_legacy_names():
     # from before it became a client-only flow. Assembly should treat unknown
     # names as no-ops rather than failing, so old rows keep working.
     env = assembly.build_callback_env("s")
-    entries = assembly.select_mcp_servers(["viewer", "bg"], [], env)
+    entries = assembly.select_mcp_servers(["viewer", "bg"], [], env).entries
     assert [e.key for e in entries] == ["bg"]
 
 
@@ -308,7 +308,7 @@ def test_select_mcp_servers_merges_connectors():
             return {"command": "py", "args": ["-m", "x"], "env": {**callback_env, "OCTOPUS_INSTALLATION_ID": inst}}
 
     env = assembly.build_callback_env("s")
-    entries = assembly.select_mcp_servers(["bg"], [(_FakeConnector(), "abc123")], env)
+    entries = assembly.select_mcp_servers(["bg"], [(_FakeConnector(), "abc123")], env).entries
     assert [e.key for e in entries] == ["bg", "github_abc123"]
     assert entries[1].env["OCTOPUS_INSTALLATION_ID"] == "abc123"
 

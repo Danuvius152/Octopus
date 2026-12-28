@@ -1,7 +1,9 @@
 """Complete account transfer preserves unfinished application cleanup safely."""
 
+import asyncio
 import hashlib
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -12,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from server.app_writers import WriterHandle, writer_directory
 from server.applications import (
     ApplicationError,
     ApplicationManager,
@@ -21,11 +24,500 @@ from server.applications import (
 )
 from server.config import settings
 from server.database import Database
+from server.execution_identity import boot_identity
 from server.portability import export_account, import_account
-from server.service_installation import InstallationOwner
+from server.service_installation import (
+    InstallationError,
+    InstallationOwner,
+    guard_vault,
+)
 from server.sessions import SessionManager
 from tests.accounts import create_account
-from tests.test_service_runtime import installation_settings
+from tests.installation_settings import (
+    installation_settings,
+    main_table_rows,
+    seed_writer_coverage,
+)
+
+
+@pytest.fixture
+async def portable_app(tmp_path, monkeypatch):
+    home = tmp_path / "source"
+    config, _ = installation_settings(home)
+    for name, value in config.model_dump().items():
+        monkeypatch.setattr(settings, name, value)
+    database = Database(config.db_path)
+    await database.initialize()
+    manager = SessionManager()
+    applications = ApplicationManager()
+    try:
+        await applications.recover_startup(manager, database)
+        owner, _ = await create_account(database)
+        code = home / "project"
+        code.mkdir()
+        (code / "index.html").write_text("hello")
+        await database.save_application(app_id="demo", name="Demo", app_dir=str(code), status="ready",
+                                        created_at="time", updated_at="time", user_id=owner["id"])
+    finally:
+        applications.shutdown()
+        await manager.close_session_owners()
+        await database.close()
+    return config, owner["id"], code
+
+
+async def test_export_requires_backend_exit_before_discarding_handles(tmp_path, portable_app):
+    config, user, code = portable_app
+    archive = tmp_path / "copy.zip"
+    handle = WriterHandle.backend(runtime_dir_for(str(code)), "demo", "start", None)
+    before = main_table_rows(Path(config.db_path))
+    proc = await handle.spawn("/bin/sleep", "30")
+    try:
+        original = handle.path.read_bytes()
+        with pytest.raises(ValueError, match="demo.*exit"):
+            export_account(config, user, archive, home=code.parent)
+        assert not archive.exists()
+    finally:
+        proc.terminate()
+        await proc.wait()
+    export_account(config, user, archive, home=code.parent)
+    with zipfile.ZipFile(archive) as package:
+        assert not any(".runtime/" in name for name in json.loads(package.read("manifest.json"))["entries"])
+    assert handle.path.read_bytes() == original
+    assert main_table_rows(Path(config.db_path)) == before
+
+
+async def test_export_ignores_another_accounts_active_app_writer(tmp_path, portable_app):
+    config, user, code = portable_app
+    db = Database(config.db_path)
+    await db.initialize()
+    other = code.with_name("neighbor")
+    other.mkdir()
+    try:
+        neighbor, _ = await create_account(db, username="neighbor")
+        await db.save_application(app_id="neighbor", name="Neighbor", app_dir=str(other), status="ready",
+                                  created_at="time", updated_at="time", user_id=neighbor["id"])
+    finally:
+        await db.close()
+    archive = tmp_path / "copy.zip"
+    handle = WriterHandle.backend(runtime_dir_for(str(other)), "neighbor", "start", None)
+    proc = await handle.spawn("/bin/sleep", "30")
+    try:
+        export_account(config, user, archive, home=code.parent)
+        with zipfile.ZipFile(archive) as package:
+            assert set(json.loads(package.read("manifest.json"))["applications"]) == {"demo"}
+        assert handle.path.is_file() and proc.returncode is None
+    finally:
+        proc.terminate()
+        await proc.wait()
+
+
+@pytest.mark.parametrize("writer", ["input", "bg"])
+async def test_export_inspects_retained_writers_before_stripping_sessions(tmp_path, portable_app, writer):
+    config, user, code = portable_app
+    archive = tmp_path / "copy.zip"
+    runtime = Path(config.db_path + ".runtime")
+    directory = writer_directory(runtime, "demo", str(code))
+    db = Database(config.db_path)
+    await db.initialize()
+    try:
+        await db.save_session("old", "Old", str(code), "time", origin="application", user_id=user, app_id="demo")
+        await db.save_session("child", "Child", str(code), "time", origin="delegation", user_id=user,
+                              parent_session_id="old")
+        await db.update_session_field("old", archived=True)
+        if writer == "bg":
+            await db.create_bg_task("job", "child", "sleep", None, str(code), "time")
+            await db.update_bg_task("job", status="interrupted")
+            await db.set_application_deletion("demo", {"phase": "files", "keep_files": False, "error": "remaining"})
+            shutil.rmtree(code)
+    finally:
+        await db.close()
+    if writer == "bg":
+        proc = await WriterHandle(directory / "bg", "demo", "bg", "job").spawn("/bin/sleep", "30")
+    else:
+        proc = await asyncio.create_subprocess_exec("sleep", "30", start_new_session=True)
+    try:
+        with closing(sqlite3.connect(config.db_path)) as source, source:
+            source.execute(
+                "INSERT INTO client_submissions(session_id,client_id,payload_sha256,request_id,execution_state,"
+                "execution_generation,execution_boot,process_group,dismissed) "
+                "VALUES ('child','c','hash','request','unknown','original',?,?,1)",
+                (boot_identity(), proc.pid) if writer == "input" else ("00000000-0000-0000-0000-000000000001", None))
+        before = main_table_rows(Path(config.db_path))
+        with pytest.raises(ValueError, match="demo.*exit"):
+            export_account(config, user, archive, home=code.parent)
+        assert not archive.exists()
+    finally:
+        proc.terminate()
+        await proc.wait()
+    export_account(config, user, archive, home=code.parent)
+    assert main_table_rows(Path(config.db_path)) == before
+    assert not (directory / "blocked.json").exists()
+
+
+async def test_export_respects_legacy_barrier_and_reboot_without_mutating_evidence(tmp_path, portable_app):
+    config, user, code = portable_app
+    archive = tmp_path / "copy.zip"
+    runtime = Path(config.db_path + ".runtime")
+    (runtime / "coverage.json").unlink()
+    with pytest.raises(ValueError, match="demo.*exit"):
+        export_account(config, user, archive, home=code.parent)
+    db = Database(config.db_path)
+    await db.initialize()
+    apps = ApplicationManager()
+    manager = SessionManager()
+    try:
+        await apps.recover_startup(manager, db)
+    finally:
+        apps.shutdown()
+        await manager.close_session_owners()
+        await db.close()
+    marker = writer_directory(runtime, "demo", str(code)) / "blocked.json"
+    previous = marker.read_bytes()
+    with pytest.raises(ValueError, match="demo.*exit"):
+        export_account(config, user, archive, home=code.parent)
+    assert marker.read_bytes() == previous
+    old = json.dumps({**json.loads(previous), "boot_id": "00000000-0000-0000-0000-000000000001"})
+    marker.write_text(old)
+    export_account(config, user, archive, home=code.parent)
+    assert marker.read_text() == old
+
+
+async def test_export_rechecks_git_before_preserving_deletion_progress(tmp_path, portable_app):
+    config, user, code = portable_app
+    archive = tmp_path / "copy.zip"
+    db = Database(config.db_path)
+    await db.initialize()
+    try:
+        await db.save_session("rewind", "rewind", str(code), "time", origin="fork", app_id="demo", user_id=user)
+        await db.update_session_field("rewind", fork_status="reverting", fork_metadata="{}")
+        await db.update_application("demo", status="building")
+    finally:
+        await db.close()
+    directory = writer_directory(Path(config.db_path + ".runtime"), "demo", str(code))
+    directory.mkdir(parents=True, exist_ok=True)
+    marker = directory / "blocked.json"
+    marker.write_text(json.dumps({"boot_id": boot_identity(), "app_id": "demo", "unconfirmed": ["git"]}))
+    with pytest.raises(ValueError, match="Git retirement"):
+        export_account(config, user, archive, home=code.parent)
+    with closing(sqlite3.connect(config.db_path)) as source, source:
+        source.execute("UPDATE sessions SET fork_metadata=? WHERE id='rewind'", (json.dumps({"revert_git_retired": True}),))
+    with pytest.raises(ValueError, match="build must settle"):
+        export_account(config, user, archive, home=code.parent)
+    deletion = {"phase": "retiring", "keep_files": True, "error": "cleanup interrupted"}
+    with closing(sqlite3.connect(config.db_path)) as source, source:
+        source.execute("UPDATE applications SET deletion=?", (json.dumps(deletion),))
+    export_account(config, user, archive, home=code.parent)
+    assert marker.exists()
+    restored = import_account(archive, home=tmp_path / "target")
+    with closing(sqlite3.connect(restored.db_path)) as target:
+        status, saved = target.execute("SELECT status,deletion FROM applications").fetchone()
+        assert status == "building" and json.loads(saved) == deletion
+
+
+@pytest.mark.parametrize("entry", ["page", "hidden", "missing"])
+async def test_import_rechecks_the_staged_project_before_startup(tmp_path, portable_app, entry):
+    config, user, code = portable_app
+    alias = code.with_name("alias")
+    alias.symlink_to(code, target_is_directory=True)
+    (code / ".git").mkdir()
+    (code / ".git/index").write_bytes(b"index\0bytes")
+    (code / ".git/HEAD").write_text("ref: refs/heads/main\n")
+    (code / "start.sh").write_text("exit 1")
+    (code / "start.sh").chmod(0o751)
+    (code / "ui").mkdir()
+    page = code / "ui/app.html"
+    if entry == "page":
+        page.write_text('<link rel="icon" href="/ui/logo.svg">')
+        (page.parent / "logo.svg").write_text("<svg/>")
+    elif entry == "hidden":
+        page.symlink_to("../.git/HEAD")
+    with closing(sqlite3.connect(config.db_path)) as db, db:
+        db.execute("""UPDATE applications SET app_dir=?,entrypoint='ui/app.html',icon_src='old.png',
+                      status=?,error='old diagnostic'""", (str(alias), "failed" if entry == "page" else "ready"))
+    archive = tmp_path / "archive.zip"
+    export_account(config, user, archive, home=code.parent)
+    target = tmp_path / "target"
+    restored = import_account(archive, home=target)
+    copied = Database(restored.db_path)
+    await copied.initialize()
+    try:
+        row = await copied.get_application("demo", include_latest_build=True)
+        assert row["app_dir"] == str(target / "alias")
+        assert row["session_id"] is None and row["latest_build"]["state"] == "unknown"
+        if entry == "page":
+            assert (row["status"], row["error"], row["icon_src"]) == ("ready", None, "ui/logo.svg")
+        else:
+            assert (row["status"], row["error"], row["icon_src"]) == ("failed", "ui/app.html is unavailable.", None)
+        assert (target / "alias/.git/index").read_bytes() == b"index\0bytes"
+        assert (target / "alias/.git/HEAD").read_bytes() == b"ref: refs/heads/main\n"
+        assert (target / "alias/start.sh").stat().st_mode & 0o777 == 0o751
+    finally:
+        await copied.close()
+
+
+async def test_import_initializes_local_writer_coverage_before_first_start(tmp_path, portable_app, monkeypatch):
+    config, user, code = portable_app
+    archive = tmp_path / "archive.zip"
+    export_account(config, user, archive, home=code.parent)
+    target = tmp_path / "target"
+    restored = import_account(archive, home=target)
+    for name, value in restored.model_dump().items():
+        monkeypatch.setattr(settings, name, value)
+    copied = Database(restored.db_path)
+    await copied.initialize()
+    apps = ApplicationManager()
+    manager = SessionManager()
+    try:
+        await apps.recover_startup(manager, copied)
+        row = await apps.get_application("demo", user)
+        assert not apps.presentation(row)["writer_exit_unconfirmed"]
+    finally:
+        apps.shutdown()
+        await manager.close_session_owners()
+        await copied.close()
+
+
+@pytest.mark.parametrize("suffix", ["", "/coverage.json", "/subdir/../../login"])
+async def test_import_does_not_publish_coverage_on_the_antigravity_route(tmp_path, portable_app, suffix):
+    config, user, code = portable_app
+    archive = tmp_path / "copy.zip"
+    export_account(config, user, archive, home=code.parent)
+    target = tmp_path / "target"
+    target.mkdir()
+    alias = target / ".gemini"
+    destination = target / ("main.db.runtime" + suffix)
+    alias.symlink_to(destination, target_is_directory=True)
+    with pytest.raises(ValueError, match="Antigravity home"):
+        import_account(archive, home=target)
+    assert list(target.iterdir()) == [alias]
+    assert alias.readlink() == destination
+
+
+async def test_import_rechecks_redirected_login_home_under_the_target_lock(tmp_path, portable_app, monkeypatch):
+    config, user, code = portable_app
+    archive = tmp_path / "copy.zip"
+    export_account(config, user, archive, home=code.parent)
+    target = tmp_path / "target"
+    acquire = InstallationOwner.acquire_offline
+
+    def redirect_login(owner):
+        acquire(owner)
+        (target / ".gemini").symlink_to("main.db.runtime", target_is_directory=True)
+
+    monkeypatch.setattr(InstallationOwner, "acquire_offline", redirect_login)
+    with pytest.raises(ValueError, match="Antigravity home"):
+        import_account(archive, home=target)
+    assert (target / ".gemini").is_symlink()
+    assert not (target / "main.db.runtime").exists()
+    assert not (target / "main.db").exists()
+
+
+@pytest.mark.parametrize("runtime", ["main.db.runtime", "project.runtime"])
+async def test_import_keeps_existing_target_writer_evidence(tmp_path, portable_app, runtime):
+    config, user, code = portable_app
+    archive = tmp_path / "archive.zip"
+    export_account(config, user, archive, home=code.parent)
+    target = tmp_path / "target"
+    proof = target / runtime / "writers/old.json"
+    proof.parent.mkdir(parents=True)
+    proof.write_bytes(b"original evidence")
+    with pytest.raises(ValueError, match="runtime"):
+        import_account(archive, home=target)
+    assert proof.read_bytes() == b"original evidence"
+    assert not (target / "main.db").exists()
+    assert not (target / "project").exists()
+
+
+async def test_import_rechecks_late_vault_claim_before_publishing_writer_coverage(tmp_path, portable_app, monkeypatch):
+    config, user, code = portable_app
+    archive = tmp_path / "copy.zip"
+    export_account(config, user, archive, home=code.parent)
+    target = tmp_path / "target"
+    other, _ = installation_settings(tmp_path / "other")
+    state = Path(other.wiki_dir)
+    state.mkdir()
+    acquire = InstallationOwner.acquire_offline
+
+    def late_registration(owner):
+        acquire(owner)
+        guard_vault(other, target, state, bind=True)
+
+    monkeypatch.setattr(InstallationOwner, "acquire_offline", late_registration)
+    with pytest.raises(InstallationError, match="writer runtime.*Wiki vault"):
+        import_account(archive, home=target)
+    assert (target / ".octopus-vault").read_text().strip() == str(state)
+    for name in ("main.db", "main.db.runtime", "main.db.importing", "project"):
+        assert not (target / name).exists()
+
+
+async def test_import_rolls_back_new_writer_coverage_with_the_database(tmp_path, portable_app, monkeypatch):
+    config, user, code = portable_app
+    archive = tmp_path / "copy.zip"
+    export_account(config, user, archive, home=code.parent)
+    target = tmp_path / "target"
+    link = os.link
+    other, _ = installation_settings(tmp_path / "other")
+    state = Path(other.wiki_dir)
+    state.mkdir()
+
+    def interrupt_publish(source, destination, **kwargs):
+        if destination == target / "main.db.import.env":
+            marker = json.loads((target / "main.db.importing").read_bytes())
+            assert "main.db.runtime" in marker["roots"]
+            assert json.loads((target / "main.db.runtime/coverage.json").read_bytes()) == {"handles": True}
+            with pytest.raises(InstallationError, match="overlapping resource claim"):
+                guard_vault(other, target, state, bind=True)
+            raise OSError("publication interrupted")
+        return link(source, destination, **kwargs)
+
+    monkeypatch.setattr(os, "link", interrupt_publish)
+    with pytest.raises(OSError, match="publication interrupted"):
+        import_account(archive, home=target)
+    guard_vault(other, target, state, bind=True)
+    for name in ("main.db", "main.db.runtime", "main.db.importing", "project"):
+        assert not (target / name).exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="Needs ordinary POSIX file permissions")
+async def test_transfer_keeps_unreadable_entry_and_icon_repairable(tmp_path, portable_app, monkeypatch):
+    config, user, code = portable_app
+    (code / "icon.svg").write_text("<svg/>")
+    archive = tmp_path / "copy.zip"
+    # Simulate foreign ownership only at source metadata capture. All copies,
+    # archive reads and restored permissions use the actual unprivileged user.
+    lstat = Path.lstat
+
+    def foreign_mode(path):
+        info = lstat(path)
+        if path in (code / "index.html", code / "icon.svg"):
+            return os.stat_result((0o100044, *info[1:4], os.geteuid() + 1, *info[5:]))
+        return info
+
+    with monkeypatch.context() as source:
+        source.setattr(Path, "lstat", foreign_mode)
+        export_account(config, user, archive, home=code.parent)
+    target = tmp_path / "target"
+    restored = import_account(archive, home=target)
+    for path in (target / "project/index.html", target / "project/icon.svg"):
+        assert path.stat().st_mode & 0o777 == 0o044
+    with closing(sqlite3.connect(restored.db_path)) as db:
+        assert db.execute("SELECT status,error,icon_src FROM applications").fetchone() == (
+            "failed", "index.html is unavailable.", None,
+        )
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="Needs ordinary POSIX directory permissions")
+@pytest.mark.parametrize("mode", [0o155, 0o055])
+async def test_transfer_preserves_git_objects_when_directory_owner_changes(tmp_path, portable_app, monkeypatch, mode):
+    config, user, code = portable_app
+    objects = code / ".git/objects"
+    (objects / "pack").mkdir(parents=True)
+    payload = b"PACK\x00\x01\xff"
+    (objects / "pack/history.pack").write_bytes(payload)
+    archive = tmp_path / "copy.zip"
+    lstat = Path.lstat
+
+    def foreign_directory(path):
+        info = lstat(path)
+        if path == objects:
+            return os.stat_result((0o040000 | mode, *info[1:4], os.geteuid() + 1, *info[5:]))
+        return info
+
+    with monkeypatch.context() as source:
+        source.setattr(Path, "lstat", foreign_directory)
+        if mode == 0o055:
+            # The new owner would not be able to reach the archived children.
+            with pytest.raises(ValueError, match="Cannot traverse restored directory"):
+                export_account(config, user, archive, home=code.parent)
+            assert not archive.exists()
+            return
+        export_account(config, user, archive, home=code.parent)
+    with zipfile.ZipFile(archive) as package:
+        entries = json.loads(package.read("manifest.json"))["entries"]
+        assert entries["project/.git/objects"]["mode"] == 0o155
+        assert package.read("files/project/.git/objects/pack/history.pack") == payload
+    target = tmp_path / "target"
+    restored = target / "project/.git/objects"
+    try:
+        import_account(archive, home=target)
+        assert restored.stat().st_mode & 0o777 == 0o155
+        assert (restored / "pack/history.pack").read_bytes() == payload
+    finally:
+        if restored.is_dir():
+            restored.chmod(0o700)
+
+
+async def test_export_aborts_on_incomplete_staging_inventory(tmp_path, portable_app, monkeypatch):
+    config, user, code = portable_app
+    objects = code / ".git/objects"
+    objects.mkdir(parents=True)
+    (objects / "blob").write_bytes(b"retained")
+    archive = tmp_path / "copy.zip"
+    scandir = os.scandir
+
+    def unavailable(path):
+        if not isinstance(path, int):
+            directory = Path(path)
+            if directory.name == "objects" and any(p.name.startswith("octopus-export-") for p in directory.parents):
+                raise PermissionError("cannot enumerate staged objects")
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", unavailable)
+    with pytest.raises(PermissionError, match="cannot enumerate staged objects"):
+        export_account(config, user, archive, home=code.parent)
+    assert not archive.exists()
+    assert (objects / "blob").read_bytes() == b"retained"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="Needs ordinary POSIX directory permissions")
+async def test_import_can_roll_back_after_restricting_nested_directories(tmp_path, portable_app, monkeypatch):
+    config, user, code = portable_app
+    (code / "assets").mkdir()
+    (code / "assets/page").write_bytes(b"content")
+    archive = tmp_path / "copy.zip"
+    for directory in (code, code / "assets"):
+        directory.chmod(0o555)
+    try:
+        export_account(config, user, archive, home=code.parent)
+    finally:
+        for directory in (code, code / "assets"):
+            directory.chmod(0o700)
+    target = tmp_path / "target"
+    project = target / "project"
+    sync = os.fsync
+
+    def fail_final_sync(fd):
+        if os.readlink(f"/proc/self/fd/{fd}") == str(project) and os.fstat(fd).st_mode & 0o777 == 0o555:
+            raise OSError("final mode sync failed")
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_final_sync)
+    try:
+        with pytest.raises(OSError, match="final mode sync failed"):
+            import_account(archive, home=target)
+        assert not project.exists()
+        assert not (target / "main.db").exists()
+        assert not (target / "main.db.importing").exists()
+    finally:
+        for directory in (project, project / "assets"):
+            if directory.is_dir():
+                directory.chmod(0o700)
+
+
+async def test_import_rejects_a_nontraversable_staged_entry(tmp_path, portable_app):
+    config, user, code = portable_app
+    archive = tmp_path / "copy.zip"
+    export_account(config, user, archive, home=code.parent)
+    with zipfile.ZipFile(archive) as package:
+        members = {name: package.read(name) for name in package.namelist()}
+    manifest = json.loads(members["manifest.json"])
+    manifest["entries"]["project"]["mode"] = 0o600
+    damaged = tmp_path / "hidden.zip"
+    _write_modified_archive(damaged, manifest, members)
+    target = tmp_path / "target"
+    with pytest.raises(ValueError, match="traverse"):
+        import_account(damaged, home=target)
+    assert not (target / "main.db").exists()
 
 
 async def test_current_github_account_archive_preserves_installation_grant_and_agent_links(tmp_path, monkeypatch):
@@ -276,6 +768,7 @@ async def test_export_import_preserves_remaining_application_files_and_explicit_
         monkeypatch.setattr(settings, name, value)
     database = Database(config.db_path)
     await database.initialize()
+    seed_writer_coverage(config.db_path)
     owner, _ = await create_account(database, extra_roots=[working])
     code = (Path(allocate_app_dir("Partial", "partial", owner["id"])) if identity_path
             else Path(config.users_root) / owner["id"] / "applications" / "partial")
@@ -439,6 +932,7 @@ async def test_account_transfer_preserves_app_directory_alias_and_its_actual_sib
         monkeypatch.setattr(settings, name, value)
     database = Database(config.db_path)
     await database.initialize()
+    seed_writer_coverage(config.db_path)
     owner, _ = await create_account(database)
     root = home / "legacy-applications" if external else Path(config.users_root) / owner["id"] / "applications"
     root.mkdir(parents=True, exist_ok=True)
@@ -526,6 +1020,7 @@ async def _export_parent_link_account(tmp_path, monkeypatch, *, external=True, i
         monkeypatch.setattr(settings, name, value)
     database = Database(config.db_path)
     await database.initialize()
+    seed_writer_coverage(config.db_path)
     try:
         owner, _ = await create_account(database)
         actual = (source_home / "project files" if external else
@@ -574,13 +1069,16 @@ async def test_account_transfer_resolves_parent_link_before_parent_step(tmp_path
     decoy = target_home / "entry points" / "demo"
     decoy.mkdir(parents=True)
     (decoy / "marker.txt").write_text("unrelated target directory")
+    (decoy / "index.html").write_text("target-only entry")
     restored = import_account(archive, home=target_home)
 
     copied = Database(restored.db_path)
     await copied.initialize()
     try:
-        row = await copied.get_application("demo")
+        row = await copied.get_application("demo", include_latest_build=True)
         assert row is not None
+        assert (row["status"], row["error"]) == ("failed", "index.html is unavailable.")
+        assert row["latest_build"]["state"] == "unknown"
         restored_address = Path(row["app_dir"])
         assert restored_address == target_home / "entry points" / "jump" / ".." / "demo"
         assert (restored_address / "marker.txt").read_text() == "declared code"
@@ -902,6 +1400,7 @@ def _set_archived_application_address(manifest, members, db_relative, address):
     ("link", "missing declared code"),
     ("data", "missing declared data"),
     ("code-scaffold", "missing declared code"),
+    ("traversal-mode", "Cannot traverse restored directory"),
     ("removed-code", "missing required code"),
     ("escape", "steps outside the selected home"),
 ])
@@ -918,6 +1417,8 @@ async def test_account_import_refuses_unverified_application_paths(tmp_path, mon
     elif problem == "code-scaffold":
         root = manifest["roots"].index("project files/demo")
         manifest["roots"][root] = "project files/demo/marker.txt"
+    elif problem == "traversal-mode":
+        manifest["entries"]["project files/nested"]["mode"] = 0o600
     elif problem == "removed-code":
         _remove_archive_resource(manifest, members, "project files/demo")
         manifest["applications"]["demo"]["code"] = None
@@ -1062,6 +1563,7 @@ async def test_account_transfer_checks_paths_after_application_files_were_remove
     deletion = {"phase": "files", "keep_files": False, "error": "unfinished cleanup"}
     database = Database(config.db_path)
     await database.initialize()
+    seed_writer_coverage(config.db_path)
     try:
         owner, _ = await create_account(database)
         await database.save_application(app_id="removed", name="Removed", app_dir=str(stored), status="ready",
@@ -1129,6 +1631,7 @@ async def test_transferred_shared_link_chain_preserves_other_application_and_cle
         monkeypatch.setattr(settings, name, value)
     database = Database(config.db_path)
     await database.initialize()
+    seed_writer_coverage(config.db_path)
     owner, _ = await create_account(database)
     root = Path(config.users_root) / owner["id"] / "applications"
     actual = root / "actual"
@@ -1318,6 +1821,7 @@ async def test_account_import_rejects_smuggled_runtime_and_marker(tmp_path, monk
             monkeypatch.setattr(settings, name, value)
         database = Database(config.db_path)
         await database.initialize()
+        seed_writer_coverage(config.db_path)
         try:
             owner, _ = await create_account(database)
             actual = home / "project files"
@@ -1388,6 +1892,7 @@ async def test_account_transfer_checks_multi_hop_external_app_links(tmp_path, mo
         monkeypatch.setattr(settings, name, value)
     database = Database(config.db_path)
     await database.initialize()
+    seed_writer_coverage(config.db_path)
     try:
         owner, _ = await create_account(database)
         actual = home / "actual-apps" / "demo"

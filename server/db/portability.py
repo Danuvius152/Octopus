@@ -7,6 +7,14 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+from ..app_writers import (
+    EXIT_MESSAGE,
+    WriterRecovery,
+    pending_legacy_apps,
+    read_writer_record,
+    writer_directory,
+)
+from ..application_static import discover_icon_src, entry_available
 from ..crypto import decrypt
 from ..sqlite_schema import statements
 from ..storage_verification import (
@@ -14,7 +22,9 @@ from ..storage_verification import (
     verify_agent_configurations,
     verify_main_layout_and_facts,
 )
+from .applications import WRITER_EXECUTIONS, WRITER_SESSION_IDS
 from .schema import _SCHEMA, CURRENT_VERSION
+from .sessions import HAS_REVERTING_FORK
 
 _INSTALLED_KIND = "kind IN (SELECT kind FROM connector_installations WHERE user_id=?)"
 _ACCOUNT_FILTERS = {
@@ -90,6 +100,28 @@ def read_account(source: sqlite3.Connection, user_id: str, *, key: str) -> dict[
     return rows
 
 
+def require_retired_application_writers(source: sqlite3.Connection, user_id: str, runtime: Path) -> None:
+    """Inspect original bindings before the archive drops execution history."""
+    applications = source.execute("SELECT id,app_dir FROM applications WHERE user_id=?", (user_id,)).fetchall()
+    if not applications:
+        return
+    coverage = read_writer_record(runtime / "coverage.json") or {}
+    outstanding = pending_legacy_apps(coverage)
+    for app_id, directory in applications:
+        ids = [row[0] for row in source.execute(WRITER_SESSION_IDS, (app_id, None, None))]
+        params = (json.dumps(ids),)
+        executions = [tuple(row) for row in source.execute(WRITER_EXECUTIONS, params)]
+        recovery = WriterRecovery(app_id, writer_directory(runtime, app_id, directory))
+        # The account-wide check already excluded all unfinished background tasks.
+        recovery.capture(directory, executions, [], upgrading=coverage.get("handles") is not True or app_id in outstanding,
+                         scope=None, persist=False)
+        if source.execute(HAS_REVERTING_FORK, params).fetchone():
+            raise ValueError(f"Application {app_id} still requires Git retirement")
+        recovery.unresolved.discard("git")
+        if recovery.unresolved:
+            raise ValueError(f"Application {app_id}: {EXIT_MESSAGE}")
+
+
 def snapshot_account(source: sqlite3.Connection, target: Path, user_id: str, *, key: str) -> list[dict]:
     """Create the current schema, copying only explicitly owned durable facts."""
     rows = read_account(source, user_id, key=key)
@@ -107,7 +139,9 @@ def snapshot_account(source: sqlite3.Connection, target: Path, user_id: str, *, 
     return rows["applications"]
 
 
-def rebind_account(db_path: Path, user_id: str, map_path, application_paths: dict[str, str]) -> None:
+def rebind_account(
+    db_path: Path, user_id: str, map_path, application_paths: dict[str, str], staged_code: dict[str, Path],
+) -> None:
     """Rewrite defined system fields, never arbitrary user content or secrets."""
     with closing(sqlite3.connect(db_path)) as db, db:
         user = db.execute("SELECT extra_roots FROM users WHERE id=?", (user_id,)).fetchone()
@@ -119,3 +153,12 @@ def rebind_account(db_path: Path, user_id: str, map_path, application_paths: dic
             raise ValueError("Archive contains applications outside the selected account")
         db.executemany("UPDATE applications SET app_dir=? WHERE id=?",
                        ((path, identifier) for identifier, path in application_paths.items()))
+        for identifier, entrypoint in db.execute("SELECT id,entrypoint FROM applications WHERE deletion IS NULL"):
+            code = staged_code[identifier]
+            if not code.is_dir():
+                raise ValueError(f"Missing staged code for application {identifier}")
+            built = entry_available(str(code), entrypoint)
+            icon = discover_icon_src(str(code), entrypoint)
+            db.execute("UPDATE applications SET status=?,error=?,icon_src=? WHERE id=?",
+                       ("ready" if built else "failed", None if built else f"{entrypoint} is unavailable.",
+                        icon, identifier))

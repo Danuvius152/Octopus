@@ -30,6 +30,12 @@ configuration. Existing settings are validated at their owning update and
 invocation boundaries; a design preference about future compatibility is not a
 claim that the current API accepts every combination.
 
+Each [turn assembly](harness-layer.md#instruction-assembly) derives mounts
+and guidance from the same selection. Changed tools or connector bindings
+affect Claude host reuse, Codex controller instructions and AGY routing.
+An already captured configuration cannot keep revoked access alive. Tool
+endpoints check both the original grant and current authority.
+
 ## Creation, names and lifecycle
 
 Agent names are unique among live agents of the same account. Creating a session

@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import sqlite3
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -35,6 +36,7 @@ from .config import settings
 from .connector_manager import ConnectorManager
 from .crypto import master_key
 from .database import Database
+from .db.schema import UnsupportedMainStorage
 from .delegations import delegation_manager
 from .harness.registry import all_harnesses
 from .installation_admission import InstallationAdmission
@@ -122,7 +124,7 @@ async def lifespan(app: FastAPI):
     installation = InstallationOwner(settings)
     try:
         installation.acquire()
-    except RetainedLegacyInstallation as error:
+    except (RetainedLegacyInstallation, UnsupportedMainStorage, sqlite3.Error) as error:
         service_health.fail(error)
     app.state.installation_owner = installation
     app.state.service_health = service_health
@@ -143,18 +145,29 @@ async def lifespan(app: FastAPI):
         except BaseException as error:
             service_health.fail(error)
         await db.initialize()
+        # Capture writer identities under the installation lock before recovery
+        # classifies inputs or BG rows, and before opening any producers.
+        confirm: frozenset[str] = getattr(app.state, "confirm_app_writers_exited", frozenset())
+        app.state.confirm_app_writers_exited = frozenset()
+        started.add("sessions")
+        try:
+            if installation.profile is not None:
+                confirm = installation.startup_confirmation()
+            await application_manager.recover_startup(
+                session_manager, db, confirm=confirm, git_writer_scope=installation.git_writer_scope,
+                previous_writers_retired=installation.profile is not None,
+                legacy_service=installation.profile is not None and "writer_runtime" not in installation.profile.paths,
+            )
+        finally:
+            if application_manager.db is db:
+                started.add("applications")
+        backend_supervisor.writer_blocks = db.blocked_app_writers
+        backend_supervisor.writer_scope = installation.git_writer_scope
         for harness in all_harnesses():
             harness.open_admission()
         _log_turn_watchdogs()
         from .wiki.app_bridge import reopen as reopen_wiki_app_writers
         reopen_wiki_app_writers()
-        started.add("sessions")
-        # acquire() verified this installation's exclusive managed cgroup.
-        # Its prior writers are gone; recovery still preserves their unknown
-        # outcomes. Standalone startup has no corresponding retirement proof.
-        await session_manager.initialize(db, previous_writers_retired=installation.profile is not None,
-                                         git_writer_scope=installation.git_writer_scope,
-                                         defer_copy_delivery=True)
         # Restore round receipts before any background producer can start work.
         started.add("delegations")
         delegation_manager.bind(session_mgr=session_manager, db=db)
@@ -197,16 +210,7 @@ async def lifespan(app: FastAPI):
         started.add("background")
         await bg_task_manager.start()
 
-        # Applications (applications.md). Subscribes to the session broadcast bus
-        # so a build session's turns drive each application's building/ready/failed
-        # status.
-        application_manager.bind(session_mgr=session_manager, db=db)
-        started.add("applications")
         from .wiki.jobs import worker as wiki_worker
-        # Pick up icons for applications that already exist. Discovery otherwise
-        # only runs after a build, so an app that already ships a logo would keep
-        # showing the generic fallback until someone rebuilt it.
-        await application_manager.refresh_icons()
         # Applications with a backend (application-backends.md): stop the ones
         # nobody is using, and never leave one running past our own exit.
         started.add("backends")
@@ -267,11 +271,13 @@ async def lifespan(app: FastAPI):
         )
         app.state.metrics_sampler = sampler_task
         logger.info("MCP namespaces served in-process: %s", ", ".join(_mcp_mounts))
+        installation.finish_confirmation(ready=True)
         yield
     except BaseException as exc:
         original = exc
         raise
     finally:
+        installation.finish_confirmation(ready=False)
         _begin_shutdown(app)
         if "app_agent" in started:
             app_agent_manager.begin_shutdown()
@@ -342,12 +348,14 @@ async def _shutdown_service(db, started, schedule_runner, metrics, sampler_task,
     connector_manager = getattr(app.state, "connector_manager", None) if "connectors" in started else None
     if connector_manager is not None:
         connector_manager.begin_shutdown()
-    if started <= {"sessions", "delegations"}:
+    if started <= {"sessions", "applications", "delegations"}:
         # Close hooks join restored recorders before the session drain budget.
         await asyncio.gather(*(harness.shutdown() for harness in all_harnesses()))
         await db.close()
         if "delegations" in started:
             delegation_manager.shutdown()
+        if "applications" in started:
+            application_manager.shutdown()
         return
     owners = []
     if quotas := getattr(app.state, "quotas", None):

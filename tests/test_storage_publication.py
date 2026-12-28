@@ -24,7 +24,7 @@ from tests.storage_publication_support import installation as installation
 
 @pytest.mark.parametrize("module", [
     "server.runtime_record_reads", "server.browser_messages", "server.message_relations",
-    "server.storage_verification", "server.db.sessions",
+    "server.storage_verification", "server.db.sessions", "server.portability",
 ])
 def test_history_import_does_not_register_live_backends(module):
     program = """

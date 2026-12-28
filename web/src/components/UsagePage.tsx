@@ -135,7 +135,9 @@ function Breakdown({ row, tz }: { row: Row; tz: string }) {
         c.timed < c.observed && <p>Some responses lack output counts or valid response times.</p>}
     </div>)}
     {row.cache_pct === null && row.coverage.some(c => c.cached) && <p>No positive input denominator.</p>}
-    {row.standard_usd !== null && <p>Standard price estimate included · {dollars(row.standard_usd)}</p>}
+    {row.standard_usd !== null && <p>
+      The total includes {dollars(row.standard_usd)} estimated at standard rates because the response tier was missing.
+    </p>}
     {row.unpriced_reasons.map(reason => <p key={reason}>{reason}</p>)}
   </div>;
 }
@@ -171,7 +173,9 @@ function Reading({ row, tz }: { row: Row; tz: string }) {
         <Metric label={row.total_tokens !== null && (hasGaps || row.coverage.some(c => c.totals < c.observed))
           ? "Tokens · partial" : "Total tokens"}>{amount(row.total_tokens)}</Metric>
         <Metric label={partial && row.usd ? "API USD · partial" : "API USD"}>{dollars(row.usd)}
-          {row.standard_usd !== null && <span className="text-xs font-normal text-gray-600">Includes estimate</span>}
+          {row.standard_usd !== null && <span className="text-xs font-normal text-gray-600">
+            Includes standard-rate estimates for missing response tiers
+          </span>}
         </Metric>
       </>}
     </summary>
@@ -182,6 +186,8 @@ function Reading({ row, tz }: { row: Row; tz: string }) {
 function Trend({ data, usd, setUsd }: { data: Summary; usd: boolean; setUsd: (usd: boolean) => void }) {
   const [selected, select] = useState<number>();
   const hourly = data.window === "today" || data.window === "24h";
+  const partialPeriod = hourly ? "partial hour" : "partial day";
+  const count = usd ? "priced" : "totals";
   const format: Intl.DateTimeFormatOptions = { timeZone: data.tz, month: "short", day: "numeric",
     ...(hourly && { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }) };
   const local = new Intl.DateTimeFormat(undefined, format);
@@ -192,10 +198,11 @@ function Trend({ data, usd, setUsd }: { data: Summary; usd: boolean; setUsd: (us
       ? new Date(b.start_utc * 1000).toLocaleString(undefined, { ...format, timeZoneName: "shortOffset" }) : labels[i];
     const value = usd ? dollars(b.usd) : amount(b.total_tokens, " tokens");
     const estimate = usd && b.standard_usd !== null && "Standard price estimate included · " + dollars(b.standard_usd);
-    const coverage = usd && b.coverage.some(c => c.priced !== c.observed)
-      ? b.coverage.map(c => c.priced + "/" + c.observed + " " + units[c.unit].toLowerCase() + " priced").join(", ") : "";
+    const coverage = b.coverage.some(c => c[count] < c.observed)
+      ? b.coverage.map(c => `${c[count]}/${c.observed} ${units[c.unit].toLowerCase()} ${usd ? "priced" : "with totals"}`).join(", ")
+      : "";
     return { at: b.start_utc, label, partial: b.partial, value: usd ? b.usd === null ? null : Number(b.usd) : b.total_tokens,
-      text: [label, b.partial && "partial", value, estimate, coverage].filter(Boolean).join(" · ") };
+      text: [label, b.partial && partialPeriod, value, estimate, coverage].filter(Boolean).join(" · ") };
   });
   const max = Math.max(...points.map(p => p.value ?? 0));
   const active = points.find(p => p.at === selected) ?? points.at(-1);
@@ -288,6 +295,9 @@ function Report({ token, account, page, filters, change, deny }: Opening & {
     {failure && <p role="alert">{failure} {overview && "Last successful read " + date(overview.end_utc, overview.tz)}</p>}
     {overview && <section aria-label="Overview" className="space-y-2">
       <h2 className="font-semibold">Overview</h2>
+      <p className="text-xs text-gray-600">
+        API USD uses API list prices and does not measure actual charges or subscription quotas.
+      </p>
       {overview.truncated_by && <p className="text-xs text-gray-600">
         {overview.truncated_by === "enabled" ? "Collection started " : "History retained from "}{date(overview.start_utc, overview.tz)}
       </p>}

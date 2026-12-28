@@ -149,7 +149,7 @@ def private_ask(entry, calls, prefix="ask"):
 
 def tools_http(entry, calls, *, tool="run", tool_args=None, wrapped=False, observe=True, late_name=False,
                call_prefix="tool", duplicate_body=False, json_receipt=False, conflicting_receipt=False,
-               object_receipt_order=None):
+               object_receipt_order=None, masked_conflict=False):
     headers = {item["name"]: item["value"] for item in entry["headers"]}
     headers.update({"Accept": "application/json, text/event-stream", "Content-Type": "application/json"})
 
@@ -182,10 +182,11 @@ def tools_http(entry, calls, *, tool="run", tool_args=None, wrapped=False, obser
             if observe:
                 if object_receipt_order is not None:
                     identifying = {"name": name, "kind": "other"} if object_receipt_order == "early" else {}
-                    observed_input = {} if object_receipt_order.startswith("clear") else {"rawInput": raw_input}
+                    observed_input = {} if object_receipt_order.startswith(("clear", "masked")) else {"rawInput": raw_input}
                     update("tool_call", toolCallId=call_id, status="in_progress", **identifying, **observed_input)
                 else:
                     update("tool_call", toolCallId=call_id, name=None if late_name else name,
+                           **({"args": raw_input} if masked_conflict else {}),
                            rawInput=raw_input, kind="execute" if wrapped and duplicate_body else "other", status="in_progress")
             _, response = request("tools/call", {"name": tool, "arguments": arguments}, identifier=index)
             result = response["result"]
@@ -198,6 +199,22 @@ def tools_http(entry, calls, *, tool="run", tool_args=None, wrapped=False, obser
                 output = "Started bg task `old-unowned-task`."
             if observe:
                 if object_receipt_order is not None:
+                    if object_receipt_order.startswith("masked"):
+                        # Only the receipt can identify this unnamed terminal as
+                        # a possible managed effect until the name arrives.
+                        hidden = f"Started bg task `{token}`."
+                        reports = {
+                            "masked first": [hidden, output],
+                            "masked last": [output, hidden],
+                            "masked only": [hidden],
+                            "masked delegation": [f"Started delegation `{token}`. work_id=work.", output],
+                        }
+                        update("tool_call_update", toolCallId=call_id, status="completed",
+                               rawOutput=reports[object_receipt_order])
+                        keep_reports = conflicting_receipt or object_receipt_order == "masked delegation"
+                        correction = {} if keep_reports else {"rawOutput": [output]}
+                        update("tool_call_update", toolCallId=call_id, name=name, **correction)
+                        continue
                     echo = "Started bg task `different-task`." if conflicting_receipt else output
                     blocks = [{"type": "content", "content": {"type": "text", "text": text}}
                               for text in ([echo, output] if conflicting_receipt else [echo]) + ["m" * 9000]]
@@ -244,6 +261,7 @@ def tools_http(entry, calls, *, tool="run", tool_args=None, wrapped=False, obser
                     raw = json.dumps(result["content"]) if json_receipt else output
                     update("tool_call_update", toolCallId=call_id, status="in_progress", rawOutput=raw, content=[
                         {"type": "content", "content": {"type": "text", "text": (
+                            f"Started bg task `{token}`." if masked_conflict else
                             "Started bg task `different-task`." if conflicting_receipt else output
                         )}},
                         {"type": "receipt_details", "details": {INPUT_FIELD: token, "echo": token}},
@@ -565,7 +583,12 @@ def serve(*, offline_ui=False):
                     if (ROOT / "release-discovery").exists():
                         break
                     time.sleep(.01)
-            trace(names=[entry["name"] for entry in entries])
+            names = [entry["name"] for entry in entries]
+            if (ROOT / "trace-tool-guidance").exists():
+                prompt = params.get("_meta", {}).get("antigravity", {}).get("systemPrompt", {}).get("append", "")
+                trace(names=names, guidance=sorted(set(re.findall(r"mcp_\w+", prompt))))
+            else:
+                trace(names=names)
             if method == "session/resume" and (ROOT / "idle-history").exists():
                 update("tool_call", toolCallId="historical", name="invoke_subagent", status="completed", rawOutput="old")
             if method == "session/resume" and (ROOT / "history-pressure").exists():
@@ -1050,6 +1073,12 @@ def serve(*, offline_ui=False):
                 send(id=identifier, result={"stopReason": "end_turn"})
                 continue
             elif offline_ui:
+                if prompt == "fixture fold steps":
+                    update("tool_call", toolCallId="read", name="read_file", kind="read",
+                           status="completed", rawOutput="Passage 0")
+                    update("tool_call_update", toolCallId="read", locations=[{"path": str(ROOT.resolve() / "notes")}])
+                    update("tool_call", toolCallId="search", name="search_file", kind="search",
+                           status="completed", rawOutput="Passage 1")
                 if prompt.split("\n", 1)[0] == "fixture hold browser turn":
                     text("Waiting for browser Stop")
                     continue
@@ -1058,6 +1087,10 @@ def serve(*, offline_ui=False):
                     wait_for_file("release-steering", lambda: None, attempts=2000)
                 effort = thought["currentValue"] if thought in config else "no thought control"
                 text(f"Fixture applied {model['currentValue']} / {effort}.")
+            elif prompt == "fixture append order":
+                with (ROOT / "orders.jsonl").open("a") as orders:
+                    orders.write(json.dumps({"order": "book", "pgid": os.getpgrp()}) + "\n")
+                text("Order saved")
             elif "\nfixture build an app\n" in prompt:
                 (ROOT / "index.html").write_text("<!doctype html><title>Fixture app</title>")
                 text("Fixture app built")
@@ -1577,6 +1610,8 @@ def serve(*, offline_ui=False):
                         send(id=steering_root, result={"stopReason": "end_turn"})
                         text("Final answer.")
                         send(id=steers[1], result={"stopReason": "cancelled"})
+                        if (ROOT / "hold-group-eof").exists():
+                            wait_for_file("release-group-eof", lambda: None)
                         return
                     if len(steers) < 2:
                         continue
@@ -1619,6 +1654,8 @@ def serve(*, offline_ui=False):
                             send(jsonrpc="1.0", method="session/update", params={"sessionId": SESSION})
                         send(id=first, result={"stopReason": reason})
                     if steering_mode.startswith("group-answer-eof-"):
+                        if (ROOT / "hold-group-eof").exists():
+                            wait_for_file("release-group-eof", lambda: None)
                         return
                     steering_root = active = None
                 elif steering_mode == "resume-group":
@@ -2657,6 +2694,9 @@ def serve(*, offline_ui=False):
                 child_cancel_fixture = True
                 update("subagent_update", sessionId="cancellable", state={"state": "running"}, capabilities={"cancel": {}})
                 update("subagent_update", sessionId="untouchable", state={"state": "running"})
+                update("tool_call", toolCallId="preview", name="invoke_subagent", status="in_progress",
+                       args={"Role": "cancellable"}, rawInput={"Role": "cancellable"})
+                update("tool_call_update", toolCallId="preview", rawInput={"Role": "untouchable"}, status="completed")
                 text("Children running")
                 if (ROOT / "revoke-child-cancel").exists():
                     def revoke_cancel():
@@ -2754,6 +2794,23 @@ def serve(*, offline_ui=False):
                        args={"Role": "Cancelled Reader", "Prompt": "Check notes"},
                        rawInput={"Role": "Other role", "Prompt": "Unrelated notes"})
                 update("tool_call_update", toolCallId="cancel", status="cancelled")
+            elif prompt == "fixture dual preview dispatch":
+                assert subagents
+                old = {"Role": "Reader", "TypeName": "research", "Prompt": "Old"}
+                update("tool_call", toolCallId="reader", name="invoke_subagent", status="in_progress",
+                       args=old, rawInput=old)
+                update("tool_call_update", toolCallId="reader", rawInput={**old, "Prompt": "New"})
+                update("tool_call_update", toolCallId="reader", args=old)
+                update("tool_call_update", toolCallId="reader", args={"Prompt": ""})
+                update("tool_call_update", toolCallId="reader", status="in_progress")
+                update("subagent_update", sessionId="beta", title="Reader", state={"state": "running"})
+                update("tool_call_update", toolCallId="reader", status="completed",
+                       content=[{"type": "session", "sessionId": "beta"}])
+                update("subagent_update", sessionId="beta",
+                       _meta={"octopus.dev/dispatch": {"toolCallId": "reader", "segment": 1}})
+                update("tool_call_update", toolCallId="reader", args={**old, "Prompt": "Third"})
+                update("subagent_update", sessionId="beta", state={"state": "idle", "stopReason": "end_turn"})
+                text("Parent answer")
             elif prompt in ("fixture explicit dispatch", "fixture corrected dispatch"):
                 assert subagents
                 args = {"Role": "Reader", "TypeName": "research", "Prompt": "Review both files"}
@@ -2983,15 +3040,17 @@ def serve(*, offline_ui=False):
                 tools_http(next(entry for entry in entries if entry["name"] == "bg"),
                            [("Background receipt in the command turn", token)], late_name=True)
                 update("tool_call", toolCallId="native-poll", name="command_status", status="completed",
-                       rawInput={"CommandId": "native-command"}, rawOutput={"exit_code": 0})
+                       args={"CommandId": "wrong", "Prompt": "Ignore"}, rawInput={"CommandId": "native-command"},
+                       rawOutput={"exit_code": 0})
                 text("Both calls completed")
             elif prompt in {"fixture eager duplicate MCP", "fixture lazy duplicate MCP", "fixture JSON duplicate MCP",
-                             "fixture conflicting duplicate MCP"}:
+                             "fixture conflicting duplicate MCP", "fixture masked duplicate MCP"}:
                 token = next(match[1] for part in params["prompt"]
                              if (match := re.search(r"octopus_input_token=([0-9a-f]+)", part["text"])))
                 (ROOT / "fixture-tool-challenge").write_text(token)
                 tools_http(next(entry for entry in entries if entry["name"] == "bg"), [("Duplicate receipt", token)],
-                           wrapped="lazy" in prompt, late_name=True, duplicate_body=True,
+                           wrapped="lazy" in prompt or "masked" in prompt, late_name=True, duplicate_body=True,
+                           masked_conflict="masked" in prompt,
                            json_receipt="JSON" in prompt or "conflicting" in prompt, conflicting_receipt="conflicting" in prompt,
                            tool_args={"command": "true", "description": "Duplicate receipt"})
                 text("Tool returned")
@@ -3002,6 +3061,8 @@ def serve(*, offline_ui=False):
                 evidence, order = prompt.removeprefix("fixture object MCP ").split(" ", 1)
                 token = next(match[1] for part in params["prompt"]
                              if (match := re.search(r"octopus_input_token=([0-9a-f]+)", part["text"])))
+                if order.startswith("masked"):
+                    (ROOT / "fixture-tool-challenge").write_text(token)
                 tools_http(next(entry for entry in entries if entry["name"] == "bg"), [("Object receipt", token)],
                            conflicting_receipt=evidence == "conflicting", object_receipt_order=order,
                            tool_args={"command": "true", "description": "Object receipt"})
@@ -3038,6 +3099,27 @@ def serve(*, offline_ui=False):
                 update("tool_call", toolCallId="deep-read", kind="read", status="in_progress", rawOutput=body)
                 update("tool_call_update", toolCallId="deep-read", status="completed")
                 text("Read finished")
+            elif prompt == "fixture nested dual inputs":
+                value = "private-value"
+                for _ in range(520):
+                    value = [value]
+                body = {"password": value, "text": "visible"}
+                update("tool_call", toolCallId="deep", name="read", status="in_progress", args=body, rawInput=body)
+                update("tool_call_update", toolCallId="deep", status="completed")
+                text("Read finished")
+            elif prompt in {"fixture simultaneous dual inputs", "fixture wrapped dual inputs"}:
+                wrapped = prompt == "fixture wrapped dual inputs"
+                text("Pending auth")
+                for call in ("a", "b"):
+                    body = {"text": call * 300_000}
+                    if wrapped:
+                        body = {"ServerName": "bg", "ToolName": "run", "Arguments": body}
+                    update("tool_call", toolCallId=call, name="call_mcp_tool" if wrapped else "read",
+                           status="in_progress", args=body, rawInput=body)
+                text("orization: Bearer private-value\n")
+                for call in ("a", "b"):
+                    update("tool_call_update", toolCallId=call, status="completed")
+                text("Both finished")
             elif prompt == "fixture pending settlement replacement overflow":
                 update("tool_call", toolCallId="pending", status="in_progress",
                        rawOutput={"output": "a" * 760_000, "exit_code": 0}, content=[

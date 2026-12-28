@@ -66,12 +66,18 @@ test("narrow usage groups key numbers without horizontal scrolling", async ({ pa
     const data = await response.json();
     const [codex] = data.overview;
     Object.assign(codex, {
-      status: "measured", total_tokens: 1234567890, cache_pct: 26, usd: "1234.567890000",
+      status: "partial", total_tokens: 1234567890, cache_pct: 26, usd: "1234.567890000", standard_usd: "0.125000000",
       coverage: [{ unit: "response", observed: 3, totals: 3, timed: 3, cached: 3, priced: 3,
         parts: { input: 3, output: 3, read: 3, reasoning: 1 } }],
       reasoning_tokens: 20,
       speeds: [{ backend: "codex", weighted: 25, latest: 20, latest_at: data.end_utc - 10, latest_ambiguous: false }],
     });
+    const bucket = data.buckets.at(-1);
+    Object.assign(bucket, {
+      partial: true, total_tokens: 1234567890, usd: codex.usd, standard_usd: codex.standard_usd,
+      coverage: [...codex.coverage, { unit: "result", observed: 2, totals: 0, timed: null, cached: 0, priced: 0, parts: {} }],
+    });
+    data.buckets = [bucket];
     data.groups = [{ ...codex, label: "long-model".repeat(12) }];
     await route.fulfill({ response, json: data });
   });
@@ -79,7 +85,9 @@ test("narrow usage groups key numbers without horizontal scrolling", async ({ pa
   const overview = page.getByRole("region", { name: "Overview" });
   await expect(overview.getByText("25 tok/s")).toBeVisible();
   await page.setViewportSize({ width: 360, height: 780 });
+  await expect(overview.locator("summary").getByText(/standard-rate estimates/)).toBeVisible();
   await overview.getByText("Codex").click();
+  await expect(overview.getByText(/total includes \$0\.125 estimated at standard rates/)).toBeVisible();
   await expect(overview.getByText(/Timing 3\/3/)).toBeVisible();
   await expect(overview.getByText("Reasoning · 1/3 responses")).toBeVisible();
   for (const number of ["25 tok/s", "20 tok/s", "26%", "1,234,567,890", "$1,234.56789"]) {
@@ -89,6 +97,11 @@ test("narrow usage groups key numbers without horizontal scrolling", async ({ pa
     expect(bounds!.x).toBeGreaterThanOrEqual(0);
     expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(360);
   }
+  const trend = page.getByRole("region", { name: "Trend" });
+  await trend.getByRole("button", { name: "USD" }).press("Tab");
+  const point = trend.getByRole("button", { name: /partial day.*3\/3 responses with totals, 0\/2 results with totals/ });
+  await expect(point).toBeFocused();
+  await expect(trend.getByText((await point.getAttribute("aria-label"))!, { exact: true })).toBeVisible();
   expect(await page.locator(".usage-page").evaluate(root => [root, ...root.querySelectorAll("section, details, summary")]
     .every(el => el.scrollWidth <= el.clientWidth))).toBe(true);
 });

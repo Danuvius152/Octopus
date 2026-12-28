@@ -37,7 +37,10 @@ the effective configuration and authority observed by the Run, including the
 executable, login, model, physical directory, Git scope and MCP assembly.
 Across waits for preparation, persistence or authorization the writer
 rechecks the original target and qualification. The final synchronous write
-checks the binding once. Ordinary startup requires neither a private
+checks the binding once. Within one synchronous eligibility decision the
+target and configuration come from the same check. A reservation or an
+earlier check before saving the send intent cannot authorize a later write.
+Ordinary startup requires neither a private
 mount nor continuous observation of every file. An observed incompatible
 change closes eligibility for this attempt even if the old value returns.
 The [private ask path](harness-layer.md#antigravity-的长-ask) has its own launch permit.

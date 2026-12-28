@@ -76,9 +76,11 @@ credentials and the reactive CLI rejection path retain their separate contracts.
 <a id="3-detection-lives-behind-the-harness-contract"></a>
 ## Detection lives behind the harness contract
 
-`Harness.is_auth_error(text, *, code=None)` is a pure classification
-boundary. Text matching depends on the selected profile; native typed evidence
-has its own source requirements.
+The [attempt classification](harness-transient-retry.md#detection-behind-the-harness-contract)
+determines whether a credential check is needed. The driver must establish
+the source first, including for an attributable refusal before the first
+write. A checked failure without evidence cannot be reclassified from its
+display text.
 
 | Backend/path | Attributed evidence | Credential update |
 | --- | --- | --- |
@@ -93,9 +95,8 @@ See [native error source](codex-backend.md#error-source-and-recovery).
 <a id="4-run-loop-wiring-serversessionsturnspy"></a>
 ## Run-loop wiring (`server/sessions/turns.py`)
 
-The original Owner classifies the failed attempt using its actual selected
-profile. It passes the terminal error code and, where that profile enables text
-matching, attributed terminal/preparation diagnostics. App Server's
+The original Owner checks the failed attempt's classification before deciding
+whether an idle timeout permits recovery. App Server's
 typed bound-root code is its auth evidence; native retry/child notifications
 and arbitrary stderr cannot supply it. Resource retirement remains owned by
 the original execution.
@@ -149,7 +150,8 @@ classification does not depend on frontend rendering or duplicate error bubbles.
 ### Claude API retry rejection
 
 `ClaudeEventParser` treats an attributed `api_retry` with `error_status: 401`
-or `error: authentication_failed` as fatal and ends the stream. The original
+or, in the absence of a status, `error: authentication_failed` as fatal and
+ends the stream. The original
 Owner then classifies the failure and conditionally compares `CredentialUse`;
 classification alone does not mark a replacement or unproven credential.
 Other retry notifications remain subject to their source and transient rules.

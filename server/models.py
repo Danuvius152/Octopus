@@ -1718,6 +1718,19 @@ class ApplicationDeletion(BaseModel):
     error: str | None = None
 
 
+ApplicationBuildState = Literal[
+    "building", "succeeded", "failed", "interrupted", "unconfirmed", "unknown"
+]
+
+
+class ApplicationLatestBuild(BaseModel):
+    """Read-only projection of the latest admitted independent request."""
+
+    state: ApplicationBuildState = "unknown"
+    request_id: str | None = None
+    error: str | None = None
+
+
 class ApplicationRead(BaseModel):
     model_config = {"use_enum_values": True}
 
@@ -1744,6 +1757,8 @@ class ApplicationRead(BaseModel):
     status: ApplicationStatus = ApplicationStatus.building
     error: str | None = None
     deletion: ApplicationDeletion | None = None
+    writer_exit_unconfirmed: bool = False
+    latest_build: ApplicationLatestBuild
     # Archived applications keep their row and files but can't be opened;
     # the Applications page lists them with a Restore.
     archived: bool = False

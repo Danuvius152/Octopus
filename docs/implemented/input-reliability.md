@@ -324,6 +324,10 @@ current-account adoption and retirement rules belong to
 Owner 串行修改活动状态；慢准备、spawn、stdin、reader 和退休由受管 I/O task
 携带原 request/attempt/work/backend 身份回报，Owner 不等待另一 Owner。
 
+自动恢复沿用原请求。每次尝试先按[恢复顺序](harness-transient-retry.md#recovery-evidence-in-the-original-owner)
+核对原生归属、拒绝和记录缺口，再决定能否继续。恢复通知不结束原请求。
+中断后人工另发的纠偏有独立请求身份，旧尝试的迟到回调不能接管新输入。
+
 正常结算等待必要前缀与原资源退出；Stop 或 start 等待失败可先唯一选定业务状态，
 在有限采集后定稿原引用与 terminal。关闭准入、原生终态及迟到采集规则归
 [Harness](harness-layer.md#execution-and-resources)与[Codex 完成合同](codex-backend.md#root-completion-and-selected-answer)。
@@ -403,7 +407,9 @@ Owner 故障交接在首次移除完成注册前，一次捕获全部原回执 I
 同次交接的每个 `RequestCompletion.ended_owner_inputs` 共用它。它只表达已结束
 Owner 的交接成员，不是持久执行状态或资源退出证明。App 投影用其中精确 ID 排除
 遗留 pending/running，覆盖已查证的终态和不可用诊断。集合外输入仍受原事务门禁，
-应用仍需独立的已提交终态证据才能更新时间或触发 hook。
+应用仍需独立的已提交终态证据才能更新构建时间。写入资格延续至原执行及其
+写入子任务实际退出，按[后端交接](application-backends.md#lifecycle)恢复准入。
+启动、归档会话删除和离线导出沿用[同一退出证据](installation-lifecycle.md#启动与就绪)。
 无快照的旧完成路径保留自身／已确认 carrier 关联规则。其消费者边界见
 [应用构建投影](applications.md#lifecycle)。
 

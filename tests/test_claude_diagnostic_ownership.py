@@ -3,12 +3,17 @@
 import asyncio
 import json
 import sys
+import time
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
 from server.config import settings
 from server.harness import HarnessRun, get_harness
+from server.harness import run as run_module
+from server.harness.claude_code import ClaudeDriver
+from server.harness.events import HarnessPreparationError
 from server.harness.profile import McpServerEntry
 from server.users import UserManager
 from tests.claude_runtime import SID, inject, inputs
@@ -168,6 +173,97 @@ async def bind_credential(claude_runtime, secret):
     return credential
 
 
+@pytest.mark.parametrize("example", ["ordinary", "request timed out", "API Error: 401"])
+async def test_invalid_request_ignores_tool_arguments(claude_runtime, tmp_path, example):
+    _, db, _, starts, _ = claude_runtime
+    credential = await bind_credential(claude_runtime, "original-key")
+    outcome = await failed_turn(claude_runtime, tmp_path, {
+        "error_status": 400, "errors": ["API Error: 400 invalid request"],
+        "tool_input": {"example": f"private-sample {example}"},
+    }, forbidden=("private-sample",))
+    assert not (await db.get_credential(credential))["needs_reconnect"]
+    assert outcome.message == "API Error: 400 invalid request"
+    assert not any(outcome.recovery.values())
+    assert len(starts) == 1
+
+
+@pytest.mark.parametrize(("status", "example", "issue"), [
+    (400, "ordinary", None), (400, "request timed out", None), (400, "API Error: 401", None),
+    (401, "ordinary", None), (401, "ordinary", "fatal_protocol_error"), (503, "ordinary", "invalid_json"),
+])
+async def test_provider_rejection_at_idle_deadline(claude_runtime, tmp_path, monkeypatch, status, example, issue):
+    manager, db, session, starts, events = claude_runtime
+    credential = await bind_credential(claude_runtime, "active-key")
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 60)
+    monkeypatch.setattr(settings, "turn_idle_max_retries", 1)
+    monkeypatch.setattr(settings, "turn_max_seconds", 0)
+    plan = tmp_path / "claude-plan.json"
+    plan.write_text('{"hold":true}')
+    receipt = await manager.start_message(session.id, "Do this once")
+    sent, = await inputs(tmp_path, 1)
+    await until(lambda: session.claude_session_id == SID)
+    plan.unlink()  # A mistaken retry would complete successfully.
+    attempt = manager._session_owners[id(session)].runtime.current.attempt
+    if issue:
+        attempt.backend.note_protocol_issue(issue)
+    # Advance the transport clock at the terminal, before the Owner handles it.
+    monkeypatch.setattr(run_module, "time", SimpleNamespace(time=time.time, monotonic=lambda: time.monotonic() + 61))
+    inject(tmp_path, {"type": "result", "subtype": "error_during_execution", "is_error": True,
+                      "session_id": SID, "user_message_uuid": sent["input"]["uuid"],
+                      "terminal_reason": "api_error", "api_error_status": status,
+                      "errors": ["Provider denied the request"],
+                      "tool_input": {"sample": f"private-sample {example}"}})
+    outcome = (await asyncio.wait_for(receipt.wait(), 4)).outcome
+    assert attempt.timeout == ("idle", 60)
+    assert outcome.status == "failed" and len(starts) == 1
+    assert not any(outcome.recovery.values())
+    assert (await db.get_credential(credential))["needs_reconnect"] is (status == 401)
+    if issue:
+        assert outcome.code == ("protocol_failed" if issue == "fatal_protocol_error" else "protocol_incomplete")
+    elif status == 401:
+        assert outcome.code == "auth_expired"
+    assert "Provider denied the request" in outcome.message
+    for records in (events, await db.load_messages(session.id), outcome):
+        assert "private-sample" not in str(records)
+
+
+@pytest.mark.parametrize("code", ["invalid_request_error", "model_not_found", "permission_denied", "quota_exceeded"])
+async def test_preparation_refusal_blocks_transient_retry(claude_runtime, tmp_path, monkeypatch, code):
+    manager, db, session, starts, _ = claude_runtime
+    credential = await bind_credential(claude_runtime, "current-key")
+
+    def refuse(driver, context, env):
+        raise HarnessPreparationError("API Error: 401 while service unavailable", error_code=code)
+
+    monkeypatch.setattr(ClaudeDriver, "bind_launch", refuse)
+    receipt = await manager.start_message(session.id, "Never sent")
+    outcome = (await asyncio.wait_for(receipt.wait(), 4)).outcome
+    assert outcome.status == "failed" and outcome.code == "preparation_failed"
+    assert outcome.provider_code == code and not any(outcome.recovery.values())
+    assert len(starts) == 1 and not (tmp_path / "claude-inputs.jsonl").exists()
+    assert not (await db.get_credential(credential))["needs_reconnect"]
+
+
+@pytest.mark.parametrize(("associated", "status"), [(False, 401), (True, 400), (True, 401), (True, 503)])
+async def test_compact_failure_requires_original_input_and_never_continues(claude_runtime, tmp_path, associated, status):
+    manager, db, session, _, _ = claude_runtime
+    credential = await bind_credential(claude_runtime, "current-key")
+    await (await manager.start_message(session.id, "Create history")).wait()
+    await wait_dispatch_idle(manager, session.id)
+    (tmp_path / "claude-plan.json").write_text('{"compact_mode":"hold"}')
+    receipt = await manager.start_compact(session.id, client_request_id="compact-original")
+    current = (await inputs(tmp_path, 2))[-1]["input"]["uuid"]
+    inject(tmp_path, {"type": "result", "session_id": SID if associated else "foreign-history",
+                      **({"user_message_uuid": current} if associated else {}),
+                      "subtype": "error_during_execution", "local_command": "compact", "is_error": True,
+                      "error_status": status, "errors": ["API Error: 401"]})
+    outcome = (await asyncio.wait_for(receipt.wait(), 4)).outcome
+    assert outcome.status == "failed" and not any(outcome.recovery.values())
+    assert (await db.get_credential(credential))["needs_reconnect"] is (associated and status == 401)
+    assert session.claude_session_id == await db.get_session_resume_id(session.id) == SID
+    assert len(await inputs(tmp_path, 2)) == 2
+
+
 @pytest.mark.parametrize("bind_with_init", [False, True], ids=["result", "init"])
 async def test_anonymous_result_stays_consumed_after_first_history_binding(claude_runtime, tmp_path, bind_with_init):
     manager, db, session, _, _ = claude_runtime
@@ -222,6 +318,11 @@ async def test_foreign_frames_cannot_end_or_redirect_the_first_tagged_answer(cla
     inject(tmp_path,
         {"type": "result", "session_id": foreign, "is_error": True, "errors": ["foreign failure"]},
         {"type": "system", "subtype": "api_retry", "session_id": foreign, "error_status": 401},
+        {"type": "system", "subtype": "api_retry", "session_id": SID, "error_status": 401,
+         "origin": {"kind": "task-notification"}},
+        {"type": "result", "session_id": SID, "user_message_uuid": current, "user_message_uuids": [current, "unknown"],
+         "is_error": True, "error_status": 401},
+        {"type": "result", "session_id": SID, "user_message_uuid": "", "is_error": True, "error_status": 401},
         {"type": "system", "subtype": "init", "session_id": foreign},
         {"type": "assistant", "session_id": foreign,
          "message": {"id": "other", "content": [{"type": "text", "text": "foreign answer"}]}},
@@ -367,6 +468,34 @@ async def test_retry_shows_safe_attempt_diagnostic_then_one_success(claude_runti
     assert (await db.read_session_result(session.id, receipt.request_id)).reply_text() == "Native answer"
 
 
+@pytest.mark.parametrize("reject_current", [False, True])
+async def test_reused_process_requires_current_input_for_api_retry(claude_runtime, tmp_path, reject_current):
+    manager, db, session, _, events = claude_runtime
+    credential = await bind_credential(claude_runtime, "current-key")
+    first = await manager.start_message(session.id, "First")
+    assert (await first.wait()).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    (tmp_path / "claude-plan.json").write_text('{"hold": true}')
+    second = await manager.start_message(session.id, "Second")
+    old, new = await inputs(tmp_path, 2)
+    assert old["pid"] == new["pid"]
+    current = new["input"]["uuid"]
+    retry = {"type": "system", "subtype": "api_retry", "session_id": SID, "error_status": 401}
+    inject(tmp_path, {**retry, "user_message_uuid": old["input"]["uuid"], "error": "previous input"},
+           {**retry, "error": "unattributed retry"},
+           {**retry, "user_message_uuid": current, "error_status": 400, "error": "authentication_failed"},
+           {**retry, "user_message_uuid": current, "error": "current rejection"} if reject_current else
+           {"type": "result", "session_id": SID, "user_message_uuid": current, "is_error": False})
+    outcome = (await asyncio.wait_for(second.wait(), 4)).outcome
+    assert outcome.status == ("failed" if reject_current else "success")
+    if reject_current:
+        assert outcome.code == "auth_expired" and "current rejection" in outcome.message
+    assert not any(outcome.recovery.values())
+    assert (await db.get_credential(credential))["needs_reconnect"] is reject_current
+    for records in (events, await db.load_messages(session.id)):
+        assert "unattributed retry" not in str(records) and "previous input" not in str(records)
+
+
 async def test_auth_retry_without_result_keeps_only_the_safe_error(claude_runtime, tmp_path, monkeypatch):
     _, db, session, _, events = claude_runtime
     secret = "literal-login-value "
@@ -384,12 +513,13 @@ async def test_auth_retry_without_result_keeps_only_the_safe_error(claude_runtim
     assert secret.strip() not in outcome.message and "api_retry" not in outcome.message
 
 
+@pytest.mark.parametrize("peer_exits", [False, True])
 async def test_cold_auth_error_before_first_write_masks_live_and_saved_diagnostic(
-    claude_runtime, tmp_path, monkeypatch,
+    claude_runtime, tmp_path, monkeypatch, peer_exits,
 ):
     manager, db, session, _, _ = claude_runtime
     secret = "cold-attempt-literal"
-    await bind_credential(claude_runtime, secret)
+    credential = await bind_credential(claude_runtime, secret)
     entering, release = asyncio.Event(), asyncio.Event()
     write = HarnessRun.write_business_input
 
@@ -398,24 +528,71 @@ async def test_cold_auth_error_before_first_write_masks_live_and_saved_diagnosti
         await release.wait()
         await write(run, scope, data, **kwargs)
 
-    monkeypatch.setattr(HarnessRun, "write_business_input", hold_write)
+    if peer_exits:
+        bind = HarnessRun.bind_business_write
+
+        def hold_guard(run, guard):
+            async def wait_for_close(send):
+                stdin = run._process.stdin
+                entering.set()
+                await release.wait()
+                await until(stdin.is_closing)
+                if guard:
+                    await guard(send)
+                else:
+                    send()
+            bind(run, wait_for_close)
+
+        monkeypatch.setattr(HarnessRun, "bind_business_write", hold_guard)
+    else:
+        monkeypatch.setattr(HarnessRun, "write_business_input", hold_write)
     bearer = await UserManager(db).issue_token(session.user_id)
     async with connection(manager, bearer) as browser:
         receipt = await manager.start_message(session.id, "Never sent")
         try:
             await asyncio.wait_for(entering.wait(), 3)
             inject(tmp_path, {"type": "system", "subtype": "api_retry", "error_status": 401,
-                              "error": f"Rejected {secret}"})
+                              "error": f"Rejected {secret}"}, *([{"__exit": True}] if peer_exits else []))
             live = await receipt_frame(browser[1], "recovery")
         finally:
             release.set()
         completion = await asyncio.wait_for(receipt.wait(), 4)
     assert completion.outcome.status == "failed"
+    assert completion.outcome.code == "auth_expired" and (await db.get_credential(credential))["needs_reconnect"]
+    assert not any(completion.outcome.recovery.values())
     assert not (tmp_path / "claude-inputs.jsonl").exists()
     saved, = [row for row in await db.load_messages(session.id) if row["type"] == "recovery"]
     assert saved["content"]["request_id"] == live["request_id"] == receipt.request_id
     assert saved["content"]["message"] == live["message"] == live["content"]["message"]
     assert "Rejected [redacted]" in live["message"] and secret not in live["message"]
+
+
+@pytest.mark.parametrize("status,tagged", [(401, False), (503, False), (401, True)])
+async def test_legacy_result_requires_current_input_for_failure_evidence(
+    claude_runtime, tmp_path, status, tagged, monkeypatch,
+):
+    manager, db, session, starts, _ = claude_runtime
+    monkeypatch.setattr(manager, "_TRANSIENT_RETRY_BASE_DELAY", .001)
+    credential = await bind_credential(claude_runtime, "current-key")
+    plan = tmp_path / "claude-plan.json"
+    plan.write_text('{"hold": true}')
+    first = await manager.start_message(session.id, "First")
+    await inputs(tmp_path, 1)
+    inject(tmp_path, {"type": "result", "session_id": SID, "uuid": "first", "is_error": False})
+    assert (await asyncio.wait_for(first.wait(), 4)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    second = await manager.start_message(session.id, "Second")
+    old, new = await inputs(tmp_path, 2)
+    assert old["pid"] == new["pid"]
+    plan.unlink()
+    inject(tmp_path, {"type": "result", "session_id": SID, "uuid": "unseen", "is_error": True,
+                      "api_error_status": status, "errors": [f"API Error: {status}"],
+                      **({"user_message_uuid": new["input"]["uuid"]} if tagged else {})})
+    outcome = (await asyncio.wait_for(second.wait(), 4)).outcome
+    assert outcome.status == "failed" and not any(outcome.recovery.values())
+    assert outcome.code == ("auth_expired" if tagged else None)
+    assert (await db.get_credential(credential))["needs_reconnect"] is tagged
+    assert len(starts) == 1
 
 
 @pytest.mark.parametrize("timing", ["idle", "second"])

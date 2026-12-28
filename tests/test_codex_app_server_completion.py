@@ -20,6 +20,7 @@ from tests import native_app_server as native_tests
 from tests.accounts import create_account
 from tests.native_app_server import (
     ROOT,
+    arm_idle_timeout,
     child_end,
     child_start,
     inject,
@@ -218,7 +219,7 @@ async def test_collection_problem_preserves_original_native_cause(native_runtime
     assert completion.outcome.recording_integrity == "incomplete"
     if native_status == "failed":
         assert completion.outcome.provider_code == "unauthorized"
-        assert completion.outcome.code == "auth_failed"
+        assert completion.outcome.code == ("protocol_failed" if damage == "bad_identity" else "auth_failed")
         assert "Original authorization rejection" in completion.outcome.message
     saved = await database.read_session_result(session.id, receipt["request_id"])
     assert saved.fragments == ("Saved answer",)
@@ -525,26 +526,45 @@ async def test_native_retirement_failure_ends_completion_and_reaches_existing_fa
         await database._conn.close()
 
 
-@pytest.mark.parametrize("noise", ["started", "completed"])
+@pytest.mark.parametrize("noise", ["started", "completed", "empty", "extension", "bad_wait", "conflict", "progress", "bad_retry"])
 async def test_native_wait_and_duplicate_notifications_cannot_renew_idle_or_drop_shutdown_records(native_runtime, tmp_path, monkeypatch, noise):
     manager, database, session, mode, starts, _ = native_runtime
     mode[0] = "control_stop_tail"
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .5)
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 10)
     # This test owns activity/late collection, not continuation eligibility.
     # Native recovery has separate accepted-input and budget regressions.
     monkeypatch.setattr(settings, "turn_idle_max_retries", 0)
     monkeypatch.setattr(settings, "turn_max_seconds", 3)
     receipt = await manager.start_message(session.id, "Wait within the original budget", source="human")
-    await until(lambda: session._run.backend is not None and session._run.backend.active_turn is not None)
+    await arm_idle_timeout(native_runtime, .5)
     wait = {"method": "item/started", "params": {"threadId": ROOT, "turnId": "turn-1", "item": {
         "type": "collabAgentToolCall", "id": "wait", "tool": "wait", "receiverThreadIds": ["child"],
         "senderThreadId": ROOT, "agentsStates": {}, "status": "inProgress"}}}
     completed_wait = {"method": "item/completed", "params": {**wait["params"], "item": {**wait["params"]["item"], "status": "completed"}}}
-    (tmp_path / "native-stop-tail.json").write_text(json.dumps([
-        item("child", "child-turn", "partial", "Partial at idle cancellation"), completed_wait, terminal("interrupted"),
-    ]))
-    inject(tmp_path, child_start(), wait)
-    repeated = child_start() if noise == "started" else child_end()
+    opening = [child_start(), wait]
+    tail = [item("child", "child-turn", "partial", "Partial at idle cancellation"), completed_wait]
+    if noise == "progress":
+        source = {"threadId": ROOT, "turnId": "turn-1"}
+        lookup = {"type": "mcpToolCall", "id": "lookup", "server": "server", "tool": "read", "arguments": {}}
+        opening.append({"method": "item/started", "params": {**source, "item": {**lookup, "status": "inProgress"}}})
+        tail.append({"method": "item/completed", "params": {**source, "item": {**lookup, "status": "completed"}}})
+    (tmp_path / "native-stop-tail.json").write_text(json.dumps([*tail, terminal("interrupted")]))
+    inject(tmp_path, *opening)
+    delta = {"threadId": ROOT, "turnId": "turn-1", "itemId": "cmd", "delta": ""}
+    conflict = child_end()
+    conflict["params"]["turn"]["status"] = "failed"
+    if noise == "conflict":
+        inject(tmp_path, child_end())
+    repeated = {
+        "bad_retry": {"method": "error", "params": {
+            "threadId": ROOT, "turnId": "turn-1", "willRetry": True, "error": {}}},
+        "started": child_start(), "completed": child_end(), "conflict": conflict,
+        "empty": {"method": "item/commandExecution/outputDelta", "params": delta},
+        "extension": {"method": "turn/extension", "params": {**delta, "delta": "unknown"}},
+        "bad_wait": {"method": "item/completed", "params": wait["params"]},
+        "progress": {"method": "item/mcpToolCall/progress", "params": {
+            "threadId": ROOT, "turnId": "turn-1", "itemId": "lookup", "message": "same progress"}},
+    }[noise]
     for _ in range(18):
         inject(tmp_path, repeated, wait)
         await asyncio.sleep(.04)
@@ -552,12 +572,34 @@ async def test_native_wait_and_duplicate_notifications_cannot_renew_idle_or_drop
     completion = await asyncio.wait_for(receipt.wait(), 3)
     assert completion.outcome.status == "failed" and completion.outcome.code == "turn_timeout"
     assert completion.outcome.recovery["idle"] == 0
+    assert completion.outcome.recording_integrity == "complete"
     rows = await database.load_messages(session.id)
     assert any(row["content"] == "Partial at idle cancellation" for row in rows)
     if noise == "started":
         child = next(row["tool_input"] for row in reversed(rows) if row["type"] == "native_subagent")
         assert child["status"] == "interrupted" and child["stop_reason"] == "parent_timeout"
     assert len(starts) == 1
+
+
+async def test_nonempty_command_output_extends_idle_until_the_tool_returns(native_runtime, tmp_path, monkeypatch):
+    manager, database, session, _, starts, _ = native_runtime
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 10)
+    monkeypatch.setattr(settings, "turn_idle_max_retries", 0)
+    receipt = await start_output(native_runtime)
+    await arm_idle_timeout(native_runtime, .5)
+    command = {"id": "cmd", "type": "commandExecution", "command": "build", "cwd": "/tmp",
+               "commandActions": [], "status": "inProgress"}
+    source = {"threadId": ROOT, "turnId": "turn-1"}
+    inject(tmp_path, {"method": "item/started", "params": {**source, "item": command}})
+    for index in range(18):
+        inject(tmp_path, {"method": "item/commandExecution/outputDelta",
+                          "params": {**source, "itemId": "cmd", "delta": f"line {index}"}})
+        await asyncio.sleep(.04)
+    inject(tmp_path, {"method": "item/completed", "params": {**source, "item": {**command, "status": "completed"}}},
+           item(ROOT, "turn-1", "final", "Finished"), terminal())
+    await wait_dispatch_idle(manager, session.id)
+    result = await database.read_session_result(session.id, receipt["request_id"])
+    assert result.outcome.status == "success" and len(starts) == 1
 
 
 @pytest.mark.parametrize("empty_item", [False, True])

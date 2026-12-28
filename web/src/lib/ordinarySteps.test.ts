@@ -4,6 +4,8 @@ import { nativeChatMessages } from "./nativeOutput";
 import { flattenTranscriptRows, groupOrdinarySteps } from "./ordinarySteps";
 import { normalizeMessage, type MessageInput } from "./turnOutcome";
 import sample from "./agyReadProjection.json";
+import { applyTranscript } from "./transcript";
+import { useSessionStore } from "../stores/sessionStore";
 
 // AGY 1.6.4, gemini-4-hydrogen/low, browser session view, 2026-12-27.
 // Two real reads in reverse completion order. IDs remapped, payloads replaced.
@@ -71,6 +73,23 @@ it.each(["native", "record"])("counts one Codex command per %s settlement, keepi
   const conflicting = rows.slice(0, 4);
   conflicting[1] = { ...conflicting[1], runtime_metadata: rows[5].runtime_metadata };
   expect(project(conflicting).rows.some(row => row.group)).toBe(false);
+});
+
+it.each(["thinking", "text"])("respects a paged %s between commands while filling a gap", (type) => {
+  const state = useSessionStore.getState;
+  const command = (seq: number) => pair(seq, "Bash", { exitCode: 0 });
+  const sid = "commands-" + type;
+  const proof: Message = { role: "assistant", type: "thinking", body_state: "inline" };
+  applyTranscript(sid, { messages: [...command(6537), { ...proof, seq: 6539 }, ...command(6540)],
+    next_message_seq: 6542, oldest_loaded_seq: 6537, has_more_messages: true });
+  const middle = type === "thinking" ? { ...proof, seq: 6536 } :
+    { ...proof, type, seq: 6536, content: "Between commands" };
+  const page = [...command(6531), { ...proof, seq: 6533 }, ...command(6534), middle];
+  expect(state().prependMessages(sid, page, 6531, false, { window: state().messageWindows[sid], beforeSeq: 6537 }))
+    .toEqual({ state: "merged", added: 6 });
+  const { rows } = project(state().messages[sid]);
+  expect(rows.map(row => row.group?.summary ?? row.content)).toEqual(type === "thinking" ?
+    ["Ran 4 commands"] : ["Ran 2 commands", "Between commands", "Ran 2 commands"]);
 });
 
 it("requires real page coverage, and keeps visible ACP appends as boundaries at their saved positions", () => {

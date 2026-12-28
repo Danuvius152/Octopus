@@ -27,6 +27,15 @@ if os.environ.get("OCTOPUS_E2E_CLAUDE"):
                                   "task_id": str(i), "tool_use_id": f"agent-{i}"}))
             print(json.dumps({"type": "system", "subtype": "task_notification", "session_id": session,
                               "task_id": "0", "status": "completed", "summary": "First child finished"}))
+        if opening["message"]["content"] == "steps":
+            for i, name in enumerate(("Read", "Glob", "Grep")):
+                call = f"step-{i}"
+                blocks = [{"type": "thinking", "thinking": "Private fixture thought"}] if i else []
+                blocks.append({"type": "tool_use", "name": name, "id": call, "input": {"file_path": "/notes"}})
+                print(json.dumps({**source, "type": "assistant", "parent_tool_use_id": None,
+                                  "message": {"id": call, "role": "assistant", "content": blocks}}))
+                print(json.dumps({"type": "user", "session_id": session, "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": call, "content": f"Passage {i}"}]}}))
         answer = "Offline UI execution complete."
         print(json.dumps({**source, "type": "assistant", "message": {"role": "assistant", "id": opening["uuid"],
                           "content": [{"type": "text", "text": answer}]}}))

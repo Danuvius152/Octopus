@@ -151,9 +151,12 @@ it("opens personal history at 7d, expands coverage, and distinguishes repeated h
   expect(overview.getByText("26%")).toBeTruthy();
   expect(overview.getByText("25 tok/s")).toBeTruthy();
   expect(overview.getAllByText("No observations")).toHaveLength(2);
+  expect(overview.getByText(/\$0\.25$/)).toBeTruthy();
+  expect(overview.getByText("Includes standard-rate estimates for missing response tiers").closest("summary")).toBeTruthy();
+  expect(overview.getByText(/API list prices.*actual charges.*subscription quotas/)).toBeTruthy();
   fireEvent.click(overview.getByText("Codex"));
   expect(overview.getByText(/Timing 2\/3/)).toBeTruthy();
-  expect(overview.getByText(/Standard price estimate.*0.125/)).toBeTruthy();
+  expect(overview.getByText(/total includes \$0\.125 estimated at standard rates.*response tier was missing/)).toBeTruthy();
   expect(overview.getByText("Missing token breakdown")).toBeTruthy();
   expect(overview.getByText("70 s")).toBeTruthy();
   expect(screen.getByRole("button", { name: /GMT-4.*2,350/ })).toBeTruthy();
@@ -226,6 +229,47 @@ it("distinguishes repeated measurement times and counts partial reasoning per mo
     expect(details.getByText(new RegExp("1:30.*GMT-" + (3 + n)))).toBeTruthy();
     expect(details.getByText("Reasoning · " + n + "/3 responses")).toBeTruthy();
   }
+});
+
+it("keeps token coverage by unit separate from partial hours and price coverage on focus", async () => {
+  const responses = { unit: "response" as const, observed: 2, totals: 1, priced: 1, cached: 0, timed: 0, parts: {} };
+  const buckets = [
+    { ...snapshot.buckets[0], total_tokens: 100, coverage: [responses], standard_usd: null },
+    { ...snapshot.buckets[1], coverage: [
+      { ...responses, priced: 0 },
+      { unit: "result" as const, observed: 3, totals: 2, priced: 0, cached: 0, timed: null, parts: {} },
+    ] },
+  ];
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ ...snapshot, buckets })));
+  render(<UsagePage />);
+  const trend = within(await screen.findByRole("region", { name: "Trend" }));
+  const latest = trend.getByRole("button", { name: /partial hour.*0 tokens.*1\/2 responses.*2\/3 results/ });
+  expect(trend.getByText(latest.getAttribute("aria-label")!)).toBeTruthy();
+  const complete = trend.getByRole("button", { name: /100 tokens.*1\/2 responses with totals/ });
+  expect(complete.getAttribute("aria-label")).not.toContain("partial");
+  fireEvent.focus(complete);
+  expect(trend.getByText(complete.getAttribute("aria-label")!)).toBeTruthy();
+  fireEvent.click(trend.getByText("USD"));
+  expect(trend.getByText(/\$0.25.*1\/2 responses priced/)).toBeTruthy();
+  fireEvent.focus(latest);
+  expect(trend.getByText(/partial hour.*—.*0\/2 responses priced, 0\/3 results priced/)).toBeTruthy();
+  expect(trend.queryByText(/with totals/)).toBeNull();
+});
+
+it("refreshes a partial day from unknown totals to a measured zero", async () => {
+  const day = (total: number | null) => response({ ...snapshot, window: "7d", buckets: [{
+    ...snapshot.buckets[1], total_tokens: total, coverage: [
+      { unit: "response", observed: 2, totals: total === null ? 0 : 1, priced: 0, cached: 0, timed: 0, parts: {} },
+    ],
+  }] });
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(day(null)).mockResolvedValueOnce(day(0)));
+  render(<UsagePage />);
+  const trend = within(await screen.findByRole("region", { name: "Trend" }));
+  expect(trend.getByText(/partial day · — · 0\/2 responses with totals/)).toBeTruthy();
+  refresh();
+  const point = await trend.findByRole("button", { name: /partial day · 0 tokens · 1\/2 responses with totals/ });
+  expect(trend.getByText(point.getAttribute("aria-label")!)).toBeTruthy();
+  expect(trend.queryByText(/0\/2 responses/)).toBeNull();
 });
 
 it("identifies estimates in otherwise equally priced trend points", async () => {

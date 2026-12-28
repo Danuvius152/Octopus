@@ -23,7 +23,7 @@ class Tariff:
     rates: Rates
     max_input: int | None = None
     long: Rates | None = None
-    requires_write_count: bool = False
+    requires_30m_12h_split: bool = False
 
 
 @dataclass(frozen=True)
@@ -54,7 +54,7 @@ def _catalog() -> Catalog:
     codex(("gpt-5.1",), Tariff(Rates(1250, 125, 10000)), Tariff(Rates(2500, 250, 20000)))
     # These models price 30m and 12h writes separately. A flat positive write
     # count cannot establish their split, even for a known context band.
-    codex(("gpt-6.2-astra",),
+    codex(("gpt-6.2-astra", "gpt-6.3-astra"),
           Tariff(Rates(8000, 400, 40000), 272_000, Rates(16000, 800, 60000), True),
           Tariff(Rates(16000, 800, 80000), 272_000, Rates(32000, 1600, 120000), True))
     codex(("gpt-6.1-sol", "gpt-6.2-sol"),
@@ -69,7 +69,7 @@ def _catalog() -> Catalog:
         tariffs["claude-code", model, "standard"] = Tariff(Rates(1000, 100, 5000, 1250, 2000))
     tariffs["claude-code", "claude-haiku-5-5", "standard"] = Tariff(
         Rates(100, 10, 500, 125, 200), 100_000, Rates(500, 50, 2500, 625, 1000))
-    return Catalog("2026-12-27.2", {
+    return Catalog("2026-12-28.1", {
         "codex": "https://developers.openai.com/api/docs/pricing",
         "claude-code": "https://platform.claude.com/docs/en/about-claude/pricing",
         "antigravity-cli": "https://ai.google.dev/gemini-api/docs/pricing",
@@ -77,6 +77,7 @@ def _catalog() -> Catalog:
 
 
 CATALOG = _catalog()
+_CODEX_TIERS = {"default": "standard", "priority": "fast", "fast": "fast"}
 
 
 def price(sample: UsageObservation, catalog: Catalog = CATALOG, *, aggregate: bool = False) -> UsageObservation:
@@ -93,7 +94,12 @@ def price(sample: UsageObservation, catalog: Catalog = CATALOG, *, aggregate: bo
         return unavailable("missing_model")
     key = sample.backend, sample.model
     tier = sample.service_tier
-    actual = "standard" if tier is None or tier == "default" else "fast" if tier == "priority" else tier
+    if tier is None:
+        actual: str | None = "standard"
+    elif sample.backend == "codex":
+        actual = _CODEX_TIERS.get(tier)
+    else:
+        actual = tier
     tariff = catalog.tariffs.get((*key, actual)) if actual else None
     if tariff is None:
         return unavailable("unsupported_tier" if (*key, "standard") in catalog.tariffs else "unknown_model")
@@ -101,10 +107,13 @@ def price(sample: UsageObservation, catalog: Catalog = CATALOG, *, aggregate: bo
     if inputs is None or reads is None or output is None:
         return unavailable("missing_counts")
     if any(value is not None and count(value) is None for value in (
-        inputs, reads, output, sample.cache_write_tokens, sample.cache_write_5m_tokens, sample.cache_write_1h_tokens,
+        inputs, reads, output, sample.reasoning_tokens,
+        sample.cache_write_tokens, sample.cache_write_5m_tokens, sample.cache_write_1h_tokens,
     )):
         return unavailable("invalid_counts")
     if sample.total_tokens is not None and sample.total_tokens != inputs + output:
+        return unavailable("conflicting_counts")
+    if sample.reasoning_tokens is not None and sample.reasoning_tokens > output:
         return unavailable("conflicting_counts")
     rates = tariff.rates
     # A sum within the lower band proves every request is within it.
@@ -116,12 +125,14 @@ def price(sample: UsageObservation, catalog: Catalog = CATALOG, *, aggregate: bo
         rates = tariff.long
     writes = sample.cache_write_tokens
     short, hourly = sample.cache_write_5m_tokens, sample.cache_write_1h_tokens
+    if tariff.requires_30m_12h_split and writes is None:
+        return unavailable("missing_counts")
     if short is not None and hourly is not None:
         if writes is not None and writes != short + hourly:
             return unavailable("conflicting_writes")
         writes = short + hourly
     if writes is None:
-        if tariff.requires_write_count or rates.write_5m is not None or short is not None or hourly is not None:
+        if rates.write_5m is not None or short is not None or hourly is not None:
             return unavailable("missing_counts")
         # No separate cache creation category for this tariff.
         writes = 0
@@ -129,6 +140,8 @@ def price(sample: UsageObservation, catalog: Catalog = CATALOG, *, aggregate: bo
         return unavailable("conflicting_counts")
     cost = (inputs - reads - writes) * rates.input + reads * rates.read + output * rates.output
     if writes:
+        if tariff.requires_30m_12h_split:
+            return unavailable("missing_write_split")
         if rates.write_5m is None or rates.write_1h is None:
             return unavailable("unsupported_writes")
         if rates.write_5m == rates.write_1h:

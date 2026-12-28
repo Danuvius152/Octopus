@@ -46,8 +46,7 @@ from ..applications import (
     ApplicationError,
     ApplicationManager,
     is_app_scope_token,
-    is_static_file,
-    resolve_within,
+    resolve_static_path,
 )
 from ..auth import verify_token
 from ..deps import AccountId, SessionMgr
@@ -103,7 +102,7 @@ def _read(row: dict) -> ApplicationRead:
     the UI reads.
     """
     return ApplicationRead(
-        **row,
+        **_get_manager().presentation(row),
         backend=ApplicationBackend(
             **backend_supervisor.describe(row["id"], row["app_dir"])
         ),
@@ -126,7 +125,7 @@ async def list_applications(
     """Live applications by default; `?archived=true` returns only the
     archived ones (the Applications page's Archived section)."""
     rows = await _get_manager().list_applications(
-        only_archived=archived, user_id=user_id
+        only_archived=archived, user_id=user_id, include_latest_build=True,
     )
     return [_read(a) for a in rows]
 
@@ -172,7 +171,7 @@ async def get_application(
     app_id: str, user_id: AccountId = None, _: str = Depends(verify_token)
 ):
     try:
-        return _read(await _get_manager().get_application(app_id, user_id))
+        return _read(await _get_manager().get_application(app_id, user_id, include_latest_build=True))
     except ApplicationError as e:
         raise _http_error(e)
 
@@ -275,7 +274,7 @@ def _presented_token(request: Request) -> str:
     return deps.presented_token(request)
 
 
-async def _application_for_request(request: Request, app_id: str) -> dict:
+async def _application_for_request(request: Request, app_id: str, *, query: bool = False) -> dict:
     """The authorized application, after checking its owner's current state.
 
     Resolve the application's own capability or an account bearer.
@@ -302,6 +301,11 @@ async def _application_for_request(request: Request, app_id: str) -> dict:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token")
     if row.get("deletion") is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, "Application deletion is unfinished; retry deletion")
+    if not query:
+        try:
+            manager.require_writer_exit(app_id)
+        except ApplicationError as error:
+            raise _http_error(error)
     return row
 
 
@@ -337,17 +341,17 @@ def _directory_redirect(request: Request) -> Response | None:
 async def _serve(request: Request, app_id: str, path: str) -> Response:
     row = await _application_for_request(request, app_id)
 
-    target = resolve_within(row["app_dir"], path or "")
+    target = resolve_static_path(row["app_dir"], path or "")
     # A traversal attempt is a 404, not a 403: refusing differently would
     # confirm what exists outside the application directory.
     if target is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found")
     is_directory = os.path.isdir(target)
     if is_directory:
-        target = resolve_within(target, row["entrypoint"])
+        target = resolve_static_path(target, row["entrypoint"])
         if target is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found")
-    if not is_static_file(target):
+    if not os.path.isfile(target):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found")
     # A slash after either static alias enters a dedicated API route.
     if is_directory and path not in {"api", "wiki"}:
@@ -546,7 +550,7 @@ async def app_agent_client(request: Request, app_id: str):
 
 @static_router.get(APP_REQUEST_STATUS_PATH)
 async def get_app_request_status(request: Request, app_id: str, conversation_id: str, request_id: str):
-    await _application_for_request(request, app_id)
+    await _application_for_request(request, app_id, query=True)
     try:
         return await app_agent_manager.get_request_status(app_id, conversation_id, request_id)
     except AppAgentError as e:
@@ -558,7 +562,7 @@ async def get_app_request_status(request: Request, app_id: str, conversation_id:
 )
 async def list_app_agents(request: Request, app_id: str):
     """Who this app can address. Name is the address."""
-    row = await _application_for_request(request, app_id)
+    row = await _application_for_request(request, app_id, query=True)
     try:
         return await app_agent_manager.list_agents(row.get("user_id"))
     except AppAgentError as e:
@@ -569,7 +573,7 @@ async def list_app_agents(request: Request, app_id: str):
     "/apps/{app_id}/agent/conversations", response_model=list[AppConversation]
 )
 async def list_app_conversations(request: Request, app_id: str):
-    await _application_for_request(request, app_id)
+    await _application_for_request(request, app_id, query=True)
     try:
         return app_agent_manager.list_conversations(app_id)
     except AppAgentError as e:
@@ -584,7 +588,7 @@ async def get_app_conversation(
     request: Request, app_id: str, conversation_id: str
 ):
     """One thread with its messages — what an app renders after a reload."""
-    await _application_for_request(request, app_id)
+    await _application_for_request(request, app_id, query=True)
     try:
         return await app_agent_manager.get_conversation(app_id, conversation_id)
     except AppAgentError as e:

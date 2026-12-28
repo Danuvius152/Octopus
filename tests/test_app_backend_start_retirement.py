@@ -1,6 +1,7 @@
 """Startup and normal-reader retirement through BackendSupervisor entry points."""
 
 import asyncio
+import json
 import os
 import shlex
 import signal
@@ -10,6 +11,7 @@ import pytest
 
 from server import app_backends
 from server.app_backends import RUNNING, BackendSupervisor
+from server.execution_identity import boot_identity
 from server.process_groups import group_has_live_members_after_kill
 
 
@@ -22,6 +24,34 @@ def _write_app(directory, descriptor, *, output=True):
     )
     script.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, "-c", code]) + "\n")
     script.chmod(0o700)
+
+
+async def test_scripts_have_exit_evidence_before_their_first_write(tmp_path):
+    app = tmp_path / "app"
+    app.mkdir()
+    handles = tmp_path / "app.runtime" / "writers"
+    for kind in ("install", "start"):
+        script = app / f"{kind}.sh"
+        script.write_text(
+            '#!/bin/sh\nset -e\ncat "$APP_RUNTIME_DIR"/writers/*.json > ' + kind + '.json\n'
+            + f'echo $$ > {kind}.pid\n'
+            + (f'exec {shlex.quote(sys.executable)} -m http.server "$PORT" --bind 127.0.0.1\n'
+               if kind == "start" else "")
+        )
+        script.chmod(0o700)
+    supervisor = BackendSupervisor()
+    try:
+        state = await supervisor.ensure_running("test-app", str(app))
+        assert state.state == RUNNING, state.error
+        for kind in ("install", "start"):
+            record = json.loads((app / f"{kind}.json").read_text())
+            assert record["kind"] == kind and record["app_id"] == "test-app"
+            assert record["boot_id"] == boot_identity() and record["start_time"] > 0
+            assert record["pgid"] == int((app / f"{kind}.pid").read_text())
+        assert [json.loads(path.read_text())["pgid"] for path in handles.glob("*.json")] == [state.pid]
+    finally:
+        await supervisor.shutdown()
+    assert not list(handles.glob("*.json"))
 
 
 @pytest.mark.parametrize("descriptor", [1, 2], ids=["stdout", "stderr"])

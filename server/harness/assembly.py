@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..tool_policy import permits_operation
 from .events import HarnessCredential
 from .profile import (
     MCP_ANSWER_GRACE_SECONDS,
@@ -20,6 +22,7 @@ from .profile import (
     RuntimeProfile,
     TurnContext,
 )
+from .tool_guidance import builtin_instructions
 
 if TYPE_CHECKING:
     from .run import RunConfig
@@ -30,6 +33,7 @@ def assemble_turn(
     resume_id: str | None = None, credential: HarnessCredential | None = None, *,
     run_lease_id: str | None = None, work_id: str | None = None,
     transport_only: bool = False,
+    mcp_restricted: bool = False,
     protect_bearer: Callable[[str], None] | None = None,
 ) -> TurnContext:
     """Pure inputs for static validation and actual execution, with no run,
@@ -41,16 +45,33 @@ def assemble_turn(
     if profile.reusable and config.session_id and wiki_scope_id:
         from ..wiki.tasks import RUN_WIKI_SCOPE
         wiki_scope_id = RUN_WIKI_SCOPE
-    mcp_servers = select_mcp_servers(
+    selected = select_mcp_servers(
         config.mcp_servers, config.connectors, build_callback_env(config.session_id),
         session_id=config.session_id, user_id=config.user_id, wiki_task_id=wiki_scope_id,
         run_lease_id=run_lease_id, work_id=work_id,
         transport_only=transport_only, protect_bearer=protect_bearer,
     )
+    # A sealed resume still needs the original transport routes to reject
+    # calls, but no operation can be recommended through those routes.
+    mounted = set() if mcp_restricted else {entry.key for entry in selected.entries}
+    deny = profile.guidance_denials(config.tool_deny)
+
+    def tool(key: str, verb: str) -> str | None:
+        if key == "ask" and config.question_target == "none":
+            return None
+        if key not in mounted or not permits_operation(key, verb, config.tool_allow or (), deny):
+            return None
+        return profile.mcp_tool_separator.join(("mcp", key, verb))
+
+    confirmation = tool("ask", "user") if config.question_target == "human" else None
     system_prompt = compose_system_prompt(
-        config.system_prompt, profile.tools_prompt, config.connectors,
+        config.system_prompt, builtin_instructions(profile, tool, parent_questions=config.question_target == "parent",
+                                                    deny=deny),
+        [connector.system_prompt_blurb(installation, key, tool, confirmation)
+         for key, (connector, installation) in selected.connectors.items()],
         memory_dir=config.memory_dir, inject_memory=profile.injects_memory_prompt,
         wiki_mode=config.wiki_mode, wiki_capability=True, wiki_task_id=config.wiki_task_id,
+        wiki_permitted=lambda verb: tool("wiki", verb) is not None,
     )
     turn_instructions = "\n\n".join(filter(None, (config.turn_instructions, config.fork_note)))
     if not profile.separate_turn_instructions:
@@ -60,7 +81,7 @@ def assemble_turn(
         system_prompt=system_prompt, model=config.model, reasoning_effort=config.reasoning_effort,
         service_tier=config.service_tier, setting_sources=config.setting_sources,
         tool_allow=config.tool_allow, tool_deny=config.tool_deny,
-        mcp_servers=mcp_servers, credential=credential, memory_dir=config.memory_dir,
+        mcp_servers=selected.entries, credential=credential, memory_dir=config.memory_dir,
         subagents=config.subagents,
         turn_instructions=turn_instructions if profile.separate_turn_instructions else "",
     )
@@ -102,6 +123,16 @@ def build_callback_env(session_id: str | None) -> dict[str, str]:
     return env
 
 
+class McpMountConflict(ValueError):
+    """Selected mounts cannot be represented without overwriting a binding."""
+
+
+@dataclass(frozen=True)
+class McpSelection:
+    entries: list[McpServerEntry]
+    connectors: dict[str, tuple[Any, Any]]
+
+
 def select_mcp_servers(
     mcp_servers: list[str] | None,
     connectors: list[tuple[Any, Any]],
@@ -114,10 +145,10 @@ def select_mcp_servers(
     *,
     transport_only: bool = False,
     protect_bearer: Callable[[str], None] | None = None,
-) -> list[McpServerEntry]:
+) -> McpSelection:
     """The built-in servers the agent enabled (None = all builtins) plus one
-    entry per enabled connector installation. Order is stable: bg, ask, then
-    connectors — so rendered argv is deterministic for tests. Unknown names in
+    entry per enabled connector installation. Order is stable across transports:
+    builtins, task-scoped Wiki (HTTP only), then installations. Unknown names in
     `mcp_servers` (e.g. a legacy `"viewer"` from before the viewer became a
     client-only flow) are silently filtered.
 
@@ -127,60 +158,33 @@ def select_mcp_servers(
     bearer to, so they fall back to the stdio form; `build_argv` uses that for
     argv inspection, and it is the only remaining caller of the old shape.
     """
-    if session_id:
-        return _http_entries(mcp_servers, connectors, session_id, user_id, wiki_task_id, run_lease_id, work_id,
-                             transport_only=transport_only, protect_bearer=protect_bearer)
-    builtin_specs: dict[str, dict[str, Any]] = {
-        "bg": {
-            "command": sys.executable,
-            "args": ["-m", _BUILTIN_MODULES["bg"]],
-            "env": dict(callback_env),
-        },
-        "ask": {
-            "command": sys.executable,
-            "args": ["-m", _BUILTIN_MODULES["ask"]],
-            "env": dict(callback_env),
-        },
-        "ask_agent": {
-            "command": sys.executable,
-            "args": ["-m", _BUILTIN_MODULES["ask_agent"]],
-            "env": dict(callback_env),
-        },
-        "schedule": {
-            "command": sys.executable,
-            "args": ["-m", _BUILTIN_MODULES["schedule"]],
-            "env": dict(callback_env),
-        },
-    }
-    if mcp_servers is not None:
-        selected = {k: v for k, v in builtin_specs.items() if k in mcp_servers}
-    else:
-        selected = builtin_specs
+    names = [key for key in _BUILTIN_MODULES if mcp_servers is None or key in mcp_servers]
+    if session_id and wiki_task_id:
+        names.append("wiki")
 
-    entries: list[McpServerEntry] = [
-        McpServerEntry(key=key, command=spec["command"], args=spec["args"], env=spec["env"])
-        for key, spec in selected.items()
-    ]
-
-    # Agent-enabled connectors (connectors.md §5.6). Each contributes one
-    # per-installation entry keyed `<kind>_<id6>` so two accounts of one
-    # kind don't collide; the connector builds the {command,args,env} shape.
+    selected: dict[str, tuple[Any, Any]] = {}
     for connector, installation in connectors:
-        entry = connector.mcp_entry(installation, callback_env)
-        entries.append(
-            McpServerEntry(
-                key=connector.mcp_key(installation),
-                command=entry["command"],
-                args=entry["args"],
-                env=entry["env"],
-            )
-        )
-    return entries
+        key = connector.mcp_key(installation)
+        if key in names or key in selected:
+            raise McpMountConflict(f"Duplicate MCP mount {key}. Disable one conflicting installation.")
+        selected[key] = (connector, installation)
+
+    if session_id:
+        entries = _http_entries(names, selected, session_id, user_id, wiki_task_id, run_lease_id, work_id,
+                                transport_only=transport_only, protect_bearer=protect_bearer)
+    else:
+        entries = [
+            McpServerEntry(key=key, command=sys.executable, args=["-m", _BUILTIN_MODULES[key]], env=dict(callback_env))
+            for key in names
+        ]
+        for key, (connector, installation) in selected.items():
+            entries.append(McpServerEntry(key=key, **connector.mcp_entry(installation, callback_env)))
+    return McpSelection(entries, selected)
 
 
 def _http_entries(
-    mcp_servers: list[str] | None,
-    connectors: list[tuple[Any, Any]],
+    names: list[str],
+    connectors: dict[str, tuple[Any, Any]],
     session_id: str,
     user_id: str | None = None,
     wiki_task_id: str | None = None,
@@ -229,16 +233,11 @@ def _http_entries(
             tool_timeout_seconds=timeout,
         )
 
-    names = list(_BUILTIN_MODULES) if mcp_servers is None else [
-        n for n in _BUILTIN_MODULES if n in mcp_servers
-    ]
     entries = [entry(n, n) for n in names]
-    if wiki_task_id and "wiki" not in names:
-        entries.append(entry("wiki", "wiki"))
-    for connector, installation in connectors:
+    for key, (connector, installation) in connectors.items():
         entries.append(
             entry(
-                connector.mcp_key(installation),
+                key,
                 connector_namespace(getattr(connector, "kind", "") or ""),
                 _installation_id(installation),
             )
@@ -309,13 +308,14 @@ location. Never record secrets. Use normal file tools for these files."""
 def compose_system_prompt(
     persona: str | None,
     tools_prompt: str,
-    connectors: list[tuple[Any, Any]],
+    connectors: list[str],
     memory_dir: str | None = None,
     inject_memory: bool = False,
     fork_note: str | None = None,
     wiki_mode: str | None = None,
     wiki_capability: bool = False,
     wiki_task_id: str | None = None,
+    wiki_permitted: Callable[[str], bool] | None = None,
 ) -> str:
     """Compose persona, tool and connector instructions, plus applicable context.
 
@@ -324,18 +324,14 @@ def compose_system_prompt(
     """
     from ..connectors.base import render_connectors_blurb
 
-    out = tools_prompt
-    if persona:
-        out = f"{persona}\n\n{tools_prompt}"
-    if connectors:
-        out = f"{out}\n\n{render_connectors_blurb(connectors)}"
+    sections = [persona, tools_prompt, render_connectors_blurb(connectors)]
     if inject_memory and memory_dir:
-        out = f"{out}\n\n{render_memory_blurb(memory_dir)}"
+        sections.append(render_memory_blurb(memory_dir))
     if fork_note:
-        out = f"{out}\n\n{fork_note}"
+        sections.append(fork_note)
     if wiki_capability and wiki_mode is None:
-        out += "\n\nLocal Wiki is not configured or is unavailable for this account; no Wiki tools are available in this turn."
+        sections.append("Local Wiki is not configured or is unavailable for this account; no Wiki tools are available in this turn.")
     if wiki_mode in {"auto", "read", "maintain"}:
         from ..wiki.workflow import instructions
-        out += "\n\n" + instructions(wiki_mode, wiki_task_id)
-    return out
+        sections.append(instructions(wiki_mode, wiki_task_id, permitted=wiki_permitted))
+    return "\n\n".join(filter(None, sections))

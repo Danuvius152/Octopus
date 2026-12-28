@@ -196,7 +196,7 @@ async def test_exclusive_prompt_counts_include_cache_and_never_add_thought_twice
     assert (row.total_tokens, row.input_tokens, row.output_tokens) == (9365, 9341, 24)
     assert (row.cache_read_tokens, row.cache_write_tokens, row.reasoning_tokens) == (7053, 0, 22)
     assert row.cache_pct == pytest.approx(75.51, abs=.01)
-    assert row.usd is None and row.unpriced_reasons == ["No published price for this model"]
+    assert row.usd is None and row.unpriced_reasons == ["Model absent from the local price catalog at collection time"]
     assert row.coverage[0].timed is None
 
 

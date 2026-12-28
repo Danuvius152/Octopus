@@ -137,6 +137,36 @@ async def test_usage_reports_native_turn_clocks_after_response_flush(native_runt
         assert (row["first_output_ms"], row["turn_ms"]) == (210, 70000)
 
 
+@pytest.mark.parametrize("reasoning, retained, status, cost, usd", [
+    (10, 10, "exact", 1_010_000, "0.001010000"),
+    (11, None, "unpriced", None, None),
+])
+async def test_astra_reasoning_conflict_preserves_output_and_time_without_charging(
+    native_runtime, metrics, tmp_path, monkeypatch, reasoning, retained, status, cost, usd,
+):
+    from server.routers.usage import summary
+
+    manager, _, session, _, _, _ = native_runtime
+    await start_output(native_runtime)
+    frame = response(ROOT, "turn-1", "astra", 10)
+    payload = frame["__rollout"]["payload"]
+    payload.update(model="gpt-6.3-astra", service_tier="default")
+    payload["usage"].update(cache_write_input_tokens=0, reasoning_output_tokens=reasoning)
+    inject(tmp_path, item(ROOT, "turn-1", "answer", "Answer"), frame, terminal())
+    await wait_dispatch_idle(manager, session.id)
+    await metrics.drain()
+    assert list(await metrics.conn.execute_fetchall(
+        "SELECT output_tokens, reasoning_tokens, response_ms > 0, pricing_status, cost_nanousd "
+        "FROM usage_observations WHERE unit='response'"
+    )) == [(10, retained, 1, status, cost)]
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "product.db"))
+    monkeypatch.setattr(settings, "metrics_db_path", str(tmp_path / "metrics.db"))
+    row = (await summary({"id": session.user_id}, manager, "UTC")).overview[0]
+    assert (row.total_tokens, row.output_tokens, row.reasoning_tokens, row.usd) == (110, 10, retained, usd)
+    coverage, = row.coverage
+    assert (coverage.observed, coverage.timed, coverage.priced) == (1, 1, int(cost is not None))
+
+
 async def test_bad_counts_do_not_poison_good_records_or_erase_independent_timing(native_runtime, metrics, tmp_path):
     manager, _, session, _, _, _ = native_runtime
     await start_output(native_runtime)

@@ -153,6 +153,12 @@ async def test_unattended_parent_resolves_from_existing_facts_or_releases_origin
     parent = await manager.create_session(parent.agent_id, "Unattended parent", parent.working_dir, backend="codex")
     manager.work_test_app.include_router(router)
     release_parent, release_solver = tmp_path / "parent-done", tmp_path / "solver-done"
+    worker, = [a for a in await manager.db.load_agents(user_id=parent.user_id) if a["name"] == "Worker"]
+    await manager.db.save_connector_installation(
+        installation_id="abcdef-mail", kind="gmail", label="Mailbox", auth_type="oauth",
+        secret_encrypted="fixture", user_id=parent.user_id, created_at="2026-01-01",
+    )
+    await manager.db.set_owned_agent_connector(worker["id"], "abcdef-mail", True, parent.user_id)
 
     def argv(context):
         starts.put_nowait(context)
@@ -162,6 +168,7 @@ async def test_unattended_parent_resolves_from_existing_facts_or_releases_origin
         code = "import json,time\nfrom pathlib import Path\n"
         code += "print(json.dumps({'type':'thread.started','thread_id':'policy-thread'}),flush=True)\n"
         if child:
+            code += f"Path({str(tmp_path / 'child-instructions')!r}).write_text({context.system_prompt!r})\n"
             code += "time.sleep(30)\n"
         else:
             gate = release_solver if solver else release_parent
@@ -187,6 +194,12 @@ async def test_unattended_parent_resolves_from_existing_facts_or_releases_origin
     child = manager.get_session(rec.delegation_id)
     pending, = manager.get_pending_questions(child.id)
     assert pending.answer_target == "parent" and pending.interaction_policy == "unattended"
+    async with asyncio.timeout(3):
+        while not (tmp_path / "child-instructions").exists():
+            await asyncio.sleep(.01)
+    prompt = (tmp_path / "child-instructions").read_text()
+    assert "mcp__ask__user" in prompt and "parent agent" in prompt and "Ask the user via" not in prompt
+    assert "mcp__gmail_abcdef__create_draft" in prompt and "send_draft" not in prompt
     async with asyncio.timeout(3):
         while pending.parent_receipt is None:
             await asyncio.sleep(.01)

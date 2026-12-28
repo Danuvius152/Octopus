@@ -91,8 +91,7 @@ handle, while:
   `status === "running"` or a nonempty `pendingQuestions` entry. Waiting on
   approval is not a separate selector condition: it keeps the agent visible
   only while one of those actual states applies;
-* **application:** it's the one you have open; it's building; or a build of
-  it failed while you weren't looking at it, until you open it.
+* **application:** it is open, building or has an unseen alert.
 
 Every running agent row shows the same violet count. The count includes
 builder sessions (`origin === "application"`) and delegation sessions even
@@ -105,12 +104,14 @@ gestures also reveal Pin or Unpin for ordinary agents still in the sidebar.
 The Agents → All pin control is available independently of the sidebar
 running count.
 
-It leaves again when the condition clears. "Failed while you weren't looking"
-is the one that needs state: `unseenFailedApplications` in the store is added
-to by the `application_updated` handler on a transition *into* `failed` for an
-app that isn't open, and cleared by `openApplication`. It is not persisted — a
-reload shows the failure on the Applications page, where the status is
-printed on the row.
+The sidebar, All and detail views share [build feedback](../../web/src/lib/applicationFeedback.ts).
+An unavailable app, unconfirmed writer exit or a failed, interrupted or
+unconfirmed request can raise an alert. An unknown request alone stays quiet.
+The first list establishes a baseline. Later confirmed rows can add an
+unopened app to `unseenFailedApplications`, including on reconnect. The
+account's list compares the app, builder binding and request ID so consecutive
+failures can alert separately. Opening clears the unread marker. Repeated
+observations of the same alert leave it cleared. Reload drops unread state.
 
 The rules live in [sidebarPins.ts](../../web/src/lib/sidebarPins.ts) as pure
 functions over store state. [sidebarPins.test.ts](../../web/src/lib/sidebarPins.test.ts)

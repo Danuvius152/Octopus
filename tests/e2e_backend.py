@@ -95,6 +95,8 @@ class OfflineClaudeDriver(ClaudeDriver):
     async def send_input(self, io, text, **kwargs):
         # Only pass the fixture selection through the real stdin writer.
         selection = "children" if text.endswith("fixture Claude children") else "ordinary"
+        if text.endswith("fixture fold steps"):
+            selection = "steps"
         return await super().send_input(io, selection, **kwargs)
 
 

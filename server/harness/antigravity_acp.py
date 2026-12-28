@@ -66,6 +66,7 @@ from ._agy_acp_children import (
     AcpChild,
     AcpChildCapacityExceeded,
     AcpChildren,
+    AcpInvocationPreview,
     scoped_file_paths,
 )
 from ._agy_acp_codec import (
@@ -95,6 +96,7 @@ from .antigravity_redaction import (
     AcpOutputRedactor,
     AcpTextFrame,
     json_text_bytes,
+    redact_tool_update,
 )
 from .antigravity_steering import bound_mcp_routes
 from .driver import (
@@ -358,8 +360,10 @@ class _AcpToolCall:
     unclassified: _AcpToolObservation | None = None
     receipts: dict[str, AcpReceiptEvidence] = field(default_factory=dict)
     pending_settlement: AcpToolSettlement | None = None
+    input_digest: bytes | None = None
+    preview: AcpInvocationPreview | None = None
     # Both tool patches and late dispatch evidence can publish this call.
-    last_invocation: tuple[str, str, str, str, str, tuple[str, ...]] | None = None
+    last_invocation: bytes | None = None
 
     @property
     def complete(self) -> bool:
@@ -591,7 +595,7 @@ def _unnamed_command_log(fields: dict[str, Any], inputs: dict[str, Any]) -> bool
 
 
 def _observe_tool_receipts(
-    update: dict[str, Any], previous: _AcpToolCall | None, *, inspect: bool,
+    update: dict[str, Any], previous: _AcpToolCall | None, *, inspect: bool, mask: Callable[[str], str],
 ) -> dict[str, AcpReceiptEvidence]:
     receipts = previous.receipts.copy() if previous is not None else {}
     # Raw output and ACP content are independent replacements. Only the
@@ -603,7 +607,7 @@ def _observe_tool_receipts(
                               and block.get("type") == "content" and "content" in block]
     for key, output in outputs.items():
         if inspect:
-            evidence = acp_receipt_candidates(output)
+            evidence = acp_receipt_candidates(output, mask=mask)
         else:
             # A field written under a native classification has not been
             # examined as MCP evidence. A later name alone cannot clear that
@@ -842,21 +846,16 @@ def _invocation_changes(io: DriverHost, call: _AcpToolCall, identifier: str, roo
     reported = fields.get("status")
     status = reported if reported in ("failed", "cancelled") else "unknown" if reported == "completed" else "running"
     request, attempt = io.input_identity
-    def label(key: str, limit: int = 256) -> str:
-        for source in ("args", "rawInput"):
-            value = object_fields(fields.get(source)).get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()[:limit]
-        return ""
-
+    labels = call.preview.labels if call.preview else {}
     title = fields.get("title")
     fallback = title.strip()[:256] if isinstance(title, str) else ""
     if fallback in (fields.get("name"), f"Run {fields.get('name')}"):
         fallback = ""
-    kind = label("TypeName")
-    name = label("Role") or kind or fallback or "Antigravity sub-agent"
-    description = label("Prompt", 1024) or (fallback if name != fallback else "")
-    card = status, name, kind, description, root, tuple(dispatched)
+    kind = labels.get("TypeName", "")
+    name = labels.get("Role") or kind or fallback or "Antigravity sub-agent"
+    description = labels.get("Prompt") or (fallback if name != fallback else "")
+    # A late dispatch replaces this precharged digest, never a growing list.
+    card = hashlib.sha256(json.dumps((status, name, kind, description, root, dispatched)).encode()).digest()
     if call.last_invocation == card:
         return []
     call.last_invocation = card
@@ -2900,6 +2899,18 @@ class AntigravityDriver(RunDriver):
                               content="Some earlier Antigravity tool details exceeded the history limit.")
         return ParseOutput([notice], activity=False)
 
+    def _mcp_tool_identity(self, fields: dict[str, Any]) -> tuple[str, str] | None:
+        name = fields.get("name")
+        if name != "call_mcp_tool":
+            return self._tool_names.get(name) if isinstance(name, str) else None
+        inputs = object_fields(fields.get("rawInput", fields.get("args")))
+        server, tool = inputs.get("ServerName"), inputs.get("ToolName")
+        if isinstance(server, str) and isinstance(tool, str):
+            identity = self._tool_names.get(f"mcp_{server}_{tool}")
+            if identity == (server, tool):
+                return identity
+        return None
+
     def _tool_update(self, io: DriverHost, update: dict[str, Any], child: AcpChild | None, frame: _AcpToolFrame, *,
                      position: NativeFramePosition) -> ParseOutput:
         start = update.get("sessionUpdate") == "tool_call"
@@ -2926,21 +2937,42 @@ class AntigravityDriver(RunDriver):
         progress = index.progress_by_call[frame.key]
         if snapshot and (progress.projected or frame.reused or not frame.complete_snapshot):
             return ParseOutput(activity=activity)
+        wire = update
         raw_paths = acp_file_path_groups(update)
         # A native null is no new value. A first null is still an observable
         # empty output, and cannot clear prior command or receipt evidence.
         first_output_null = ("rawOutput" in update and update["rawOutput"] is None
                              and (previous is None or "rawOutput" not in previous.fields))
-        update = self._redact({key: update[key] for key in (*_TOOL_PATCH_FIELDS, "args", "kind", "locations", "status", "title")
-                               if key in update and (update[key] is not None or key == "rawOutput" and first_output_null)})
+        patch_fields = {key: update[key] for key in (*_TOOL_PATCH_FIELDS, "args", "kind", "locations", "status", "title")
+                        if key in update and (update[key] is not None or key == "rawOutput" and first_output_null)}
+        # Inspect replacements before masking can collapse a key, conceal
+        # a conflicting receipt or change which input the tool received.
+        prior = previous.fields if previous else {}
+        original = {**prior, **patch_fields}
+        name = original.get("name")
+        identity = self._mcp_tool_identity(original)
+        normalized = f"mcp__{identity[0]}__{identity[1]}" if identity else None
+        if normalized and self._mask(normalized) != normalized:
+            identity = normalized = None
+        native_kind = original.get("kind") in (*ACP_FILE_KINDS, *ACP_READ_ONLY_KINDS)
+        mcp_call = name == "call_mcp_tool" or name is None and not native_kind and progress.has_mcp_input
+        unresolved_name = name is None or name == "call_mcp_tool" and identity is None
+        may_have_mcp_receipt = unresolved_name and (mcp_call or not native_kind)
+        receipts = _observe_tool_receipts(
+            patch_fields, previous, inspect=may_have_mcp_receipt or normalized in RECEIPT_TOOLS, mask=self._mask,
+        )
+        update, input_digest = redact_tool_update(
+            patch_fields, prior, previous.input_digest if previous else None, self._redact,
+        )
         call_id = previous.id if previous is not None else secrets.token_hex(16)
         observed = None
-        fields = dict(previous.fields) if previous is not None else {}
+        fields = dict(prior)
         if previous is not None:
             observed = previous.unclassified or _AcpToolObservation(previous.fields, previous.display)
             if previous.unclassified is not None:
                 fields.update(observed.fields)
         fields.update(update)
+        shared_input = input_digest is not None and "args" in fields and "rawInput" in fields
         path_groups = acp_file_path_groups(update)
         observed_paths, conflicting_paths = _file_path_claims(path_groups)
         ambiguous_paths = raw_paths != path_groups or conflicting_paths
@@ -2956,20 +2988,9 @@ class AntigravityDriver(RunDriver):
             observed_paths.update(previous.observed_paths)
         raw_input = object_fields(fields.get("rawInput", fields.get("args")))
         name = fields.get("name")
-        tool_name = name if isinstance(name, str) else ACP_UNNAMED_TOOL
-        identity = self._tool_names.get(tool_name)
-        if name == "call_mcp_tool":
-            server, tool = raw_input.get("ServerName"), raw_input.get("ToolName")
-            if isinstance(server, str) and isinstance(tool, str) and self._tool_names.get(f"mcp_{server}_{tool}") == (server, tool):
-                identity = (server, tool)
-                raw_input = object_fields(raw_input.get("Arguments"))
-        if identity is not None:
-            tool_name = f"mcp__{identity[0]}__{identity[1]}"
-        native_kind = fields.get("kind") in (*ACP_FILE_KINDS, *ACP_READ_ONLY_KINDS)
-        mcp_call = name == "call_mcp_tool" or name is None and not native_kind and progress.has_mcp_input
-        unresolved_name = name is None or name == "call_mcp_tool" and identity is None
-        may_have_mcp_receipt = unresolved_name and (mcp_call or not native_kind)
-        receipts = _observe_tool_receipts(update, previous, inspect=may_have_mcp_receipt or tool_name in RECEIPT_TOOLS)
+        tool_name = normalized or (name if isinstance(name, str) else ACP_UNNAMED_TOOL)
+        if identity is not None and name == "call_mcp_tool":
+            raw_input = object_fields(raw_input.get("Arguments"))
         raw_output = fields.get("rawOutput")
         command = is_acp_command_observation(tool_name, raw_output)
         if command and index is not self._history_tools:
@@ -3014,7 +3035,15 @@ class AntigravityDriver(RunDriver):
             patch_input = {"_acp": metadata}
             if captured := {key: display.capture[key] for key in changes if key in display.capture}:
                 patch_input["output_capture"] = captured
+            shared_bytes = 0
+            if start and index is self._root_tools and shared_input:
+                # The opening shallow-copies the patch's raw input or its
+                # Arguments. Only copied entries overlap, never the wrapper
+                # or the metadata that replaces any provider _acp field.
+                copied = raw_input if "_acp" not in raw_input else {k: v for k, v in raw_input.items() if k != "_acp"}
+                shared_bytes = len(json.dumps(copied)) - 2
             events.append(HarnessEvent(type="tool_patch", tool_use_id=identifier, tool_name=tool_name,
+                                       shared_input_bytes=shared_bytes,
                                        tool_call_id=call_id, observation_source=record_source, observation_work=work,
                                        tool_patch={"mode": mode, **changes}, tool_input=patch_input))
         status = fields.get("status")
@@ -3029,7 +3058,7 @@ class AntigravityDriver(RunDriver):
                                            observation_source=record_source, observation_work=work,
                                            frame_position=pending.frame_position if pending is not None else position)
             waits_for_name = unresolved_name and (
-                pending is not None or mcp_call or any(item.candidates for item in receipts.values())
+                pending is not None or mcp_call or any(item.saw_bounded_receipt for item in receipts.values())
             )
             if status == "completed" and waits_for_name:
                 # A pending terminal observation waits for identity or cutoff.
@@ -3047,7 +3076,10 @@ class AntigravityDriver(RunDriver):
                 events.append(HarnessEvent(type="tool_progress", tool_use_id=identifier, tool_name=tool_name,
                     tool_call_id=call_id, observation_source=record_source, observation_work=work,
                     tool_input={"_acp": {"kind": fields["kind"], "observed_paths": sorted(new_paths)}}))
-        size = (len(json.dumps(fields)) + len(json.dumps(metadata["observed_paths"])) + len(json.dumps(display.capture))
+        # Charge both source keys but never expand the shared body twice.
+        charged = {**fields, "args": None} if shared_input else fields
+        size = (len(json.dumps(charged)) + len(input_digest or b"")
+                + len(json.dumps(metadata["observed_paths"])) + len(json.dumps(display.capture))
                 + 8 * (int(display.raw_budget is not None) + int(display.content_budget is not None))
                 + 64 * (len(display.captured_blocks) + int(display.raw_text_digest is not None)) + 16 * len(display.echo_positions))
         if unclassified is not None:
@@ -3056,12 +3088,24 @@ class AntigravityDriver(RunDriver):
             size += len(json.dumps(shortened)) + 16 * len(unclassified.display.echo_positions)
         if receipts:
             for evidence in receipts.values():
-                size += 16 * (1 + len(evidence.blocked_tools))
+                size += 16 * (1 + len(evidence.blocked_tools)) + 1  # bounded receipt flag
                 size += sum(len(candidate.model_dump_json()) for candidate in evidence.candidates.values())
         if pending is not None:
             size += event_payload_size(pending)
+        invocation = is_acp_subagent_invocation(fields.get("name"))
+        group = progress.source.input_group_id
+        preview = previous.preview if previous else None
+        last_invocation = previous.last_invocation if previous else None
+        if child is None and group is not None:
+            if "args" in update or "rawInput" in update:
+                preview = (preview or AcpInvocationPreview()).updated(wire, update)
+            if preview is not None:
+                size += preview.size
+            if invocation or last_invocation is not None:
+                size += 32
         current = _AcpToolCall(call_id, tool_name, fields, observed_paths, ambiguous_paths, display, size,
-                               unclassified, receipts, pending, previous.last_invocation if previous else None)
+                               unclassified, receipts, pending, input_digest=input_digest, preview=preview,
+                               last_invocation=last_invocation)
         reserve = None
         if index is self._history_tools:
             # Before replacing a snapshot or splitting live text, reserve
@@ -3072,7 +3116,8 @@ class AntigravityDriver(RunDriver):
             batch = events if pending is None else [*events, pending]
             reserve = partial(io.reserve_history_details, batch,
                               replaces=previous.pending_settlement if previous is not None else None)
-        if not index.remember(frame.key, current, reserve=reserve):
+        retained = index.remember(frame.key, current, reserve=reserve)
+        if not retained:
             if index is self._history_tools:
                 # Keep previously accepted snapshots and their settlements.
                 # Losing optional history cannot seal the current stream.
@@ -3086,14 +3131,12 @@ class AntigravityDriver(RunDriver):
                     index.rejection_context(current.size),
                     position=position,
                 )
-        invocation = is_acp_subagent_invocation(fields.get("name"))
         if (child is None and invocation and not progress.subagent_invocation and not frame.reused
                 and io.admission_closed_at is None and self._current_progress(progress.source, child)):
             progress.subagent_invocation = True
             self._subagent_invocations += 1
-        group = progress.source.input_group_id
         dispatch_events: list[HarnessEvent] = []
-        if child is None and group is not None:
+        if retained and child is None and group is not None:
             cards = self._dispatch_cards(frame.key, fields) if invocation else []
             if invocation:
                 events.extend(_invocation_changes(io, current, identifier, frame.key[0], cards))

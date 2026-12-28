@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import TypeAdapter
 
 from ..aio import complete_cleanup
+from ..app_writers import EXIT_MESSAGE, input_key
 from ..attachments import AttachmentRecord, save_upload
 from ..config import settings
 from ..conversation_handoff import (
@@ -215,6 +216,8 @@ class LifecycleMixin(SessionManagerBase):
         return True
 
     async def retire_application_writers(self, session_ids: list[str]) -> None:
+        from ..bg_tasks import bg_task_manager
+
         # Close every original Session before draining sources that may return
         # to another captured Session. Archived histories stay unloaded.
         captured = [self.sessions[sid] for sid in session_ids if sid in self.sessions]
@@ -230,6 +233,22 @@ class LifecycleMixin(SessionManagerBase):
         for session in captured:
             await self.await_session_execution(session.id, timeout=_BACKEND_RETIRE_TIMEOUT)
             await self._join_session_owner_commands(session)
+            # A terminal subscriber can itself be deleting the App. Once the
+            # original execution has retired, release its holder independently
+            # of publication. Background work and rewinds own separate barriers.
+            owner = self._session_owners.get(id(session))
+            if owner is None or owner.failed:
+                continue
+            execution = owner.runtime.current
+            if execution is None or not execution.retired.done():
+                continue
+            execution.retired.result()
+            if execution.app_write_release is not None:
+                await asyncio.shield(execution.app_write_release)
+            elif execution.app_write_holder is not None and self._application_manager is not None:
+                await self._application_manager.release_write_holder(execution.app_write_holder)
+        if bg_task_manager._db is self.db:
+            bg_task_manager.require_delegated_account_tasks_finished(set(session_ids))
         for sid in session_ids:
             await self.retire_application_session_work(sid)
 
@@ -929,6 +948,8 @@ class LifecycleMixin(SessionManagerBase):
         if old is None:
             raise ValueError(f"Session {session_id} not found")
 
+        if self.db and await self.db.blocked_writer(session_id):
+            raise ForkError(EXIT_MESSAGE, reason="writer_exit_unconfirmed", status_code=409)
         task = asyncio.create_task(self._archive_live_session(old, replace=replace, only_request_id=only_request_id),
                                    name=f"archive-session-{session_id}")
         self._own_task(task)
@@ -1006,6 +1027,7 @@ class LifecycleMixin(SessionManagerBase):
                 )
             if archived is None:
                 return False, None
+            snapshot, updated_app = archived
             replacing = replace or successor is not None
             new, failure = await self._prepare_archive_successor(session, successor) if replacing else (None, None)
             settle()
@@ -1017,7 +1039,7 @@ class LifecycleMixin(SessionManagerBase):
             "old_session_id": session.id,
             "new_session_id": new.id if new else None,
             "name": new.name if new else session.name,
-            "dispatch_state": archived,
+            "dispatch_state": snapshot,
         }
         if replacing:
             event.update(model=new.model if new else None,
@@ -1025,8 +1047,12 @@ class LifecycleMixin(SessionManagerBase):
                          service_tier=new.service_tier if new else None)
         if failure is not None:
             event["archive_result"] = failure.result.model_dump()
-        await self._publish_lifecycle(event, user_id=session.user_id, wrap_required_cancellation=automatic,
-                                      release_notice=release_notice)
+        try:
+            await self._publish_lifecycle(event, user_id=session.user_id, wrap_required_cancellation=automatic,
+                                          release_notice=release_notice)
+        finally:
+            if updated_app is not None and self._application_manager is not None:
+                await self._application_manager.broadcast_application("application_updated", updated_app)
         if failure is not None:
             raise failure
         return True, new
@@ -1034,7 +1060,7 @@ class LifecycleMixin(SessionManagerBase):
     async def _archive_reserved_session(
         self, session: Session, *,
         only_request_id: str | None = None, automatic: bool = False,
-    ) -> dict[str, Any] | None:
+    ) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
         """Own one reservation, resource deadline, archive effect and release.
 
         Explicit close may interrupt; autoarchive instead keeps its original
@@ -1063,8 +1089,19 @@ class LifecycleMixin(SessionManagerBase):
             if automatic and owner.failed:
                 return None
             await self._settle_session_schedule_fires(session.id, session, user_id=session.user_id)
+            updated_app = None
             if self.db:
-                await self.db.update_session_field(session.id, archived=True)
+                if owner.failed and session.origin == "application" and session.app_id and owner.ended_input_ids:
+                    if self._application_manager is not None and session.user_id is not None:
+                        updated_app = await self._application_manager.archive_retired_builder(
+                            session.id, session.app_id, session.user_id, owner.ended_input_ids, self._dispatch_generation,
+                        )
+                    else:
+                        await self.db.archive_retired_builder(
+                            session.id, session.app_id, owner.ended_input_ids, self._dispatch_generation,
+                        )
+                else:
+                    await self.db.update_session_field(session.id, archived=True)
             if decision is not None:
                 try:
                     removed = await owner.call_runtime(decision)
@@ -1083,7 +1120,7 @@ class LifecycleMixin(SessionManagerBase):
             session._dispatch_revision += 1
             snapshot["revision"] = session._dispatch_revision
             self._archived_dispatch[session.id] = (session._dispatch_paused, snapshot["revision"], session._dispatch_order)
-            return snapshot
+            return snapshot, updated_app
         finally:
             if self.sessions.get(session.id) is session and self._session_owners.get(id(session)) is owner:
                 await self._release_session_reservation(owner, ReleaseArchive(reservation))
@@ -1593,10 +1630,27 @@ class LifecycleMixin(SessionManagerBase):
             deletion_pending=deletion is not None and deletion[0] == user_id,
         )
 
+    async def _check_archived_writers(self, session_id: str) -> None:
+        """No original Owner remains to attest to the archived subtree's exit."""
+        from ..execution_identity import process_group_exited
+        from ..fork_git import application_git_pending
+
+        assert self.db is not None
+        app_id = await self.db.writer_app_id(session_id)
+        if app_id is None:
+            return
+        ids, inputs, tasks = await self.db.application_writer_facts(app_id, subtree=session_id)
+        if tasks or await application_git_pending(self.db, app_id, ids) or any(
+            input_key(*entry) not in self.db.retired_app_inputs and not process_group_exited(entry[4], entry[3])
+            for entry in inputs
+        ):
+            raise ForkError(EXIT_MESSAGE, reason="writer_exit_unconfirmed", status_code=409)
+
     async def delete_session(
         self, session_id: str, *, only_empty_application: str | None = None, expected_session: Session | None = None,
         archived_user_id: str | None = None,
         only_empty_origin: Literal["application", "app"] = "application",
+        _creation_cleanup: bool = False,
     ) -> bool:
         session = self.sessions.get(session_id)
         if only_empty_application is not None:
@@ -1636,14 +1690,20 @@ class LifecycleMixin(SessionManagerBase):
                 with self._session_deletion_preflight(session_id):
                     if self.db is not None:
                         await self.db.check_session_deletion(session_id)
+                        if await self.db.blocked_writer(session_id):
+                            raise ForkError(EXIT_MESSAGE, reason="writer_exit_unconfirmed", status_code=409)
+                        if session is None:
+                            await self._check_archived_writers(session_id)
                     # The Owner can reserve a fork while the preflight awaits SQLite.
                     if self.sessions.get(session_id) is not session:
                         return False
                     if session is not None and (session._forking or session._archive_reservation is not None):
                         raise self._session_deletion_busy()
                     self._close_independent_session_work(session_id, permanent=True)
-                    task = asyncio.create_task(self._delete_captured_session(session_id, session, audience),
-                                               name=f"delete-session-{session_id}")
+                    task = asyncio.create_task(
+                        self._delete_captured_session(session_id, session, audience, creation_cleanup=_creation_cleanup),
+                        name=f"delete-session-{session_id}",
+                    )
                     if session is None:
                         self._archived_deletions[session_id] = (audience, task)
                     else:
@@ -1666,11 +1726,13 @@ class LifecycleMixin(SessionManagerBase):
             task = session._deletion_task
             if task is not None and (not task.done() or self.sessions.get(session.id) is not session):
                 return await asyncio.shield(task)
-            return await self.delete_session(session.id, expected_session=session)
+            return await self.delete_session(session.id, expected_session=session, _creation_cleanup=True)
 
-    async def _delete_captured_session(self, session_id: str, session: Session | None, audience: str) -> bool:
+    async def _delete_captured_session(
+        self, session_id: str, session: Session | None, audience: str, *, creation_cleanup: bool = False,
+    ) -> bool:
         if session is None:
-            return await self._finish_session_deletion(session_id, session, audience)
+            return await self._finish_session_deletion(session_id, session, audience, creation_cleanup=creation_cleanup)
         async with self._retirement_operation(session.agent_id):
             owner = self._session_owners.get(id(session)) or self._session_owner(session)
             if not await self._close_original_execution(owner, CloseExecution("deleted")):
@@ -1679,9 +1741,12 @@ class LifecycleMixin(SessionManagerBase):
             await self._join_session_owner_commands(session)
             if session.app_id is None and self.db is not None:
                 session.app_id = await self.db.retain_application_session_owner(session_id)
-            return await self._finish_session_deletion(session_id, session, audience)
+            return await self._finish_session_deletion(session_id, session, audience, creation_cleanup=creation_cleanup)
 
-    async def _finish_session_deletion(self, session_id: str, session: Session | None, audience: str) -> bool:
+    async def _finish_session_deletion(
+        self, session_id: str, session: Session | None, audience: str, *, creation_cleanup: bool = False,
+    ) -> bool:
+        from ..applications import application_manager
         from ..bg_tasks import bg_task_manager
         from ..delegations import delegation_manager
 
@@ -1701,11 +1766,23 @@ class LifecycleMixin(SessionManagerBase):
         # the ancestor chain cannot resolve a deleted parent afterward.
         await self._blit_attachments_to_descendant_forks(session_id)
         linked_schedule_history = False
+        unbound_apps: list[dict[str, Any]] = []
+        app_mgr = self._application_manager if self._application_manager is not None else application_manager
         try:
             if self.db is not None:
-                seal = delegation_manager.seal_session_deletion(session_id) if delegation_manager.db is self.db else nullcontext()
-                async with seal:
-                    linked_schedule_history = await self.db.delete_session(session_id)
+                seal_factory = (
+                    (lambda: delegation_manager.seal_session_deletion(session_id))
+                    if delegation_manager.db is self.db else nullcontext
+                )
+                if app_mgr.db is self.db:
+                    linked_schedule_history, unbound_apps = await app_mgr.delete_bound_session(
+                        session_id, audience,
+                        writers_retired=not creation_cleanup,
+                        seal_factory=seal_factory,
+                    )
+                else:
+                    async with seal_factory():
+                        linked_schedule_history = await self.db.delete_session(session_id)
         except ScheduleFireDeletionPending as error:
             raise ForkError(str(error), reason="schedule_fire_reconciliation_pending", status_code=409) from error
         if session is not None and self.sessions.get(session_id) is session:
@@ -1717,6 +1794,8 @@ class LifecycleMixin(SessionManagerBase):
         await self._broadcast({"type": "session_deleted", "session_id": session_id}, user_id=audience)
         if linked_schedule_history:
             await self._broadcast({"type": "schedules_changed"}, user_id=audience)
+        for app_row in unbound_apps:
+            await app_mgr.broadcast_application("application_updated", app_row)
         # Native transcripts and already authorized downloads may still use
         # the original attachment/spill paths. Row deletion is not proof that
         # these references have ended, so it does not authorize file removal.

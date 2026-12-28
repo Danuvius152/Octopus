@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import abc
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -51,17 +52,15 @@ class HealthStatus:
     detail: str | None = None
 
 
-def render_connectors_blurb(
-    connectors: list[tuple[ConnectorBase, ConnectorInstallation]],
-) -> str:
-    """The `== Connectors ==` system-prompt section (connectors.md §5.8) for a
-    list of (connector, installation) tuples. Shared by both backends."""
-    blurbs = "\n\n".join(c.system_prompt_blurb(i) for c, i in connectors)
+def render_connectors_blurb(connectors: list[str]) -> str:
+    """Omit installations with no usable operations."""
+    blurbs = "\n\n".join(filter(None, connectors))
+    if not blurbs:
+        return ""
     return (
         "== Connectors ==\n\n"
-        "You also have access to the following third-party connectors. Treat "
-        "them as first-class tools — call them whenever the request involves "
-        f"the linked account.\n\n{blurbs}"
+        "Use the listed operations for requests involving each linked account.\n\n"
+        f"{blurbs}"
     )
 
 
@@ -94,8 +93,7 @@ class ConnectorBase(abc.ABC):
         return f"server.mcp_servers.connectors.{self.kind}"
 
     def mcp_key(self, installation: ConnectorInstallation) -> str:
-        """The `mcpServers` key for one installation. Includes a short id
-        slice so two accounts of the same kind don't collide."""
+        """Stable short namespace. Assembly rejects colliding id prefixes."""
         return f"{self.kind}_{installation.id[:6]}"
 
     def tool_name(self, installation: ConnectorInstallation, verb: str) -> str:
@@ -122,15 +120,24 @@ class ConnectorBase(abc.ABC):
             },
         }
 
-    def system_prompt_blurb(self, installation: ConnectorInstallation) -> str:
-        """The `== Connectors ==` section entry appended to the system prompt
-        so the model knows the tools exist."""
+    def guided_operations(self, confirmation: str | None) -> tuple[str, ...]:
+        return self.tools
+
+    def operation_instructions(self, operations: dict[str, str], ask: str | None) -> str:
+        return self.blurb_intro if operations else ""
+
+    def system_prompt_blurb(self, installation: ConnectorInstallation, key: str,
+                            tool: Callable[[str, str], str | None], confirmation: str | None) -> str:
+        """Use the selected mount key and native names throughout the blurb."""
+        if installation.needs_reconnect:
+            return ""
+        operations = {verb: name for verb in self.guided_operations(confirmation) if (name := tool(key, verb))}
+        intro = self.operation_instructions(operations, confirmation)
+        if not operations and not intro:
+            return ""
         header = f"[{self.kind} / {installation.label}]"
-        intro = f"\n{self.blurb_intro}" if self.blurb_intro else ""
-        lines = "\n".join(
-            f"  {self.tool_name(installation, verb)}" for verb in self.tools
-        )
-        return f"{header}{intro}\n{lines}"
+        lines = "\n".join(f"  {name}" for name in operations.values())
+        return "\n".join(filter(None, (header, intro, lines)))
 
     async def fetch_external_identity(
         self, token_set: OAuthTokenSet

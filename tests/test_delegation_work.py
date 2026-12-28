@@ -768,16 +768,18 @@ async def test_parent_delete_owns_retirement_when_delegation_subscriber_fails(wo
         manager.remove_broadcast("required failing delegation delivery")
 
 
-async def test_application_delete_retires_direct_and_completed_delegated_writers_only(work_runtime, monkeypatch, tmp_path):
-    import shlex
-
-    from server import bg_tasks
+@pytest.fixture
+async def writer_application(work_runtime, monkeypatch):
+    from server import app_backends, bg_tasks
     from server import delegations as delegation_module
     from server.applications import ApplicationManager
     from server.routers import applications as app_routes
 
     manager, delegations, parent, starts = work_runtime
     db, background = manager.db, manager.work_test_bg
+    supervisor = app_backends.BackendSupervisor()
+    monkeypatch.setattr(app_backends, "backend_supervisor", supervisor)
+    monkeypatch.setattr(app_routes, "backend_supervisor", supervisor)
     monkeypatch.setattr(bg_tasks, "bg_task_manager", background)
     monkeypatch.setattr(delegation_module, "delegation_manager", delegations)
     apps = ApplicationManager()
@@ -789,9 +791,141 @@ async def test_application_delete_retires_direct_and_completed_delegated_writers
     await asyncio.wait_for(starts.get(), 3)
     sid = app["session_id"]
     await manager.await_session_execution(sid, timeout=5)
+    try:
+        yield apps, app
+    finally:
+        apps.shutdown()
+        await supervisor.shutdown()
+
+
+@pytest.mark.parametrize("starting", [False, True])
+async def test_independent_delegation_waits_and_later_human_task_blocks_file_removal(
+    work_runtime, writer_application, tmp_path, monkeypatch, starting,
+):
+    from pathlib import Path
+
+    from tests.session_runtime import wait_dispatch_idle
+
+    manager, delegations, _, starts = work_runtime
+    apps, app = writer_application
+    sid = app["session_id"]
+    direct = await manager.start_message(sid, "controlled edit")
+    await wait_live_scope(await asyncio.wait_for(starts.get(), 3))
+    rec = await delegations.start_delegation(parent_session_id=sid, agent_name="Worker", request="separate edit")
+    async with asyncio.timeout(3):
+        while not apps._write_waiters.get(app["id"]):
+            await asyncio.sleep(.01)
+    assert starts.empty() and manager.dispatch_snapshot(rec.delegation_id)["items"]
+    (tmp_path / "release").touch()
+    assert (await asyncio.wait_for(direct.wait(), 4)).outcome.status == "success"
+    await wait_state(delegations, rec.delegation_id, "completed")
+    await delegations.confirm_recording()
+    await wait_dispatch_idle(manager, rec.delegation_id)
+    await wait_dispatch_idle(manager, sid)
+    directory = Path(app["app_dir"])
+    await _check_later_human_task(manager, apps, app, directory, rec.delegation_id, monkeypatch, starting)
+
+
+async def test_later_human_task_in_data_chat_delegate_blocks_file_removal(work_runtime, writer_application, monkeypatch):
+    from pathlib import Path
+
+    from tests.session_runtime import wait_dispatch_idle
+
+    manager, delegations, _, _ = work_runtime
+    apps, app = writer_application
+    directory = Path(app["app_dir"] + ".data")
+    directory.mkdir(exist_ok=True)
+    chat = await manager.create_session(
+        app["agent_id"], "App chat", working_dir=str(directory), origin="app", app_id=app["id"],
+    )
+    rec = await delegations.start_delegation(parent_session_id=chat.id, agent_name="Worker", request="inspect data")
+    await wait_state(delegations, rec.delegation_id, "completed")
+    await delegations.confirm_recording()
+    await wait_dispatch_idle(manager, rec.delegation_id)
+    await wait_dispatch_idle(manager, chat.id)
+    await _check_later_human_task(manager, apps, app, directory, rec.delegation_id, monkeypatch, False)
+
+
+async def _check_later_human_task(manager, apps, app, directory, child_id, monkeypatch, starting):
+    client = manager.work_test_client
+    marker = directory / "keep"
+    marker.write_text("original")
+    url = f"/api/applications/{app['id']}"
+    tasks = f"/api/sessions/{child_id}/bg-tasks"
+    spawned, return_handle = asyncio.Event(), asyncio.Event()
+    spawn = asyncio.create_subprocess_exec
+
+    async def delayed_handle(*args, **kwargs):
+        proc = await spawn(*args, **kwargs)
+        spawned.set()
+        await return_handle.wait()
+        return proc
+
+    if starting:
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed_handle)
+    command = "while [ ! -e finish ]; do sleep .02; done; touch written"
+    launch = asyncio.create_task(client.post(tasks, json={"command": command}))
+    try:
+        if starting:
+            await asyncio.wait_for(spawned.wait(), 3)
+            assert not launch.done()
+        else:
+            assert (await asyncio.wait_for(launch, 3)).status_code == 201
+        refused = await asyncio.wait_for(client.delete(url), 3)
+    finally:
+        return_handle.set()
+        response = await asyncio.wait_for(launch, 3)
+    assert refused.status_code == 409, refused.text
+    assert response.status_code == 201, response.text
+    task_url = f"{tasks}/{response.json()['id']}"
+    assert (await client.get(task_url)).json()["status"] == "running"
+    deletion = (await client.get(url)).json()["deletion"]
+    assert deletion["phase"] == "retiring" and deletion["error"]
+    assert marker.read_text() == "original"
+    assert (await client.post(tasks, json={"command": "touch forbidden"})).status_code == 409
+    (directory / "finish").touch()
+    async with asyncio.timeout(5):
+        while (await client.get(task_url)).json()["status"] == "running" or app["id"] in apps._write_leases:
+            await asyncio.sleep(.01)
+    assert (directory / "written").exists() and not (directory / "forbidden").exists()
+    assert (await client.delete(url)).status_code == 204
+    assert not directory.exists()
+
+
+async def test_background_in_child_of_archived_builder_respects_unfinished_deletion(work_runtime, writer_application):
+    from tests.session_runtime import wait_dispatch_idle
+
+    manager, delegations, _, _ = work_runtime
+    _, app = writer_application
+    sid = app["session_id"]
+    rec = await delegations.start_delegation(parent_session_id=sid, agent_name="Worker", request="separate edit")
+    await wait_state(delegations, rec.delegation_id, "completed")
+    await delegations.confirm_recording()
+    await wait_dispatch_idle(manager, rec.delegation_id)
+    await wait_dispatch_idle(manager, sid)
+    await manager.archive_session(sid, replace=False)
+    await manager.db.set_application_deletion(app["id"], {"phase": "retiring", "keep_files": False, "error": None})
+    response = await manager.work_test_client.post(
+        f"/api/sessions/{rec.delegation_id}/bg-tasks", json={"command": "touch forbidden"})
+    assert response.status_code == 409 and "deletion" in response.text, response.text
+
+
+async def test_application_delete_retires_direct_and_completed_delegated_writers_only(
+    work_runtime, writer_application, monkeypatch, tmp_path,
+):
+    import shlex
+
+    from server.app_backends import backend_supervisor
+
+    manager, delegations, _, starts = work_runtime
+    db, background = manager.db, manager.work_test_bg
+    _, app = writer_application
+    sid = app["session_id"]
     direct = await manager.start_message(sid, "held direct development chat")
-    await asyncio.wait_for(starts.get(), 3)
-    rec = await delegations.start_delegation(parent_session_id=sid, agent_name="Worker", request="controlled delegated writer")
+    direct_context = await asyncio.wait_for(starts.get(), 3)
+    direct_scope = await wait_live_scope(direct_context)
+    rec = await delegations.start_delegation(parent_session_id=sid, agent_name="Worker",
+                                             request="controlled delegated writer", scope=direct_scope)
     context = await asyncio.wait_for(starts.get(), 3)
     await wait_live_scope(context)
     credential = next(entry.credential for entry in context.mcp_servers if entry.key == "bg")
@@ -800,7 +934,10 @@ async def test_application_delete_retires_direct_and_completed_delegated_writers
     def command(name):
         return f"while ! test -f {shlex.quote(str(release))}; do sleep .01; done; touch {shlex.quote(str(tmp_path / name))}"
 
-    own = await background.start_task(session_id=sid, working_dir=app["app_dir"], command=command("late-direct"))
+    direct_token = next(entry.credential for entry in direct_context.mcp_servers if entry.key == "bg")
+    own = await manager.work_test_client.post(f"/api/sessions/{sid}/bg-tasks",
+        headers={"Authorization": f"Bearer {direct_token}"}, json={"command": command("late-direct")})
+    assert own.status_code == 201, own.text
     response = await manager.work_test_client.post(f"/api/sessions/{rec.delegation_id}/bg-tasks",
         headers={"Authorization": f"Bearer {credential}"}, json={"command": command("late-delegated")})
     assert response.status_code == 201, response.text
@@ -808,8 +945,9 @@ async def test_application_delete_retires_direct_and_completed_delegated_writers
     (tmp_path / "release").write_text("finish delegated round")
     await wait_state(delegations, rec.delegation_id, "completed")
     await delegations.confirm_recording()
-    independent = await background.start_task(session_id=rec.delegation_id, working_dir=app["app_dir"], command="sleep 120")
-    from server.app_backends import backend_supervisor
+    independent = await manager.work_test_client.post(
+        f"/api/sessions/{rec.delegation_id}/bg-tasks", json={"command": "sleep 120"})
+    assert independent.status_code == 409, independent.text
 
     stopping, finish_stop = asyncio.Event(), asyncio.Event()
     original_stop = backend_supervisor.stop
@@ -832,9 +970,8 @@ async def test_application_delete_retires_direct_and_completed_delegated_writers
         deleted = await asyncio.wait_for(deletion, 3)
         assert deleted.status_code == 204, deleted.text
         assert (await direct.wait()).outcome.status == "interrupted"
-        assert (await background.get_task(own.id)).status == "cancelled"
+        assert (await background.get_task(own.json()["id"])).status == "cancelled"
         assert (await background.get_task(child_bg)).status == "cancelled"
-        assert (await background.get_task(independent.id)).status == "running"
         assert rec.state == "completed"
         release.write_text("original writers must already be retired")
         assert not (tmp_path / "late-direct").exists()
@@ -845,7 +982,6 @@ async def test_application_delete_retires_direct_and_completed_delegated_writers
         finish_stop.set()
         if deletion is not None:
             await asyncio.gather(deletion, return_exceptions=True)
-        apps.shutdown()
 
 
 async def test_parent_chat_does_not_answer_or_continue_running_delegation(work_runtime, tmp_path):

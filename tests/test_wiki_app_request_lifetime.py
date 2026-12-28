@@ -387,7 +387,8 @@ async def test_interrupted_wiki_write_returns_503_even_when_crash_proof_fails(
     assert not settled
 
 
-async def test_stop_timeout_retains_crashed_writer_until_original_journal_finishes(bridge, monkeypatch, tmp_path):
+@pytest.mark.parametrize("control", ["stop", "build"])
+async def test_stop_timeout_retains_crashed_writer_until_original_journal_finishes(bridge, monkeypatch, tmp_path, control):
     supervisor, row, history = bridge
     directory = Path(row["app_dir"])
     journal = history.state / "external-change.json"
@@ -416,9 +417,13 @@ async def test_stop_timeout_retains_crashed_writer_until_original_journal_finish
         intent = json.loads(journal.read_bytes())["id"]
         assert original.returncode == 23 and state.state == app_backends.FAILED
         with monkeypatch.context() as short:
-            short.setattr(app_backends, "_TASK_DRAIN_SECONDS", .05)
-            with pytest.raises(RuntimeError, match="request cleanup unconfirmed"):
-                await supervisor.stop(row["id"])
+            if control == "build":
+                with pytest.raises(app_backends.BackendPauseError, match="timed out"):
+                    await supervisor.pause_for_build(row["id"], str(directory), timeout=.05)
+            else:
+                short.setattr(app_backends, "_TASK_DRAIN_SECONDS", .05)
+                with pytest.raises(RuntimeError, match="request cleanup unconfirmed"):
+                    await supervisor.stop(row["id"])
         assert not use.retired and state.process is original
         assert supervisor.drain_blockers() and app_bridge.drain_blockers() and journal.is_file()
         with (history.state / "vault.lock").open("a+b") as probe:
@@ -431,7 +436,11 @@ async def test_stop_timeout_retains_crashed_writer_until_original_journal_finish
             await supervisor.ensure_running("other", str(application(tmp_path, "other")))
     finally:
         release.set()
-    await supervisor.stop(row["id"])
+    if control == "build":
+        token = await supervisor.pause_for_build(row["id"], str(directory))
+        supervisor.reopen_after_build(row["id"], str(directory), token=token, invalidate_install=False)
+    else:
+        await supervisor.stop(row["id"])
     await wait_until(lambda: not app_bridge.drain_blockers())
     assert use.retired and not supervisor.drain_blockers() and state.process is None
     assert settled == [intent] and not journal.exists()

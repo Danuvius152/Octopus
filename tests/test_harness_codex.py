@@ -12,29 +12,23 @@ from pathlib import Path
 import pytest
 
 from server.config import settings
-from server.harness import assembly, available_backends, get_harness
+from server.harness import RunConfig, assembly, available_backends, get_harness
 from server.harness.codex import (
-    _OCTOPUS_SYSTEM_PROMPT_CODEX,
     build_oneshot_argv,
     parse_oneshot_stdout,
 )
 from server.harness.codex_app_server import build_argv as build_turn_argv
 from server.harness.events import HarnessCredential
-from server.harness.profile import OneShotContext, TurnContext
+from server.harness.profile import OneShotContext
 from server.harness.spawn import prepare_spawn
 from tests.codex_jsonl import CodexEventParser
 
 
-def _assemble_ctx(*, prompt, wd, resume, credential, model=None, mcp_servers=None, persona=None, session_id=None):
-    abs_wd = str(Path(wd).resolve())
-    cb = assembly.build_callback_env(session_id)
-    entries = assembly.select_mcp_servers(mcp_servers, [], cb)
-    sysp = assembly.compose_system_prompt(persona, _OCTOPUS_SYSTEM_PROMPT_CODEX, [])
-    return TurnContext(
-        prompt=prompt, working_dir=abs_wd, resume_id=resume, system_prompt=sysp,
-        model=model, tool_allow=None, tool_deny=None, mcp_servers=entries,
-        credential=credential,
+def _assemble_ctx(*, prompt, wd, resume, credential, model=None, mcp_servers=None, persona=None):
+    config = RunConfig(
+        model=model, mcp_servers=mcp_servers, system_prompt=persona,
     )
+    return assembly.assemble_turn(get_harness("codex").profile, config, prompt, wd, resume, credential)
 
 
 @pytest.mark.parametrize("selection", ["configured", "missing", "default", "nonexecutable"])
@@ -78,7 +72,7 @@ def test_turn_argv_full_config(tmp_path, monkeypatch):
     ctx = _assemble_ctx(
         prompt="hello", wd=str(tmp_path), resume="resume-1",
         credential=HarnessCredential(backend="codex", auth_type="oauth", home_dir=home),
-        model="gpt-5.5", mcp_servers=["ask"], persona="PERSONA", session_id="s1",
+        model="gpt-5.5", mcp_servers=["ask"], persona="PERSONA",
     )
     argv, kw = build_turn_argv(ctx)
     joined = " ".join(argv)

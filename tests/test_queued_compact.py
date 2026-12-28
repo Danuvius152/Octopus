@@ -360,6 +360,10 @@ async def test_already_admitted_steer_keeps_delivery_before_queued_compact(queue
     finally:
         release.set()
     await until(lambda: len(runtime.records()) == 3 if runtime.claude else (runtime.root / "native-steers.jsonl").exists())
+    if not runtime.claude:
+        # The queued compact commits its own start evidence. This case tests
+        # ordering, so use the normal RPC deadline rather than the lost-ACK timer.
+        monkeypatch.setattr("server.harness.codex_rpc.RPC_TIMEOUT", NATIVE_RPC_TIMEOUT)
     runtime.ready()
     runtime.finish_message(record, 2)
     await wait_dispatch_idle(manager, session.id)

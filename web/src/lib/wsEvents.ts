@@ -60,11 +60,14 @@ export const isAgentRead: Guard<Agent> = fields({
   is_system: boolean, archived: boolean, pinned: boolean, pin_order: maybeNumber,
   created_at: text, updated_at: text, active_session_count: integer,
 });
-const application: Guard<Application> = fields({
+type ApplicationHint = Omit<Application, "latest_build" | "writer_exit_unconfirmed"> & Partial<Pick<Application, "latest_build" | "writer_exit_unconfirmed">>;
+const application: Guard<ApplicationHint> = fields({
   id, name: text, description: text, icon: maybeText, icon_src: maybeText,
   backend: optional(fields({ state: text, port: maybeNumber, error: maybeText, uptime_s: maybeNumber, log_tail: optional(array(text)) })),
   agent_id: maybeText, session_id: maybeText, app_dir: text, entrypoint: text, status: oneOf("building", "ready", "failed"),
   error: maybeText, deletion: optional(nullable(fields({ phase: oneOf("retiring", "files"), keep_files: boolean, error: maybeText }))),
+  writer_exit_unconfirmed: optional(boolean),
+  latest_build: optional(fields({ state: oneOf("building", "succeeded", "failed", "interrupted", "unconfirmed", "unknown"), request_id: maybeText, error: maybeText })),
   archived: boolean, created_at: text, updated_at: text, last_built_at: maybeText, pinned: boolean, pin_order: maybeNumber,
 });
 export const isSessionInfo: Guard<SessionInfo> = fields({
@@ -179,6 +182,8 @@ const definitions = [
   event("assistant_text", { ...inSession, content: text, root_text: optional(isRootRange) }),
   event("native_compaction", { ...inSession, seq: integer, runtime_metadata: runtime, content: isAcpCompactionPatch }),
   event("assistant_thinking", { ...inSession, content: text }),
+  event("hidden_record", { ...inSession, seq: integer, record_type: oneOf("thinking", "tool_progress"),
+    role: oneOf("assistant", "tool") }),
   event("assistant_thinking_delta", { ...inSession, content: text, runtime_metadata: runtime,
     tool_input: fields({ provider: oneOf("antigravity-cli"), thinking_block_id: id }) }),
   event("subagent", { ...inSession, task_id: id, card_id: maybeText, native_thread_id: maybeText, native_turn_id: maybeText,
@@ -249,6 +254,10 @@ function identitiesAgree(data: WsEvent): boolean {
     if (data.content.activity && data.content.activity.attempt_id !== data.attempt_id) return false;
   }
   switch (data.type) {
+    case "hidden_record":
+      // A continuity proof has a closed shape. Never admit a display payload.
+      return data.role === (data.record_type === "thinking" ? "assistant" : "tool") &&
+        Object.keys(data).every(key => ["type", "session_id", "seq", "record_type", "role"].includes(key));
     case "browser_unavailable":
       return !data.root_text || data.identity_unavailable === true && data.runtime_metadata == null &&
         validRootPlaceholder(data.session_id, data.seq, data.detail_ref, data.root_text);

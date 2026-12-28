@@ -102,9 +102,10 @@ async def test_rewind_at_steer_uses_product_seq_and_keeps_native_sources(native_
     detail = await database.read_native_details(branch.id, parent.user_id, anchor)
     assert detail.messages[0].content == "Child first round"
     (tmp_path / "native-injections.jsonl").unlink()
-    mode[0] = "normal"
+    mode[0] = "replay_installed"
     receipt = await manager.start_message(branch.id, "Explicit new branch request")
     assert (await asyncio.wait_for(receipt.wait(), 4)).outcome.status == "success"
+    assert not branch.fork_needs_replay
     sent = json.loads((tmp_path / "native-business.jsonl").read_text().splitlines()[-1])["input"][0]["text"]
     assert f"[seq {anchor}] assistant child" in sent
     assert "thread=child turn=child-turn phase=final_answer" in sent

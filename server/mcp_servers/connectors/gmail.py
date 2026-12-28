@@ -672,8 +672,8 @@ def _build_raw(
 async def create_draft(
     to: str | None = None, subject: str | None = None, body: str = "", in_reply_to_message_id: str | None = None,
 ) -> str:
-    """Compose a draft (does NOT send). Returns the draft id to pass to
-    send_draft after the user approves. `in_reply_to_message_id` is the Gmail
+    """Compose a draft (does NOT send). Returns the draft id.
+    `in_reply_to_message_id` is the Gmail
     message id returned by search/get, not an RFC Message-ID. Reply metadata
     supplies the thread and reference chain. Omit `subject` to inherit it, or
     supply the exact original subject. Omit `to` in a reply to use Reply-To,
@@ -732,8 +732,9 @@ def _receipt_id(value: Any) -> str:
 
 @mcp.tool(name="send_draft")
 async def send_draft(draft_id: str) -> str:
-    """Send a previously-created draft. REQUIRES explicit user confirmation in
-    the same turn (ask via mcp__ask__user first) — this delivers email."""
+    """Deliver a draft only after explicit human confirmation through the
+    current turn's question tool. If unavailable or routed to a parent agent,
+    do not send. Follow the current account's operation restrictions."""
     data, err = await _api(
         "POST", "/users/me/drafts/send", json={"id": draft_id},
         decode=lambda data: {"sent": True, "message_id": _receipt_id(object_data(data).get("id"))},

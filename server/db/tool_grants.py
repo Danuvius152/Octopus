@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from fnmatch import fnmatchcase
 from threading import Event
 from typing import TYPE_CHECKING, Any
 
@@ -14,6 +13,7 @@ from ..connectors.custom import CustomConnector
 from ..connectors.github import business_scopes
 from ..connectors.registry import get_connector
 from ..session_operations import SteeringReason
+from ..tool_policy import permits_operation
 from .transaction import Transaction
 
 if TYPE_CHECKING:
@@ -189,11 +189,5 @@ class ToolGrant:
                     or (replace(selected, needs_reconnect=False) if rejection_receipt else selected) != installation):
                 return False
             key = next(connector.mcp_key(item) for connector, item in self.connectors if item.id == installation_id)
-        server = f"mcp__{key}"
-        name = f"{server}__{tool}"
-        for selection in (original, current):
-            if any(rule == server or fnmatchcase(name, rule) for rule in selection.deny):
-                return False
-            if selection.allow and not any(rule == server or fnmatchcase(name, rule) for rule in selection.allow):
-                return False
-        return True
+        return all(permits_operation(key, tool, selection.allow, selection.deny)
+                   for selection in (original, current))

@@ -40,6 +40,14 @@ def installation_settings(tmp_path):
     return Settings(_env_file=None, **paths), config_file
 
 
+def seed_writer_coverage(db_path: str) -> None:
+    """Model a fresh installation that registered writers before its first App."""
+    runtime = Path(db_path + ".runtime")
+    runtime.mkdir(exist_ok=True)
+    with (runtime / "coverage.json").open("x") as stream:
+        json.dump({"handles": True}, stream)
+
+
 async def verify_storage_offline(db_path: str | Path, users_root: str | Path, wiki_dir: str | Path) -> dict:
     """Inspect the installation in a fresh process without registering model backends."""
     program = """

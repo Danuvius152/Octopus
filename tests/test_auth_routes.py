@@ -1419,10 +1419,7 @@ async def test_blank_or_invalid_bearer_rejects_framework_and_direct_routes_witho
     app_id = "app-bearer-test"
     row = {"id": app_id, "user_id": owner["id"], "deletion": None}
 
-    class FakeAppMgr:
-        def _require_db(self):
-            return _db
-
+    class FakeAppMgr(apps_mod.ApplicationManager):
         async def get_application(self, aid, uid):
             if aid != app_id or (uid is not None and uid != owner["id"]):
                 raise apps_mod.ApplicationError("Application not found")
@@ -1430,6 +1427,7 @@ async def test_blank_or_invalid_bearer_rejects_framework_and_direct_routes_witho
 
     orig_mgr = apps_mod._manager
     apps_mod._manager = FakeAppMgr()
+    apps_mod._manager.db = _db
     try:
         app_req = Request({
             "type": "http",

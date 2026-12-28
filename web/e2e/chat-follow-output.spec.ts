@@ -1,5 +1,6 @@
 import { antigravityCatalogFixture, backendCatalogFixture } from "../src/test-support/backendCatalog";
 import { deferred } from "../src/test-support/deferred";
+import projections from "../src/lib/browserProjectionReplay.json" with { type: "json" };
 import { expect, type Page, type WebSocketRoute } from "./test";
 import { isEmptyChatCollection, mockChatGet, mockChatHttp, mockChatTest as test, mockChatSocket, type MockSubmission } from "./mock-chat";
 import { enterAccountCredentials } from "./current-account";
@@ -205,6 +206,7 @@ function dispatchFor(snapshot: ChatSnapshot) {
 }
 
 interface OpenChatOptions {
+  beforeDetail?: () => Promise<void>;
   backend?: "codex" | "antigravity-cli" | "claude-code";
   beforeSelect?: () => Promise<void>;
   content?: (index: number) => string;
@@ -212,7 +214,7 @@ interface OpenChatOptions {
 }
 
 async function openChat(page: Page, history: number | ChatSnapshot = 40, pending: PendingQuestion[] = [],
-  { beforeSelect, content = (index) => `Saved row ${index + 1}`, submit, backend = "codex" }: OpenChatOptions = {}) {
+  { beforeSelect, beforeDetail, content = (index) => `Saved row ${index + 1}`, submit, backend = "codex" }: OpenChatOptions = {}) {
   const session = { id: "follow-output", agent_id: "follow-agent", name: "Following output", backend,
     status: "running", archived: false, working_dir: "/tmp", created_at: "2026-11-12T00:00:00Z" };
   const count = typeof history === "number" ? history : history.messages.length;
@@ -242,6 +244,7 @@ async function openChat(page: Page, history: number | ChatSnapshot = 40, pending
     else if (path === `/api/sessions/${session.id}`) data = { ...session,
       ...snapshot, ...dispatchFor(snapshot), pending_questions: pending, subagents: [],
     };
+    if (path === `/api/sessions/${session.id}`) await beforeDetail?.();
     return data === undefined ? route.fallback() : route.fulfill({ json: data });
   });
   await mockChatSocket(page, "follow-token", (ws) => { socket = ws; }, submit && { session, receive: submit });
@@ -1025,6 +1028,144 @@ function savedRead(seq: number): [Message, Message] {
     { seq: seq + 1, role: "tool", type: "tool_result", runtime_metadata, tool_name: "Read",
       is_error: false, content: `Saved passage ${seq}` },
   ];
+}
+
+function foldingSteps(backend: NonNullable<OpenChatOptions["backend"]>) {
+  const names = backend === "codex" ? ["Bash", "Bash", "Bash", "Bash"] :
+    backend === "claude-code" ? ["Read", "Glob", "Grep"] : ["read_file", "search_file"];
+  const rows: Message[] = [];
+  for (const [i, tool_name] of names.entries()) {
+    const seq = 6531 + i * 3;
+    const id = `call-${seq}`;
+    const _acp = { version: 1, kind: i ? "search" : "read", status: "completed" };
+    const runtime_metadata = backend === "codex" ? { ...identity("root", id), tool_call_id: id } :
+      backend === "claude-code" ? savedRead(seq)[0].runtime_metadata : { ...acpMetadata, tool_call_id: id };
+    const common = { tool_name, tool_use_id: id, runtime_metadata };
+    if (i) rows.push({ seq: seq - 1, body_state: "inline", ...(backend === "antigravity-cli" ?
+      { type: "tool_progress", role: "tool" } : { type: "thinking", role: "assistant" }) });
+    rows.push({ ...common, seq, role: "assistant", type: "tool_use", tool_input: backend === "codex" ?
+      { command: `echo step-${seq}` } : backend === "claude-code" ? { file_path: "/notes" } : { _acp } });
+    rows.push({ ...common, seq: seq + 1, role: "tool", type: "tool_result", is_error: false, content: `Output ${seq}`,
+      tool_input: backend === "codex" ? { native_item: { id, type: "commandExecution", exitCode: 0, status: "completed" } } :
+        backend === "antigravity-cli" ? { _acp } : undefined });
+  }
+  return rows;
+}
+
+function sendStep(send: (event: Record<string, unknown>) => void, row: Message) {
+  const { type, seq, tool_name: tool, tool_input, runtime_metadata, tool_use_id } = row;
+  if (type === "thinking" || type === "tool_progress") return send({ ...projections[type].event, seq });
+  send({ type, seq, tool, runtime_metadata, tool_use_id, ...(type === "tool_use" ?
+    { input: tool_input } : { output: row.content, is_error: false, tool_input }) });
+}
+
+for (const [backend, summary] of [
+  ["codex", "Ran 4 commands"], ["claude-code", "Read 1 · Listed 1 · Searched 1"], ["antigravity-cli", "Read 1 · Searched 1"],
+] as const) {
+  test(`hidden records fold live ${backend} steps and agree with a reopened snapshot`, async ({ page }) => {
+    const rows = foldingSteps(backend);
+    const { scroller, send, session, updateSnapshot } = await openChat(page, 1, [], { backend });
+    rows.forEach(row => sendStep(send, row));
+    const group = scroller.getByRole("button", { name: summary });
+    await expect(group).toHaveAttribute("aria-expanded", "false");
+    await group.click();
+    const members = scroller.locator(".step-heading.tool-header");
+    const calls = rows.filter(row => row.type === "tool_use");
+    await expect(members).toHaveCount(calls.length);
+    for (const [index, call] of calls.entries()) {
+      const button = members.nth(index);
+      await expect(button).toContainText(call.tool_name!);
+      await button.click();
+      const member = button.locator("..");
+      await expect(member).toContainText(`Output ${call.seq}`);
+      if (backend === "codex") await expect(member).toContainText(`echo step-${call.seq}`);
+    }
+    await page.getByRole("button", { name: /^Schedules/ }).click();
+    await expect(scroller).toBeHidden();
+    const last = rows.at(-1)!.seq! + 1;
+    updateSnapshot({ messages: [...rows, { role: "assistant", type: "text", seq: last, content: "From history" }],
+      next_message_seq: last + 1, oldest_loaded_seq: 6531, has_more_messages: false });
+    await page.locator(".session-item", { hasText: session.name }).click();
+    await expect(scroller.getByText("From history")).toBeVisible();
+    await expect(group).toHaveCount(1);
+  });
+}
+
+test("hidden records arriving before the first detail response join the saved prefix", async ({ page }) => {
+  const rows = foldingSteps("codex");
+  const started = deferred<void>(), release = deferred<void>();
+  const { scroller, send } = await openChat(page, { messages: rows.slice(0, 2), next_message_seq: 6533,
+    oldest_loaded_seq: 6531, has_more_messages: false }, [], {
+    beforeDetail: () => { started.resolve(); return release.promise; },
+  });
+  try {
+    await started.promise;
+    rows.slice(2).forEach(row => sendStep(send, row));
+    // The transcript is mounted but hidden until its first baseline arrives.
+    await expect(scroller.getByText("Ran 3 commands", { exact: true })).toBeAttached();
+  } finally {
+    release.resolve();
+  }
+  const group = scroller.getByRole("button", { name: "Ran 4 commands" });
+  await expect(group).toBeVisible();
+  await expect(group).toHaveAttribute("aria-expanded", "false");
+});
+
+test("hidden records arriving late join two groups without disturbing the open reader", async ({ page }) => {
+  const { scroller, send } = await openChat(page, 40);
+  const rows = foldingSteps("codex");
+  rows.filter(row => row.seq !== 6536).forEach(row => sendStep(send, row));
+  const pairs = scroller.getByRole("button", { name: "Ran 2 commands" });
+  await expect(pairs).toHaveCount(2);
+  await pairs.last().click();
+  const member = scroller.locator(".step-heading.tool-header").first();
+  await member.click();
+  const passage = scroller.getByText("Output 6537", { exact: true });
+  await passage.scrollIntoViewIfNeeded();
+  await expect(passage).toBeInViewport();
+  await observeFrames(scroller);
+  const selection = await selectLiveWords(passage, /Output/);
+  const middle = rows.find(row => row.seq === 6536)!;
+  sendStep(send, middle);
+  sendStep(send, middle);
+  await expect(scroller.getByRole("button", { name: "Ran 4 commands" })).toHaveAttribute("aria-expanded", "true");
+  const retained = scroller.locator(".step-heading.tool-header").nth(2);
+  await expect(retained).toBeFocused();
+  await expect(retained).toHaveAttribute("aria-expanded", "true");
+  await expectSavedSelection(passage, selection);
+  await expect(page.getByRole("button", { name: "Jump to latest" })).toHaveCount(0);
+  send({ type: "assistant_text", seq: 6536, content: "Visible between commands" });
+  sendStep(send, middle);
+  await expect(scroller.getByText("Visible between commands")).toBeVisible();
+  await expect(pairs).toHaveCount(2);
+});
+
+for (const order of ["before", "after"] as const) {
+test(`hidden records arriving ${order} the preview preserve selection and expose new saved output`, async ({ page }) => {
+  const { scroller, gap, send } = await openChat(page);
+  const preview = "Keep this passage selected";
+  const position = { ...projections.thinking.event, seq: 41 };
+  if (order === "before") send(position);
+  send({ type: "assistant_delta", content: preview });
+  send({ type: "assistant_delta", content: "Following native output\n".repeat(12),
+    runtime_metadata: identity("root", "following-preview") });
+  const live = scroller.locator(".msg-streaming-text").filter({ hasText: preview });
+  await expect(scroller.getByText(/Following native output/).last()).toBeInViewport();
+  await expect.poll(gap).toBeLessThanOrEqual(2);
+  const original = await selectLiveWords(live, /this passage/);
+  const jump = page.getByRole("button", { name: "Jump to latest", exact: true });
+  if (order === "after") send(position);
+  await observeFrames(scroller);
+  await expect(jump).toHaveCount(0);
+  await expectSavedSelection(live, original);
+  send({ type: "assistant_text", seq: 41, content: preview + "\n\n" + "New output below.\n\n".repeat(45) });
+  const saved = scroller.locator('[data-message-key="message:41"] .msg-content');
+  await expect(saved).toContainText(preview);
+  await expect(jump).toBeVisible();
+  await expectSavedSelection(saved, original);
+  await jump.click();
+  await expect.poll(gap).toBeLessThanOrEqual(2);
+});
 }
 
 test("a reconnect receipt reference preserves the focused result and selected preview", async ({ page, context }) => {
@@ -3021,12 +3162,20 @@ test("a reconnect matches the cleared preview to its own saved reply among sever
   await expect(jump).toHaveCount(0);
 });
 
-for (const earlierGap of [false, true]) {
-test(`reconnect preserves the first same-text completion and offers the unseen second occurrence (${earlierGap ? "older gap" : "contiguous"})`, async ({ page }) => {
+const hiddenBeforePreview: Message = { role: "assistant", type: "thinking", seq: 6, body_state: "inline" };
+const visibleBeforePreview: Message = { role: "user", type: "text", seq: 6, content: "Visible before the preview started" };
+for (const [history, earlier, completion] of [
+  ["contiguous", undefined, 5],
+  ["older gap", visibleBeforePreview, 7],
+  ["hidden position after gap", hiddenBeforePreview, 7],
+  ["replaced hidden position", hiddenBeforePreview, 6],
+] as const) {
+test(`reconnect preserves the first same-text completion and offers the unseen second occurrence (${history})`, async ({ page }) => {
   const { scroller, send, replaceOnReconnect } = await openChat(page, 4);
   const content = "Two distinct replies can have the same words.";
-  const earlier: Message = { role: "user", type: "text", seq: 6, content: "Visible before the preview started" };
-  if (earlierGap) {
+  if (earlier?.type === "thinking") {
+    send({ ...projections.thinking.event, seq: earlier.seq });
+  } else if (earlier) {
     send({ type: "user_message", seq: earlier.seq, content: earlier.content });
     await expect(scroller.getByText(earlier.content!, { exact: true })).toBeInViewport();
   }
@@ -3039,12 +3188,14 @@ test(`reconnect preserves the first same-text completion and offers the unseen s
   await page.setViewportSize({ width: size.width, height: size.height - Math.floor(slack) + 12 });
   const before = await page.evaluate(() => window.getSelection()!.getRangeAt(0).getBoundingClientRect().top);
   const messages: Message[] = Array.from({ length: 4 }, (_, index) => ({ role: "assistant", type: "text", seq: index + 1, content: `Saved row ${index + 1}` }));
-  const completion = earlierGap ? 7 : 5;
   const reply = (seq: number): Message => ({ role: "assistant", type: "text", seq, content });
-  if (earlierGap) messages.push(reply(5), earlier);
+  if (earlier) {
+    messages.push(reply(5));
+    if (earlier.seq !== completion) messages.push(earlier);
+  }
   messages.push(reply(completion), reply(completion + 1));
   replaceOnReconnect({ messages, next_message_seq: completion + 2, oldest_loaded_seq: 1, has_more_messages: false });
-  await expect(scroller.getByText(content, { exact: true })).toHaveCount(earlierGap ? 3 : 2);
+  await expect(scroller.getByText(content, { exact: true })).toHaveCount(earlier ? 3 : 2);
   await expectSavedSelection(scroller.locator(`[data-message-key="message:${completion}"] .msg-content`),
     { text: "same words", top: before });
   const jump = page.getByRole("button", { name: "Jump to latest", exact: true });

@@ -6,6 +6,7 @@ live turn, original assignment, registration and captured document identities.
 
 import hashlib
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -169,8 +170,10 @@ def view(task: WikiTask | None, *, mode: str = "read") -> PolicyView:
     return PolicyView(card, frozenset(names), available, bundle["access"])
 
 
-def instructions(mode: str, task_id: str | None = None) -> str:
+def instructions(mode: str, task_id: str | None = None, *, permitted: Callable[[str], bool] | None = None) -> str:
     """Route this turn by the existing policy; guides and authority remain live."""
+    if permitted is not None and not permitted("load_guide"):
+        return "本轮无法加载 Wiki 操作指南。需要 Wiki 时，请说明缺少的权限。"
     current = view(tasks.active.get(task_id) if task_id is not None else None, mode=mode)
     role = current.card["actor_role"]
     route = {
@@ -179,6 +182,17 @@ def instructions(mode: str, task_id: str | None = None) -> str:
         "ended_worker": "当前角色 ended_worker：维护分派已结束，仅可查询；按需加载 query。",
         "query": "当前角色 query：按需加载 query，仅查询，不提交维护。",
     }[role]
+    allowed = set(filter(permitted, current.tools)) if permitted else current.tools
+    if allowed != current.tools:
+        actions = "、".join(sorted(allowed - QUERY_TOOLS))
+        if role == "submitter":
+            route = (f"当前角色 submitter，使用 {actions} 前先加载 entry，实际维护交给框架 worker。"
+                     if actions else "本轮仅查询，按需加载 query。")
+        lookup = "、".join(name for name in ("info", "search", "read", "read_many") if name in allowed)
+        return "\n".join(filter(None, (
+            "使用共享 Wiki 前先按本次目的调用 load_guide，以实时操作卡和当轮工具限制为准。",
+            f"按需查询可用 {lookup}。" if lookup else "", route,
+        )))
     return BOOTSTRAP + "\n" + route
 
 

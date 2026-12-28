@@ -8,7 +8,6 @@ from typing import Any
 
 import pytest
 
-from server import fork_git
 from server.database import Database
 from server.models import SessionStatus
 from server.session_manager import SessionManager
@@ -1016,7 +1015,7 @@ async def test_run_backend_translates_events_end_to_end(manager):
 async def test_run_backend_auto_respawns_on_premature_exit_after_tool(manager):
     """If the CLI exits after a tool roundtrip without ever emitting a
     `result` event, the request should respawn the backend exactly
-    once with prompt='continue' and the captured resume id, then
+    once with a request to verify earlier effects and the captured resume id, then
     surface the events from the recovery turn."""
     from server.harness import HarnessEvent
 
@@ -1094,12 +1093,12 @@ async def test_run_backend_auto_respawns_on_premature_exit_after_tool(manager):
     assert ws_msgs[3]["content"] == "continuing where I left off"
     assert ws_msgs[4]["claude_session_id"] == "claude-sid-recover"
 
-    # Exactly two CLI invocations, the second with prompt="continue"
-    # and the resume id captured from the first invocation's init.
+    # Continue against the captured history and check effects before repeating tools.
     assert len(invocations) == 2
     assert invocations[0]["prompt"] == "go"
     assert invocations[0]["resume_id"] is None
-    assert invocations[1]["prompt"] == "continue"
+    assert "Check existing files and tool outcomes" in invocations[1]["prompt"]
+    assert "delegations and background jobs" in invocations[1]["prompt"]
     assert invocations[1]["resume_id"] == "claude-sid-recover"
     assert session.claude_session_id == "claude-sid-recover"
 
@@ -1152,7 +1151,7 @@ async def test_run_backend_bounds_recovery_to_single_retry(manager):
     # Exactly 2 invocations: original + 1 retry. No third attempt.
     assert len(invocations) == 2
     assert invocations[0]["prompt"] == "go"
-    assert invocations[1]["prompt"] == "continue"
+    assert invocations[1]["prompt"].startswith("Continue the user's unfinished request")
 
     # Events from both invocations are surfaced, with the recovery
     # marker between them and one final failed logical result because the
@@ -2475,13 +2474,26 @@ async def test_overall_timeout_bounds_all_recovery_attempts(manager, monkeypatch
     monkeypatch.setattr(cfg, "turn_max_seconds", 0.35)
     monkeypatch.setattr(cfg, "turn_idle_max_retries", 10)
     session = await _new(manager, "TotalBudget")
-    monkeypatch.setattr(manager, "_make_run", model_run_factory(lambda *a, **k: _StallBackend([
-        HarnessEvent(type="session_started", session_id="saved-thread")])))
+    # A silent attempt may seal as idle just before its retirement crosses
+    # the overall cap. Keep the continuation active so only the shared
+    # deadline can stop it, and check the cap actually passed to both runs.
+    deadlines = []
+
+    def capture_deadline(self, deadline):
+        deadlines.append(deadline)
+        bind(self, deadline)
+
+    bind = FakeRunBase.bind_turn_deadline
+    monkeypatch.setattr(FakeRunBase, "bind_turn_deadline", capture_deadline)
+    first = _StallBackend([HarnessEvent(type="session_started", session_id="saved-thread")])
+    continuation = _DripBackend(interval=0.01)
+    monkeypatch.setattr(manager, "_make_run", model_run_factory(_seq_factory([first, continuation])))
 
     events = await _request_events(manager, session, "request")
 
     retries = [e for e in events if e.get("code") == "turn_timeout_retry"]
-    assert 0 < len(retries) < 10
+    assert len(retries) == 1 and first.stopped and continuation.stopped
+    assert len(deadlines) == 2 and deadlines[0] is not None and deadlines[0] == deadlines[1]
     final = next(e for e in events if e.get("code") == "turn_timeout")
     assert "maximum duration" in final["message"]
 
@@ -3189,20 +3201,8 @@ async def test_steer_backlog_is_bounded(manager, monkeypatch):
 
     session = await _new(manager, "Steer capacity")
     backend, original = await _start_steerable(manager, monkeypatch, session)
-    entered, release = asyncio.Event(), asyncio.Event()
-    spawn = fork_git._spawn_git
-    gate_next = True
-
-    async def capture_before_frame(args, **kwargs):
-        nonlocal gate_next
-        process = await spawn(args, **kwargs)
-        if gate_next and args == ("rev-parse", "--show-toplevel"):
-            gate_next = False
-            entered.set()
-            await release.wait()
-        return process
-
-    monkeypatch.setattr(fork_git, "_spawn_git", capture_before_frame)
+    # Hold the first correction in the writer while the remaining slots fill.
+    backend.release_frame.clear()
     corrections = []
     try:
         for index in range(_MAX_PENDING_STEERS):
@@ -3210,13 +3210,13 @@ async def test_steer_backlog_is_bounded(manager, monkeypatch):
             assert receipt.disposition == "steered"
             corrections.append(receipt)
             if index == 0:
-                await asyncio.wait_for(entered.wait(), 2)
+                await asyncio.wait_for(backend.frame_entered.wait(), 2)
         overflow = await manager.start_message(session.id, "overflow", steerable=True)
         assert overflow.disposition == "accepted"
         assert [item["summary"] for item in manager.dispatch_snapshot(session.id)["items"]] == ["overflow"]
         assert backend.frames == []
     finally:
-        release.set()
+        backend.release_frame.set()
         await manager.delete_session(session.id)
     completions = await asyncio.wait_for(asyncio.gather(
         original.wait(), *(receipt.wait() for receipt in corrections), overflow.wait(),
@@ -3511,6 +3511,11 @@ async def test_hidden_activity_and_true_silence_keep_cumulative_recovery_budget(
             self.started = asyncio.Event()
 
         async def start(self, prompt, working_dir, resume_id=None, **kwargs):
+            # Git can close its pipes before exiting. Its preflight poll
+            # needs real loop time until the first attempt actually starts.
+            if self is runs[0]:
+                monkeypatch.setattr(loop, "time", lambda: clock.now)
+                monkeypatch.setattr(loop, "call_at", observe_timer)
             self.prompt = prompt
             self.started.set()
 
@@ -3522,7 +3527,6 @@ async def test_hidden_activity_and_true_silence_keep_cumulative_recovery_budget(
     original_loop_time = loop.time
     original_call_at = loop.call_at
     scheduled = asyncio.Queue()
-    monkeypatch.setattr(loop, "time", lambda: clock.now)
 
     def observe_timer(when, callback, *args, **kwargs):
         handle = original_call_at(when, callback, *args, **kwargs)
@@ -3530,7 +3534,6 @@ async def test_hidden_activity_and_true_silence_keep_cumulative_recovery_budget(
             scheduled.put_nowait((when, handle))
         return handle
 
-    monkeypatch.setattr(loop, "call_at", observe_timer)
     turns = importlib.import_module("server.sessions.turns")
     from server.config import settings as cfg
     monkeypatch.setattr(cfg, "turn_idle_timeout_seconds", 1.0)

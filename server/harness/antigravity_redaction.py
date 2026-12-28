@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from json.encoder import encode_basestring_ascii
+from typing import Any
 
 from ..diagnostics import (
     AUTH_SCHEMES,
@@ -27,6 +30,7 @@ from .events import (
     EVENT_BUFFER_COUNT,
     HarnessEvent,
     event_payload_size,
+    shared_opening_bytes,
 )
 
 _FIELD_WORDS = {word for name in SENSITIVE_NAMES for word in name.split()}
@@ -68,6 +72,69 @@ _OMITTED_TEXT_CHARS = 2048
 
 def json_text_bytes(text: str) -> int:
     return len(encode_basestring_ascii(text)) - 2
+
+
+def _same_input(left: Any, right: Any) -> bool:
+    # One iterator per level, even for a wide array or a deep masked field.
+    pending: list[Iterator[tuple[Any, Any]]] = [iter(((left, right),))]
+    while pending:
+        pair = next(pending[-1], None)
+        if pair is None:
+            pending.pop()
+            continue
+        a, b = pair
+        if type(a) is not type(b):
+            return False
+        if isinstance(a, dict):
+            if a.keys() != b.keys():
+                return False
+            pending.append(zip(a.values(), map(b.__getitem__, a), strict=True))
+        elif isinstance(a, list):
+            if len(a) != len(b):
+                return False
+            pending.append(zip(a, b, strict=True))
+        elif isinstance(a, float):
+            if a.hex() != b.hex():
+                return False
+        elif a != b:
+            return False
+    return True
+
+
+def redact_tool_update(
+    update: dict[str, Any], prior: dict[str, Any], digest: bytes | None, redact: Callable[[Any], Any],
+) -> tuple[dict[str, Any], bytes | None]:
+    """Retain one fingerprint while there is at most one distinct input.
+
+    Both keys remain observable. Once two inputs have diverged they stay
+    independently charged, even if later replacements agree.
+    """
+    sources = {"args", "rawInput"}
+    incoming = sources.intersection(update)
+    existing = sources.intersection(prior)
+    if not incoming or (len(existing) == 2 and digest is None):
+        return redact(update), digest
+    if len(incoming) == 2:
+        if not _same_input(update["args"], update["rawInput"]):
+            return redact(update), None
+        update = {key: value for key, value in update.items() if key != "args"}
+    source = "rawInput" if "rawInput" in incoming else "args"
+    # Cross-frame comparison must not retain cleartext or infer equality
+    # from two redacted values. Canonical JSON preserves JSON scalar types.
+    current = hashlib.sha256(json.dumps(update[source], sort_keys=True).encode()).digest()
+    safe = redact(update)
+    if len(incoming) == 2:
+        safe["args"] = safe["rawInput"]
+    elif other := existing - incoming:
+        if current != digest:
+            return safe, None
+        # Distinct keys can collapse during masking. Even when the original
+        # objects agree, a different order can leave a different value type.
+        retained = prior[other.pop()]
+        if not _same_input(safe[source], retained):
+            return safe, None
+        safe[source] = retained
+    return safe, current
 
 
 @dataclass
@@ -163,6 +230,9 @@ class AcpOutputRedactor:
             return []
         size = (event_payload_size(event) if text_overhead is None
                 else text_overhead + json_text_bytes(event.content or ""))
+        if self._queue:
+            # Adjacent structural records leave the text matcher together.
+            size -= shared_opening_bytes(self._queue[-1].event, event)
         count = len(self._queue) - self._history_count
         if count >= self._max_events or self._bytes + size > self._max_bytes:
             self.rejection = {

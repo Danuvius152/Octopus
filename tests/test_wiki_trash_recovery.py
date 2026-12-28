@@ -24,7 +24,7 @@ from server.wiki.registry import WikiRegistry, registry
 from server.wiki.store import WikiError
 from server.wiki.trash_review import reconcile
 from tests.accounts import create_account
-from tests.installation_settings import installation_settings
+from tests.installation_settings import installation_settings, seed_writer_coverage
 from tests.wiki_app import archive
 from tests.wiki_app import sapphire as sapphire
 
@@ -52,6 +52,7 @@ async def installation(tmp_path, monkeypatch):
         monkeypatch.setattr(settings, name, value)
     db = Database(config.db_path)
     await db.initialize()
+    seed_writer_coverage(config.db_path)
     app = home / "apps/sapphire"
     app.mkdir(parents=True)
     root = app.parent / "sapphire.data/vaults/obv/repo"
