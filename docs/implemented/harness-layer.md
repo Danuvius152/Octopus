@@ -113,6 +113,25 @@ retains the original process, readers, cancellation and retirement obligations.
 App Server owns its direct observation stream. The shared Run handles bounded
 delivery and backpressure without an auxiliary observer queue.
 
+Child launch removes service secrets and unrelated model credentials before
+binding the selected login and invocation permissions. Background scripts
+retain model login access. Claude passes file paths for MCP and optional
+login settings. Both files use mode 0600 in the same private 0700 directory.
+The launch owner retains cleanup responsibility through confirmed exit.
+A failed signal does not skip group verification, reader cleanup or private
+file retirement.
+
+Protocol readers check frame structure and typed request IDs before matching.
+Preserve identity and byte accounting before replacing malformed text for
+display. A lossy path cannot identify a file for replay, rewind or transfer.
+Codex uses one deadline across write-lock admission, writing, drain and
+reply. Expiry before writing leaves the frame unsent. A drain timeout after
+writing closes further writes under the lock and retires the connection.
+The original Run still checks received acknowledgments.
+Codex bounds one-shot output to 4 MiB per stream and validates the complete
+terminal before publishing text. Claude history isolates malformed blocks
+and keeps tool matching within the original user boundary.
+
 SessionOwner retains credential context during preparation. Each producer
 protects values until the Run takes ownership. Register launch secrets and
 the initial input challenge before use, actual MCP secrets on assembly and

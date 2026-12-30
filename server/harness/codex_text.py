@@ -6,22 +6,35 @@ import base64
 import contextlib
 import json
 import os
+import re
+import signal
+import socket
 import sys
 import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
-import anyio
 import httpx
 
 if TYPE_CHECKING or __package__:
+    from ..aio import await_owned_task
+    from ..process_groups import (
+        PIPE_DRAIN_TIMEOUT,
+        child_environment,
+        confirm_group_and_drain,
+        observe_signal_failure,
+        signal_process_group,
+        wait_group_exit,
+    )
     from .codex_rpc import FRAME_LIMIT_BYTES, NativeProtocolError, list_models
+    from .rpc_frames import valid_response
 else:
     import importlib.util
 
     _rpc_spec = importlib.util.spec_from_file_location(
-        "_codex_rpc", Path(__file__).with_name("codex_rpc.py")
+        "_codex_rpc", Path(__file__).with_name("codex_rpc.py"),
+        submodule_search_locations=[str(Path(__file__).parent)],
     )
     assert _rpc_spec is not None and _rpc_spec.loader is not None
     _rpc_mod = importlib.util.module_from_spec(_rpc_spec)
@@ -30,15 +43,34 @@ else:
     FRAME_LIMIT_BYTES = _rpc_mod.FRAME_LIMIT_BYTES
     NativeProtocolError = _rpc_mod.NativeProtocolError
     list_models = _rpc_mod.list_models
+    valid_response = _rpc_mod.valid_response
 
 RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses"
 _ALLOWED_CONTROL_METHODS = frozenset({"getAuthStatus", "model/list", "config/read"})
 ControlRequest = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
 
 
+def _sse_lines(response: httpx.Response) -> Iterator[str]:
+    """Frame on CR/LF bytes before decoding, preserving invalid bytes for the caller."""
+    pending = bytearray()
+    after_cr = False
+    for chunk in response.iter_bytes():
+        if not chunk:
+            continue
+        if after_cr:
+            chunk = chunk.removeprefix(b"\n")
+        after_cr = chunk.endswith(b"\r")
+        for piece in chunk.splitlines(keepends=True):
+            pending.extend(piece)
+            if piece.endswith((b"\r", b"\n")):
+                yield pending.decode("utf-8", "surrogateescape").rstrip("\r\n")
+                pending.clear()
+    # A trailing partial line cannot terminate an SSE event.
+
+
 def response_events(response: httpx.Response) -> Iterator[dict[str, Any]]:
     data: list[str] = []
-    for line in response.iter_lines():
+    for line in _sse_lines(response):
         if line.startswith("data:"):
             value = line[5:]
             data.append(value[1:] if value.startswith(" ") else value)
@@ -47,13 +79,21 @@ def response_events(response: httpx.Response) -> Iterator[dict[str, Any]]:
             data.clear()
             if payload == "[DONE]":
                 continue
-            event = json.loads(payload)
-            if not isinstance(event, dict):
+            try:
+                event = json.loads(payload)
+            except RecursionError:
+                raise ValueError("Invalid one-shot response event") from None
+            if not isinstance(event, dict) or not isinstance(event.get("type"), str):
                 raise ValueError("Invalid one-shot response event")
             yield event
 
 
-async def control_request(proc: asyncio.subprocess.Process, identifier: int, method: str, params: dict) -> dict:
+class ControlStreams(NamedTuple):
+    stdin: asyncio.StreamWriter
+    stdout: asyncio.StreamReader
+
+
+async def control_request(proc: asyncio.subprocess.Process | ControlStreams, identifier: int, method: str, params: dict) -> dict:
     """One sequential control reply. The caller owns the process and deadline."""
     assert proc.stdin is not None and proc.stdout is not None
     proc.stdin.write((json.dumps({"id": identifier, "method": method, "params": params}) + "\n").encode())
@@ -62,101 +102,106 @@ async def control_request(proc: asyncio.subprocess.Process, identifier: int, met
         frame = json.loads(line)
         if not isinstance(frame, dict):
             raise ValueError("Invalid Codex control response")
-        if frame.get("id") == identifier:
-            if "error" in frame or not isinstance(frame.get("result"), dict):
+        if type(frame.get("id")) is int and frame["id"] == identifier:
+            if not valid_response(frame) or "error" in frame:
                 raise ValueError("Codex native control request failed")
             return frame["result"]
     raise ValueError("Codex native control ended without a reply")
 
 
-async def initialize_control(proc: asyncio.subprocess.Process) -> None:
+async def initialize_control(proc: asyncio.subprocess.Process | ControlStreams) -> None:
     await control_request(proc, 1, "initialize", {"clientInfo": {"name": "octopus_text", "version": "1"}})
     assert proc.stdin is not None
     proc.stdin.write(b'{"method":"initialized","params":{}}\n')
     await proc.stdin.drain()
 
 
+async def _connect_control(proc: asyncio.subprocess.Process | ControlStreams) -> ControlRequest:
+    async with asyncio.timeout(30):
+        await initialize_control(proc)
+    identifier = 1
+
+    async def request(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        nonlocal identifier
+        if method not in _ALLOWED_CONTROL_METHODS:
+            raise ValueError("Unsupported one-shot native control operation")
+        identifier += 1
+        async with asyncio.timeout(30):
+            return await control_request(proc, identifier, method, params)
+
+    return request
+
+
 async def _reap_control_process(proc: asyncio.subprocess.Process) -> None:
-    # An unread full pipe pauses the transport, so an already registered
-    # Process.wait() may not wake even after the child has been reaped.
+    # Keep stdout flowing even while waiting for a graceful exit. A paused
+    # transport can strand a wait registered before the leader exited.
     async def discard_output() -> None:
-        if proc.stdout is not None:
-            while await proc.stdout.read(65536):
-                pass
+        assert proc.stdout is not None
+        while await proc.stdout.read(65536):
+            pass
 
-    drain = asyncio.create_task(discard_output())
-    try:
-        await _stop_control_process(proc)
-    finally:
-        drain.cancel()
-        await asyncio.gather(drain, return_exceptions=True)
-
-
-async def _stop_control_process(proc: asyncio.subprocess.Process) -> None:
-    if proc.stdin is not None and not proc.stdin.is_closing():
-        with contextlib.suppress(OSError):
-            proc.stdin.close()
-    if proc.returncode is None:
+    async def stop_group() -> None:
+        if proc.stdin is not None:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+        wait_error = None
         try:
-            await asyncio.wait_for(proc.wait(), 0.5)
+            await asyncio.wait_for(proc.wait(), .5)
         except TimeoutError:
             pass
-    if proc.returncode is None:
-        with contextlib.suppress(ProcessLookupError):
-            proc.terminate()
-        try:
-            await asyncio.wait_for(proc.wait(), 2)
-        except TimeoutError:
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
-            # A descendant can keep stdout open after the direct child exits.
-            while proc.returncode is None:
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(proc.wait(), 0.5)
+        except Exception as error:
+            wait_error = error
+        # Descendants may still own stdout after the original leader exits.
+        async with observe_signal_failure(proc.pid):
+            sent = signal_process_group(proc, signal.SIGTERM)
+        if sent:
+            try:
+                await wait_group_exit(proc.pid, timeout=2)
+            except TimeoutError:
+                async with observe_signal_failure(proc.pid):
+                    killed = signal_process_group(proc, signal.SIGKILL)
+                await wait_group_exit(proc.pid, timeout=2, after_kill=killed)
+        if wait_error is not None:
+            raise wait_error
+
+    async def join() -> None:
+        async with asyncio.timeout(PIPE_DRAIN_TIMEOUT):
+            for result in await asyncio.gather(proc.wait(), drain, return_exceptions=True):
+                if isinstance(result, BaseException):
+                    raise result
+
+    drain = asyncio.create_task(discard_output())
+    await confirm_group_and_drain(stop_group(), join())
 
 
 @contextlib.asynccontextmanager
 async def control_session(binary: str, home: Path) -> AsyncIterator[ControlRequest]:
-    """Own one `codex app-server` control connection across sequential reads.
+    """The installation owns direct groups. The -I worker gets a socket instead."""
+    from .registry import get_harness
 
-    The common one-shot process group owns this child as well. No separate
-    OAuth writer or model/tool execution is installed in this control client.
-    """
-    with tempfile.TemporaryDirectory(prefix="octopus-text-control-") as cwd:
-        proc = await asyncio.create_subprocess_exec(
-            binary, "app-server", cwd=cwd, env={**os.environ, "CODEX_HOME": str(home)},
+    resources = contextlib.ExitStack()
+    spawn: asyncio.Task[asyncio.subprocess.Process] | None = None
+
+    async def retire() -> None:
+        with resources:
+            if spawn is None:
+                return
+            try:
+                proc = await spawn
+            except Exception:
+                # A definitive launch error created no cleanup obligation.
+                return
+            await _reap_control_process(proc)
+
+    async with get_harness("codex").own_control_session(retire):
+        cwd = resources.enter_context(tempfile.TemporaryDirectory(prefix="octopus-text-control-"))
+        spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+            binary, "app-server", cwd=cwd, env={**child_environment(os.environ), "CODEX_HOME": str(home)},
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-            limit=FRAME_LIMIT_BYTES,
-        )
-        try:
-            async with asyncio.timeout(30):
-                await initialize_control(proc)
-            identifier = 1
+            limit=FRAME_LIMIT_BYTES, start_new_session=True,
+        ))
 
-            async def request(method: str, params: dict[str, Any]) -> dict[str, Any]:
-                nonlocal identifier
-                if method not in _ALLOWED_CONTROL_METHODS:
-                    raise ValueError("Unsupported one-shot native control operation")
-                identifier += 1
-                async with asyncio.timeout(30):
-                    return await control_request(proc, identifier, method, params)
-
-            yield request
-        finally:
-            # Mirror server.aio.complete_cleanup; keep inline so -I standalone
-            # execution avoids loading parent package modules.
-            reap = asyncio.create_task(_reap_control_process(proc))
-            cancelled: asyncio.CancelledError | None = None
-            with anyio.CancelScope(shield=True):
-                while not reap.done():
-                    try:
-                        await asyncio.shield(reap)
-                    except asyncio.CancelledError as error:
-                        if cancelled is None:
-                            cancelled = error
-            reap.result()
-            if cancelled is not None:
-                raise cancelled
+        yield await _connect_control(await await_owned_task(spawn))
 
 
 async def _native_default(binary: str, home: Path, method: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -246,6 +291,31 @@ def resolve_and_complete(client: httpx.Client, *, home: Path, binary: str, promp
     return asyncio.run(run())
 
 
+def _completed_text(result: object) -> str:
+    if not isinstance(result, dict) or result.get("status") != "completed":
+        raise ValueError("One-shot response has no successful terminal status")
+    output = result.get("output")
+    if not isinstance(output, list) or not output:
+        raise ValueError("Invalid one-shot output")
+    fragments: list[str] = []
+    for item in output:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid one-shot output item")
+        if item.get("type") == "reasoning":
+            continue
+        if item.get("type") != "message" or item.get("role") != "assistant":
+            raise ValueError("One-shot response contained a non-text operation")
+        content = item.get("content")
+        if not isinstance(content, list) or not content:
+            raise ValueError("Invalid one-shot message content")
+        for part in content:
+            if (not isinstance(part, dict) or part.get("type") != "output_text"
+                    or not isinstance(part.get("text"), str)):
+                raise ValueError("Invalid one-shot text fragment")
+            fragments.append(part["text"])
+    return "\n".join(fragments)
+
+
 def complete(client: httpx.Client, *, token: str, account: str | None, prompt: str,
              model: str, effort: str | None = None, tier: str = "default") -> str:
     payload: dict[str, Any] = {
@@ -264,19 +334,13 @@ def complete(client: httpx.Client, *, token: str, account: str | None, prompt: s
         response.raise_for_status()
         for event in response_events(response):
             if event.get("type") in {"response.output_item.added", "response.output_item.done"}:
-                if event.get("item", {}).get("type") not in {"message", "reasoning"}:
+                item = event.get("item")
+                if not isinstance(item, dict) or item.get("type") not in ("message", "reasoning"):
                     raise ValueError("One-shot response attempted a non-text operation")
             if event.get("type") in {"response.failed", "response.incomplete", "error"}:
                 raise ValueError("One-shot response did not complete")
             if event.get("type") == "response.completed":
-                result = event["response"]
-                if result.get("status") != "completed":
-                    raise ValueError("One-shot response has no successful terminal status")
-                output = result.get("output", [])
-                if any(item.get("type") not in {"message", "reasoning"} for item in output):
-                    raise ValueError("One-shot response contained a non-text operation")
-                return "\n".join(part["text"] for item in output if item.get("role") == "assistant"
-                                 for part in item.get("content", []) if part.get("type") == "output_text")
+                return _completed_text(event.get("response"))
     raise ValueError("One-shot stream ended before completion")
 
 
@@ -311,19 +375,31 @@ def effective_options(binary: str, home: Path, cwd: str, model: str | None,
 
 
 async def _run_main(args: argparse.Namespace) -> str:
-    async with _control_requester(args.codex, args.home) as request:
+    # Harness passes a private full-duplex socket as stdin. The worker
+    # cannot launch a detached helper that survives the parent's SIGKILL.
+    reader, writer = await asyncio.open_connection(sock=socket.fromfd(0, socket.AF_UNIX, socket.SOCK_STREAM),
+                                                   limit=FRAME_LIMIT_BYTES)
+    try:
+        request = await _connect_control(ControlStreams(writer, reader))
         model, effort = await _effective_options_with(request, os.getcwd(), args.model, args.effort)
         with httpx.Client(timeout=60) as client:
             return await _resolve_and_complete_with(
                 client, request=request, prompt=args.prompt, model=model, effort=effort,
                 tier="priority" if args.tier == "fast" else args.tier,
             )
+    finally:
+        try:
+            writer.write_eof()
+            with contextlib.suppress(TimeoutError, OSError):
+                async with asyncio.timeout(.5):
+                    while await reader.read(65536):
+                        pass
+        finally:
+            writer.close()
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="One model text request without executable tools")
-    parser.add_argument("--home", type=Path, required=True)
-    parser.add_argument("--codex", required=True)
     parser.add_argument("--model")
     parser.add_argument("--effort")
     parser.add_argument("--tier", choices=("default", "fast", "priority"), default="default")
@@ -331,6 +407,10 @@ def main() -> int:
     args = parser.parse_args()
     try:
         text = asyncio.run(_run_main(args))
+        # JSON has already decoded valid pairs. An isolated high surrogate
+        # followed by a surrogateescaped byte would form a new scalar on the
+        # next JSON round trip. Keep the byte marker for path validation.
+        text = re.sub(r"[\ud800-\udbff](?=[\udc80-\udcff])", "\ufffd", text)
         print(json.dumps({"text": text}))
         return 0
     except (OSError, ValueError, TimeoutError, NativeProtocolError, httpx.HTTPError) as error:

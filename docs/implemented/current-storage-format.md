@@ -2,11 +2,18 @@
 
 > **Status:** implemented — 当前格式准入、持久资源、完整记录与离线交接不变量。
 
-The main database uses format **19** and Wiki uses format **17**. Each database
+The main database uses format **20** and Wiki uses format **17**. Each database
 has one `PRAGMA user_version` marker. An existing database must match exactly
 before a writer opens; a genuinely empty database creates the complete current
 layout and marker in one transaction. Startup does not interpret older layouts,
 select upgrade routes, scan retired requests or backfill historical business data.
+
+The main writer serializes access to its connection. For write admission
+it temporarily disables SQLite's busy wait around `BEGIN IMMEDIATE`, restores
+the handler after each attempt and backs off within the remaining budget.
+Only a proven failure to acquire ownership can return `DatabaseBusy` here.
+External file errors permit continuation after confirmed rollback. Losing the
+driver or certainty about commit still closes admission.
 
 The declarations in `server/db/schema.py` and `server/wiki/schema_ddl.py` are the
 current authorities. `server/storage_verification.py` verifies complete retained
@@ -120,6 +127,11 @@ apply `OCTOPUS_METRICS_RETENTION_DAYS` immediately (default 30 days) and
 respect the last committed pruning cutoff. Startup and periodic sweeps remove
 expired observations and their pricing together. Increasing retention cannot
 recover a pruned interval. Usage and request summaries also respect enablement.
+Retention must be positive. A nonfinite or future enablement or pruning time
+blocks reports and pruning while collection may continue. Preserve the database
+and recheck the boundaries when the clock recovers. Affected Monitor requests
+return 503 and the CLI exits with status 1. The metrics initializer maintains
+a partial index on `request_outcomes(completed_at)` for failures only.
 
 ## Current field representations
 
@@ -343,8 +355,16 @@ human opening with the same source session and revision. Closing an unused
 client ID writes a withdrawn `handoff_admission_closed` receipt without an
 input payload or execution.
 
-The private `fork_metadata.rewind_worktree_id` holds the reserved directory's
-device and inode until the first input consumes the preparation metadata.
+Main format 20 keeps the fork boundary and phase on `sessions`. A null
+`fork_status` represents a session without a fork boundary, even for an archive
+successor that inherited its origin. Only those sessions and `ready` forks can
+enter public history, transcript export and registration. Ordinary account,
+archive and application checks still apply.
+
+`rewind_device` and `rewind_inode` bind the reserved worktree. The optional
+`app_device` and `app_inode` bind the application directory. First use releases
+these identities with the preparation state. An application fork or delegation
+retains its `app_role` (`code` or `data`) independently of that state.
 Confirmed application file removal can also release the binding of retained
 ready build histories in the same commit that removes the application row.
 `rewind_restore_pending` identifies an unarchive awaiting directory verification.
@@ -357,14 +377,14 @@ the marker is already cleared, a bound history with an unavailable directory is
 readable and retryable through the archive views without changing its stored
 archive status. An application deletion in progress defers settlement until
 the deletion commits.
-During `reverting`, `revert_worktree` records the path for rows without a
-directory identity, and `revert_writer` can identify the managed installation
-and invocation. If the path changes after confirmed retirement,
-`revert_git_retired` lets recovery retain the unavailable candidate without
-continuing to fence other rewinds. These revert-specific fields leave metadata
-at `ready`. The private `fork_revert_record.git_result` retains available Git
-output and exit, deadline and retirement facts. A historical candidate without writer identity stays pending
-unless the original execution has an applicable retirement proof. See
+
+`revert_root` records the Git root. The optional `revert_installation` and
+`revert_invocation` pair identifies the original writer. `reverting` and
+`pending` fence the worktree. A retained `retired` row already has retirement
+evidence. The private `fork_revert_record.git_result` preserves available Git
+output, exit, deadline and retirement evidence. The result can survive a
+refusal to publish. The schema checks paired identities and phase-specific
+records and rejects duplicate representations in `fork_metadata`. See
 [rewind recovery](session-rewind.md#crash-recovery).
 
 Question resolution uses the existing nullable message `tool_input` JSON:
@@ -1073,7 +1093,7 @@ source and candidate declarations. The candidate's read-only verifier checks
 structure, integrity, foreign keys and typed retained facts; a matching marker
 alone is insufficient.
 
-Main format 19 stores the optional `tool_input.root_block_seq` on committed
+The main database stores the optional `tool_input.root_block_seq` on committed
 ACP root text for [browser reconciliation](frontend-transcript-view.md#浏览器有界预览与按需全文).
 The open preview exists only in memory. The ACP group reader checks original
 opening and member identities under the [recorded contract](inline-steering.md#antigravity-acp-input-groups),
@@ -1120,8 +1140,10 @@ the conversion's stop scope when the conversion touches their data. Complete
 installation recovery follows the separate
 [backup and restore guide](../backup-and-migrate.md#complete-backup-and-restore).
 
-The current release accepts main format 19 and Wiki format 17. It has no
-format 18 conversion or first-start recovery entry point. After taking the
+The current reader accepts main format 20 and Wiki format 17. Startup and
+account import cannot upgrade a previous format. A 19 to 20 handoff requires
+a separate offline publisher that verifies the source with its original reader
+and the replacement with the target reader. After taking the
 installation lock, service startup, offline ownership and managed setup check
 for `<resolved-db-path>.publication-start` before using the installation.
 Any entry, including a dangling symlink, or an error checking it blocks access.

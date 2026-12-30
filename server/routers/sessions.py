@@ -31,7 +31,7 @@ from ..db.base import DatabaseBusy
 from ..db.delegation_evidence import DelegationAdmissionConflict
 from ..db.native_details import NativeDetailError
 from ..db.sessions import MessageExportError, SessionImportContentError
-from ..deps import AccountId, CurrentUser, SessionMgr
+from ..deps import CurrentUser, HeaderAccountId, SessionMgr
 from ..harness import BackendForkNotSupported
 from ..models import (
     BrowserMessagePage,
@@ -96,9 +96,8 @@ MESSAGE_WINDOW = 200
 @router.get("", response_model=list[SessionInfo])
 async def list_sessions(
     session_manager: SessionMgr,
-    user_id: AccountId = None,
+    user_id: HeaderAccountId = None,
     include_archived: bool = Query(False),
-    _: str = Depends(verify_token),
 ):
     live = await session_manager.list_live_session_infos(user_id)
     if not include_archived:
@@ -127,7 +126,7 @@ def _own_session(
 @router.patch("/{session_id}", response_model=SessionInfo)
 async def update_session(
     session_manager: SessionMgr,
-    session_id: str, req: SessionUpdate, user_id: AccountId = None,
+    session_id: str, req: SessionUpdate, user_id: HeaderAccountId = None,
     bearer: str = Depends(verify_token)
 ):
     """Save settings under the engine and configuration the client observed."""
@@ -152,7 +151,7 @@ async def update_session(
 async def create_session(
     session_manager: SessionMgr,
     req: CreateSessionRequest,
-    user_id: AccountId = None,
+    user_id: HeaderAccountId = None,
     bearer: str = Depends(verify_token),
 ):
     return await create_owned_session(session_manager, req.agent_id, user_id, req, bearer=bearer)
@@ -200,7 +199,7 @@ async def create_owned_session(
 
 @router.get("/{session_id}/handoff-draft", response_model=ConversationHandoffDraft)
 async def get_handoff_draft(
-    session_manager: SessionMgr, session_id: str, user_id: AccountId = None, _: str = Depends(verify_token),
+    session_manager: SessionMgr, session_id: str, user_id: HeaderAccountId = None,
     request_id: str | None = Query(None, min_length=1, max_length=256),
     attempt_id: str | None = Query(None, min_length=1, max_length=256),
 ) -> ConversationHandoffDraft:
@@ -223,8 +222,7 @@ async def resume_dispatch(
     session_manager: SessionMgr,
     session_id: str,
     resume_queue: bool = True,
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ) -> DispatchState:
     session = session_manager.get_session(session_id, user_id)
     if session is None:
@@ -244,8 +242,7 @@ async def import_session(
     session_manager: SessionMgr,
     req: ImportSessionRequest,
     request: Request,
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ):
     assert session_manager.db is not None
     try:
@@ -284,12 +281,12 @@ async def import_session(
 async def wiki_jobs(
     session_manager: SessionMgr,
     session_id: str,
-    user_id: AccountId = None,
+    user_id: HeaderAccountId = None,
     offset: int = Query(0, ge=0),
     limit: int = Query(30, ge=1, le=100),
     job_id: str | None = Query(None, min_length=1),
     vault_id: str | None = Query(None, min_length=1),
-    _: str = Depends(verify_token),
+    bearer: str = Depends(verify_token),
 ):
     assert session_manager.db is not None
     binding = await session_manager.db.get_session_binding(session_id)
@@ -302,11 +299,11 @@ async def wiki_jobs(
 
     cards = await session_manager.db.wiki_job_cards(session_id, user_id, offset=offset, limit=limit,
                                                     job_id=job_id, vault_id=vault_id)
-    return await current_cards(user_id, cards, verify(_))
+    return await current_cards(user_id, cards, verify(bearer))
 
 
 async def submit_input(session_manager: SessionMgr, session_id: str, request: ClientSubmissionRequest,
-                       user_id: AccountId = None, _: str = Depends(verify_token)):
+                       user_id: HeaderAccountId = None):
     from ..sessions.client_submissions import submit_client_operation
 
     _own_session(session_manager, session_id, user_id)
@@ -321,7 +318,7 @@ router.add_api_route("/{session_id}/submissions", submit_input, methods=["POST"]
 @router.get("/{session_id}/submissions", response_model=SubmissionRecoveryPage)
 async def get_recoverable_inputs(session_manager: SessionMgr, session_id: str,
                                 before: int | None = Query(None, gt=0), limit: int = Query(20, ge=1, le=100),
-                                user_id: AccountId = None, _: str = Depends(verify_token)):
+                                user_id: HeaderAccountId = None):
     from ..sessions.client_submissions import status_from_row
     database = session_manager.input_database()
     if not await session_manager.session_belongs_to(session_id, user_id):
@@ -360,7 +357,7 @@ SubmissionId = Annotated[str, Depends(_submission_id)]
 @router.get("/{session_id}/submissions/{client_id}", response_model=ClientSubmissionStatus)
 @router.get("/{session_id}/submission", response_model=ClientSubmissionStatus)
 async def get_submission_status(session_manager: SessionMgr, session_id: str, client_id: SubmissionId,
-                                user_id: AccountId = None, _: str = Depends(verify_token)):
+                                user_id: HeaderAccountId = None):
     from ..sessions.client_submissions import submission_status
     if not await session_manager.session_belongs_to(session_id, user_id):
         raise HTTPException(404, "Session not found")
@@ -373,7 +370,7 @@ async def get_submission_status(session_manager: SessionMgr, session_id: str, cl
 @router.post("/{session_id}/submissions/{client_id}/close-handoff", response_model=ClientSubmissionStatus)
 @router.post("/{session_id}/submission/close-handoff", response_model=ClientSubmissionStatus)
 async def close_handoff_submission(session_manager: SessionMgr, session_id: str, client_id: SubmissionId,
-                                   user_id: AccountId = None, _: str = Depends(verify_token)):
+                                   user_id: HeaderAccountId = None):
     from ..sessions.client_submissions import status_from_row
 
     row = await session_manager.input_database().close_handoff_admission(session_id, user_id, client_id)
@@ -385,7 +382,7 @@ async def close_handoff_submission(session_manager: SessionMgr, session_id: str,
 @router.delete("/{session_id}/submissions/{client_id}/recovery", status_code=204)
 @router.delete("/{session_id}/submission/recovery", status_code=204)
 async def dismiss_recoverable_input(session_manager: SessionMgr, session_id: str, client_id: SubmissionId,
-                                    user_id: AccountId = None, _: str = Depends(verify_token)):
+                                    user_id: HeaderAccountId = None):
     if not await session_manager.session_belongs_to(session_id, user_id):
         raise HTTPException(404, "Session not found")
     if not await session_manager.dismiss_recoverable_input(session_id, client_id):
@@ -395,7 +392,7 @@ async def dismiss_recoverable_input(session_manager: SessionMgr, session_id: str
 @router.get("/{session_id}/submissions/{client_id}/attachments/{attachment_id}")
 @router.get("/{session_id}/submission/attachments/{attachment_id}")
 async def recover_submission_attachment(session_manager: SessionMgr, session_id: str, client_id: SubmissionId,
-                                         attachment_id: str, user_id: AccountId = None, _: str = Depends(verify_token)):
+                                         attachment_id: str, user_id: HeaderAccountId = None):
     import asyncio
     import hashlib
     from urllib.parse import quote
@@ -456,8 +453,7 @@ async def reject_ambiguous_submission_path():
 async def get_session_info(
     session_manager: SessionMgr,
     session_id: str,
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ):
     """Resolve navigation metadata without loading the conversation."""
     live = session_manager.get_session(session_id, user_id)
@@ -474,9 +470,8 @@ async def get_session_info(
 async def get_session(
     session_manager: SessionMgr,
     session_id: str,
-    user_id: AccountId = None,
+    user_id: HeaderAccountId = None,
     view: Literal["full", "browser"] = Query("full"),
-    _: str = Depends(verify_token),
 ):
     tool_context: SavedToolContext | None = {} if view == "browser" else None
     acp_invocations: set[int] | None = set() if view == "browser" else None
@@ -569,9 +564,8 @@ async def get_session(
 
 @router.get("/{session_id}/messages/{seq}", response_model=MessageRead)
 async def message_detail(
-    session_manager: SessionMgr, session_id: str, seq: int, user_id: AccountId = None,
+    session_manager: SessionMgr, session_id: str, seq: int, user_id: HeaderAccountId = None,
     view: Literal["full", "browser"] = Query("full"),
-    _: str = Depends(verify_token),
 ):
     assert session_manager.db is not None
     if seq < 0:
@@ -588,8 +582,7 @@ async def message_detail(
 
 @router.get("/{session_id}/messages/{seq}/tool-context", response_model=BrowserToolHistory)
 async def message_tool_context(
-    session_manager: SessionMgr, session_id: str, seq: int, response: Response, user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    session_manager: SessionMgr, session_id: str, seq: int, response: Response, user_id: HeaderAccountId = None,
 ):
     """Resolve the original tool's predecessors outside the preview row budget."""
     assert session_manager.db is not None
@@ -608,9 +601,9 @@ async def message_tool_context(
 
 @router.get("/{session_id}/message-export", response_model=MessageExportPage)
 async def export_messages(
-    session_manager: SessionMgr, session_id: str, user_id: AccountId = None,
+    session_manager: SessionMgr, session_id: str, user_id: HeaderAccountId = None,
     snapshot: str | None = Query(None), after_seq: int | None = Query(None, ge=0),
-    limit: int = Query(MESSAGE_WINDOW, ge=1, le=500), _: str = Depends(verify_token),
+    limit: int = Query(MESSAGE_WINDOW, ge=1, le=500),
 ):
     """Full typed records for a restoring codec; separate from UI and audit."""
     assert session_manager.db is not None
@@ -631,8 +624,7 @@ async def export_messages(
 
 @router.get("/{session_id}/transcript-export")
 async def export_transcript(
-    session_manager: SessionMgr, session_id: str, user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    session_manager: SessionMgr, session_id: str, user_id: HeaderAccountId = None,
 ):
     assert session_manager.db is not None
     binding = await session_manager.db.get_session_binding(session_id)
@@ -648,10 +640,10 @@ async def export_transcript(
 @router.get("/{session_id}/native-details/{anchor_seq}", response_model=NativeDetailPage | BrowserNativeDetailPage)
 async def native_child_details(
     session_manager: SessionMgr, session_id: str, anchor_seq: int,
-    user_id: AccountId = None, after_seq: int | None = Query(None, ge=0),
+    user_id: HeaderAccountId = None, after_seq: int | None = Query(None, ge=0),
     audit_through_seq: int | None = Query(None, ge=0),
     view: Literal["full", "browser"] = Query("full"),
-    limit: int = Query(50, ge=1, le=100), _: str = Depends(verify_token),
+    limit: int = Query(50, ge=1, le=100),
 ):
     """Read only saved items; the original host and its lease are untouched."""
     assert session_manager.db is not None
@@ -669,11 +661,10 @@ async def native_child_details(
 async def older_messages(
     session_manager: SessionMgr,
     session_id: str,
-    user_id: AccountId = None,
+    user_id: HeaderAccountId = None,
     before_seq: int = Query(..., ge=0, description="Return messages with seq < this"),
     view: Literal["full", "browser"] = Query("full"),
     limit: int = Query(MESSAGE_WINDOW, ge=1, le=500),
-    _: str = Depends(verify_token),
 ):
     """The page of transcript immediately before `before_seq`, oldest-first.
 
@@ -733,9 +724,8 @@ async def get_session_presence(
 async def delete_session(
     session_manager: SessionMgr,
     session_id: str,
-    user_id: AccountId = None,
+    user_id: HeaderAccountId = None,
     archived_only: bool = Query(False),
-    _: str = Depends(verify_token),
 ):
     try:
         if archived_only:
@@ -759,8 +749,7 @@ async def fork_preview(
     session_manager: SessionMgr,
     session_id: str,
     rewind_to_msg_seq: int = Query(...),
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ):
     """Side-effect classification + revert preflight for the fork-confirm
     popover (session-rewind.md §5.6.2). Commits nothing."""
@@ -783,8 +772,7 @@ async def fork_session(
     session_manager: SessionMgr,
     session_id: str,
     req: ForkSessionRequest,
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ):
     """Fork a session at a chosen user message (session-rewind.md §5.1).
     409 responses carry a structured `{reason, backend}` body."""
@@ -820,8 +808,7 @@ async def duplicate_session(
     session_manager: SessionMgr,
     session_id: str,
     req: DuplicateSessionRequest,
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ):
     """`/fork`: duplicate a session onto an independent full copy of its working
     directory (session-fork.md). The parent is left untouched. 409
@@ -849,8 +836,7 @@ async def duplicate_session(
 async def reset_session(
     session_manager: SessionMgr,
     session_id: str,
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ):
     _own_session(session_manager, session_id, user_id)
     try:
@@ -870,8 +856,7 @@ async def archive_session(
     session_manager: SessionMgr,
     session_id: str,
     replace: bool = Query(True),
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ):
     """Archive the current session and return a fresh one.
 
@@ -901,7 +886,7 @@ async def restoration_status(
     session_manager: SessionMgr, session_id: str,
     operation_id: str | None = Query(None, min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_-]+$"),
     service_generation: str | None = Query(None, min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_-]+$"),
-    user_id: AccountId = None, _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ):
     if (operation_id is None) != (service_generation is None):
         raise HTTPException(422, "Both restore identity fields are required")
@@ -915,7 +900,7 @@ async def restoration_status(
 @router.post("/{session_id}/restoration/seal", response_model=SessionRestoreStatus)
 async def seal_restoration(
     session_manager: SessionMgr, session_id: str, request: SessionRestoreRequest,
-    user_id: AccountId = None, _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ):
     try:
         return await session_manager.browser_restore_status(session_id, user_id, request, seal=True)
@@ -928,8 +913,7 @@ async def unarchive_session(
     session_manager: SessionMgr,
     session_id: str,
     request: SessionRestoreRequest,
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ):
     """Restore once under an original identity; lost replies are queried or sealed."""
     try:

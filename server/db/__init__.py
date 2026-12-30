@@ -20,6 +20,7 @@ is an error rather than an AttributeError at runtime.
 from __future__ import annotations
 
 from collections.abc import Callable
+from threading import Event
 from typing import Any
 
 from ..application_resources import ApplicationDataRecord
@@ -30,7 +31,7 @@ from .base import DatabaseBase
 from .bg_tasks import BgTasksMixin
 from .client_submissions import ClientSubmissionsMixin
 from .connectors import ConnectorsMixin
-from .credentials import CredentialsMixin
+from .credentials import CredentialsMixin, QuotaAccess
 from .notifiers import NotifiersMixin
 from .schedules import SchedulesMixin
 from .sessions import SessionsMixin
@@ -60,11 +61,12 @@ class Database(
     inherits it, so this only fixes the order, it does not add a base.
     """
 
-    async def quota_credentials(self, user_id: str, token_hash: str) -> list[dict[str, Any]] | None:
-        """Check the account and its active Codex bindings in one committed read."""
+    async def quota_credentials(self, user_id: str, token_hash: str) -> QuotaAccess | None:
+        """Subscribe under the DB lock so file I/O needs no trailing SQL wait."""
         async with self.transaction(write=False) as tx:
-            grant = await self.viewer_run_grant_in(tx, user_id, token_hash)
-            if grant() is None:
+            bearer = await self._get_token_user(tx, token_hash)
+            user = active_token_user(bearer)
+            if bearer is None or user is None or user["id"] != user_id:
                 return None
             rows = await tx.fetch_all(
                 f"SELECT {self._CREDENTIAL_COLS} FROM backend_credentials c "
@@ -72,7 +74,11 @@ class Database(
                 "WHERE c.user_id = ? AND c.backend = 'codex' AND c.status = 'active' "
                 "AND c.needs_reconnect = 0 ORDER BY c.created_at, c.id", (user_id,),
             )
-        return [self._row_to_credential(row) for row in rows] if grant() is not None else None
+            access = QuotaAccess(user_id, token_hash, bearer["expires_at"])
+            access.rows = [self._row_to_credential(row) for row in rows]
+            access.changed = {row["id"]: Event() for row in access.rows}
+            self.account_access.add(access)
+        return access if access.current() else None
 
     async def get_viewer_account(self, token_hash: str) -> tuple[dict[str, Any], tuple[ApplicationDataRecord, ...]] | None:
         """Read account viewer grants and application addresses in the bearer snapshot."""

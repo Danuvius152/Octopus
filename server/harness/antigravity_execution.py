@@ -1,21 +1,21 @@
 """Facts bound to the original AGY process before it can receive input."""
 
 import asyncio
-import ctypes
 import hashlib
 import os
 import re
 import stat
-import struct
-from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from ..process_groups import child_environment
 from ._agy_mcp_config import MAX_CONFIG_BYTES, file_revision
 from .events import HarnessPreparationError
+from .path_observation import CONFIG_EVENTS, ONLY_DIR, PathObservation
 from .profile import ExecutionBinding, PreparedExecutable
+from .spawn import augmented_path
 
 _FILE_ATTEMPTS = 3
 
@@ -32,14 +32,6 @@ HOST_SETTINGS = (f"{HOST_CONFIG}/settings.json", f"{HOST_CONFIG}/cli/settings.js
                  f"{HOST_CONFIG}/secplugins/config.json", NATIVE_CONFIG)
 _CUSTOMIZATION_ENTRIES = ("agents", "agents.json", "hooks.json", "plugins.json", "mcp_config.json")
 _INSTRUCTIONS = ("AGENTS.md", "GEMINI.md")
-# Linux inotify watches both the settings files and their directory entries.
-_ENTRY_EVENTS = 0x00000FC4  # attrib, rename, create, delete, move-self, delete-self
-_CONFIG_EVENTS = _ENTRY_EVENTS | 0xA  # modify, close-write
-_ONLY_DIR = 0x01000000
-_DONT_FOLLOW = 0x02000000
-_EVENT_HEADER = struct.Struct("iIII")
-_EVENT_BUFFER = 65536
-_MAX_EVENT_BYTES = _EVENT_HEADER.size + 256  # Linux NAME_MAX plus terminator and padding
 
 
 def project_directories(cwd: Path, has_marker: Callable[[Path], bool] = Path.exists) -> tuple[Path, ...]:
@@ -162,7 +154,7 @@ def executable_changed(*, before_mount: bool = False) -> HarnessPreparationError
     return HarnessPreparationError.pre_send(f"The selected Antigravity executable {reason}.", "executable_changed")
 
 
-class AcpExecutionObservation:
+class AcpExecutionObservation(PathObservation):
     """Targeted change notifications for effective settings and native routes."""
 
     def __init__(self, on_change: Callable[[], None],
@@ -172,43 +164,11 @@ class AcpExecutionObservation:
         self._read = read
         self._scanning = False
         self._closing = False
-        self.directories: dict[Path, int] = {}
-        libc = ctypes.CDLL(None, use_errno=True)
-        self.add_watch = libc.inotify_add_watch
-        fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
-        if fd < 0:
-            raise OSError(ctypes.get_errno(), "Cannot observe ACP settings changes")
-        self.fd = fd
-        self.entries: dict[int, set[bytes]] = {}
-
-    def _watch_entries(self, location: Path, names: set[bytes], mask: int) -> int:
-        descriptor = self.add_watch(self.fd, os.fsencode(location), mask | _DONT_FOLLOW)
-        if descriptor < 0:
-            raise OSError(ctypes.get_errno(), "Cannot observe ACP settings path")
-        self.entries.setdefault(descriptor, set()).update(names)
-        return descriptor
+        super().__init__()
 
     def confirm(self) -> bool:
-        if self.fd < 0:
-            return False
-        # Fail closed if a burst leaves unexamined events in the kernel queue.
-        try:
-            events = os.read(self.fd, _EVENT_BUFFER)
-            offset = 0
-            while offset < len(events):
-                descriptor, _, _, length = _EVENT_HEADER.unpack_from(events, offset)
-                offset += _EVENT_HEADER.size
-                name = events[offset:offset + length].split(b"\0", 1)[0]
-                offset += length
-                if descriptor < 0 or not name or name in self.entries[descriptor]:
-                    break
-            else:
-                if 0 < len(events) <= _EVENT_BUFFER - _MAX_EVENT_BYTES:
-                    return True
-        except BlockingIOError:
+        if self.unchanged():
             return True
-        except (OSError, KeyError, struct.error):
-            pass
         self._invalidate()
         return False
 
@@ -224,11 +184,7 @@ class AcpExecutionObservation:
             return
         if self.fd >= 0:
             self.loop.remove_reader(self.fd)
-            try:
-                os.close(self.fd)
-            except OSError:
-                pass  # A lost descriptor invalidates this attempt as well.
-            self.fd = -1
+            super().close()
 
     async def collect[T](self, operation: Callable[[], T]) -> T:
         # The Run joins the worker before the loop can drain events or reuse
@@ -247,55 +203,6 @@ class AcpExecutionObservation:
             self.loop.add_reader(self.fd, self.confirm)
             self.confirm()
 
-    def _directory(self, path: Path) -> int:
-        if path not in self.directories:
-            self.directories[path] = self._watch_entries(path, set(), _ENTRY_EVENTS | _ONLY_DIR)
-        return self.directories[path]
-
-    def _resolve(self, path: Path) -> Path | None:
-        # Subscribe before looking up each component, including the intermediate
-        # targets of chains such as a -> b/../file where b is itself a link.
-        if path.anchor != "/":
-            raise ValueError
-        directory = Path("/")
-        pending = deque(path.parts[1:])
-        links = 0
-        while pending:
-            part = pending.popleft()
-            if part == "..":
-                directory = directory.parent
-                continue
-            self.entries[self._directory(directory)].add(os.fsencode(part))
-            entry = directory / part
-            try:
-                mode = entry.lstat().st_mode
-            except FileNotFoundError:
-                return None
-            if stat.S_ISLNK(mode):
-                links += 1
-                if links > 40:
-                    raise ValueError
-                target = entry.readlink()
-                if target.is_absolute():
-                    directory = Path("/")
-                    target = target.relative_to("/")
-                pending.extendleft(reversed(target.parts))
-            else:
-                directory = entry
-        return directory
-
-    def _source(self, path: Path) -> None:
-        source = self._resolve(path)
-        if source is None:
-            return
-        info = source.lstat()
-        if stat.S_ISDIR(info.st_mode):
-            self._directory(source)
-        elif stat.S_ISREG(info.st_mode):
-            self._watch_entries(source, {b""}, _CONFIG_EVENTS)
-        else:
-            raise ValueError("Unsupported ACP settings source")
-
     def _git_marker(self, path: Path) -> bool:
         marker = self._resolve(path)
         if marker is None:
@@ -305,48 +212,48 @@ class AcpExecutionObservation:
             self.entries[self._directory(marker)].update({b"objects", b"refs", b"HEAD", b"commondir"})
             head = self._resolve(marker / "HEAD")
             if head is not None:
-                self._watch_entries(head, {b""}, _CONFIG_EVENTS)
+                self._watch_entries(head, {b""}, CONFIG_EVENTS)
         else:
-            self._watch_entries(marker, {b""}, _CONFIG_EVENTS)
+            self._watch_entries(marker, {b""}, CONFIG_EVENTS)
         return True
 
     def observe(self, home: Path, cwd: Path, executable: Path, *, private_ask: bool = False) -> list[Path]:
         """Subscribe before assembly reads the selected native MCP sources."""
-        self._source(executable)
+        self.watch(executable)
         native = home / HOST_CONFIG
         physical = self._resolve(cwd)
         if physical is None:
             raise ValueError
         for name in (*HOST_SETTINGS, HOST_LOGIN_MATERIAL):
-            self._source(home / name)
+            self.watch(home / name)
         for name in ("installation_id", "brain", "conversations"):
-            self._source(native / name)
+            self.watch(native / name)
         gemini = home / ".gemini"
         for name in (*_INSTRUCTIONS, "settings.json"):
-            self._source(gemini / name)
+            self.watch(gemini / name)
         for name in (*_CUSTOMIZATION_ENTRIES, ".migrated"):
-            self._source(gemini / "config" / name)
+            self.watch(gemini / "config" / name)
         sources = [] if private_ask else [gemini / "config/mcp_config.json"]
         roots = project_directories(physical, self._git_marker)
         for path in project_settings(physical, roots[-1]):
-            self._source(path)
+            self.watch(path)
         for root in roots:
             for name in _INSTRUCTIONS:
-                self._source(root / name)
+                self.watch(root / name)
             for directory in (".agents", ".agent", "_agents", "_agent"):
                 for name in _CUSTOMIZATION_ENTRIES:
-                    self._source(root / directory / name)
+                    self.watch(root / directory / name)
                 sources.append(root / directory / "mcp_config.json")
         return sources
 
     def mounted(self, pid: int, root: Path, *, stdio: bool) -> None:
         """Observe the effective private files as well as their host sources."""
         if stdio:
-            self._source(root / "ask.json")
+            self.watch(root / "ask.json")
         config = Path(f"/proc/{pid}/root") / root.relative_to("/") / "gemini/config"
         names = {os.fsencode(name) for name in (*_CUSTOMIZATION_ENTRIES, "config.json", ".migrated")}
-        self._watch_entries(config, names, _CONFIG_EVENTS | _ONLY_DIR)
-        self._watch_entries(config / "mcp_config.json", {b""}, _CONFIG_EVENTS)
+        self._watch_entries(config, names, CONFIG_EVENTS | ONLY_DIR)
+        self._watch_entries(config / "mcp_config.json", {b""}, CONFIG_EVENTS)
 
 
 def process_matches(program: PreparedExecutable, group: int, pid: int, cwd: Path, script_fd: int | None) -> bool:
@@ -378,6 +285,19 @@ def process_matches(program: PreparedExecutable, group: int, pid: int, cwd: Path
         return file_revision(script.stat()) == program.revision
     except (OSError, RuntimeError, ValueError):
         return False
+
+
+def environment_identity(executable: str, env: Mapping[str, str] | None = None) -> bytes:
+    """Use the same effective environment for directory and execution defaults."""
+    if env is None:
+        child = child_environment(os.environ, backend="antigravity-cli")
+        child["PATH"] = augmented_path(child.get("PATH"), os.path.dirname(executable))
+        env = child
+    digest = hashlib.sha256()
+    for key, value in sorted(env.items()):
+        if key != "OCTOPUS_AUDIT_NOOP":  # Synthetic diagnostic control, never a prefix rule.
+            digest.update(os.fsencode(f"{key}={value}\0"))
+    return digest.digest()
 
 
 def capture_execution_binding(working_dir: str, executable: str) -> ExecutionBinding:
@@ -453,6 +373,11 @@ def capture_execution_binding(working_dir: str, executable: str) -> ExecutionBin
         raise executable_changed() from None
     snapshots = read_settings(cwd)
     uid = os.geteuid()
+    environment = environment_identity(executable)
+
+    def verify_environment(env: Mapping[str, str] | None = None) -> None:
+        if environment_identity(executable, env) != environment:
+            raise HarnessPreparationError.pre_send("The Antigravity launch environment changed.", "host_login_changed")
 
     def verify(path: str, current_executable: str) -> None:
         nonlocal snapshots
@@ -470,11 +395,12 @@ def capture_execution_binding(working_dir: str, executable: str) -> ExecutionBin
                 raise executable_changed() from None
         if os.geteuid() != uid:
             raise HarnessPreparationError.pre_send("Antigravity execution permissions changed.", "configuration_changed")
+        verify_environment()
         # Bind the actual file after native initialization. Subsequent removal
         # or any different settings must fail the same way as a warm launch.
         snapshots = read_settings(current_dir, snapshots)
 
     return ExecutionBinding(
-        (cwd_id, selected, uid, interpreter, tuple(item.identity for item in snapshots)),
-        verify, PreparedExecutable(str(resolved), metadata.revision, interpreter),
+        (cwd_id, selected, uid, interpreter, tuple(item.identity for item in snapshots), environment),
+        verify, PreparedExecutable(str(resolved), metadata.revision, interpreter), verify_environment,
     )

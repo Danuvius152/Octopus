@@ -41,7 +41,8 @@ from ..db.applications import (
     BuildAdmission,
     require_application_writable,
 )
-from ..db.base import ConfigurationGuard, DatabaseBusy
+from ..db.base import ConfigurationGuard, DatabaseAdmissionExpired, DatabaseBusy
+from ..db.forks import RewindBinding
 from ..db.schedules import (
     ScheduleAdmission,
     ScheduleAdmissionInterrupted,
@@ -136,6 +137,7 @@ from ..submission_models import (
 )
 from ..usage.measurement import UsageBinding, UsageOwner
 from ..workspace import WorkspaceError, confine, decode_extra_roots, paths_for
+from . import return_retry
 from .base import (
     _MAX_PENDING_STEERS,
     TICKET_BATCH_ORIGINS,
@@ -174,6 +176,7 @@ from .runtime_types import (
     SessionAdmissionClosed,
     SessionMailboxFull,
     SessionOwnerUnavailable,
+    TicketReturnPending,
     _Attempt,
     _Decision,
     _Settlement,
@@ -209,6 +212,7 @@ class Submit:
     expected_backend: str | None = None
     expected_wiki_registration: tuple[str, str] | None = None
     build: BuildAdmission | None = None
+    entry: asyncio.Task[KnowledgeContext] | None = None
 
 
 @dataclass(frozen=True)
@@ -315,13 +319,14 @@ class CloseExecution:
     reservation: object | None = None
     only_request_id: str | None = None
     only_empty_application: tuple[str, str] | None = None
+    may_close: Callable[[], bool] | None = None
 
 
 @dataclass(frozen=True)
 class ReleaseApplication:
     """The application row was removed; retain the development conversation."""
 
-    rewind_metadata: str | None
+    binding_released: bool
 
 
 @dataclass(frozen=True)
@@ -354,9 +359,15 @@ class ReleaseArchive:
     reservation: object
 
 
-@dataclass(frozen=True)
+@dataclass
 class AutoArchive:
-    operation: asyncio.Task[bool]
+    operation: asyncio.Task[tuple[bool, Session | None]]
+    write_started: bool = False
+    refusal: Exception | None = None
+    projected: bool = False
+
+    def before_update(self) -> None:
+        self.write_started = True
 
 
 @dataclass(frozen=True)
@@ -429,6 +440,7 @@ class _PreparedInput:
     git_clean: bool | None
     git_ignored_baseline: str | None
     anchor: QueuedGitAnchor | None = None
+    wiki_policy: tuple[str | None, bool] | None = None
 
 
 class _AccountUnavailable(HarnessPreparationError):
@@ -487,7 +499,7 @@ class _RequestDirectory:
     def _resolve(self, configured: Session, roots: list[str]) -> tuple[str, tuple[DirectoryIdentity, ...], int | None]:
         try:
             ancestry, depth = self.worktree.require_open_directory(self.fd) if self.worktree else ((), None)
-            require_rewind_worktree(self.original, configured.fork_metadata, worktree=self.worktree)
+            require_rewind_worktree(self.original, configured.rewind_binding, worktree=self.worktree)
             path = session_working_directory_path(self.fd, self.original, paths_for(configured.user_id).workspace, roots)
             if self.build_directory is not None:
                 self.build_directory.require_current(self.original)
@@ -604,7 +616,7 @@ class Execution:
     settlement: _Settlement
     completed: asyncio.Future[None]
     retired: asyncio.Future[None]
-    phase: Literal["claim", "input", "prepare", "resume", "start", "stream", "retire", "retry", "terminal"] = "claim"
+    phase: Literal["claim", "input", "prepare", "resume", "start", "stream", "retire", "retry", "terminal", "finishing"] = "claim"
     directory: _RequestDirectory | None = None
     operation: asyncio.Task[Any] | None = None
     turn: _Turn | None = None
@@ -628,7 +640,7 @@ class Execution:
     start_finished_at: float | None = None
     steer_finished_at: float | None = None
     pending_publications: int = 0
-    prefix: list[Publication] = field(default_factory=list)
+    prefix: deque[Publication] = field(default_factory=deque)
     terminal: Publication | None = None
     retirement: asyncio.Task[None] | None = None
     publication_failed: bool = False
@@ -638,12 +650,16 @@ class Execution:
     input_changed: asyncio.Event = field(default_factory=asyncio.Event)
     inline_dispatch_states: dict[str, Literal["pending", "accepted", "rejected", "unknown"]] = field(default_factory=dict)
     committed_inline_proofs: deque[tuple[str, Literal["accepted", "rejected"]]] = field(default_factory=deque)
-    input_history: asyncio.Task[tuple[str | None, bool, str | None]] | None = None
+    input_history: asyncio.Task[tuple[str | None, bool, str | None, RewindBinding | None] | None] | None = None
     input_history_dirty: bool = False
     completion_reason: Literal["expired", "handoff_authorization_changed"] | None = None
     schedule_stop_reason: str | None = None
     app_write_holder: Any = None
     app_write_release: asyncio.Task[None] | None = None
+
+    @property
+    def finishing(self) -> bool:
+        return self.phase in {"retire", "terminal", "finishing"}
 
     def record_attempt_cost(self) -> None:
         # Backoff still points at the previous attempt. A Stop can settle
@@ -729,6 +745,7 @@ def capture_configuration(session: Session) -> Session:
         parent_session_id=session.parent_session_id, app_id=session.app_id,
         forked_from_session_id=session.forked_from_session_id, fork_after_seq=session.fork_after_seq,
         fork_needs_replay=session.fork_needs_replay, fork_metadata=session.fork_metadata,
+        rewind_binding=session.rewind_binding,
         _run=ActiveRun(knowledge_context=session._run.knowledge_context, captured_source=session._run.request_source,
                        wiki_task_id=session._run.wiki_task_id, wiki_mode=session._run.wiki_mode,
                        settlement=replace(session._run.settlement) if session._run.settlement is not None else None),
@@ -739,6 +756,7 @@ class OwnerRuntime:
     def __init__(self, owner: SessionOwner) -> None:
         self.owner = owner
         self.current: Execution | None = None
+        self._ticket_waits: dict[Literal["handoff", "inputs"], asyncio.Future[float]] = {}
         self._published_stop: tuple[str, str, str | None, object] | None = None
         self._stopping_host: HarnessRun | None = None
         self._unconfirmed_queue_admission: tuple[PendingInput, bool] | None = None
@@ -750,7 +768,7 @@ class OwnerRuntime:
         self._published_input_decision: tuple[InputAction, InputReason | None] | None = None
         self.context_notice: dict[str, Any] | None = None
         self._idle_action: asyncio.Task[Any] | None = None
-        self._auto_archive_operation: asyncio.Task[bool] | None = None
+        self._auto_archive_operation: AutoArchive | None = None
         self._history_probe: OwnHistoryProbe | None = None
         self._publications: deque[IdlePublication | ExecutionPublication] = deque()
 
@@ -854,8 +872,30 @@ class OwnerRuntime:
             backend.retire()
 
     def changed(self) -> None:
+        session = self.owner.session
+        # Resume and queue edits also wake observers. Only the Owner can
+        # confirm when the condition that paused their budgets actually ends.
+        for kind in tuple(self._ticket_waits):
+            if not self._ticket_blocked(kind):
+                self._ticket_waits.pop(kind).set_result(return_retry.monotonic())
+        if session._ticket_return_wait is not None:
+            session._ticket_return_wait.set()
+            session._ticket_return_wait = None
         self.dispatch_notice = self.owner.manager._dispatch_event(self.owner.session)
         self.owner.wake()
+
+    def _ticket_blocked(self, kind: Literal["handoff", "inputs"]) -> bool:
+        queue = self.owner.session._pending_queue
+        if kind == "inputs":
+            return self.current is not None or bool(queue)
+        return ((self.current is not None and self.current.request.source == "handoff")
+                or any(item.source == "handoff" for item in queue))
+
+    def _ticket_return_pending(self, kind: Literal["handoff", "inputs"], message: str) -> TicketReturnPending:
+        if kind not in self._ticket_waits:
+            self._ticket_waits[kind] = asyncio.get_running_loop().create_future()
+        return TicketReturnPending(message, self.owner.session.ticket_return_change(),
+                                   since=return_retry.monotonic(), settled=self._ticket_waits[kind])
 
     def invalidate_steering(self) -> None:
         """Keep revocation attached to the original attempt through retirement recording."""
@@ -896,6 +936,8 @@ class OwnerRuntime:
             session._ticket_batch_request_id = None
 
     def can_handle(self, command: RuntimeCommand) -> bool:
+        if isinstance(command, Submit) and command.entry is not None:
+            return command.entry.done()
         if isinstance(command, IdleEvent):
             return command.captured or not any(isinstance(pending, IdlePublication) for pending in self._publications)
         return True
@@ -925,6 +967,14 @@ class OwnerRuntime:
             try:
                 return await self._submit(command)
             except DatabaseBusy as error:
+                if command.return_parent is not None:
+                    manager.input_database().health.require_healthy()
+                    raise SessionAdmissionBusy("Return admission is waiting for storage") from error
+                if command.request.source == "app":
+                    # The same Owner must still arbitrate conditional cleanup
+                    # of a newly created conversation against competing input.
+                    manager.input_database().health.require_healthy()
+                    raise SessionAdmissionBusy("Application admission is waiting for storage") from error
                 if command.schedule is None:
                     raise
                 manager.input_database().health.require_healthy()
@@ -1081,9 +1131,16 @@ class OwnerRuntime:
                     # Once closed, no later input can race session deletion.
                     if (session._archive_reservation is not None or session._forking
                             or (session.origin, session.app_id) != command.only_empty_application
-                            or self.current is not None or session._pending_queue or session._steer_queue
-                            or await manager.input_database().session_has_inputs(session.id)):
+                            or self.current is not None or session._pending_queue or session._steer_queue):
                         return False
+                    try:
+                        if await manager.input_database().session_has_inputs(session.id):
+                            return False
+                    except DatabaseBusy as error:
+                        # No close has been committed. Keep the Owner available
+                        # to arbitrate a later proof against intervening input.
+                        manager.input_database().health.require_healthy()
+                        raise SessionAdmissionBusy("Empty session check is waiting for storage") from error
                 if command.reason == "application_deleted":
                     # A conflicting lifecycle operation still owns its resources,
                     # but unfinished application deletion already forbids dispatch.
@@ -1095,6 +1152,8 @@ class OwnerRuntime:
                     raise ForkError("A fork or archive is still using this session; retry deletion when it completes",
                                     reason="session_lifecycle_busy", status_code=409)
                 if not self.can_close_request(command.only_request_id):
+                    return False
+                if command.may_close is not None and not command.may_close():
                     return False
                 if command.reservation is not None:
                     if session._archive_reservation is not None or session._admission_closed:
@@ -1121,7 +1180,7 @@ class OwnerRuntime:
                 return None
             return self.retire(command.backend, "held_process_reaped")
         if isinstance(command, ReleaseApplication):
-            manager._release_application_admission(session, rewind_metadata=command.rewind_metadata)
+            manager._release_application_admission(session, binding_released=command.binding_released)
             return True
         if isinstance(command, OwnForkProcess):
             if (not (session._forking or session.fork_status == "initializing") or self.current is not None
@@ -1185,7 +1244,7 @@ class OwnerRuntime:
                     or manager.session_deleting(session.id)):
                 return None
             reservation = session._archive_reservation = object()
-            self._auto_archive_operation = command.operation
+            self._auto_archive_operation = command
             command.operation.add_done_callback(lambda _done: self.owner.wake())
             backend = session._run.backend
             retirement = self.retire(backend, "auto_archive") if backend is not None else None
@@ -1414,15 +1473,33 @@ class OwnerRuntime:
             mode = "read" if caller.context.mode == "read" or not limits.may_submit else updated.mode
             updated = replace(updated, maintenance=limits, mode=mode)
             session._run.knowledge_context, session._run.wiki_mode = updated, mode
-            if (token := session._run.wiki_task_id) and (task := tasks.active.get(token)):
-                tasks.active[token] = replace(task, request=updated.trusted_request, knowledge=updated, mode=mode)
+            if token := session._run.wiki_task_id:
+                tasks.amend(token, request=updated.trusted_request, knowledge=updated, mode=mode)
         self.changed()
         if command.limit:
             return {"state": "finishing", "original_request_id": original_id, "instructions": FINISH_TICKET_INSTRUCTIONS}
         return {"state": state, "original_request_id": original_id}
 
-    async def _submit(self, command: Submit) -> SubmissionReceipt:
+    async def _prepare_entry(self, command: Submit) -> KnowledgeContext:
         from ..knowledge import for_entry
+        from ..wiki.registry import registry
+        from ..wiki.tasks import SplitWikiCommand, confirm_selection
+
+        request = command.request
+        assert request.operation == "message"
+        prompt = request.prompt if request.trusted_request is None else request.trusted_request
+        context = await registry.run_sync(
+            for_entry,
+            self.owner.session, prompt, request_id=request.request_id, selected=request.wiki_mode,
+            interaction_policy="human" if request.source == "human" else
+                "unattended" if request.source in {"schedule", "wiki"} else None,
+        )
+        if command.expected_wiki_registration is not None and command.expected_wiki_registration != context.registration:
+            raise SplitWikiCommand()
+        await confirm_selection(prompt, context)
+        return context
+
+    async def _submit(self, command: Submit) -> SubmissionReceipt | Submit:
         from ..mcp_identity import work_is_open
         from ..session_operations import CompactOperation, MessageOperation
         from .client_submissions import input_digest
@@ -1479,6 +1556,12 @@ class OwnerRuntime:
                   or session.agent_id in manager._closed_agents or not work_is_open(request.work_id))
         if closed:
             return SubmissionReceipt.closed(request.request_id, "shutdown" if manager._admission_closed else "withdrawn")
+        if (request.operation == "message" and request.source != "handoff"
+                and request.knowledge_context is None and command.entry is None):
+            # Keep the original mailbox slot. Replay identity and admission
+            # checks after controls have had a chance to retire this work.
+            entry = self.task(self._prepare_entry(command), f"wiki-entry-{request.request_id}")
+            return replace(command, entry=entry)
         await require_retired_writers(manager, session.id)
         if session._forking or (session._archive_reservation is not None
                 and not (session._dispatch_paused and self._auto_archive_operation is not None)):
@@ -1573,9 +1656,9 @@ class OwnerRuntime:
             batch = await database.ticket_batch_state(session.id, origin.request_id) if origin.session_id == session.id else None
             if batch is not None and (batch not in TICKET_BATCH_RETURN_STATES or session._dispatch_paused):
                 raise SessionAdmissionClosed("The calling ticket batch is paused")
-            switching = self.current is not None and self.current.request.source == "handoff"
-            if switching or any(item.source == "handoff" for item in session._pending_queue):
-                raise SessionAdmissionBusy("The calling ticket has a pending model context handoff")
+            if self._ticket_blocked("handoff"):
+                raise self._ticket_return_pending("inputs" if batch is not None else "handoff",
+                                                  "The calling ticket has a pending model context handoff")
             if batch is not None and get_harness(session.backend).profile.handoff_opening == "submitted_input":
                 parent_id = parent_binding.reference.request_id
                 caller_row = await database.get_submission_for_request(session.id, parent_id)
@@ -1587,8 +1670,8 @@ class OwnerRuntime:
             if batch is not None:
                 from .handoff import updated_batch_context
 
-                if self.current is not None or session._pending_queue:
-                    raise SessionAdmissionBusy("Wait for the calling ticket batch's current inputs to settle")
+                if self._ticket_blocked("inputs"):
+                    raise self._ticket_return_pending("inputs", "Wait for the calling ticket batch's current inputs to settle")
                 context = await updated_batch_context(manager, session, parent_binding.context)
                 if context is None:
                     raise SessionAdmissionClosed("The calling ticket batch's human authorization has changed or is unconfirmed")
@@ -1625,18 +1708,8 @@ class OwnerRuntime:
             payload["native_session_id"] = request.native_session_id
         else:
             if request.knowledge_context is None:
-                from ..wiki.tasks import SplitWikiCommand, confirm_selection
-
-                prompt = request.prompt if request.trusted_request is None else request.trusted_request
-                context = for_entry(
-                    session, prompt, request_id=request.request_id, selected=request.wiki_mode,
-                    interaction_policy="human" if request.source == "human" else
-                        "unattended" if request.source in {"schedule", "wiki"} else None,
-                )
-                if command.expected_wiki_registration is not None and command.expected_wiki_registration != context.registration:
-                    raise SplitWikiCommand()
-                await confirm_selection(prompt, context)
-                request.knowledge_context = context
+                assert command.entry is not None
+                request.knowledge_context = command.entry.result()
             if request.source == "schedule":
                 # A fire retains its original unattended policy.
                 request.knowledge_context = replace(request.knowledge_context, interaction_policy="unattended")
@@ -2225,6 +2298,8 @@ class OwnerRuntime:
         self._observe_request(execution)
         if commit.conversation_opening_confirmed:
             session.fork_metadata = fork_helpers.consumed_fork_metadata(session.fork_metadata)
+            if execution.input_history is not None:
+                execution.input_history_dirty = True
         self.owner.manager._tag_persisted(settlement.event, settlement.seq, stored)
         if commit.restored_history is not None:
             self._restore_handoff_history(execution, commit.restored_history)
@@ -2332,6 +2407,10 @@ class OwnerRuntime:
                 self.steer.write.cancel()
         if execution is not None and not was_interrupted:
             execution.interrupted = True
+            # Discard a pre-Stop snapshot. Retirement itself may still produce
+            # a committed installation proof for this same execution.
+            if execution.input_history is not None:
+                execution.input_history_dirty = True
             self._set_idle_warning(None)
             if execution.deadline is not None:
                 execution.deadline.cancel()
@@ -2679,7 +2758,7 @@ class OwnerRuntime:
             try:
                 reasons = await database.requeued_steer_reasons(session.id, request_ids)
                 break
-            except DatabaseBusy:
+            except (DatabaseBusy, DatabaseAdmissionExpired):
                 # Until the read succeeds, input settlement could withdraw a
                 # request the original transaction released to ordinary dispatch.
                 logger.warning("Original steer requeue is awaiting storage session=%s", session.id)
@@ -3067,6 +3146,18 @@ class OwnerRuntime:
     def flush_ready(self) -> None:
         self._flush()
 
+    def _defer_input_history(self, execution: Execution) -> None:
+        self.owner.manager.input_database()
+        # Selecting an outcome does not end ownership. A retiring backend
+        # can still confirm installation before this execution completes.
+        if execution.interrupted:
+            execution.input_history_dirty = False
+            return
+        # The same execution owns either one read or its wakeup. Coalesce
+        # input notifications during the delay without blocking commands.
+        execution.input_history_dirty = True
+        execution.input_history = self.task(asyncio.sleep(.05), f"input-history-delay-{execution.request.request_id}")
+
     def _refresh_input_history(self, execution: Execution) -> None:
         session, database = self.owner.session, self.owner.manager.db
         if execution.input_changed.is_set():
@@ -3081,10 +3172,13 @@ class OwnerRuntime:
             if not history.done():
                 return
             execution.input_history = None
-            if not execution.input_history_dirty:
-                session.claude_session_id, session.fork_needs_replay, session.fork_metadata = history.result()
-            else:
-                history.exception()
+            try:
+                result = history.result()
+            except DatabaseBusy:
+                self._defer_input_history(execution)
+                return
+            if result is not None and not execution.input_history_dirty:
+                session.claude_session_id, session.fork_needs_replay, session.fork_metadata, session.rewind_binding = result
         if execution.input_history_dirty:
             execution.input_history_dirty = False
             if database is not None:
@@ -3138,13 +3232,18 @@ class OwnerRuntime:
                     if resource.backend is self._stopping_host:
                         self._stopping_host = None
                         self.changed()
-                    for other in manager._session_owners.values():
-                        other.wake()
+                    self.owner.wake()
+                    if not self.busy:
+                        manager._wake_turn_waiters(session)
         if self._idle_action is not None and self._idle_action.done():
             self._idle_action.result()
             self._idle_action = None
-        if self._auto_archive_operation is not None and self._auto_archive_operation.done():
-            self._auto_archive_operation.result()
+        archive = self._auto_archive_operation
+        if archive is not None and archive.operation.done():
+            # After removal and projection, only the originating caller and
+            # Manager's owned task observe publication failures.
+            if not archive.projected:
+                archive.operation.result()
             self._auto_archive_operation = None
         execution = self.current
         if execution is not None and self.steer is not None and execution.phase in {"retire", "terminal"}:
@@ -3237,7 +3336,8 @@ class OwnerRuntime:
             }])
             self.owner.wake()
             return
-        if execution.app_write_release is not None:
+        if execution.phase == "finishing":
+            assert execution.app_write_release is not None
             if execution.app_write_release.done():
                 await self._finish(execution)
             return
@@ -3449,7 +3549,7 @@ class OwnerRuntime:
                     worktree = worktree_for(working_dir) if bind_worktree else None
                     if worktree is not None:
                         worktree.require_open_directory(fd)
-                    require_rewind_worktree(working_dir, configured.fork_metadata, worktree=worktree)
+                    require_rewind_worktree(working_dir, configured.rewind_binding, worktree=worktree)
                     execution.directory = _RequestDirectory(os.dup(fd), working_dir, worktree, build_directory)
             except (BuildRefused, WorkingDirectoryUnavailable, WorktreeChanged, OSError) as error:
                 raise HarnessPreparationError("The authorized working directory changed or is unavailable",
@@ -3459,7 +3559,7 @@ class OwnerRuntime:
         directory = execution.directory
         if directory is None:
             try:
-                require_rewind_worktree(working_dir, configured.fork_metadata)
+                require_rewind_worktree(working_dir, configured.rewind_binding)
             except WorktreeChanged as error:
                 raise HarnessPreparationError(str(error), error_code="fork_worktree_changed") from error
         if request.operation == "compact":
@@ -3480,9 +3580,15 @@ class OwnerRuntime:
                                               error_code="working_directory_changed")
             directory.resolve(configured, await self._request_directory_roots(configured))
             head, clean, ignored = anchor.head, anchor.clean, anchor.ignored_baseline
+        from ..wiki.registry import registry
+        from ..wiki.tasks import tasks
+
+        assert request.knowledge_context is not None
+        policy = await registry.run_sync(tasks.entry_policy, configured, request.knowledge_context.mode,
+                                         request_id=request.request_id)
         return _PreparedInput(
             tuple(AttachmentMetadata(id=item.id, filename=item.filename, size=item.size, mime_type=item.mime_type) for item in files),
-            tuple(str(item.path) for item in files), head, clean, ignored,
+            tuple(str(item.path) for item in files), head, clean, ignored, wiki_policy=policy,
         )
 
     async def _request_directory_roots(self, configured: Session, credential_id: str | None = None) -> list[str]:
@@ -3501,7 +3607,7 @@ class OwnerRuntime:
         project = execution.directory
         if project is None:
             return await fork_helpers.capture_git_anchor(
-                configured.working_dir, db=db, session_id=configured.id, fork_metadata=configured.fork_metadata,
+                configured.working_dir, db=db, session_id=configured.id, rewind_binding=configured.rewind_binding,
             )
         # An ordinary build pins the project for execution. Bind its Git
         # repository only during anchor capture, which can be unavailable.
@@ -3546,7 +3652,7 @@ class OwnerRuntime:
         try:
             anchor = await fork_helpers.capture_git_anchor(
                 configured.working_dir, db=self.owner.manager.db, session_id=configured.id,
-                fork_metadata=configured.fork_metadata, authorize_worktree=authorize_worktree,
+                rewind_binding=configured.rewind_binding, authorize_worktree=authorize_worktree,
             )
             await authorize_worktree(None)
         except WorktreeChanged as error:
@@ -3558,7 +3664,7 @@ class OwnerRuntime:
 
     async def _input_ready(self, execution: Execution, prepared: _PreparedInput) -> None:
         from ..knowledge import render
-        from ..wiki.tasks import command_prompt, tasks
+        from ..wiki.tasks import command_prompt
         from .handoff import (
             FINISH_TICKET_INSTRUCTIONS,
             TICKET_BATCH_CANDIDATE_INSTRUCTIONS,
@@ -3585,9 +3691,11 @@ class OwnerRuntime:
                 await self._interrupt("user")
                 return
             request.knowledge_context = knowledge = updated
-        mode = tasks.mode_for(session, knowledge.mode, request_id=request.request_id)
-        assignment = tasks.assignments.get(session.id)
-        worker = assignment and assignment.get("assigned_request_id") in {None, request.request_id}
+        assert prepared.wiki_policy is not None
+        mode, worker = prepared.wiki_policy
+        # A confirmed batch update during preparation can still restrict this turn.
+        if knowledge.mode == "read":
+            mode = "read"
         if mode == "maintain" and not knowledge.maintenance.may_submit and not worker:
             mode = "read"
         if request.batch_return:
@@ -3697,13 +3805,13 @@ class OwnerRuntime:
                     and execution.request.source == "handoff" and execution.request.request_id == request_id):
                 await self._observe_previous_ticket_history(configured, execution)
             try:
-                configured.claude_session_id, configured.fork_needs_replay, configured.fork_metadata = (
+                configured.claude_session_id, configured.fork_needs_replay, configured.fork_metadata, configured.rewind_binding = (
                     await database.session_input_history(configured.id, request_id))
             except ValueError as error:
                 raise HarnessPreparationError(str(error), error_code="replay_installation_unknown") from error
             if not profile.binds_working_directory:
                 try:
-                    require_rewind_worktree(configured.working_dir, configured.fork_metadata)
+                    require_rewind_worktree(configured.working_dir, configured.rewind_binding)
                 except WorktreeChanged as error:
                     raise HarnessPreparationError(str(error), error_code="fork_worktree_changed") from error
             if configured.fork_needs_replay:
@@ -3748,7 +3856,7 @@ class OwnerRuntime:
         diagnostic.bind(backend)
         prompt = await self._prepare_backend_input(configured, backend, prompt, compact=compact)
         if not compact and backend.reusable and self.owner.session._run.backend is not None:
-            backend.prepare_reuse_candidate(configured.working_dir, credential)
+            await backend.prepare_reuse_candidate(configured.working_dir, credential)
         return _PreparedRun(configured, agent, credential, tools, backend, prompt,
                             context_binding(context_target(configured, agent), configured.context_state))
 
@@ -3875,6 +3983,7 @@ class OwnerRuntime:
         if execution.attempt is None and execution.request.operation == "message":
             session.fork_needs_replay = prepared.configured.fork_needs_replay
             session.fork_metadata = prepared.configured.fork_metadata
+            session.rewind_binding = prepared.configured.rewind_binding
         # Any previous retirement was joined before preparing this attempt.
         execution.retirement = None
         execution.attempt = attempt
@@ -4622,11 +4731,16 @@ class OwnerRuntime:
             turn.continuation_id = session.claude_session_id
         elif attempt.conversation_id is not None:
             turn.continuation_id = attempt.conversation_id
-        if session.fork_needs_replay and manager.db is not None and not overall_timeout_before_input:
+        if (session.fork_needs_replay and manager.db is not None
+                and not overall_timeout_before_input and not execution.interrupted):
             # A retry needs the committed installation fact too. Its generic
             # continuation cannot stand in for the original replay input.
-            session.claude_session_id, session.fork_needs_replay, session.fork_metadata = await manager.db.session_input_history(
-                session.id, execution.request.request_id, check_replay=False)
+            try:
+                session.claude_session_id, session.fork_needs_replay, session.fork_metadata, session.rewind_binding = await manager.db.session_input_history(
+                    session.id, execution.request.request_id, check_replay=False)
+            except DatabaseBusy:
+                self._defer_input_history(execution)
+                return
         handoff_unconfirmed = False
         handoff_started = False
         if execution.request.source == "handoff" and attempt.backend.input_may_have_run:
@@ -4695,10 +4809,10 @@ class OwnerRuntime:
             if detail.get("code") != "preparation_failed" or reason != safe_diagnostic(diagnostic):
                 reason = attempt.backend.format_diagnostic((reason, diagnostic)) if reason else diagnostic
         if failed and not reason:
-            if attempt.result is None:
-                reason = "Backend ended without a terminal result; process diagnostics are available in the server log"
-            elif attempt.result.error_code == "native_turn_interrupted":
+            if attempt.native_interrupted:
                 reason = "The backend interrupted the model turn."
+            elif attempt.result is None:
+                reason = "Backend ended without a terminal result; process diagnostics are available in the server log"
             elif recording_failed and not attempt.result.is_error:
                 reason = ("The model turn completed, but declared final output was not confirmed in the saved transcript."
                           if issues.get("native_final_missing") else
@@ -4717,8 +4831,7 @@ class OwnerRuntime:
             if submitted is not None and proves_unsent(submitted, attempt.attempt_id):
                 reason = f"{reason}\nThis input was not sent. It is safe to retry."
         status: Literal["success", "failed", "interrupted"] = "failed" if failed else "success"
-        if (attempt.result is not None and attempt.result.error_code == "native_turn_interrupted"
-                and attempt.timeout is None and not attempt.backend.collection_preceded_terminal):
+        if attempt.native_interrupted and attempt.timeout is None and not attempt.backend.collection_preceded_terminal:
             status = "interrupted"
         # A clean native terminal only provisionally holds the writer. A
         # failed settlement (e.g. unconfirmed replay) cannot own a held Stop
@@ -4917,27 +5030,34 @@ class OwnerRuntime:
             self.notify_status(SessionStatus.idle)
         return True
 
+    def release_retired_writer(self, execution: Execution) -> asyncio.Task[None] | None:
+        """App deletion and completion join the same release, independently of publication."""
+        execution.retired.result()
+        manager = self.owner.manager
+        holder = execution.app_write_holder
+        if holder is not None and manager._application_manager is not None:
+            execution.app_write_release = self.task(
+                manager._application_manager.release_write_holder(holder),
+                f"app-write-release-{execution.request.request_id}",
+            )
+            execution.app_write_holder = None
+            manager._own_task(execution.app_write_release)
+        return execution.app_write_release
+
     async def _finish(self, execution: Execution) -> None:
         session, manager = self.owner.session, self.owner.manager
         assert self._confirm_retired(execution), "Execution resources must retire before completion"
-        if execution.app_write_release is None:
+        if execution.phase != "finishing":
             await self._requeue_waiting_steers()
             if execution.deadline is not None:
                 execution.deadline.cancel()
             self._retire_request_context(execution)
             self._record_attempt_metric(execution)
-            holder = execution.app_write_holder
-            if holder is not None and manager._application_manager is not None:
+            release = self.release_retired_writer(execution)
+            if release is not None and not release.done():
                 # Keep completion behind the pause decision, but let the Owner
                 # accept new input while the final dependency scan is running.
-                execution.app_write_release = self.task(
-                    manager._application_manager.release_write_holder(holder),
-                    f"app-write-release-{execution.request.request_id}",
-                )
-                execution.app_write_holder = None
-                # The manager observes release errors independently of the
-                # already selected request outcome, including on Owner failure.
-                manager._own_task(execution.app_write_release)
+                execution.phase = "finishing"
                 return
         prefix = (*execution.settlement.question_prefix, *self.owner.questions.capture_prefix(execution.request.request_id))
         published = not execution.publication_failed and all(
@@ -4959,8 +5079,8 @@ class OwnerRuntime:
         self.changed()
         if not execution.completed.done():
             execution.completed.set_result(None)
-        for other in manager._session_owners.values():
-            other.wake()
+        if not self.busy:
+            manager._wake_turn_waiters(session)
         if not session._dispatch_paused and not session._pending_queue and not session._admission_closed:
             captured = capture_configuration(session)
             self._idle_action = self.task(manager._enforce_held_cap(keep_session_id=captured.id),
@@ -5169,11 +5289,9 @@ class OwnerRuntime:
                     session._run.knowledge_context = merged
                     from ..wiki.tasks import tasks
                     token = session._run.wiki_task_id
-                    if token and token in tasks.active:
+                    if token and (amended := tasks.amend(token, request=merged.trusted_request, knowledge=merged)):
                         steer.wiki_task_id = token
-                        steer.previous_wiki_task = tasks.active[token]
-                        steer.installed_wiki_task = replace(tasks.active[token], request=merged.trusted_request, knowledge=merged)
-                        tasks.active[token] = steer.installed_wiki_task
+                        steer.previous_wiki_task, steer.installed_wiki_task = amended
                 # The original record owns the writer. Native send evidence
                 # and entry of the I/O task distinguish uncertainty from an
                 # operation cancelled before it could write anything.
@@ -5390,7 +5508,7 @@ class OwnerRuntime:
             if self.owner.manager._eligible_request(session) is not None:
                 return "queued", self._predecessor_reason()
             return ("paused" if session._dispatch_paused else "send"), None
-        if current.interrupted or self.owner.stop_waiting or current.phase in {"retire", "terminal"}:
+        if current.interrupted or self.owner.stop_waiting or current.finishing:
             return ("paused" if session._dispatch_paused else "retiring"), None
         if current.request.operation == "compact":
             return "compact", None
@@ -5428,9 +5546,8 @@ class OwnerRuntime:
         session = self.owner.session
         if session._run.knowledge_context is steer.merged:
             session._run.knowledge_context = steer.previous
-        if (steer.wiki_task_id is not None and steer.previous_wiki_task is not None
-                and tasks.active.get(steer.wiki_task_id) is steer.installed_wiki_task):
-            tasks.active[steer.wiki_task_id] = steer.previous_wiki_task
+        if steer.wiki_task_id is not None and steer.previous_wiki_task is not None:
+            tasks.restore(steer.wiki_task_id, steer.installed_wiki_task, steer.previous_wiki_task)
 
     async def _prepare_steer(
         self, configured: Session, request: QueuedPrompt, previous: KnowledgeContext | None, execution: Execution,
@@ -5569,13 +5686,18 @@ class OwnerRuntime:
             execution = publication.marker.execution
             if publication.error is not None:
                 execution.publication_failed = True
-            execution.prefix[:] = [item for item in execution.prefix if item is not publication]
+            # take_completed releases a FIFO prefix, also within each execution.
+            if execution.prefix.popleft() is not publication:
+                raise RuntimeError("Publication completed out of order")
         self.owner.wake()
 
     async def cleanup(self) -> None:
         """Manager invokes this only after the original owner has ended."""
         execution = self.current
         operations: set[asyncio.Task[Any]] = set()
+        if entry := self.owner.take_failed_preparation():
+            operations.add(entry)
+            entry.cancel()
         if execution is not None:
             if execution.app_write_release is not None:
                 await asyncio.shield(asyncio.gather(execution.app_write_release, return_exceptions=True))

@@ -13,6 +13,7 @@ from urllib.parse import quote
 
 from pydantic import ValidationError
 
+from .db.forks import published_session
 from .db.transaction import OptionalReadBudgetExceeded
 from .execution_identity import process_group_exited
 from .file_viewer import WorkingDirectoryUnavailable, open_session_working_directory
@@ -443,7 +444,7 @@ async def handoff_snapshot(
 ) -> HandoffSnapshot | None:
     identity = await tx.fetch_one(
         "SELECT working_dir,backend,claude_session_id,configuration_version,agent_id,archived FROM sessions "
-        "WHERE id=? AND user_id IS ? AND fork_status IS NOT 'initializing' AND fork_status IS NOT 'reverting'",
+        f"WHERE id=? AND user_id IS ? AND {published_session()}",
         (session_id, user_id),
     )
     if identity is None:

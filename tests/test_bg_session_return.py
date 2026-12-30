@@ -15,6 +15,155 @@ from server.sessions.submission import (
 from tests.return_session import return_session as return_session
 
 
+@pytest.mark.parametrize("elapsed,expire_in_prepare", [(299, False), (299, True), (300, True), (300, False)])
+async def test_background_return_counts_refusals_but_not_same_ticket_wait(
+    return_session, tmp_path, monkeypatch, elapsed, expire_in_prepare,
+):
+    from server.sessions import return_retry
+    from server.sessions.runtime_types import (
+        SessionAdmissionBusy,
+        SessionMailboxFull,
+        TicketReturnPending,
+    )
+
+    db, manager, _ = return_session
+    agent = await db.get_system_agent()
+    session = await manager.create_session(agent["id"], "Original caller")
+    await manager.interrupt(session.id)
+    now = 0
+    monkeypatch.setattr(return_retry, "monotonic", lambda: now)
+    changed = asyncio.Event()
+    settled = asyncio.get_running_loop().create_future()
+    attempts = []
+    submit = manager.start_message
+
+    def advance(instant):
+        nonlocal now
+        now = instant
+        if instant == 720:
+            settled.set_result(now)
+            changed.set()
+
+    async def with_capacity(*args, **kwargs):
+        attempts.append((now, kwargs["delivery_id"]))
+        if now == 0:
+            raise SessionMailboxFull("No capacity")
+        if now == 120:
+            raise TicketReturnPending("Waiting for current ticket", changed, since=now, settled=settled)
+        if now == 720 and not expire_in_prepare:
+            raise SessionAdmissionBusy("Temporary operation")
+        if expire_in_prepare:
+            from server.sessions import client_submissions
+
+            files = client_submissions._files
+
+            def finish_preparation(*args, **kwargs):
+                result = files(*args, **kwargs)
+                advance(600 + elapsed)
+                return result
+
+            monkeypatch.setattr(client_submissions, "_files", finish_preparation)
+        receipt = await submit(*args, **kwargs)
+        advance(1000)  # Confirmation can arrive after the budget ends.
+        return receipt
+
+    async def deliver(record):
+        result = await manager.deliver_bg_result(record)
+        if isinstance(result, ReturnRefused) and result.retryable:
+            asyncio.get_running_loop().call_soon(advance, {0: 120, 120: 720, 720: elapsed + 600}[now])
+        return result
+
+    monkeypatch.setattr(manager, "start_message", with_capacity)
+    source = BgTaskManager()
+    source.bind(db, deliver, manager._broadcast)
+    await source.start()
+    try:
+        record = await source.start_task(session_id=session.id, command="echo once >> runs; printf saved", working_dir=str(tmp_path))
+        async with asyncio.timeout(5):
+            while source.drain_blockers():
+                await asyncio.sleep(.01)
+        result = await source.get_task(record.id)
+        assert result.stdout == "saved" and (tmp_path / "runs").read_text() == "once\n"
+        expected = [0, 120, 720, 899] if elapsed == 299 and not expire_in_prepare else [0, 120, 720]
+        assert attempts == [(instant, f"bg:{record.id}") for instant in expected]
+        if elapsed == 300:
+            assert result.delivery_disposition == "stopped" and "300" in result.delivery_error
+            assert not manager.dispatch_snapshot(session.id)["items"]
+        else:
+            assert result.delivery_disposition is None and len(manager.dispatch_snapshot(session.id)["items"]) == 1
+    finally:
+        await source.shutdown()
+
+
+@pytest.mark.parametrize("archived,busy_at,seal_after", [
+    (False, "lock", 1), (True, "lock", 1), (False, "get_session_binding", 1), (True, "ticket_batch_state", 1),
+    (True, "ticket_then_binding", 1), (True, "ticket_then_binding", 2),
+])
+async def test_agent_archive_wakes_busy_return_before_session_retirement(
+    return_session, tmp_path, monkeypatch, archived, busy_at, seal_after,
+):
+    from server.agent_manager import AgentManager
+    from server.db.base import DatabaseBusy
+
+    db, manager, processed = return_session
+    user_id = (await db.get_system_agent())["user_id"]
+    agent = await AgentManager(db).create_agent(name="Original agent", user_id=user_id)
+    session = await manager.create_session(agent["id"], "Original caller")
+    if archived:
+        await manager.archive_session(session.id, replace=False)
+    busy, sealed, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    evict = manager.evict_agent_sessions
+    outcomes = []
+
+    async def unavailable_read(*args, **kwargs):
+        raise DatabaseBusy("Read blocked after identifying the destination Agent")
+
+    async def pause_retirement(agent_id):
+        sealed.set()
+        await release.wait()
+        await evict(agent_id)
+
+    async def deliver(record):
+        with monkeypatch.context() as attempt:
+            if busy_at == "ticket_then_binding":
+                attempt.setattr(db, "get_session_binding" if outcomes else "ticket_batch_state", unavailable_read)
+            elif busy_at != "lock":
+                attempt.setattr(db, busy_at, unavailable_read)
+            result = await manager.deliver_bg_result(record)
+        assert isinstance(result, ReturnRefused)
+        outcomes.append(result.reason)
+        if result.reason == "busy":
+            if busy_at != "lock":
+                assert isinstance(result.cause, DatabaseBusy)
+            if len(outcomes) == seal_after:
+                busy.set()
+        return result
+
+    monkeypatch.setattr(manager, "evict_agent_sessions", pause_retirement)
+    background = BgTaskManager()
+    background.bind(db, deliver, manager._broadcast)
+    await background.start()
+    archive = None
+    try:
+        async with manager._session_lifecycle_lock(session.id):
+            job = await background.start_task(session_id=session.id, working_dir=str(tmp_path), command="echo material")
+            await asyncio.wait_for(busy.wait(), 3)
+            archive = asyncio.create_task(manager.archive_agent(agent["id"], user_id=user_id))
+            await asyncio.wait_for(sealed.wait(), 3)
+            async with asyncio.timeout(.7):
+                while background.drain_blockers():
+                    await asyncio.sleep(.01)
+            assert outcomes == ["busy"] * seal_after + ["admission_closed"]
+            assert (await background.get_task(job.id)).delivery_disposition == "stopped"
+    finally:
+        release.set()
+        if archive is not None:
+            await asyncio.wait_for(archive, 3)
+        await background.shutdown()
+    assert processed.empty()
+    assert await manager.source_receipt("bg", f"bg:{job.id}", session_id=session.id) is None
+
+
 async def test_background_reconciliation_keeps_full_masked_exception_chain(return_session, monkeypatch, tmp_path, caplog):
     db, manager, _ = return_session
     agent = await db.get_system_agent()

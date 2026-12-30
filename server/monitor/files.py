@@ -1,9 +1,7 @@
 """Identify instance-only SQLite files across export and file-serving roots."""
 
 import os
-import sqlite3
 import stat
-from contextlib import closing
 from pathlib import Path
 
 from ..application_resources import application_addresses
@@ -39,7 +37,19 @@ def overlaps_metrics(root: Path) -> bool:
     return any(_overlaps(file, root) for file in _metrics_paths(settings.metrics_db_path))
 
 
-def _instance_database_paths(config: Settings) -> tuple[Path, Path]:
+class _MetricsFamily:
+    """All four physical names share the same ancestors for this layout check."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.files = sqlite_files(path)
+        self.parents = set(path.parents)
+
+    def overlaps(self, other: Path) -> bool:
+        return other in self.parents or other in self.files or not self.files.isdisjoint(other.parents)
+
+
+def _instance_database_paths(config: Settings) -> tuple[Path, _MetricsFamily]:
     """Keep the SQLite family directly beside the primary database, never in account data."""
     # Path strips trailing slashes and dots. Reject directory requests before
     # that conversion, then check every component even if followed by '..'.
@@ -50,8 +60,7 @@ def _instance_database_paths(config: Settings) -> tuple[Path, Path]:
     # Leave the final metrics entry unresolved for the no-links check below.
     if _trace_storage_path(configured.parent) != db.parent or config.metrics_db_path == ":memory:":
         raise ValueError("Store metrics directly in the installation database directory")
-    path = db.parent / configured.name
-    files = sqlite_files(path)
+    family = _MetricsFamily(db.parent / configured.name)
     protected = {
         *sqlite_files(db), environment_path(config), profile_path(config),
         *(db.with_name(db.name + suffix) for suffix in (".owner", ".importing", ".import.env", ".publication-start")),
@@ -59,17 +68,17 @@ def _instance_database_paths(config: Settings) -> tuple[Path, Path]:
     }
     for source in config.dotenv_sources:
         protected.update((source.path.resolve(), source.resolved_path))
-    if any(_overlaps(file, other) for file in files for other in protected):
+    if any(family.overlaps(other) for other in protected):
         raise ValueError("The metrics database conflicts with installation files")
-    if any(marker in files for raw in _paths(config).values() for marker in _resource_markers(Path(raw))):
+    if any(marker in family.files for raw in _paths(config).values() for marker in _resource_markers(Path(raw))):
         raise ValueError("The metrics database conflicts with an ownership marker")
     for name in _DIRECTORIES:
         if name == "default_working_dir":  # A shell's cwd may be the installation itself.
             continue
         root = _trace_storage_path(Path(getattr(config, name)).expanduser())
-        if any(_overlaps(file, root) for file in files):
+        if family.overlaps(root):
             raise ValueError(f"Keep metrics outside {name}")
-    for file in files:
+    for file in family.files:
         try:
             info = file.lstat()
         except FileNotFoundError:
@@ -77,33 +86,34 @@ def _instance_database_paths(config: Settings) -> tuple[Path, Path]:
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                 or any(source.identity == (info.st_dev, info.st_ino) for source in config.dotenv_sources)):
             raise ValueError(f"Unsafe metrics file or alias: {file}")
-    return db, path
+    return db, family
 
 
 def instance_metrics_path(config: Settings) -> Path:
     """Validate the installation layout before importing any account data."""
-    return _instance_database_paths(config)[1]
+    return _instance_database_paths(config)[1].path
 
 
 def installed_metrics_path(config: Settings) -> Path:
     """Existing applications and registered vaults can live outside the configured roots."""
-    db, path = _instance_database_paths(config)
-    files = sqlite_files(path)
+    from ..db.schema import current_main_reader
+
+    db, family = _instance_database_paths(config)
     try:
         db.stat()
     except FileNotFoundError:
         pass  # A standalone report may have only the metrics file.
     else:
-        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as main:
+        with current_main_reader(db) as main:
             for (app_dir,) in main.execute("SELECT app_dir FROM applications"):
                 for _, address in application_addresses(app_dir):
                     root = _trace_storage_path(Path(address).expanduser())
-                    if any(_overlaps(file, root) for file in files):
+                    if family.overlaps(root):
                         raise ValueError("Keep metrics outside application storage")
     for root, _ in _registered_vaults(config, require_verified=True):
-        if any(_overlaps(file, root) for file in files):
+        if family.overlaps(root):
             raise ValueError("Keep metrics outside registered Wiki vaults")
-    return path
+    return family.path
 
 
 def is_metrics_file(path: Path, info: os.stat_result | None = None) -> bool:

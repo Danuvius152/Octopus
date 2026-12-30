@@ -102,7 +102,7 @@ async def test_direct_read_detects_changed_source_without_a_search(client, tmp_p
 
 
 async def test_read_reuses_current_bytes_for_content_and_metadata(client, tmp_path, monkeypatch):
-    from pathlib import Path
+    import os
 
     vault = tmp_path / "vault"
     vault.mkdir()
@@ -110,20 +110,20 @@ async def test_read_reuses_current_bytes_for_content_and_metadata(client, tmp_pa
     article.write_text("# 当前文章\n观点及其适用条件。\n")
     await configure(client, vault)
     opened = []
-    original_open = Path.open
+    original_open = os.open
 
-    def observe_open(path, mode="r", *args, **kwargs):
-        if path == article and "r" in mode:
-            opened.append(mode)
-        return original_open(path, mode, *args, **kwargs)
+    def observe_open(path, flags, *args, **kwargs):
+        if path == article and not flags & os.O_WRONLY:
+            opened.append(path)
+        return original_open(path, flags, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "open", observe_open)
+    monkeypatch.setattr(os, "open", observe_open)
     response = await client.get(
         "/api/wiki/read", params={"doc": "note.md"}, headers=client.headers
     )
     assert response.status_code == 200, response.text
     assert response.json()["content"] == "# 当前文章\n观点及其适用条件。\n"
-    assert opened == ["rb"]
+    assert opened == [article]
 
 
 async def test_unchanged_navigation_does_not_scan_the_vault(client, tmp_path, monkeypatch):
@@ -165,7 +165,7 @@ async def test_unchanged_navigation_does_not_scan_the_vault(client, tmp_path, mo
 
 
 async def test_index_epoch_reports_a_single_document_save(client, tmp_path, monkeypatch):
-    from pathlib import Path
+    import os
 
     vault = tmp_path / "vault"
     vault.mkdir()
@@ -176,14 +176,14 @@ async def test_index_epoch_reports_a_single_document_save(client, tmp_path, monk
     before = (await client.get("/api/wiki/info", headers=client.headers)).json()
     current = (await client.get("/api/wiki/read", params={"doc": "note.md"}, headers=client.headers)).json()
     opened = []
-    original_open = Path.open
+    original_open = os.open
 
-    def observe_open(path, mode="r", *args, **kwargs):
-        if path == unrelated and "r" in mode:
+    def observe_open(path, flags, *args, **kwargs):
+        if path == unrelated and not flags & os.O_WRONLY:
             opened.append(path)
-        return original_open(path, mode, *args, **kwargs)
+        return original_open(path, flags, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "open", observe_open)
+    monkeypatch.setattr(os, "open", observe_open)
     saved = await client.put("/api/wiki/document", headers=client.headers, json={
         "path": "note.md", "content": "# 原观点\n补上明确条件。\n",
         "expected_revision": current["revision"], "reason": "保存单篇",
@@ -412,6 +412,7 @@ async def test_confirm_sources_distinguishes_positions_of_one_resource(client, t
 
 
 async def test_compact_lookup_and_domain_search_use_index_only_and_respect_roles(client, tmp_path, monkeypatch):
+    import os
     from pathlib import Path
 
     vault = tmp_path / "vault"
@@ -420,14 +421,14 @@ async def test_compact_lookup_and_domain_search_use_index_only_and_respect_roles
     (vault / "template.md").write_text("---\ntype: Template\ntitle: 数字人模板\n---\n# 数字人模板\n数字人数字人数字人\n")
     await configure(client, vault)
     opens = []
-    original = Path.open
+    original = os.open
 
-    def observe(path, mode="r", *args, **kwargs):
-        if path.is_relative_to(vault) and "r" in mode:
+    def observe(path, flags, *args, **kwargs):
+        if Path(path).is_relative_to(vault) and not flags & os.O_WRONLY:
             opens.append(path)
-        return original(path, mode, *args, **kwargs)
+        return original(path, flags, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "open", observe)
+    monkeypatch.setattr(os, "open", observe)
     looked = await client.get("/api/wiki/search", params={"query": "Vidu S2", "intent": "lookup", "view": "compact"}, headers=client.headers)
     assert looked.status_code == 200, looked.text
     card = looked.json()["items"][0]
@@ -444,7 +445,7 @@ async def test_compact_lookup_and_domain_search_use_index_only_and_respect_roles
 
 
 async def test_read_many_merges_overlaps_and_reports_changed_missing_and_budget(client, tmp_path, monkeypatch):
-    from pathlib import Path
+    import os
 
     vault = tmp_path / "vault"
     vault.mkdir()
@@ -456,14 +457,14 @@ async def test_read_many_merges_overlaps_and_reports_changed_missing_and_budget(
     # Consume the notification before measuring the batch's current reads.
     await client.get("/api/wiki/info", headers=client.headers)
     opens = []
-    original = Path.open
+    original = os.open
 
-    def observe(path, mode="r", *args, **kwargs):
-        if path == vault / "a.md" and mode == "rb":
+    def observe(path, flags, *args, **kwargs):
+        if path == vault / "a.md" and not flags & os.O_WRONLY:
             opens.append(path)
-        return original(path, mode, *args, **kwargs)
+        return original(path, flags, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "open", observe)
+    monkeypatch.setattr(os, "open", observe)
     response = await client.post("/api/wiki/read-many", headers=client.headers, json={"items": [
         {"doc": "a.md", "start": 4, "length": 4}, {"doc": "a.md", "start": 6, "length": 4},
         {"doc": "b.md", "expected_revision": before["revision"]}, {"doc": "absent.md"},
@@ -786,6 +787,33 @@ async def test_explicit_image_read_returns_original_bytes_and_rejects_other_asse
     assert escape.status_code == 404
 
 
+async def test_image_rejects_a_symlink_swapped_after_validation(client, tmp_path, monkeypatch):
+    import os
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    target = vault / "asset.png"
+    target.write_bytes(b"image")
+    outside = tmp_path / "other.png"
+    outside.write_bytes(b"private")
+    await configure(client, vault)
+    original = os.open
+    swapped = False
+
+    def swap(path, flags, *args, **kwargs):
+        nonlocal swapped
+        if path == target:
+            target.unlink()
+            target.symlink_to(outside)
+            swapped = True
+        return original(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", swap)
+    response = await client.get("/api/wiki/image?path=asset.png", headers=client.headers)
+    assert swapped and response.status_code == 404
+    assert b"private" not in response.content
+
+
 async def test_image_callback_checks_wiki_mount_and_current_tool_policy(client, tmp_path):
     from uuid import uuid4
 
@@ -972,8 +1000,8 @@ async def test_worker_same_byte_organization_resumes_only_its_index(client, tmp_
                 assert read.status_code == 200, read.text
                 document = read.json()
                 with monkeypatch.context() as fault:
-                    def stop_before_index(history, change_id, value, *, transaction=None):
-                        status(history, change_id, value, transaction=transaction)
+                    def stop_before_index(history, change_id, value, *, transaction=None, **kwargs):
+                        status(history, change_id, value, transaction=transaction, **kwargs)
                         if transaction is not None and value == "applied":
                             fault.setattr(history.store, "require_indexed", unavailable)
 
@@ -2765,3 +2793,41 @@ async def test_idle_clean_wiki_skips_redundant_sync_until_external_edit_or_faile
     assert not store.is_idle_clean()
     store.refresh()
     assert store.is_idle_clean()
+
+
+def test_wiki_mcp_inspect_image_handles_errors_and_content_type_params(monkeypatch):
+    import httpx
+
+    from server.mcp_servers import wiki as wiki_mcp
+
+    monkeypatch.setattr(wiki_mcp._host, "api_base", lambda: "http://wiki.test")
+    monkeypatch.setattr(wiki_mcp._host, "headers", lambda: {})
+
+    def raise_error(*args, **kwargs):
+        raise httpx.ConnectError("down")
+
+    monkeypatch.setattr(httpx, "get", raise_error)
+    assert wiki_mcp.inspect_image("a.png") == {"error": "Image request failed", "status": 503}
+
+    monkeypatch.setattr(httpx, "get", lambda *a, **kw: httpx.Response(502, text="bad gateway"))
+    assert wiki_mcp.inspect_image("a.png") == {"error": "bad gateway", "status": 502}
+
+    monkeypatch.setattr(
+        httpx, "get",
+        lambda *a, **kw: httpx.Response(200, headers={"content-type": "image/png; charset=binary"}, content=b"png"),
+    )
+    image = wiki_mcp.inspect_image("a.png")
+    assert image.data == b"png" and image._format == "png"
+
+    for mime in ("invalid", "text/html", "/png", "image/svg+xml", "image/png+xml"):
+        monkeypatch.setattr(
+            httpx, "get",
+            lambda *a, mime=mime, **kw: httpx.Response(200, headers={"content-type": mime}, content=b"x"),
+        )
+        assert wiki_mcp.inspect_image("a.png") == {"error": "Unsupported image content type", "status": 502}
+
+    for payload in ({"message": "missing " * 1000}, {"detail": "missing"}, {"detail": None, "message": "missing"}):
+        monkeypatch.setattr(httpx, "get", lambda *a, payload=payload, **kw: httpx.Response(404, json=payload))
+        result = wiki_mcp.inspect_image("a.png")
+        assert result["status"] == 404
+        assert "missing" in result["error"] and len(result["error"]) <= 512

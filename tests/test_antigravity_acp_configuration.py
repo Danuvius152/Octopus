@@ -537,6 +537,96 @@ async def test_antigravity_late_observation_keeps_its_own_deadline(acp_installat
         assert sum(frame.get("method") == "session/new" for frame in _wire(work)) == 2
 
 
+async def test_antigravity_execution_defaults_follow_the_child_login(acp_installation, monkeypatch):
+    boot, _, work, agent_id = acp_installation
+    monkeypatch.setenv("GEMINI_API_KEY", "first-login")
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        assert (await _turn(address, sid, "first", "First"))[-1]["content"]["status"] == "success"
+        (work / "resume-overrides").touch()
+        monkeypatch.setenv("OPENAI_API_KEY", "unrelated-login")
+        assert (await _turn(address, sid, "same", "Same"))[-1]["content"]["status"] == "success"
+        assert sum(frame.get("method") == "session/new" for frame in _wire(work)) == 1
+        monkeypatch.setenv("GEMINI_API_KEY", "second-login")
+        (work / "fixture-host-effort").write_text("high")
+        assert (await _turn(address, sid, "changed", "Changed"))[-1]["content"]["status"] == "success"
+        assert [frame["effort"] for frame in _wire(work) if "prompt" in frame] == ["low", "low", "high"]
+
+
+async def test_antigravity_login_changed_during_authorization_cannot_publish_defaults(acp_peer, monkeypatch):
+    from server.harness import RunConfig
+    from server.harness.events import HarnessPreparationError
+    from tests.harness_profiles import native_submission
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def authorize():
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "first-login")
+    harness = Harness(get_harness(BACKEND).profile)
+    run = harness.create_run(RunConfig(mcp_servers=[], user_id="viewer", authorize_spawn=authorize))
+    native_submission(run, "request", "attempt")
+    launching = asyncio.create_task(run.start("must not send", str(acp_peer)))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        monkeypatch.setenv("GOOGLE_API_KEY", "second-login")
+        release.set()
+        with pytest.raises(HarnessPreparationError) as refused:
+            await launching
+        assert refused.value.error_code == "host_login_changed"
+    finally:
+        release.set()
+        await run.stop()
+    assert not _wire(acp_peer)
+    stat = acp_peer.stat()
+    result = await harness.discover_model_settings(working_dir=str(acp_peer), model="", cached_only=True,
+        scope=("viewer", None, stat.st_dev, stat.st_ino))
+    assert result.native_evidence is None
+
+
+async def test_antigravity_defaults_probe_checks_prepared_environment_after_authorization(acp_peer, monkeypatch):
+    from server.harness.events import HarnessPreparationError
+
+    directory = str(acp_peer)
+    harness = Harness(get_harness(BACKEND).profile)
+    monkeypatch.setenv("GEMINI_API_KEY", "original-login")
+    binding = harness.profile.capture_execution_binding(directory, settings.antigravity_cli_binary)
+    monkeypatch.setenv("GEMINI_API_KEY", "transient-login")
+
+    async def authorize():
+        monkeypatch.setenv("GEMINI_API_KEY", "original-login")
+        return open_session_working_directory(directory, acp_peer, [directory])
+
+    with pytest.raises(HarnessPreparationError) as refused:
+        await harness.discover_model_settings(working_dir=directory, model="", scope="viewer",
+            native_defaults_only=True, execution_binding=binding, authorize_spawn=authorize)
+    assert refused.value.error_code == "host_login_changed"
+    assert not _wire(acp_peer)
+
+
+@pytest.mark.parametrize("model", [None, ""])
+async def test_antigravity_catalog_checks_prepared_environment_after_authorization(acp_peer, monkeypatch, model):
+    directory = str(acp_peer)
+    profile = get_harness(BACKEND).profile
+    monkeypatch.setenv("GEMINI_API_KEY", "original-login")
+
+    async def discover(*args, **kwargs):
+        monkeypatch.setenv("GEMINI_API_KEY", "transient-login")
+        return await profile.discover_model_settings(*args, **kwargs)
+
+    async def authorize():
+        monkeypatch.setenv("GEMINI_API_KEY", "original-login")
+        return open_session_working_directory(directory, acp_peer, [directory])
+
+    harness = Harness(replace(profile, discover_model_settings=discover))
+    with pytest.raises(HarnessOneshotError) as refused:
+        await harness.discover_model_settings(working_dir=directory, model=model, scope="viewer", authorize_spawn=authorize)
+    assert refused.value.code == "model_scope_changed"
+    assert not _wire(acp_peer)
+
+
 async def test_antigravity_warm_discovery_is_bound_to_runtime_inputs(acp_peer, monkeypatch, tmp_path):
     work = acp_peer
     home = tmp_path / "home"

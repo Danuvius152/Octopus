@@ -124,7 +124,7 @@ def test_direct_uvicorn_entry_redacts_request_logs(tmp_path, log_options, accoun
     with socket.socket() as listener, (tmp_path / "uvicorn.log").open("w+") as log:
         listener.bind((config.host, 0))
         config.port = listener.getsockname()[1]
-        command = [sys.executable, "-m", "uvicorn", "server.main:app",
+        command = [sys.executable, "-m", "uvicorn", "server.main:app", "--no-proxy-headers",
                    "--app-dir", str(REPO), "--fd", str(listener.fileno()), *log_options]
         process = subprocess.Popen(command, cwd=tmp_path, env=env, pass_fds=(listener.fileno(),),
                                    stdout=log, stderr=subprocess.STDOUT)
@@ -132,6 +132,15 @@ def test_direct_uvicorn_entry_redacts_request_logs(tmp_path, log_options, accoun
             wait_for(lambda: ready(config), timeout=10)
             assert Path(config.master_key_file).is_file()
             bearer = exercise_requests(config)
+            if not log_options:
+                # Exercise the socket peer seen through Uvicorn, including its
+                # own forwarding middleware, before our ASGI application.
+                with httpx.Client(base_url=f"http://127.0.0.1:{config.port}", trust_env=False) as client:
+                    body = {"username": "isolated", "password": "incorrect"}
+                    for _ in range(8):
+                        assert client.post("/api/auth/login", json=body).status_code == 401
+                    response = client.post("/api/auth/login", json=body, headers={"X-Forwarded-For": "192.0.2.10"})
+                    assert response.status_code == 429
         finally:
             process.terminate()
             try:

@@ -5,9 +5,10 @@ import json
 import logging
 import uuid
 import weakref
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from contextlib import AbstractAsyncContextManager, contextmanager
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
@@ -21,6 +22,8 @@ from ..credential_use import CredentialUse
 from ..database import Database
 from ..db.applications import ApplicationDeleting
 from ..db.base import DatabaseBusy, DatabaseLockAdmission
+from ..db.forks import RewindBinding
+from ..db.sessions import live_fork_metadata
 from ..db.tool_grants import ToolGrant
 from ..diagnostics import exception_diagnostic
 from ..fork_git import (
@@ -149,16 +152,17 @@ def resolve_working_dir(working_dir: str | None) -> str:
 
 
 def _session_fork_kwargs(row: dict[str, Any]) -> dict[str, Any]:
-    """Extract the six persisted fork columns from a `load_sessions` row dict
+    """Extract persisted fork fields from a `load_sessions` row dict
     into Session(**…) kwargs. Centralised so every Session-from-row site stays
     in lock-step (session-rewind.md §4)."""
     return {
         "forked_from_session_id": row.get("forked_from_session_id"),
         "fork_after_seq": row.get("fork_after_seq"),
         "fork_needs_replay": bool(row.get("fork_needs_replay")),
-        "fork_metadata": row.get("fork_metadata"),
+        "fork_metadata": live_fork_metadata(row.get("fork_metadata")),
         "fork_revert_record": row.get("fork_revert_record"),
         "fork_status": row.get("fork_status"),
+        "rewind_binding": row.get("rewind_binding"),
     }
 
 
@@ -505,6 +509,7 @@ class Session:
     fork_metadata: str | None = None
     fork_revert_record: str | None = None
     fork_status: str | None = None
+    rewind_binding: RewindBinding | None = None
     # Stored rows and reserved sequence numbers are deliberately separate.
     _message_count: int = field(default=0, repr=False)
     _next_message_seq: int = field(default=0, repr=False)
@@ -537,6 +542,7 @@ class Session:
     _pending_queue: list[PendingInput] = field(default_factory=list, repr=False)
     _dispatch_paused: bool = field(default=False, repr=False)
     _ticket_batch_request_id: str | None = field(default=None, repr=False)
+    _ticket_return_wait: asyncio.Event | None = field(default=None, repr=False)
     _admission_closed: bool = field(default=False, repr=False)
     _archive_reservation: object | None = field(default=None, repr=False)
     _dispatch_revision: int = field(default=0, repr=False)
@@ -557,6 +563,12 @@ class Session:
     # starts after the initial input completes until `result` is seen. Only
     # the owner accepts steers or changes this window.
     _steer_open: bool = field(default=False, repr=False)
+
+    def ticket_return_change(self) -> asyncio.Event:
+        """Capture the next dispatch change before checking return eligibility."""
+        if self._ticket_return_wait is None:
+            self._ticket_return_wait = asyncio.Event()
+        return self._ticket_return_wait
 
 
 class SessionRelationship:
@@ -627,10 +639,13 @@ class SessionManagerBase:
     def _session_removed(self, session: Session) -> None:
         raise NotImplementedError  # provided by a mixin
 
+    def _forget_deleted_owners(self, session_id: str) -> None:
+        raise NotImplementedError  # provided by a mixin
+
     async def _join_session_owner_commands(self, session: Session, *, timeout: float | None = _BACKEND_RETIRE_TIMEOUT) -> None:
         raise NotImplementedError  # provided by a mixin
 
-    async def close_session_owners(self) -> None:
+    async def close_session_owners(self, deadline: float | None = None) -> None:
         raise NotImplementedError  # provided by a mixin
 
     async def join_browser_restorations(self) -> None:
@@ -654,11 +669,13 @@ class SessionManagerBase:
     async def _create_session(self, agent_id: str | None, *, origin: str = "user", persist: bool = True) -> Session:
         raise NotImplementedError
 
-    def agent_operation(self, agent_id: str | None, *, creates_session: bool = True) -> AbstractAsyncContextManager[None]:
+    def agent_operation(self, agent_id: str | None, *, creates_session: bool = True,
+                        wait_for_lifecycle: bool = True) -> AbstractAsyncContextManager[None]:
         raise NotImplementedError
 
     async def _run_agent_operation[T](
         self, agent_id: str | None, command: Callable[[], Awaitable[T]], *, creates_session: bool = True,
+        wait_for_lifecycle: bool = True,
     ) -> T:
         raise NotImplementedError
 
@@ -686,6 +703,9 @@ class SessionManagerBase:
 
 
     async def drain_turns(self, timeout: float = 5.0) -> int:
+        raise NotImplementedError  # provided by a mixin
+
+    async def drain_turns_until(self, deadline: float) -> int:
         raise NotImplementedError  # provided by a mixin
 
     def dispatch_snapshot(self, session_id: str) -> dict[str, Any]:
@@ -793,6 +813,11 @@ class SessionManagerBase:
                                              user_id: str | None) -> HarnessCredential | None:
         raise NotImplementedError  # provided by a mixin
 
+    async def prepare_schedule_credential(
+        self, cred_id: str | None, *, backend: str, user_id: str | None,
+    ) -> tuple[CredentialUse | None, Callable[[], None]]:
+        raise NotImplementedError  # provided by a mixin
+
     async def _load_connectors(self, agent: dict[str, Any] | None) -> list[tuple[Any, Any]]:
         raise NotImplementedError  # provided by a mixin
 
@@ -850,14 +875,18 @@ class SessionManagerBase:
     ) -> tuple[Session, KnowledgeContext] | None:
         raise NotImplementedError  # provided by lifecycle
 
+    def _require_task_return(self, owned: OwnedTaskContext, session_id: str, user_id: str | None) -> None:
+        raise NotImplementedError  # provided by lifecycle
+
     async def _task_return_eligibility(
         self, owned: OwnedTaskContext | None, *, session_id: str, work_id: str | None,
+        on_agent_bound: Callable[[str | None], None] | None = None,
     ) -> tuple[str | None, KnowledgeContext] | ReturnRefused:
         raise NotImplementedError  # provided by lifecycle
 
     async def admit_return(
         self, target: ReturnTarget, *, prepare: Callable[[], Awaitable[ReturnBody | ReturnSkipped]],
-        wait_for_lifecycle: bool = True,
+        wait_for_lifecycle: bool = True, before_submit: Callable[[], None] | None = None,
     ) -> ReturnAdmission:
         raise NotImplementedError  # provided by turns
 
@@ -920,7 +949,9 @@ class SessionManagerBase:
         self._session_owners: dict[int, SessionOwner] = {}
         self._application_manager: ApplicationManager | None = None
         # Serialize archive/restoration without retaining historical sessions.
-        self._session_lifecycle_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+        # A single permit stays reserved while a woken waiter is resuming.
+        # Non-queuing returns must treat that interval as busy too.
+        self._session_lifecycle_locks: weakref.WeakValueDictionary[str, asyncio.BoundedSemaphore] = weakref.WeakValueDictionary()
         # A pending permanent deletion can outlive its original live Session.
         self._session_deletion_preflights: dict[str, asyncio.Event] = {}
         # Serialize planning through allocation of the shared fork parent.
@@ -938,9 +969,11 @@ class SessionManagerBase:
         self._retired_dispatch_generations: frozenset[str] = frozenset()
         # Only browser restoration identities survive their original task.
         self._browser_restorations: dict[str, RestoreOperation] = {}
+        self._restore_counts: Counter[str | None] = Counter()
         self._active_browser_restorations: dict[tuple[str | None, str], str] = {}
         self._restore_previous_writers_retired = False
         self._admission_closed = False
+        self._return_shutdown = asyncio.Event()
         self._input_state: Literal["uninitialized", "initializing", "ready", "failed"] = "uninitialized"
         self._owned_tasks: set[asyncio.Task[Any]] = set()
         # Only external notification waits may be cancelled at shutdown.
@@ -949,12 +982,12 @@ class SessionManagerBase:
         # Resolution owns refresh through provider completion and conditional writeback.
         self._credential_refreshes: dict[tuple[str | None, str], asyncio.Task[HarnessCredential | None]] = {}
         self._credential_refresh_closed = False
-        self._agent_lifecycle_lock = asyncio.Lock()
+        self._agent_lifecycle_lock = asyncio.BoundedSemaphore(1)
         self._agent_restore_lock = asyncio.Lock()
         self._wiki_dispatch_locks: dict[str | None, asyncio.Lock] = {}
         self._closed_agents: set[str] = set()
-        # Pending model previews share revocation without delaying Agent lifecycle changes.
-        self._agent_model_admissions: weakref.WeakValueDictionary[str | None, asyncio.Event] = weakref.WeakValueDictionary()
+        # Model previews and independent returns observe the same Agent seal.
+        self._agent_admissions: weakref.WeakValueDictionary[str | None, asyncio.Event] = weakref.WeakValueDictionary()
         self._agent_operations: dict[str | None, set[asyncio.Future[None]]] = {}
         self._agent_lifecycle_tasks: dict[str, tuple[Literal["archive", "restore", "delete"],
                                                     asyncio.Task[dict[str, Any]], str | None]] = {}
@@ -986,7 +1019,7 @@ class SessionManagerBase:
         """Settle the original operation before projecting a restored session."""
 
         def require_directory() -> None:
-            require_rewind_worktree(session.working_dir, session.fork_metadata)
+            require_rewind_worktree(session.working_dir, session.rewind_binding)
 
         try:
             metadata = await self._retry_rewind_restore(lambda: db.settle_bound_archive_restore(
@@ -1013,6 +1046,7 @@ class SessionManagerBase:
             raise RuntimeError("SessionManager initialization is already in progress")
         self._input_state = "initializing"
         self._admission_closed = False
+        self._return_shutdown = asyncio.Event()
         self.completion_storage_admission = DatabaseLockAdmission()
         self._git_writer_scope = git_writer_scope
         try:
@@ -1064,12 +1098,12 @@ class SessionManagerBase:
             # must never query a runner that still owns an earlier database.
             self._schedule_runner = None
             self._archived_deletions.clear()
-        self._agent_lifecycle_lock = asyncio.Lock()
+        self._agent_lifecycle_lock = asyncio.BoundedSemaphore(1)
         self._agent_restore_lock = asyncio.Lock()
         self._closed_agents.clear()
-        for admission in self._agent_model_admissions.values():
+        for admission in self._agent_admissions.values():
             admission.set()
-        self._agent_model_admissions.clear()
+        self._agent_admissions.clear()
         self._wiki_dispatch_locks.clear()
         self._agent_operations.clear()
         self._agent_lifecycle_tasks.clear()
@@ -1078,6 +1112,7 @@ class SessionManagerBase:
         self.db = db
         self._dispatch_generation = uuid.uuid4().hex
         self._browser_restorations.clear()
+        self._restore_counts.clear()
         self._active_browser_restorations.clear()
         self._restore_previous_writers_retired = previous_writers_retired
         self._retired_dispatch_generations = frozenset()
@@ -1092,8 +1127,8 @@ class SessionManagerBase:
         # `drain_turns`). Registered here rather than in the lifespan so a test
         # that builds its own manager gets it too — which is where the hang it
         # prevents actually showed up.
-        db.add_close_hook(self.close_session_owners)
-        db.add_close_hook(self.drain_turns)
+        db.add_drain_hook(self.close_session_owners)
+        db.add_drain_hook(self.drain_turns_until)
         db.add_close_hook(self.drain_credential_refreshes)
         self._recovered_copy_deliveries.clear()
         # Resolve incomplete forks before registering executable sessions.
@@ -1101,7 +1136,7 @@ class SessionManagerBase:
         rows = await db.load_sessions()
         for row in rows:
             session = _session_from_row(row)
-            if session.fork_status in {"initializing", "reverting"}:
+            if session.fork_status not in {None, "ready"}:
                 self.sessions.pop(session.id, None)
                 continue
             if session.context_state is not None:
@@ -1119,16 +1154,16 @@ class SessionManagerBase:
             except ApplicationDeleting:
                 session._admission_closed = True
             session.restore_message_state(*await db.message_sequence_state(session.id))
-            if session.fork_status == "ready" and session.fork_metadata:
+            if session.fork_status == "ready" and (session.fork_metadata or session.rewind_binding):
                 try:
-                    metadata = json.loads(session.fork_metadata)
+                    metadata = json.loads(row["fork_metadata"] or "{}")
                 except json.JSONDecodeError:
                     metadata = None
                 if isinstance(metadata, dict):
                     marker = rewind_restore_marker(metadata)
                     try:
                         if marker is None:
-                            require_rewind_worktree(session.working_dir, session.fork_metadata)
+                            require_rewind_worktree(session.working_dir, session.rewind_binding)
                         elif session._admission_closed:
                             # Application deletion will settle this before publication.
                             self.sessions.pop(session.id, None)
@@ -1136,10 +1171,10 @@ class SessionManagerBase:
                         else:
                             settled = await self._settle_rewind_restore(db, session, marker)
                             try:
-                                require_rewind_worktree(session.working_dir, settled)
+                                require_rewind_worktree(session.working_dir, session.rewind_binding)
                             except WorktreeChanged:
                                 await self._retry_rewind_restore(
-                                    partial(db.rearchive_confirmed_bound_restore, session.id, settled),
+                                    partial(db.rearchive_confirmed_bound_restore, session.id, settled, session.rewind_binding),
                                 )
                                 raise
                             session.fork_metadata = settled
@@ -1230,10 +1265,13 @@ class SessionManagerBase:
             caller = asyncio.current_task()
             cancellations = caller.cancelling() if caller is not None else 0
             try:
+                # A callback may retain or edit nested fields. Keep both the
+                # original publication and later subscribers independent.
+                payload = deepcopy(message)
                 if browser:
-                    await cb(message, warning_source=warning_source)
+                    await cb(payload, warning_source=warning_source)
                 else:
-                    await cb(message)
+                    await cb(payload)
             except (asyncio.CancelledError, Exception) as error:
                 # A subscriber's cancellation is a delivery fact. A new cancel
                 # of the task invoking this bus still belongs to its original

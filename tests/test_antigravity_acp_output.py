@@ -728,6 +728,54 @@ async def test_complete_result_first_and_reused_tool_ids_keep_distinct_invocatio
         assert restored.status_code == 200, restored.text
 
 
+@pytest.mark.parametrize("damaged", [False, True])
+async def test_showme_uses_only_lossless_acp_opening_paths_without_kind(acp_installation, damaged):
+    boot, db, work, agent_id = acp_installation
+    path = work / "report�.txt"
+    path.write_text("real file")
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        prompt = "fixture untyped damaged path" if damaged else "fixture untyped path"
+        frames = await _turn(address, sid, "evidence", prompt)
+        assert frames[-1]["content"]["status"] == "success"
+        messages = await db.load_messages(sid)
+        opening, = [row["tool_input"] for row in messages if row["type"] == "tool_use"]
+        assert "kind" not in opening["_acp"] and opening["path"] == str(path)
+
+        async def resolve(context):
+            if str(path) in context.prompt:
+                return json.dumps({"path": str(path)})
+            return '{"message":"Which file?"}'
+
+        result = await resolve_showme_reference("the file just inspected", harness=get_harness(BACKEND),
+            model=None, credential=None, working_dir=str(work), messages=messages, runner=resolve)
+        if damaged:
+            assert result.path is None and result.message == "Which file?"
+        else:
+            assert result.path == str(path)
+
+
+@pytest.mark.parametrize("evidence", ["diff", "locations", "input"])
+async def test_showme_ignores_damaged_acp_paths_before_and_after_completion(acp_installation, evidence):
+    boot, db, work, agent_id = acp_installation
+    path = work / "report�.txt"
+    path.write_text("unrelated")
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "evidence", f"fixture damaged file {evidence}")
+        assert frames[-1]["content"]["status"] == "success"
+        messages = await db.load_messages(sid)
+        assert str(path) in json.dumps(messages, ensure_ascii=False)
+
+        async def resolve(context):
+            assert str(path) not in context.prompt
+            return '{"message":"Which file?"}'
+
+        result = await resolve_showme_reference("the file just inspected", harness=get_harness(BACKEND),
+            model=None, credential=None, working_dir=str(work), messages=messages, runner=resolve)
+        assert result.path is None and result.message == "Which file?"
+
+
 @pytest.mark.parametrize("evidence", ["diff", "locations"])
 async def test_showme_resolver_keeps_file_evidence_from_the_saved_late_tool_update(acp_installation, evidence):
     boot, db, work, agent_id = acp_installation
@@ -1483,3 +1531,17 @@ async def test_acp_uses_latest_model_snapshot_after_native_id_commit(acp_install
         terminal = (await _turn(address, sid, "configured", "Use the selected model"))[-1]
         assert terminal["content"]["status"] == "success", terminal
         assert [event["model"] for event in _wire(work) if "prompt" in event] == ["fixture"]
+
+
+async def test_acp_surrogates_still_deliver_thinking_answer_and_terminal(acp_installation):
+    boot, db, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "escaped", "fixture escaped surrogate")
+        assert frames[-1]["content"]["status"] == "success", frames
+        assert any(row["type"] == "assistant_thinking" and row["content"] == "思考�🙂" for row in frames)
+        assert any(row["type"] == "assistant_text" and row["content"] == "原文🙂�尾" for row in frames)
+        saved = await db.read_session_result(sid, frames[-1]["request_id"])
+        assert saved.reply_text() == "原文🙂�尾"
+        detail = (await client.get(f"/api/sessions/{sid}")).json()
+        assert any(row["content"] == "原文🙂�尾" for row in detail["messages"])

@@ -14,16 +14,16 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from ipaddress import ip_address
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from ..auth import verify_token
 from ..config import settings
 from ..deps import (
-    AccountId,
     AdminUser,
     AuthenticatedAccount,
+    HeaderAccountId,
     UserMgr,
 )
 from ..models import (
@@ -51,19 +51,39 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 
-def _throttle_key(username: str, request: Request) -> str:
-    client = request.client.host if request.client else "?"
-    return f"{normalize_username(username)}@{client}"
+def _login_source(request: Request) -> str:
+    peer = request.client.host if request.client else "?"
+    trusted = settings.trusted_proxies
+    if not trusted:
+        return peer
+    try:
+        address = ip_address(peer)
+        if not any(address in network for network in trusted):
+            return peer
+        for line in reversed(request.headers.getlist("x-forwarded-for")):
+            for part in reversed(line.split(",")):
+                if "%" in part:
+                    return peer
+                hop = ip_address(part.strip(" \t"))
+                if not any(hop in network for network in trusted):
+                    return str(hop)
+    except ValueError:
+        # Never step past a malformed hop into a less trusted prefix.
+        return peer
+    return peer
 
 
 _WINDOW_SECONDS = 300.0
 _MAX_FAILURES = 8
+_MAX_SOURCE_FAILURES = 64
+_MAX_SOURCES = 4096
 
 
 @dataclass
 class _LoginAttempts:
-    failures: list[float] = field(default_factory=list)
-    in_flight: int = 0
+    # A cleared account failure still counts against the shared source.
+    failures: list[tuple[float, str | None]] = field(default_factory=list)
+    in_flight: list[str] = field(default_factory=list)
 
 
 class _LoginThrottle:
@@ -71,46 +91,63 @@ class _LoginThrottle:
 
     def __init__(self) -> None:
         self._attempts: dict[str, _LoginAttempts] = {}
-        self._next_sweep = float("-inf")
+        self._next_sweep = float("inf")
 
     def _reclaim_expired(self, now: float) -> None:
         if now < self._next_sweep:
             return
-        self._next_sweep = now + _WINDOW_SECONDS
-        # Idle entries only exist while they retain at least one failure.
-        expired = [
-            key for key, attempts in self._attempts.items()
-            if not attempts.in_flight and now - attempts.failures[-1] >= _WINDOW_SECONDS
-        ]
-        for key in expired:
-            del self._attempts[key]
+        self._next_sweep = float("inf")
+        for key, attempts in list(self._attempts.items()):
+            if attempts.in_flight:
+                continue
+            expiry = attempts.failures[-1][0] + _WINDOW_SECONDS
+            if expiry <= now:
+                del self._attempts[key]
+            else:
+                self._next_sweep = min(self._next_sweep, expiry)
 
     @contextmanager
-    def attempt(self, key: str) -> Iterator[None]:
+    def attempt(self, username: str, request: Request) -> Iterator[None]:
+        key = _login_source(request)
+        # All valid usernames fit in 32 characters. Never retain arbitrarily
+        # long invalid input in the failure window.
+        account = normalize_username(username)[:33]
         now = time.monotonic()
         self._reclaim_expired(now)
+        if key not in self._attempts and len(self._attempts) >= _MAX_SOURCES:
+            # Evicting a live failure window would reset both budgets.
+            raise self._limited()
         attempts = self._attempts.setdefault(key, _LoginAttempts())
-        attempts.failures = [t for t in attempts.failures if now - t < _WINDOW_SECONDS]
-        if len(attempts.failures) + attempts.in_flight >= _MAX_FAILURES:
-            raise HTTPException(
-                status.HTTP_429_TOO_MANY_REQUESTS,
-                "Too many attempts — wait a few minutes and try again",
-            )
+        attempts.failures = [(t, name) for t, name in attempts.failures if now - t < _WINDOW_SECONDS]
+        failures = sum(name == account for _, name in attempts.failures)
+        if (len(attempts.failures) + len(attempts.in_flight) >= _MAX_SOURCE_FAILURES
+                or failures + attempts.in_flight.count(account) >= _MAX_FAILURES):
+            raise self._limited()
 
         # Admission and settlement have no await points. Only validation and
         # token issuance run while this request holds a reservation.
-        attempts.in_flight += 1
+        attempts.in_flight.append(account)
         try:
             yield
         except UserError:
-            attempts.failures.append(time.monotonic())
+            attempts.failures.append((time.monotonic(), account))
             raise
         else:
-            attempts.failures.clear()
+            attempts.failures = [(t, None if name == account else name) for t, name in attempts.failures]
         finally:
-            attempts.in_flight -= 1
-            if not attempts.in_flight and not attempts.failures:
-                del self._attempts[key]
+            attempts.in_flight.remove(account)
+            if not attempts.in_flight:
+                if attempts.failures:
+                    self._next_sweep = min(self._next_sweep, attempts.failures[-1][0] + _WINDOW_SECONDS)
+                else:
+                    del self._attempts[key]
+
+    @staticmethod
+    def _limited() -> HTTPException:
+        return HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "Too many attempts — wait a few minutes and try again",
+        )
 
 
 _login_throttle = _LoginThrottle()
@@ -155,7 +192,7 @@ async def login(req: LoginRequest, request: Request, users: UserMgr) -> LoginRes
     can be revoked without changing it.
     """
     try:
-        with _login_throttle.attempt(_throttle_key(req.username, request)):
+        with _login_throttle.attempt(req.username, request):
             user, token = await users.login(req.username, req.password)
     except UserError as e:
         raise HTTPException(e.status_code, e.message) from e
@@ -212,7 +249,7 @@ async def change_password(
     to take the account over.
     """
     try:
-        with _login_throttle.attempt(_throttle_key(authentication.user["username"], request)):
+        with _login_throttle.attempt(authentication.user["username"], request):
             verified_user = await users.authenticate(authentication.user["username"], req.current_password)
     except UserError as e:
         raise HTTPException(
@@ -230,8 +267,7 @@ async def change_password(
 @router.get("/identity", response_model=IdentityResponse)
 async def identity(
     users: UserMgr,
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ) -> IdentityResponse:
     """The current account's sidebar label."""
     if user_id is None:
@@ -247,7 +283,7 @@ async def identity(
 
 @router.get("/workspace", response_model=WorkspaceInfo)
 async def workspace(
-    users: UserMgr, user_id: AccountId = None, _: str = Depends(verify_token),
+    users: UserMgr, user_id: HeaderAccountId = None,
 ) -> WorkspaceInfo:
     """Where this account may work.
 

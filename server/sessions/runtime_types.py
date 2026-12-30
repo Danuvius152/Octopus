@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -244,6 +245,12 @@ class _Attempt:
         return self.result is None or self.result.is_error
 
     @property
+    def native_interrupted(self) -> bool:
+        """Only the bound root status or its terminal result can prove interruption."""
+        return (self.backend.native_terminal_status == "interrupted"
+                or (self.result is not None and self.result.error_code == "native_turn_interrupted"))
+
+    @property
     def failure_code(self) -> str | None:
         return (self.result.error_code if self.result else None) or self.error_code
 
@@ -339,6 +346,16 @@ class PreviousWriterUnconfirmed(ValueError):
 
 class SessionAdmissionBusy(ValueError):
     """A lifecycle reservation refused input before it could take effect."""
+
+
+class TicketReturnPending(SessionAdmissionBusy):
+    """The same ticket may accept its return once current inputs settle."""
+
+    def __init__(self, message: str, changed: asyncio.Event, *, since: float, settled: asyncio.Future[float]) -> None:
+        super().__init__(message)
+        self.changed = changed
+        self.since = since
+        self.settled = settled
 
 
 class SessionAdmissionClosed(ValueError):

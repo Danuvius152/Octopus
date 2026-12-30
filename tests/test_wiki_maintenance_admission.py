@@ -16,6 +16,7 @@ from server.wiki import maintenance_admission, maintenance_selections
 from server.wiki.jobs import worker
 from server.wiki.store import WikiError
 from server.wiki.tasks import tasks
+from tests import wiki_api
 from tests.test_wiki_maintenance_selections import FILES, select, submission
 from tests.test_wiki_maintenance_state import client as client
 from tests.test_wiki_maintenance_state import entry, prepare
@@ -85,6 +86,26 @@ async def test_authority_lost_after_preparation_is_rechecked_before_accepting(cl
                                      json=submission(selection, selection["items"][0]))
         assert response.status_code == 403, response.text
         assert ledger_counts(jobs.store) == (0, 0, 0)
+
+
+async def test_closed_task_cannot_finish_admission_even_with_a_live_scope(client, tmp_path, monkeypatch):
+    _, _, jobs = await prepare(client, tmp_path, FILES)
+    async with entry(client) as (headers, _):
+        selected = await select(client, headers=headers, limit=1)
+        body = submission(selected, selected["items"][0])
+        scope = mcp_identity.verify(headers["Authorization"].removeprefix("Bearer "))
+        before = ledger_counts(jobs.store)
+        entered, release = wiki_api.hold_wiki_sql(monkeypatch, lambda sql: sql.startswith("INSERT INTO jobs"))
+        pending = asyncio.create_task(client.post("/api/wiki/maintain", headers=headers, json=body))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            tasks.close(scope.wiki_task_id)
+            assert mcp_identity.scope_is_live(scope)
+        finally:
+            release.set()
+            result = await asyncio.wait_for(pending, 5)
+        assert result.status_code == 403, result.text
+        assert ledger_counts(jobs.store) == before
 
 
 @pytest.mark.parametrize("selected", [False, True])

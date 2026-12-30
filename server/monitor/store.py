@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import time
 from collections import deque
@@ -143,6 +144,7 @@ CREATE TABLE IF NOT EXISTS request_outcomes (
     UNIQUE(session_id, request_id)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_outcomes_time ON request_outcomes(completed_at);
+CREATE INDEX IF NOT EXISTS idx_outcomes_failure_time ON request_outcomes(completed_at) WHERE outcome='failure';
 """
 
 
@@ -236,6 +238,27 @@ class MetricsSnapshot:
     available_from: float
 
 
+def _retention_seconds(days: int) -> int:
+    if type(days) is not int or days <= 0:
+        raise ValueError("Metrics retention must be a positive number of days")
+    return days * 86400
+
+
+class _InvalidBoundary(ValueError):
+    """Only invalid clock boundaries may suspend pruning without aborting the transaction."""
+
+
+async def _boundaries(conn: aiosqlite.Connection, now: float) -> tuple[float | None, float | None]:
+    rows = await conn.execute_fetchall("SELECT enabled_at, pruned_before FROM store_meta")
+    if not rows:
+        return None, None
+    (enabled, pruned), = rows
+    for name, value in (("enabled_at", enabled), ("pruned_before", pruned)):
+        if value is not None and (not math.isfinite(value) or value > now):
+            raise _InvalidBoundary(f"Invalid metrics {name}={value} at {now}")
+    return enabled, pruned
+
+
 @asynccontextmanager
 async def read_snapshot(path: str | Path, retention_days: int) -> AsyncIterator[MetricsSnapshot]:
     """One committed WAL snapshot, including the last successful retention sweep.
@@ -243,6 +266,7 @@ async def read_snapshot(path: str | Path, retention_days: int) -> AsyncIterator[
     Filter at the connection boundary so that every aggregation, including
     legacy reports, respects a shorter retention period before the next sweep.
     """
+    retention = _retention_seconds(retention_days)
     uri = Path(path).expanduser().absolute().as_uri() + "?mode=ro"
     async with aiosqlite.connect(uri, uri=True) as conn:
         await conn.execute("BEGIN")
@@ -250,14 +274,12 @@ async def read_snapshot(path: str | Path, retention_days: int) -> AsyncIterator[
             "SELECT name FROM sqlite_schema WHERE type='table'"
         )}
         now = time.time()
-        cutoff = now - retention_days * 86400
+        cutoff = now - retention
         enabled = None
         if "store_meta" in tables:
-            metadata = await conn.execute_fetchall("SELECT enabled_at, pruned_before FROM store_meta")
-            if metadata:
-                (enabled, pruned), = metadata
-                if pruned is not None:
-                    cutoff = max(cutoff, pruned)
+            enabled, pruned = await _boundaries(conn, now)
+            if pruned is not None:
+                cutoff = max(cutoff, pruned)
         for table, timestamp in _TIMESTAMPS.items():
             if table in tables:
                 # SQLite views cannot bind parameters. Only fixed identifiers
@@ -305,7 +327,7 @@ class MetricsStore:
 
     def __init__(self, db_path: str, retention_days: int = 30) -> None:
         self._db_path = db_path
-        self._retention_days = retention_days
+        self._retention_seconds = _retention_seconds(retention_days)
         self._events: deque[Record] = deque(maxlen=_QUEUE_MAX)
         self._samples: deque[Sample] = deque(maxlen=_QUEUE_MAX)
         self._conn: aiosqlite.Connection | None = None
@@ -354,7 +376,7 @@ class MetricsStore:
     # ------------------------------------------------------------------ lifecycle
 
     async def initialize(self) -> None:
-        """Commit the schema and first coverage marker only with a successful startup sweep."""
+        """Commit schema and coverage even when clock skew suspends the startup sweep."""
         async with self._lock:
             self._conn = conn = await aiosqlite.connect(Path(self._db_path).expanduser())
             try:
@@ -538,7 +560,13 @@ class MetricsStore:
         return removed
 
     async def _prune_locked(self, conn: aiosqlite.Connection) -> int:
-        cutoff = time.time() - self._retention_days * 86400
+        now = time.time()
+        try:
+            await _boundaries(conn, now)
+        except _InvalidBoundary as error:
+            logger.warning("Skipping metrics pruning: %s", error)
+            return 0
+        cutoff = now - self._retention_seconds
         await conn.execute(
             "UPDATE store_meta SET pruned_before=? WHERE pruned_before IS NULL OR pruned_before < ?",
             (cutoff, cutoff),

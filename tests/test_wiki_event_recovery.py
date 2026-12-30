@@ -3,8 +3,10 @@
 import gc
 import json
 import sqlite3
+import threading
 import uuid
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -108,6 +110,71 @@ def test_rolled_back_deletion_survives_last_store_release(vault, monkeypatch, sy
     assert any(ref["doc"] == original["id"] and ref["status"] == "missing" for ref in current_consumer["metadata"]["source_refs"])
     assert path.read_bytes() == replacement_raw
     assert (root / consumer["path"]).read_bytes() == consumer_raw
+
+
+@pytest.mark.parametrize("method,late,retry", [
+    ("synchronize", "move", "reopen"),
+    ("refresh", "delete", "online"),
+    ("synchronize", "delete", "ack_failure"),
+])
+def test_ack_only_consumes_the_committed_prefix(vault, monkeypatch, method, late, retry):
+    root, open_store = vault
+    store = open_store(create=True)
+    path, original = original_note(store)
+    destination = root / "Library/moved.md"
+    ready = threading.Barrier(2, timeout=5)
+    ack = store.acknowledge_changes
+
+    def after_commit():
+        ready.wait()
+        ready.wait()
+        if retry == "ack_failure":
+            raise OSError("lost ack")
+        ack()
+
+    def state():
+        with store.connect() as db:
+            return tuple(db.execute("SELECT received_seq,applied_seq FROM filesystem_state").fetchone())
+
+    start, applied = state()
+    assert start == applied
+    path.write_text("# Updated\nSearchable prefixword after edit.\n")
+    with monkeypatch.context() as patch, ThreadPoolExecutor(1) as pool:
+        patch.setattr(store, "acknowledge_changes", after_commit)
+        running = pool.submit(getattr(store, method))
+        ready.wait()
+        try:
+            assert state() == (start + 1, start + 1)
+            if late == "move":
+                path.rename(destination)
+            else:
+                path.unlink()
+            store.events.collect_recovery()
+            assert state() == (start + 2, start + 1)
+        finally:
+            ready.wait()
+        if retry == "ack_failure":
+            with pytest.raises(WikiError, match="lost ack"):
+                running.result(timeout=5)
+        else:
+            running.result(timeout=5)
+    with store.connect() as db:
+        assert db.execute("SELECT path FROM documents WHERE id=?", (original["id"],)).fetchone()[0] == original["path"]
+        assert [tuple(row) for row in db.execute(
+            "SELECT status,payload<>'' FROM filesystem_inbox WHERE seq>? ORDER BY seq", (start,)
+        )] == [("applied", retry == "ack_failure"), ("pending", True)]
+    if retry == "reopen":
+        store.close()
+        store = open_store()
+    store.synchronize()
+    assert state() == (start + 2, start + 2)
+    hits = store.search("prefixword")["items"]
+    if late == "move":
+        assert store.read(original["id"])["path"] == "Library/moved.md"
+        assert [(hit["id"], hit["path"]) for hit in hits] == [(original["id"], "Library/moved.md")]
+    else:
+        assert not hits
+        assert_retired(store, original)
 
 
 @pytest.mark.parametrize("recovery", ["synchronize", "reopen"])

@@ -21,6 +21,8 @@ from ..codex_identity import login_identity
 from ..config import settings
 from ._agy_mcp_config import file_revision
 from .antigravity_execution import HOST_LOGIN_MATERIAL, HOST_SETTINGS, project_settings
+from .path_observation import PathObservation
+from .rpc_frames import valid_method, valid_response
 from .spawn import which_with_fallback
 
 type Provider = Literal["codex", "antigravity-cli"]
@@ -71,18 +73,51 @@ class CodexAccount:
     account_id: bytes
 
 
+def _login_revision(path: Path) -> Revision:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or (path.name == "auth.json" and info.st_nlink != 1):
+        raise Unverified
+    return file_revision(info)
+
+
+def _config_revision(path: Path) -> Revision | None:
+    try:
+        return _login_revision(path)
+    except FileNotFoundError:
+        return None
+
+
+def _read_file(path: Path, version: Revision) -> bytes:
+    if version[2] > LIMIT:
+        raise Unverified
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or file_revision(info) != version:
+            raise Unverified
+        raw = source.read(LIMIT + 1)
+        if len(raw) != version[2] or file_revision(os.fstat(source.fileno())) != version:
+            raise Unverified
+    if _login_revision(path) != version:
+        raise Unverified
+    return raw
+
+
 @lru_cache(maxsize=128)
 def file_login(path: Path, version: Revision) -> tuple[bytes, CodexAccount] | None:
     # Only digests survive a GET. Verify the object read, not just its pathname.
-    with path.open("rb") as source:
-        raw = source.read(LIMIT + 1)
-        if len(raw) > LIMIT or file_revision(os.fstat(source.fileno())) != version:
-            raise Unverified
+    raw = _read_file(path, version)
     record = json.loads(raw)
-    if record.get("auth_mode") == "apikey" or record.get("OPENAI_API_KEY"):
+    if not isinstance(record, dict):
+        raise Unverified
+    key = record.get("OPENAI_API_KEY")
+    if key is not None and not isinstance(key, str):
+        raise Unverified
+    if record.get("auth_mode") == "apikey" or key:
         return None
     identity = login_identity(raw)
-    if not identity or not all(field.strip() for field in identity) or not record["tokens"].get("access_token"):
+    tokens = record.get("tokens")
+    token = tokens.get("access_token") if isinstance(tokens, dict) else None
+    if not identity or not all(field.strip() for field in identity) or not isinstance(token, str) or not token.strip():
         raise Unverified
     _, account, user, plan = identity
     return digest(*identity), CodexAccount(digest(user, plan), digest(account))
@@ -92,8 +127,16 @@ def file_login(path: Path, version: Revision) -> tuple[bytes, CodexAccount] | No
 def file_storage(path: Path, version: Revision) -> bool:
     if version[2] > LIMIT:
         return False
-    config = tomllib.loads(path.read_text())
-    profile = config.get("profiles", {}).get(config.get("profile"), {})
+    config = tomllib.loads(_read_file(path, version).decode("utf-8"))
+    profiles = config.get("profiles", {})
+    profile_name = config.get("profile")
+    if not isinstance(profiles, dict) or any(not isinstance(p, dict) for p in profiles.values()):
+        raise Unverified
+    if profile_name is not None and (
+        not isinstance(profile_name, str) or not profile_name.strip() or profile_name not in profiles
+    ):
+        raise Unverified
+    profile = profiles[profile_name] if profile_name is not None else {}
     return all(layer.get("cli_auth_credentials_store", "file") == "file" for layer in (config, profile))
 
 
@@ -143,7 +186,34 @@ def environment() -> dict[str, str]:
     return {**env, "HOME": str(Path.home()), "PATH": os.environ.get("PATH", ""), "LANG": "C.UTF-8"}
 
 
-def resolve(backend: Provider, explicit: Path | None = None) -> Login | None:
+def _codex_home(explicit: Path | None, paths: PathObservation) -> Path:
+    home = explicit or Path(os.getenv("CODEX_HOME") or Path.home() / ".codex")
+    if not home.is_absolute():
+        raise Unverified
+    # Never reclassify an owner's directory as a shared host login.
+    managed = Path(settings.codex_home_dir).expanduser()
+    paths.watch(managed.absolute())
+    paths.watch(home / "config.toml")
+    paths.watch(home / "auth.json")
+    managed = managed.resolve()
+    home = home.resolve(strict=True)
+    if explicit is None and home.is_relative_to(managed):
+        raise Unverified
+    if explicit is not None and home != managed / explicit.name:
+        raise Unverified
+    return home
+
+
+def _agy_evidence(home: Path, binary: str) -> tuple[object, ...]:
+    if any(optional(p) for p in project_settings(Path("/"), Path("/"))):
+        raise Unverified
+    material = revision(home / HOST_LOGIN_MATERIAL)
+    if not material[2]:
+        raise Unverified
+    return (revision(Path(binary)), material, *(optional(home / name) for name in HOST_SETTINGS))
+
+
+def resolve(backend: Provider, explicit: Path | None, paths: PathObservation) -> Login | None:
     """None means API-key login. Other missing or ambiguous evidence fails closed."""
     from .antigravity import ordinary_binary as agy_binary
     from .codex_app_server import ordinary_binary as codex_binary
@@ -155,46 +225,32 @@ def resolve(backend: Provider, explicit: Path | None = None) -> Login | None:
                 raise Unverified
             if os.getenv("CODEX_API_KEY") or os.getenv("OPENAI_API_KEY"):
                 return None
-        home = explicit or Path(os.getenv("CODEX_HOME") or Path.home() / ".codex")
-        if not home.is_absolute():
-            raise Unverified
-        # A service accidentally launched inside a managed credential must
-        # never reclassify that owner's directory as a shared host login.
-        managed = Path(settings.codex_home_dir).expanduser().resolve()
-        # Bind the evidence, exit guard and child environment to one directory.
-        # A later authorization must resolve the configured path independently.
-        home = home.resolve(strict=True)
-        if explicit is None and home.is_relative_to(managed):
-            raise Unverified
-        if explicit is not None and home != managed / explicit.name:
-            raise Unverified
+        home = _codex_home(explicit, paths)
         config = home / "config.toml"
-        if (version := optional(config)) and not file_storage(config, version):
+        version = _config_revision(config)
+        if version and not file_storage(config, version):
             raise Unverified
         auth = home / "auth.json"
         # The same file cannot belong to two independently authorized homes.
         # Check every lookup, including cache hits and the final spawn check.
-        info = auth.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise Unverified
-        identity = file_login(auth, file_revision(info))
+        identity = file_login(auth, _login_revision(auth))
         if identity is None:
             return None
         binary = which_with_fallback(codex_binary())
         if not binary:
             raise Unverified
+        paths.watch(Path(binary))
         return Login(backend, binary, home, env, (revision(Path(binary)), version, identity[0]), identity[1])
     home = Path.home()
     binary = which_with_fallback(agy_binary())
-    if not binary or any(optional(p) for p in project_settings(Path("/"), Path("/"))):
+    if not binary:
         raise Unverified
-    material = revision(home / HOST_LOGIN_MATERIAL)
-    if not material[2]:
-        raise Unverified
-    return Login(backend, binary, home, env, (
-        revision(Path(binary)), material,
-        *(optional(home / name) for name in HOST_SETTINGS),
-    ))
+    paths.watch(Path(binary))
+    for path in project_settings(Path("/"), Path("/")):
+        paths.watch(path)
+    for name in (*HOST_SETTINGS, HOST_LOGIN_MATERIAL):
+        paths.watch(home / name)
+    return Login(backend, binary, home, env, _agy_evidence(home, binary))
 
 
 def label(text: object, fallback: str) -> str:
@@ -216,15 +272,18 @@ async def codex_read(proc: asyncio.subprocess.Process, expected: CodexAccount | 
             if remaining < 0:
                 raise ValueError
             frame = json.loads(line)
+            if not isinstance(frame, dict):
+                raise ValueError
             # Notifications have no comparable sampling sequence, even on this connection.
             if "method" in frame:
+                if "id" in frame or not valid_method(frame):
+                    raise ValueError
                 continue
             if type(frame.get("id")) is not int or frame["id"] != index or "error" in frame:
                 raise ValueError
-            result = frame.get("result")
-            if not isinstance(result, dict):
+            if not valid_response(frame):
                 raise Unverified
-            return result
+            return frame["result"]
         raise ValueError
 
     await request(1, "initialize", {"clientInfo": {"name": "octopus_quota", "version": "1"}})
@@ -256,31 +315,52 @@ async def codex_read(proc: asyncio.subprocess.Process, expected: CodexAccount | 
     if not isinstance(key, str) or digest(key) != expected.account_id:
         raise Unverified
     check_routing(data)
+    pools = data.get("rateLimitsByLimitId")
+    # An identity conflict in any pool precludes displaying stale numbers,
+    # even when an earlier window or another usage field is malformed.
+    for pool in (data.get("rateLimits"), *(pools.values() if isinstance(pools, dict) else ())):
+        if isinstance(pool, dict) and pool.get("planType") not in (None, plan):
+            raise Unverified
     allowed = data.get("ordinaryUsageAllowed")
     if allowed is not None and type(allowed) is not bool:
         raise ValueError
-    pools = data.get("rateLimitsByLimitId")
     if pools is None:
-        pools = {"codex": data["rateLimits"]}
+        pools = {"codex": data.get("rateLimits")}
+    elif "rateLimits" in data:
+        # The compatibility pool is not an additional displayed balance.
+        _codex_windows({"codex": data["rateLimits"]}, key, user)
+    if not isinstance(pools, dict) or any(not isinstance(k, str) or not k.strip() for k in pools):
+        raise ValueError
+    return Reading(received, _codex_windows(pools, key, user), allowed)
+
+
+def _codex_windows(pools: dict[str, Any], key: str, user: str) -> list[QuotaWindow]:
     windows: list[QuotaWindow] = []
     for i, pool in enumerate(pools.values(), 1):
-        if pool.get("planType") not in (None, plan):
-            raise Unverified
+        if not isinstance(pool, dict):
+            raise ValueError
+        spend, reached = pool.get("spendControlReached"), pool.get("rateLimitReachedType")
+        if (spend is not None and type(spend) is not bool
+                or reached is not None and (not isinstance(reached, str) or not reached.strip())
+                or any(pool.get(k) is not None and not isinstance(pool[k], str) for k in ("limitName", "limitId"))):
+            raise ValueError
         name = label(pool.get("limitName"), "Codex" if len(pools) == 1 else f"Pool {i}")
         if key in name or user in name:
             name = f"Pool {i}"
-        limited = pool.get("spendControlReached") is True or bool(pool.get("rateLimitReachedType"))
+        limited = spend is True or reached is not None
         before = len(windows)
-        for field in ("primary", "secondary"):
-            window = pool.get(field)
+        for slot in ("primary", "secondary"):
+            window = pool.get(slot)
             if window is None:
                 continue
-            used, minutes, reset = window["usedPercent"], window.get("windowDurationMins"), window.get("resetsAt")
+            if not isinstance(window, dict):
+                raise ValueError
+            used, minutes, reset = window.get("usedPercent"), window.get("windowDurationMins"), window.get("resetsAt")
             if (type(used) is not int or not 0 <= used <= 100
                     or minutes is not None and (type(minutes) is not int or minutes <= 0)
                     or reset is not None and (type(reset) is not int or not 0 <= reset <= 253402300799)):
                 raise ValueError
-            duration = (f"{minutes // 60}h" if minutes % 60 == 0 else f"{minutes}m") if minutes else field
+            duration = (f"{minutes // 60}h" if minutes % 60 == 0 else f"{minutes}m") if minutes else slot
             item = QuotaWindow(pool=name, window=duration, remaining_pct=100-used, reset_at=reset, limited=limited)
             if len(windows) > before and windows[-1].window == duration and windows[-1].reset_at == reset:
                 if windows[-1] != item:
@@ -289,46 +369,59 @@ async def codex_read(proc: asyncio.subprocess.Process, expected: CodexAccount | 
             windows.append(item)
         personal = pool.get("individualLimit")
         # Unlimited caps report a compatibility 100, not a measured balance.
-        if personal is not None and personal["limit"] != "unlimited":
-            remaining_pct, resets_at = personal["remainingPercent"], personal["resetsAt"]
-            if (not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", personal["limit"])
-                    or type(remaining_pct) is not int or not 0 <= remaining_pct <= 100
-                    or type(resets_at) is not int or not 0 <= resets_at <= 253402300799):
+        if personal is not None:
+            if not isinstance(personal, dict) or not isinstance(limit := personal.get("limit"), str):
                 raise ValueError
-            windows.append(QuotaWindow(pool=name, window="Individual limit", remaining_pct=remaining_pct,
-                                       reset_at=resets_at, limited=limited))
+            remaining_pct, resets_at = personal.get("remainingPercent"), personal.get("resetsAt")
+            if (remaining_pct is not None and (type(remaining_pct) is not int or not 0 <= remaining_pct <= 100)
+                    or resets_at is not None and (type(resets_at) is not int or not 0 <= resets_at <= 253402300799)):
+                raise ValueError
+            if limit != "unlimited":
+                if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", limit) or remaining_pct is None or resets_at is None:
+                    raise ValueError
+                windows.append(QuotaWindow(pool=name, window="Individual limit", remaining_pct=remaining_pct,
+                                           reset_at=resets_at, limited=limited))
         if limited and before == len(windows):
             windows.append(QuotaWindow(pool=name, window="", remaining_pct=None, reset_at=None, limited=True))
-    return Reading(received, windows, allowed)
+    return windows
 
 
-def agy_read(data: dict[str, Any], received: float) -> Reading:
-    command = data["command"]
-    if command["name"] != "usage":
+def agy_read(data: object, received: float) -> Reading:
+    command = data.get("command") if isinstance(data, dict) else None
+    if not isinstance(command, dict) or command.get("name") != "usage":
         raise Unverified
     windows: list[QuotaWindow] = []
-    groups = command["data"]["groups"]
+    payload = command.get("data")
+    groups = payload.get("groups") if isinstance(payload, dict) else None
     if not isinstance(groups, list):
         raise ValueError
     for group in groups:
         # The CLI only establishes bucket identity within its group.
         seen: dict[tuple[str, str], QuotaWindow] = {}
-        if not isinstance(group["buckets"], list):
+        if (not isinstance(group, dict) or not isinstance(group.get("buckets"), list)
+                or not isinstance(group.get("name"), str) or not group["name"].strip()):
             raise ValueError
         for bucket in group["buckets"]:
-            window = label(bucket["window"], "")
-            key = bucket["id"], window
-            if not window or not isinstance(key[0], str) or not key[0]:
+            if not isinstance(bucket, dict) or not isinstance(bucket.get("name"), str):
                 raise ValueError
-            fraction = bucket["remaining_fraction"]
-            if type(fraction) not in (float, int) or not 0 <= fraction <= 1:
+            window = label(bucket.get("window"), "")
+            bucket_id = bucket.get("id")
+            if not window or not isinstance(bucket_id, str) or not bucket_id.strip():
+                raise ValueError
+            key = bucket_id, window
+            fraction = bucket.get("remaining_fraction")
+            if (type(fraction) is not float and type(fraction) is not int) or not 0 <= fraction <= 1:
                 raise ValueError
             reset = bucket.get("reset_time")
             if reset is not None:
+                if not isinstance(reset, str):
+                    raise ValueError
                 at = datetime.fromisoformat(reset)
                 if at.tzinfo is None:
                     raise ValueError
                 reset = at.timestamp()
+                if not 0 <= reset < 253402300800:
+                    raise ValueError
             pool = label(group["name"], "AGY")
             name = label(bucket["name"], "")
             if name and name != pool:

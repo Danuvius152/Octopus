@@ -31,6 +31,19 @@ def registries(tmp_path, monkeypatch):
             registry.close()
 
 
+def test_unowned_legacy_registration_is_never_dispatched_as_an_account(registries, tmp_path, monkeypatch):
+    instances, roots = registries
+    registry = instances[0]
+    monkeypatch.setattr(settings, "users_root", str(tmp_path / "users"))
+    legacy = registry.configure(None, roots[0], "legacy")
+    assert registry.configured_users() == []
+    current = registry.configure("owner", roots[1], "current")
+    assert registry.configured_users() == ["owner"]
+    assert registry.states(include_blocked=True) == [("owner", registry.state("owner"))]
+    assert registry.config(None) == legacy and registry.config("owner") == current
+    assert current["vault_id"] != legacy["vault_id"]
+
+
 def test_independent_registry_first_registration_cannot_overwrite_another_root(registries):
     instances, roots = registries
     barrier = threading.Barrier(2)

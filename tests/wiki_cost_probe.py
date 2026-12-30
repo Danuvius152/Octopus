@@ -29,7 +29,8 @@ def source_fingerprint():
     paths = sorted((root / "server").rglob("*.py"))
     paths += sorted((root / "server/wiki/prompts").glob("*.md"))
     paths += [root / name for name in (
-        "tests/wiki_cost_probe.py", "tests/byte_reads.py", "tests/test_wiki_efficiency_matrix.py",
+        "tests/wiki_cost_probe.py", "tests/byte_reads.py", "scripts/wiki_byte_reads.py",
+        "tests/test_wiki_efficiency_matrix.py",
         "tests/conftest.py", "tests/wiki_baseline.py", "tests/test_wiki_phase1_baseline.py",
         "tests/fixtures/wiki-baseline-questions.json", "pyproject.toml",
     )]

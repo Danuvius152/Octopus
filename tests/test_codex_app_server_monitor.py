@@ -675,7 +675,7 @@ async def test_native_retirement_cutoff_includes_a_stalled_supplementary_file_re
     entered, release = threading.Event(), threading.Event()
     held = set()
     read = os.read
-    source = tmp_path / "codex-home" / "sessions" / f"rollout-{ROOT}.jsonl"
+    source = tmp_path / "sessions" / f"rollout-{ROOT}.jsonl"
 
     def hold_source(fd, size):
         if Path(f"/proc/self/fd/{fd}").resolve() == source:

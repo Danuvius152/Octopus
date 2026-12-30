@@ -48,6 +48,7 @@ class NativeRequest:
     params_digest: str | None = None
     abort_observation: Callable[[], None] | None = field(default=None, kw_only=True, repr=False)
     _reply_offered: bool = field(default=False, init=False)
+    _reply_deadline: float | None = field(default=None, init=False)
     _may_have_written: bool = field(default=False, init=False)
     _resolved: bool = field(default=False, init=False)
     _work_cancelled: bool = field(default=False, init=False)

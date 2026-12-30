@@ -27,6 +27,78 @@ def history(tmp_path):
     return WikiHistory(WikiStore(root, tmp_path / "state", str(uuid.uuid4()), create=True))
 
 
+@pytest.mark.parametrize("reader", ["document", "revision", "history", "regular"])
+@pytest.mark.parametrize("swap", ["parent", "leaf", "fifo"])
+def test_opened_wiki_file_must_match_the_checked_path(tmp_path, monkeypatch, reader, swap):
+    from server.wiki.history import _history_bytes
+    from server.wiki.store import (
+        file_revision,
+        read_document_bytes,
+        read_regular_document,
+    )
+
+    directory = tmp_path / "vault"
+    directory.mkdir()
+    target = directory / "note.md"
+    target.write_bytes(b"original")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / target.name).write_bytes(b"foreign")
+    read = {"document": read_document_bytes, "revision": file_revision, "history": _history_bytes,
+            "regular": lambda path: read_regular_document(path, label=path.name)[0]}[reader]
+    assert read(target) == (revision(b"original") if reader == "revision" else b"original")
+    assert target.is_file()
+    target.unlink()
+    if swap == "parent":
+        directory.rmdir()
+        directory.symlink_to(outside, target_is_directory=True)
+    elif swap == "leaf":
+        target.symlink_to(outside / target.name)
+    else:
+        os.mkfifo(target)
+        original = os.open
+
+        def guarded_open(path, flags, *args, **kwargs):
+            assert flags & os.O_NONBLOCK
+            return original(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", guarded_open)
+        monkeypatch.setattr(Path, "open", lambda *_: pytest.fail("Blocking open on FIFO"))
+    with pytest.raises(WikiError):
+        read(target)
+
+
+async def test_application_binding_waits_off_loop_and_rejects_redirected_trash(sapphire, monkeypatch):
+    from server.wiki import app_bridge
+
+    row, history = sapphire
+    root = history.store.root
+    data = root.parent.parent.parent
+    (data / "trash").symlink_to(root, target_is_directory=True)
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+    original = app_bridge.registry.config
+    loop_thread = threading.get_ident()
+
+    def slow(*args, **kwargs):
+        assert threading.get_ident() != loop_thread
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(3)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(app_bridge.registry, "config", slow)
+    request = asyncio.create_task(begin(row, "POST", "delete", {"vault": "obv"}, b'{"path":"note.md"}'))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert app_bridge.registry.drain_blockers()
+    finally:
+        release.set()
+    with pytest.raises(WikiError, match="trash"):
+        await request
+    assert not (history.state / "external-change.json").exists()
+    assert (root / "note.md").read_bytes() == b"original"
+
+
 def test_legacy_same_byte_preparation_cannot_prove_commit(history):
     raw = b"# Article\n\nOriginal evidence.\n"
     saved = history.write("note.md", raw, None, "human", "Create")
@@ -1070,6 +1142,58 @@ def legacy_snapshot(history, files):
     return manifest
 
 
+@pytest.mark.parametrize("operation", ["list", "retired", "restore", "scan"])
+def test_snapshot_and_recovery_refuse_redirected_evidence(history, operation, monkeypatch):
+    from server.wiki.recovery import RecoveryManager
+
+    manifest = legacy_snapshot(history, {"note.md": b"original"})
+    snapshot_id = manifest["id"]
+    path = history.state / "snapshots" / f"{snapshot_id}.json"
+    observe = history.snapshots
+    if operation == "retired":
+        history.retire_snapshot(snapshot_id, "retired")
+        path = history.state / "retired-snapshots" / path.name
+    elif operation == "restore":
+        def observe():
+            return history.restore_snapshot(snapshot_id, ["note.md"], {"note.md": None})
+    elif operation == "scan":
+        path = history.store.path("note.md")
+        path.write_bytes(b"original")
+        assert RecoveryManager._file(history.store.root, "note.md")[0]["revision"] == revision(b"original")
+
+        def observe():
+            return RecoveryManager._file(history.store.root, "note.md")
+
+    foreign = history.state / "foreign"
+    def redirect():
+        path.rename(foreign)
+        path.symlink_to(foreign)
+
+    if operation == "scan":
+        resolve = Path.resolve
+
+        def checked(target, *args, **kwargs):
+            result = resolve(target, *args, **kwargs)
+            if path == target and not foreign.exists():
+                redirect()
+            return result
+
+        original_open = Path.open
+
+        def checked_open(target, *args, **kwargs):
+            if target == path and target.is_symlink():
+                pytest.fail("Recovery tried to read redirected bytes before checking its final stamp")
+            return original_open(target, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", checked_open)
+        monkeypatch.setattr(Path, "resolve", checked)
+    else:
+        redirect()
+    with pytest.raises(WikiError):
+        observe()
+    assert foreign.exists()
+
+
 @pytest.mark.parametrize("current_b,restored_b", [
     (b"current B", b"x" * 129),
     (b"x" * 129, b"restored B"),
@@ -1305,7 +1429,7 @@ def test_gc_and_restore_blob_read_share_the_same_lock(history, monkeypatch):
         threading.Event(),
         threading.Event(),
     )
-    original_open = Path.open
+    original_open = os.open
 
     def paused(path, *args, **kwargs):
         if (
@@ -1316,7 +1440,7 @@ def test_gc_and_restore_blob_read_share_the_same_lock(history, monkeypatch):
             assert release.wait(5)
         return original_open(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "open", paused)
+    monkeypatch.setattr(os, "open", paused)
     errors = []
 
     def restore():

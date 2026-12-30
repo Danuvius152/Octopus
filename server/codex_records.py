@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from typing import Any
+from typing import Any, Literal
 
 
 def _saved_source(metadata: dict[str, Any]) -> dict[str, Any]:
@@ -14,7 +14,7 @@ def _saved_source(metadata: dict[str, Any]) -> dict[str, Any]:
 
 
 def missing_summary_finals(rows: list[dict[str, Any]], *, references: set[int], attempt_id: str,
-                           root: dict[str, Any], expected: dict[str, str]) -> list[str]:
+                           root: dict[str, Any], expected: dict[str, str | None]) -> list[str]:
     """Verify the saved Codex items named by the original root's summary."""
     recorded = {}
     for row in rows:
@@ -25,10 +25,12 @@ def missing_summary_finals(rows: list[dict[str, Any]], *, references: set[int], 
                 and native.get("root_thread_id") == root["thread_id"] and native.get("root_turn_id") == root["turn_id"]
                 and native.get("phase") == "final_answer" and row["type"] == "text" and isinstance(row.get("content"), str)):
             recorded[native.get("item_id")] = hashlib.sha256(row["content"].encode()).hexdigest()
-    return [identifier for identifier, digest in expected.items() if recorded.get(identifier) != digest]
+    return [identifier for identifier, digest in expected.items() if digest is None or recorded.get(identifier) != digest]
 
 
-def recorded_file_change_paths(message: dict[str, Any], *, successful_only: bool = False) -> list[str]:
+def recorded_file_change_paths(
+    message: dict[str, Any], *, purpose: Literal["disclosure", "context", "evidence"],
+) -> list[str]:
     """Read saved native patch facts, including a completion without a start.
 
     The wire payload stays in its original tool record. Consumers never infer
@@ -53,8 +55,8 @@ def recorded_file_change_paths(message: dict[str, Any], *, successful_only: bool
             or (params.get("threadId"), params.get("turnId"), item.get("id"))
             != (native.get("thread_id"), native.get("turn_id"), native.get("item_id"))):
         return []
-    if successful_only and (message.get("type") != "tool_result" or message.get("is_error")
-                            or item.get("status") != "completed"):
+    if purpose == "evidence" and (message.get("type") != "tool_result" or message.get("is_error")
+                                  or item.get("status") != "completed"):
         return []
     changes = item.get("changes")
     if not isinstance(changes, list):
@@ -63,9 +65,12 @@ def recorded_file_change_paths(message: dict[str, Any], *, successful_only: bool
     for change in changes:
         if not isinstance(change, dict):
             continue
-        if isinstance(change.get("path"), str) and change["path"]:
+        if (isinstance(change.get("path"), str) and change["path"]
+                and (purpose == "disclosure" or not change.get("_octopus_lossy_path"))):
             paths.append(change["path"])
         kind = change.get("kind")
-        if isinstance(kind, dict) and kind.get("type") == "update" and isinstance(kind.get("move_path"), str) and kind["move_path"]:
+        if (isinstance(kind, dict) and kind.get("type") == "update"
+                and isinstance(kind.get("move_path"), str) and kind["move_path"]
+                and (purpose == "disclosure" or not kind.get("_octopus_lossy_path"))):
             paths.append(kind["move_path"])
     return paths

@@ -169,6 +169,25 @@ it("keeps the new account on the same token when the previous account's body fin
   expect(useSessionStore.getState()).toMatchObject({ token: "tok-1", identity: newIdentity });
 });
 
+it.each(["localStorage", "IndexedDB"])("retires the current view on 401 if %s is unavailable", async fault => {
+  useSessionStore.getState().setIdentity(memberIdentity);
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 401 })));
+  const cookie = vi.spyOn(document, "cookie", "set");
+  const deny = () => { throw new DOMException("denied", "SecurityError"); };
+  const blocked = fault === "localStorage" ? vi.spyOn(Storage.prototype, "getItem").mockImplementation(deny)
+    : vi.spyOn(indexedDB, "open").mockImplementation(deny);
+  await loadIdentity();
+  expect(useSessionStore.getState()).toMatchObject({ token: "", identity: null });
+  blocked.mockRestore();
+  expect(localStorage.getItem("octopus_token")).toBe("tok-1");
+  window.dispatchEvent(new StorageEvent("storage", { storageArea: localStorage, key: "octopus_token" }));
+  expect(useSessionStore.getState().token).toBe("");
+  localStorage.setItem("octopus_token", "tok-2");
+  window.dispatchEvent(new Event("focus"));
+  expect(useSessionStore.getState().token).toBe("tok-2");
+  expect(cookie).not.toHaveBeenCalled();
+});
+
 it("keeps the new token when the previous token's read returns 401", async () => {
   const reply = deferred<Response>();
   vi.stubGlobal("fetch", vi.fn(() => reply.promise));

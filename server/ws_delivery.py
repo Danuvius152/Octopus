@@ -29,13 +29,14 @@ MAX_PENDING_BYTES = 1024 * 1024
 SEND_TIMEOUT_SECONDS = 10.0
 CLOSE_TIMEOUT_SECONDS = 1.0
 TOKEN_ACTIVITY_INTERVAL_SECONDS = 60.0
+BUSY_INTERVAL_SECONDS = 10.0
 _connections: set[SocketDelivery] = set()
 
 
 @dataclass(frozen=True)
 class _Frame:
     text: str
-    size: int
+    size: int  # Bytes charged to the business queue, zero for an internal signal.
     session_id: str | None
     warning_revision: tuple[str, int] | None
     warning_source: DispatchClearance | None
@@ -52,6 +53,9 @@ class SocketDelivery:
         self.token = token
         self.principal = principal
         self._queue: deque[_Frame] = deque()
+        self._signal: _Frame | None = None
+        self._handling = False
+        self._busy_timer: asyncio.TimerHandle | None = None
         self._pending_frames = 0
         self._pending_bytes = 0
         self._wake = asyncio.Event()
@@ -111,14 +115,41 @@ class SocketDelivery:
         self._pending_bytes += size
         self._wake.set()
 
+    def _offer_signal(self, message: dict) -> None:
+        # One fixed-size slot outside business capacity, drained after receipts.
+        # Only the newest probe can still have a live observer in this tab.
+        self._signal = _Frame(encode_browser_event(message), 0, None, None, None, False, None)
+        self._wake.set()
+
+    def pong(self, probe_id: int) -> None:
+        if not self._closing:
+            self._offer_signal({"type": "pong", "probe_id": probe_id})
+
+    def _report_busy(self) -> None:
+        # The serial reader cannot see a ping behind a long command. Give the
+        # writer a chance to report that wait even without account broadcasts.
+        self._busy_timer = None
+        if self._closing or not self._handling:
+            return
+        if self._signal is None and not self._pending_frames:
+            self._offer_signal({"type": "reader_busy"})
+        self._busy_timer = asyncio.get_running_loop().call_later(BUSY_INTERVAL_SECONDS, self._report_busy)
+
+    def _clear_pending(self) -> None:
+        if self._busy_timer is not None:
+            self._busy_timer.cancel()
+            self._busy_timer = None
+        self._signal = None
+        self._queue.clear()
+        self._pending_frames = self._pending_bytes = 0
+
     def request_close(self, code: int = 1000, reason: str = "") -> None:
         if self._closing:
             return
         self._closing = True
         self._close_code, self._close_reason = code, reason
         self.manager.remove_broadcast(self.key)
-        self._queue.clear()
-        self._pending_frames = self._pending_bytes = 0
+        self._clear_pending()
         self._wake.set()
         self.closed.set()
         if (self._writer_started and self._writer is not None
@@ -176,13 +207,18 @@ class SocketDelivery:
 
     async def receive(self) -> str | None:
         """Wake the receiver when its writer fails, even if ASGI is still waiting."""
+        self._handling = False
         receive = asyncio.create_task(self.ws.receive_text())
         closing = asyncio.create_task(self.closed.wait())
         try:
             done, _ = await asyncio.wait({receive, closing}, return_when=asyncio.FIRST_COMPLETED)
             if closing in done:
                 return None
-            return receive.result()
+            raw = receive.result()
+            self._handling = True
+            if self._busy_timer is None:
+                self._busy_timer = asyncio.get_running_loop().call_later(BUSY_INTERVAL_SECONDS, self._report_busy)
+            return raw
         finally:
             for task in (receive, closing):
                 if not task.done():
@@ -199,8 +235,13 @@ class SocketDelivery:
         try:
             while not self._closing:
                 await self._wake.wait()
-                while self._queue and not self._closing:
-                    frame = self._queue.popleft()
+                while not self._closing:
+                    if self._queue:
+                        frame = self._queue.popleft()
+                    elif self._signal is not None:
+                        frame, self._signal = self._signal, None
+                    else:
+                        break
                     decision = await self._delivery_decision(frame)
                     if decision == "close":
                         return
@@ -208,7 +249,7 @@ class SocketDelivery:
                         await asyncio.wait_for(self.ws.send_text(text), SEND_TIMEOUT_SECONDS)
                     # request_close owns the complete reset when it interrupts
                     # an in-flight operation. Otherwise this frame releases once.
-                    if not self._closing:
+                    if not self._closing and frame.size:
                         self._pending_frames -= 1
                         self._pending_bytes -= frame.size
                 self._wake.clear()
@@ -225,8 +266,7 @@ class SocketDelivery:
             # This coroutine is the sole sender, including its close frame.
             self._closing = True
             self.manager.remove_broadcast(self.key)
-            self._queue.clear()
-            self._pending_frames = self._pending_bytes = 0
+            self._clear_pending()
             self.closed.set()
             try:
                 await asyncio.wait_for(

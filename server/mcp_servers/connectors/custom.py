@@ -29,6 +29,7 @@ from server.mcp_servers.connectors._shared import (  # noqa: E402
     ConnectorTokenError,
     ResourceDecodeError,
     logical_resource,
+    prepare_json,
     request_failure,
     request_with_retry,
     response_failure,
@@ -88,6 +89,7 @@ async def _request(
     """Prepare, execute and decode one custom resource before recording it."""
     try:
         _validate_path(path)
+        payload = prepare_json(body)
     except ValueError as validation_error:
         return f"Error: {validation_error}"
     with logical_resource(ctx) as result:
@@ -113,7 +115,7 @@ async def _request(
         check = f"Check the original operation's result at {url} using this provider's read tools or interface."
         r, failure = await request_with_retry(
             method, url, retry_safe=retry_safe, operation=operation, check=check,
-            headers=headers, params=query, json=body,
+            headers=headers, params=query, payload=payload,
         )
         if failure:
             result.error_code = failure.code

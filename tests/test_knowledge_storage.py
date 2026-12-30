@@ -119,6 +119,40 @@ async def test_record_request_idempotency_conflict_and_sequence_index(database):
     assert any("messages_unique_sequence" in str(row) for row in plan)
 
 
+@pytest.mark.parametrize(("stored", "identity"), [
+    (r'"req\u002d1"', "req-1"),
+    ('[1, 2]', "[1,2]"),
+    ('{"a": 1}', '{"a":1}'),
+])
+async def test_retry_rejects_another_sequence_with_equivalent_imported_identity(database, stored, identity):
+    message = dict(session_id="parent", seq=0, role="user", type="text", content="original",
+                   request_id=identity, tool_input={"request_context": {**REQUEST_CONTEXT, "request_id": identity}})
+    await database.record_request(**message)
+    await database.append_message("parent", 1, "user", "text", content="imported")
+    async with database.transaction() as tx:
+        await tx.execute("UPDATE messages SET tool_input=? WHERE session_id='parent' AND seq=1",
+                         ('{"request_context":{"request_id":' + stored + '}}',))
+    with pytest.raises(ValueError, match="conflict"):
+        await database.record_request(**message)
+    with pytest.raises(ValueError, match="conflict"):
+        await database.record_request(**{**message, "seq": 2})
+    assert [m["content"] for m in await database.load_messages("parent")] == ["original", "imported"]
+
+
+async def test_request_filter_keeps_sqlite_json_boundaries(database):
+    request = dict(session_id="parent", role="user", type="text", content="new",
+                   request_id="request-one", tool_input={"request_context": REQUEST_CONTEXT})
+    for seq, raw in enumerate((
+        '{"request_context":{"request_id":"request-one"',
+        '{"request_context":{"request_id":"request-one-more"}}',
+        '{"unrelated":"request-one"}',
+    )):
+        await database.append_message("parent", seq, "user", "text")
+        async with database.transaction() as tx:
+            await tx.execute("UPDATE messages SET tool_input=? WHERE session_id='parent' AND seq=?", (raw, seq))
+    await database.record_request(**request, seq=3)
+
+
 @pytest.mark.parametrize("change", ["sequence", "identity", "knowledge", "content", "role"])
 async def test_request_retry_never_reuses_a_different_input(database, change):
     message = {

@@ -151,6 +151,35 @@ async def test_two_question_answers_keep_native_ids_and_saved_original_request(n
     assert run.retirement_state == "proven" and len(starts) == 1
 
 
+@pytest.mark.parametrize("choice", [0, 1, 2])
+async def test_native_options_keep_distinct_wire_labels_after_display_replacement(native_runtime, tmp_path, choice):
+    manager, database, session, *_ = native_runtime
+    await start_output(native_runtime)
+    request = question_request("choices")
+    request["params"]["questions"][0]["id"] = "q\ud800"
+    labels = ["East\ud800", "East\udfff", "East�"]
+    request["params"]["questions"][0]["options"] = [{"label": label} for label in labels]
+    inject(tmp_path, request)
+    await until(lambda: manager.get_pending_questions(session.id))
+    question, = manager.get_pending_questions(session.id)
+    shown = [option["label"] for option in question.questions[0]["options"]]
+    assert len(set(shown)) == 3 and shown[2] == labels[2]
+    assert all("East�" in label for label in shown)
+    assert await manager.answer_question(session.id, question.question_id, [{"selected": [shown[choice]]}],
+                                         source=AnswerSource("account", user_id=session.user_id))
+    await until(lambda: any(frame.get("id") == "choices" for frame in wire_frames(tmp_path)))
+    reply, = [frame for frame in wire_frames(tmp_path) if frame.get("id") == "choices"]
+    assert reply["result"]["answers"]["q\ud800"]["answers"] == [labels[choice]]
+    inject(tmp_path, terminal())
+    await wait_dispatch_idle(manager, session.id)
+    rows = await database.load_messages(session.id)
+    opened, = [row for row in rows if row["type"] == "question_request"]
+    json.dumps(opened["tool_input"], ensure_ascii=False).encode()
+    saved, = [row for row in rows if row["type"] == "question_answer"]
+    answer, = saved["tool_input"]["question_resolution"]["answers"]
+    assert answer["selected"] == [{"option_index": choice, "label": shown[choice]}]
+
+
 async def test_original_question_answer_uses_server_namespace_and_saved_source(native_runtime, tmp_path):
     manager, database, session, mode, _, events = native_runtime
     mode[0] = "control_question"
@@ -790,7 +819,8 @@ async def test_output_overflow_retires_before_presentation_and_never_reports_suc
         tail = [] if child_terminal == "causes_overflow" else [item("exact-native-thread", "turn-1", "item-6", "part-6")]
         if child_terminal in {"causes_overflow", "after_overflow"}:
             tail.append(child_end())
-        inject(tmp_path, *tail, terminal())
+        root_status = "interrupted" if child_terminal == "interrupted_before" else "completed"
+        inject(tmp_path, *tail, terminal(root_status))
         await until(lambda: run.retirement_state == "proven")
         assert run._stream_failure.error_code == "native_output_overflow"
         assert not any(event.get("terminal") for event in events)
@@ -800,6 +830,8 @@ async def test_output_overflow_retires_before_presentation_and_never_reports_suc
     await wait_dispatch_idle(manager, session.id)
     result = await database.read_session_result(session.id, receipt["request_id"])
     assert result.outcome.status == "failed"
+    assert result.outcome.native_status == root_status
+    assert not any(result.outcome.recovery.values())
     rows = [row["content"] for row in await database.load_messages(session.id) if row["type"] == "text" and row["role"] == "assistant"]
     assert rows[1:] == [f"part-{index}" for index in range(len(rows) - 1)]
     cards = [row for row in await database.load_messages(session.id) if row["type"] == "native_subagent"]
@@ -1159,3 +1191,39 @@ async def test_mcp_owner_question_also_closes_at_native_terminal_behind_presenta
         assert not await manager.answer_question(session.id, question, [{"text": "late"}])
     finally:
         release.set()
+
+
+async def test_question_dispatch_delay_spends_the_original_reply_budget(native_runtime, tmp_path, monkeypatch):
+    manager, _, session, *_ = native_runtime
+    await start_output(native_runtime)
+    inject(tmp_path, question_request("scheduled"))
+    await until(lambda: manager.get_pending_questions(session.id))
+    question, = manager.get_pending_questions(session.id)
+    run = session._run.backend
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    with monkeypatch.context() as patch:
+        run.reply_question(question.native_ref, [{"text": "too late"}])
+        # Simulate a stalled loop before the reply task can first execute.
+        patch.setattr(loop, "time", lambda: clock() + .6)
+        await asyncio.sleep(0)
+    await until(lambda: not run._question_replies)
+    assert run.protocol_issues.get("native_response_failed_not_written") == 1
+    assert not any(row.get("id") == "scheduled" for row in wire_frames(tmp_path))
+
+
+async def test_question_drain_timeout_closes_even_retirement_writes(native_runtime, tmp_path, monkeypatch):
+    manager, _, session, *_ = native_runtime
+    await start_output(native_runtime)
+    inject(tmp_path, question_request("blocked-reply"))
+    await until(lambda: manager.get_pending_questions(session.id))
+    question, = manager.get_pending_questions(session.id)
+    run = session._run.backend
+    stdin = run._process.stdin
+    monkeypatch.setattr(stdin, "drain", asyncio.Event().wait)
+    run.reply_question(question.native_ref, [{"text": "human"}])
+    await until(lambda: run.admission_closed_at is not None and stdin.is_closing())
+    await wait_dispatch_idle(manager, session.id)
+    wire = wire_frames(tmp_path)
+    assert wire[-1].get("id") == "blocked-reply"
+    assert sum(row.get("id") == "blocked-reply" for row in wire) == 1

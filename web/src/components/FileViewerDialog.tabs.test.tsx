@@ -107,7 +107,7 @@ function imageRead(documents: Record<string, string>) {
     revoke,
     imageBody() {
       const bytes = files.body("diagram.png");
-      return () => act(async () => bytes.resolve(new Response(new Blob(["image"], { type: "image/png" }))));
+      return () => act(async () => bytes.resolve(new Response("image", { headers: { "Content-Type": "image/png" } })));
     },
   };
 }
@@ -945,7 +945,7 @@ describe("text file tabs", () => {
     });
     expect(screen.queryByText("Original snapshot")).not.toBeInTheDocument();
     expect(screen.getByRole("alert")).toHaveTextContent(message);
-    expect(screen.queryByRole("link", { name: "Download file" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Download file" })).not.toBeInTheDocument();
     const retry = files.body("a.md");
     if (status) {
       expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();

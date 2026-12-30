@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, TypedDict
 
 ACP_FILE_KINDS = ("edit", "delete", "move")
+ACP_PATH_ARGUMENTS = ("Path", "path", "file_path")
 ACP_READ_ONLY_KINDS = ("read", "search", "think")
 ACP_SUBAGENT_TOOL_NAMES = ("run_subagent", "invoke_subagent")
 ACP_COMMAND_TOOLS = ("run_command", "command_status")
@@ -235,19 +236,27 @@ def recorded_acp_tool_metadata(message: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
-def recorded_acp_file_paths(message: dict[str, Any], *, include_reads: bool = False) -> list[str]:
+def recorded_acp_file_paths(message: dict[str, Any], *, for_context: bool = False) -> list[str]:
     """Expose ACP path claims for disclosure and optional read context."""
     fields = recorded_acp_tool_metadata(message)
     kind = fields.get("kind")
-    if kind not in ACP_FILE_KINDS and not (include_reads and kind == "read"):
+    if for_context and fields.get("ambiguous_paths"):
         return []
-    locations, diffs = acp_file_path_groups(fields)
-    observed = fields.get("observed_paths")
-    paths = [path for path in observed if isinstance(path, str) and path] if isinstance(observed, list) else []
-    paths.extend(path for path in (*locations, *diffs) if path is not None)
+    paths: list[str] = []
+    if kind in ACP_FILE_KINDS or (for_context and kind == "read"):
+        locations, diffs = acp_file_path_groups(fields)
+        observed = fields.get("observed_paths")
+        if isinstance(observed, list):
+            paths.extend(path for path in observed if isinstance(path, str) and path)
+        paths.extend(path for path in (*locations, *diffs) if path is not None)
+    elif not for_context:
+        return []
+    # An opening can provide a location hint before the tool declares its kind.
     if not paths and message.get("type") == "tool_use":
         raw = message["tool_input"]
-        paths.extend(raw[key] for key in ("Path", "path", "file_path")
+        if for_context and raw.get("_octopus_lossy_path"):
+            return []
+        paths.extend(raw[key] for key in ACP_PATH_ARGUMENTS
                      if isinstance(raw.get(key), str) and raw[key])
     return list(dict.fromkeys(paths))
 

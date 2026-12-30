@@ -9,8 +9,8 @@ from server.agent_manager import AgentManager
 from server.db.base import DatabaseBusy
 from server.delegations import DelegationError
 from server.mcp_identity import close_work, work_is_open
-from server.sessions.runtime_types import SessionOwnerUnavailable
-from server.sessions.submission import SubmissionReceipt
+from server.sessions.runtime_types import SessionMailboxFull, SessionOwnerUnavailable
+from server.sessions.submission import ReturnRefused, SubmissionReceipt
 from tests.session_runtime import fail_destination_owner
 from tests.test_delegation_restart_security import wait_live_scope
 from tests.test_delegation_work import work_runtime as work_runtime
@@ -83,7 +83,89 @@ async def test_question_material_is_prepared_before_archived_parent_wakes(work_r
     assert starts.empty()
 
 
-async def test_question_closed_during_real_parent_archive_never_starts_an_answer(work_runtime, monkeypatch):
+@pytest.mark.parametrize("stop", ["cancel", "cancel-in-prepare", "delete"])
+async def test_question_stops_before_retirement_finishes(work_runtime, monkeypatch, stop):
+    manager, delegations, parent, starts = work_runtime
+    monkeypatch.setattr("server.delegations.delegation_manager", delegations)
+    rec = await delegations.start_delegation(
+        parent_session_id=parent.id, agent_name="Worker", request="held while asking",
+    )
+    await asyncio.wait_for(starts.get(), 3)
+    reached, sealed, release, recorded = (asyncio.Event() for _ in range(4))
+    submit, retain = manager.start_message, manager.retain_result_notice
+    save, retire = manager.db.compare_and_set_delegation_state, delegations.retire_session
+    restore = manager._restore_task_return
+    attempts = []
+
+    async def pause_restore(*args, **kwargs):
+        if kwargs["session_id"] == parent.id:
+            reached.set()
+            await sealed.wait()
+        return await restore(*args, **kwargs)
+
+    async def capacity(sid, prompt, **kwargs):
+        if kwargs.get("delivery_id", "").startswith("agent-question:"):
+            attempts.append(kwargs["delivery_id"])
+            if stop == "cancel-in-prepare":
+                reached.set()
+                await sealed.wait()
+            elif len(attempts) == 1:
+                reached.set()
+                raise SessionMailboxFull("No capacity")
+        return await submit(sid, prompt, **kwargs)
+
+    async def notice(sid, delivery_id, content):
+        result = await retain(sid, delivery_id, content)
+        if result and delivery_id.startswith("agent-question:") and "Automatic return stopped" in content:
+            recorded.set()
+        return result
+
+    async def pause_cancel(sid, expected, snapshot, **kwargs):
+        if sid == rec.delegation_id and json.loads(snapshot)["state"] == "cancelled":
+            sealed.set()
+            await release.wait()
+        return await save(sid, expected, snapshot, **kwargs)
+
+    async def pause_delete(sid, **kwargs):
+        if sid == parent.id:
+            assert manager.session_deleting(sid)
+            async with manager._session_lifecycle_lock(sid):
+                sealed.set()
+                await release.wait()
+        return await retire(sid, **kwargs)
+
+    monkeypatch.setattr(manager, "start_message", capacity)
+    monkeypatch.setattr(manager, "retain_result_notice", notice)
+    if stop != "delete":
+        monkeypatch.setattr(manager.db, "compare_and_set_delegation_state", pause_cancel)
+    else:
+        monkeypatch.setattr(manager, "_restore_task_return", pause_restore)
+        monkeypatch.setattr(delegations, "retire_session", pause_delete)
+    question_id = await manager.create_pending_question(rec.delegation_id, [{"question": "Original question"}])
+    await asyncio.wait_for(reached.wait(), 3)
+    operation = (delegations.cancel_delegation(rec.delegation_id, work_id=rec.work_id)
+                 if stop != "delete" else manager.delete_session(parent.id))
+    retiring = asyncio.create_task(operation)
+    try:
+        await asyncio.wait_for(sealed.wait(), 3)
+        assert not work_is_open(rec.work_id)
+        await asyncio.wait_for(recorded.wait(), .7)
+    finally:
+        release.set()
+        await asyncio.wait_for(retiring, 5)
+    await delegations.confirm_recording()
+    if stop != "delete":
+        assert attempts == [f"agent-question:{rec.work_id}:{question_id}"]
+        assert await manager.source_receipt("delegation", attempts[0], session_id=parent.id) is None
+        assert rec.state == "cancelled"
+        assert rec.to_public_dict()["terminal_disposition"] == "accepted"
+    else:
+        assert not attempts
+        assert await manager.db.get_session_binding(parent.id) is None
+
+
+@pytest.mark.parametrize("stop", ["answered", "delete-rollback", "shutdown", "close-admission"])
+async def test_question_closed_during_real_parent_archive_never_starts_an_answer(work_runtime, monkeypatch, stop):
     manager, delegations, parent, starts = work_runtime
     rec = await delegations.start_delegation(
         parent_session_id=parent.id, agent_name="Worker", request="held while asking",
@@ -91,6 +173,17 @@ async def test_question_closed_during_real_parent_archive_never_starts_an_answer
     await asyncio.wait_for(starts.get(), 3)
     retiring, release_archive = asyncio.Event(), asyncio.Event()
     retire = manager._retire_application_history
+    refused = asyncio.Event()
+    admit = manager.admit_return
+
+    async def observe(target, **kwargs):
+        result = await admit(target, **kwargs)
+        if target.delivery_id.startswith("agent-question:") and isinstance(result, ReturnRefused):
+            assert result.reason == "busy"
+            refused.set()
+        return result
+
+    monkeypatch.setattr(manager, "admit_return", observe)
 
     async def hold_retirement(session):
         if session.id == parent.id:
@@ -103,22 +196,31 @@ async def test_question_closed_during_real_parent_archive_never_starts_an_answer
     try:
         await asyncio.wait_for(retiring.wait(), 3)
         question_id = await manager.create_pending_question(rec.delegation_id, [{"question": "Original question"}])
-        lock = manager._session_lifecycle_lock(parent.id)
-        async with asyncio.timeout(3):
-            while not lock._waiters:
-                await asyncio.sleep(.001)
-        await manager.close_pending_question(rec.delegation_id, question_id)
+        await asyncio.wait_for(refused.wait(), 1)
+        async with asyncio.timeout(.7):
+            if stop == "answered":
+                await manager.close_pending_question(rec.delegation_id, question_id)
+            elif stop == "delete-rollback":
+                with pytest.raises(OSError, match="delete failed"):
+                    async with delegations.seal_question_parent_observations(parent.id):
+                        raise OSError("delete failed")
+            elif stop == "close-admission":
+                manager.close_admission()
+            else:
+                delegations.begin_shutdown()
+            await delegations.confirm_recording()
         release_archive.set()
         await asyncio.wait_for(archive, 3)
-        await asyncio.wait_for(delegations.confirm_recording(), 3)
+        if stop != "answered":
+            messages = await manager.db.load_messages(rec.delegation_id)
+            notice, = [row for row in messages if row["type"] == "delivery_notice"]
+            assert "Automatic return stopped" in notice["content"] and question_id in notice["content"]
+            assert await manager.answer_question(rec.delegation_id, question_id, [{"text": "Manual answer"}])
         original = await manager.source_receipt(
             "delegation", f"agent-question:{rec.work_id}:{question_id}", session_id=parent.id,
         )
-        assert original is not None and original[1].accepted
-        assert manager.dispatch_snapshot(parent.id)["paused"]
-        await manager.resume_dispatch(parent.id)
-        completion = await asyncio.wait_for(original[1].wait(), 3)
-        assert completion.state == "expired" and completion.reason == "expired"
+        assert original is None
+        assert manager.get_session(parent.id) is None
         assert starts.empty() and rec.state == "running"
         assert not manager.has_pending_question(rec.delegation_id, question_id)
     finally:

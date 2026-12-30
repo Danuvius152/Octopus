@@ -13,6 +13,7 @@ def main() -> int:
     args = parser.parse_args()
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from server.config import settings
+    from server.db.schema import UnsupportedMainStorage
     from server.service_installation import (
         InstallationError,
         legacy_shells,
@@ -28,7 +29,7 @@ def main() -> int:
         print(json.dumps({"passed": not remaining, "unused_legacy_directories": remaining,
                           "removed": [str(path) for path in removed]}))
         return int(bool(remaining))
-    except (InstallationError, OSError) as error:
+    except (InstallationError, UnsupportedMainStorage, OSError) as error:
         print(json.dumps({"passed": False, "error": str(error)}))
         return 1
 

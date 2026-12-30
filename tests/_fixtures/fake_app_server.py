@@ -57,7 +57,7 @@ read_frames = runpy.run_path(str(Path(__file__).with_name("jsonl_frames.py")))["
 
 history = root / "native-history.jsonl"
 metrics_enabled = (root / "native-metrics-enabled").exists()
-metrics_root = root / "codex-home" / "sessions"
+metrics_root = root / "sessions"
 if metrics_enabled:
     metrics_root.mkdir(parents=True, exist_ok=True)
     history = metrics_root / "rollout-exact-native-thread.jsonl"

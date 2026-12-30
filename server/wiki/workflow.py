@@ -84,7 +84,7 @@ class PolicyView:
 def view(task: WikiTask | None, *, mode: str = "read") -> PolicyView:
     """Re-evaluate the original task and assignment; never reuse a past card."""
     root = (task.active_task or task) if task else None
-    live = root is not None and any(current is root for current in list(tasks.active.values()))
+    live = root is not None and any(current is root for current in tasks.running())
     mode = task.mode if task else mode
     config = None
     if task:
@@ -170,20 +170,26 @@ def view(task: WikiTask | None, *, mode: str = "read") -> PolicyView:
     return PolicyView(card, frozenset(names), available, bundle["access"])
 
 
-def instructions(mode: str, task_id: str | None = None, *, permitted: Callable[[str], bool] | None = None) -> str:
+def launch_route(mode: str, task_id: str | None) -> tuple[str, frozenset[str]]:
+    """Only prompt inputs survive assembly. Tool calls always use a fresh view."""
+    current = view(tasks.lookup(task_id), mode=mode)
+    return current.card["actor_role"], current.tools
+
+
+def instructions(mode: str, task_id: str | None = None, *, permitted: Callable[[str], bool] | None = None,
+                 prepared: tuple[str, frozenset[str]] | None = None) -> str:
     """Route this turn by the existing policy; guides and authority remain live."""
     if permitted is not None and not permitted("load_guide"):
         return "本轮无法加载 Wiki 操作指南。需要 Wiki 时，请说明缺少的权限。"
-    current = view(tasks.active.get(task_id) if task_id is not None else None, mode=mode)
-    role = current.card["actor_role"]
+    role, tools = prepared or launch_route(mode, task_id)
     route = {
         "worker": "当前角色 worker：框架已分派维护，先加载 worker 指南。",
         "submitter": "当前角色 submitter：包括普通 Weber 会话；提交或重试维护先加载 entry，实际维护交给框架 worker。",
         "ended_worker": "当前角色 ended_worker：维护分派已结束，仅可查询；按需加载 query。",
         "query": "当前角色 query：按需加载 query，仅查询，不提交维护。",
     }[role]
-    allowed = set(filter(permitted, current.tools)) if permitted else current.tools
-    if allowed != current.tools:
+    allowed = set(filter(permitted, tools)) if permitted else tools
+    if allowed != tools:
         actions = "、".join(sorted(allowed - QUERY_TOOLS))
         if role == "submitter":
             route = (f"当前角色 submitter，使用 {actions} 前先加载 entry，实际维护交给框架 worker。"
@@ -197,4 +203,4 @@ def instructions(mode: str, task_id: str | None = None, *, permitted: Callable[[
 
 
 def load_guide(module: GuideModule, task_id: str | None) -> str:
-    return view(tasks.active.get(task_id) if task_id is not None else None).load(module)
+    return view(tasks.lookup(task_id)).load(module)

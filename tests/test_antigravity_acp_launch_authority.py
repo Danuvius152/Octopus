@@ -845,9 +845,16 @@ async def test_acp_uncertain_opening_is_not_recoverable_after_retirement_or_rest
         return write(stream, data)
 
     async with boot(mcp=False) as (client, _):
-        sid = await _conversation(client, work, agent_id)
+        parent = await _conversation(client, work, agent_id)
     # A fork whose first turn still needs its installed-input proof.
-    await db.update_session_field(sid, fork_needs_replay=True)
+    sid = "replay-copy"
+    binding = await db.get_session_binding(parent)
+    await db.create_fork_session(
+        fork_id=sid, name="Copy", working_dir=str(work), created_at="time", parent_id=parent,
+        backend=BACKEND, agent_id=agent_id, user_id=binding["user_id"], credential_id=None,
+        resume_id=None, fork_after_seq=-1,
+    )
+    await db.finish_full_copy_fork(sid, None, True, require_current_directory=lambda: None)
     monkeypatch.setattr(db, "record_native_input", record_with_failure)
     monkeypatch.setattr(db, "record_input_history", observe_history)
     if failure == "partial_write":

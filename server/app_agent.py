@@ -38,16 +38,24 @@ from typing import TYPE_CHECKING, Any
 from .agent_configuration import AgentConfigurationError
 from .aio import complete_cleanup
 from .applications import data_dir_for
+from .db.base import DatabaseBusy
 from .runtime_record_reads import RuntimeRecordError
 from .runtime_records import CodexAnswerSource, VersionedFinalAnswerRef
 from .session_results import LiveReply, committed_result
-from .sessions.runtime_types import SessionAdmissionClosed
+from .sessions.runtime_types import (
+    QuotaExceeded,
+    SessionAdmissionBusy,
+    SessionAdmissionClosed,
+    SessionMailboxFull,
+    SessionOwnerUnavailable,
+)
 
 if TYPE_CHECKING:
     from .applications import ApplicationManager
     from .database import Database
     from .session_manager import SessionManager
     from .sessions.base import Session
+    from .sessions.submission import SubmissionReceipt
 
 logger = logging.getLogger(__name__)
 
@@ -245,15 +253,27 @@ class AppAgentManager:
         if self.session_mgr is not None:
             self.session_mgr.remove_broadcast(_BUS_KEY)
         for turn in list(self._turns.values()):
-            if not turn.done.is_set():
-                self._fail_turn(turn, "The service is shutting down")
-            self._release_turn(turn)
+            self._end_response(turn, "The service is shutting down")
+
+    async def confirm_shutdown(self) -> None:
+        """After Session drain, join response callbacks before storage closes."""
+        self.shutdown()
+        observers = [turn.observer for turn in self._turns.values() if turn.observer is not None]
+        if observers:
+            await asyncio.gather(*observers, return_exceptions=True)
+        if self.drain_blockers():
+            pending = ", ".join(turn.request_id for turn in self._turns.values())
+            raise RuntimeError(f"Application agent admission or execution unconfirmed: {pending}")
+
+    def _end_response(self, turn: _Turn, reason: str) -> None:
+        if not turn.done.is_set():
+            self._fail_turn(turn, reason)
+        if turn.observer is not None:
+            turn.observer.cancel()
 
     def _release_turn(self, turn: _Turn) -> None:
         if self._turns.get(turn.session_id) is turn:
             self._turns.pop(turn.session_id)
-        if turn.observer is not None and turn.observer is not asyncio.current_task():
-            turn.observer.cancel()
 
     @staticmethod
     def _request_recovery(turn: _Turn, code: str) -> dict[str, Any]:
@@ -282,7 +302,7 @@ class AppAgentManager:
         turn.emit({"type": "error", "message": message, **(self._request_recovery(turn, code) if code else {})})
         turn.done.set()
 
-    async def _observe_completion(self, turn: _Turn, receipt) -> None:
+    async def _observe_completion(self, turn: _Turn, receipt: SubmissionReceipt) -> None:
         completion = await receipt.wait()
         if turn.done.is_set():
             pass  # A response error does not retire the original execution.
@@ -303,9 +323,12 @@ class AppAgentManager:
         # retires. Response completion alone must not release the app's slot.
         if receipt.execution is not None:
             await receipt.execution.wait_driver()
+
+    def _retire_observed_turn(self, turn: _Turn, receipt: SubmissionReceipt) -> None:
+        if receipt.request_id == turn.request_id and receipt.driver_retirement_confirmed:
+            self._release_turn(turn)
         else:
-            await self._require_session_mgr().await_session_execution(turn.session_id)
-        self._release_turn(turn)
+            logger.error("App driver retirement unconfirmed session=%s request=%s", turn.session_id, turn.request_id)
 
     # ------------------------------------------------------------- read-side
 
@@ -399,9 +422,7 @@ class AppAgentManager:
         mgr = self._require_session_mgr()
         await mgr.delete_session(conversation_id)
         if turn := self._turns.get(conversation_id):
-            if not turn.done.is_set():
-                self._fail_turn(turn, "The conversation was deleted")
-            self._release_turn(turn)
+            self._end_response(turn, "The conversation was deleted")
 
     async def delete_conversations_for_app(self, app_id: str) -> int:
         """Called when an application is deleted — its threads go with it.
@@ -417,9 +438,7 @@ class AppAgentManager:
             for sid in victims:
                 await mgr.delete_session(sid)
                 if turn := self._turns.get(sid):
-                    if not turn.done.is_set():
-                        self._fail_turn(turn, "The conversation was deleted")
-                    self._release_turn(turn)
+                    self._end_response(turn, "The conversation was deleted")
         return len(victims)
 
     # ------------------------------------------------------------ write-side
@@ -587,12 +606,16 @@ class AppAgentManager:
                 )
                 if not receipt.accepted:
                     raise AppAgentError("This conversation is closed to new turns", status_code=409)
-            except (SplitWikiCommand, AppAgentError, AgentConfigurationError, SessionAdmissionClosed):
+            except (SplitWikiCommand, AppAgentError, AgentConfigurationError, SessionAdmissionClosed,
+                    SessionAdmissionBusy, SessionMailboxFull, QuotaExceeded, DatabaseBusy) as error:
                 # Keep the turn reserved until its Owner has serialized the
                 # empty-session proof with any competing chat submission.
                 if first_turn:
-                    await mgr.delete_session(session.id, expected_session=session,
-                                             only_empty_application=app_id, only_empty_origin="app")
+                    await self._discard_empty_conversation(mgr, session, app_id)
+                if isinstance(error, QuotaExceeded):
+                    raise AppAgentError(str(error), status_code=429) from error
+                if isinstance(error, (SessionAdmissionBusy, SessionAdmissionClosed, SessionMailboxFull, DatabaseBusy)):
+                    raise AppAgentError(str(error), status_code=409) from error
                 raise
             # Register observation before a cancelled HTTP waiter can leave.
             observer = asyncio.create_task(
@@ -601,13 +624,20 @@ class AppAgentManager:
             )
 
             def _observe_done(done: asyncio.Task[None]) -> None:
-                if done.cancelled():
-                    return
-                if (error := done.exception()) is not None:
+                if not done.cancelled() and (error := done.exception()) is not None:
                     logger.error(
                         "App reply observer failed app=%s session=%s request=%s",
                         turn.app_id, turn.session_id, turn.request_id, exc_info=error,
                     )
+                # A task cancelled before its first step never enters a finally.
+                # Keep the original driver as the only retirement authority.
+                if receipt.execution is not None and receipt.execution.driver_state == "pending":
+                    receipt.execution.on_driver_done(lambda: self._retire_observed_turn(turn, receipt))
+                else:
+                    self._retire_observed_turn(turn, receipt)
+                if not turn.done.is_set():
+                    self._fail_turn(turn, "Could not confirm the reply. Check the original request.",
+                                    code="reply_observation_failed")
 
             observer.add_done_callback(_observe_done)
             turn.observer = observer
@@ -624,6 +654,13 @@ class AppAgentManager:
                 raise AppAgentError(str(exc), status_code=422) from exc
             if isinstance(exc, AgentConfigurationError):
                 raise AppAgentError(str(exc), status_code=409) from exc
+            if isinstance(exc, SessionOwnerUnavailable):
+                # An ended Owner can retain a committed, undispatched input
+                # without ever returning a live execution to this caller.
+                raise AppAgentError(
+                    "Admission was not confirmed. Check the original request before submitting again.",
+                    status_code=502, recovery=self._request_recovery(turn, "admission_unconfirmed"),
+                ) from exc
             raise AppAgentError(f"could not start the turn: {exc}", status_code=500) from exc
         return turn
 
@@ -685,6 +722,19 @@ class AppAgentManager:
             await asyncio.sleep(_IDLE_POLL_SECONDS)
         return not self._closing
 
+    @staticmethod
+    async def _discard_empty_conversation(mgr: SessionManager, session: Session, app_id: str) -> None:
+        # The protected admission (or creation withdrawal) owns cleanup
+        # through both the Owner's read and the separate delete transaction.
+        while mgr.get_session(session.id) is session:
+            try:
+                await mgr.delete_session(session.id, expected_session=session,
+                                         only_empty_application=app_id, only_empty_origin="app")
+                return
+            except (SessionAdmissionBusy, DatabaseBusy):
+                mgr.input_database().health.require_healthy()
+                await asyncio.sleep(.05)
+
     async def _open_conversation(
         self,
         app_row: dict[str, Any],
@@ -713,14 +763,20 @@ class AppAgentManager:
 
         stamp = datetime.now(UTC).strftime("%H:%M")
         name = (title or "").strip() or f"{app_row['name']} — {stamp}"
+        creation = asyncio.create_task(mgr.create_session(
+            agent_id=agent_id, name=name[:120], working_dir=work_dir,
+            origin=ORIGIN_APP, app_id=app_id,
+        ))
         try:
-            session = await mgr.create_session(
-                agent_id=agent_id,
-                name=name[:120],
-                working_dir=work_dir,
-                origin=ORIGIN_APP,
-                app_id=app_id,
-            )
+            session = await asyncio.shield(creation)
+        except asyncio.CancelledError:
+            # Session creation can commit after the HTTP waiter leaves. Keep
+            # the admission lock until this exact row has been accounted for.
+            async def withdraw() -> None:
+                await self._discard_empty_conversation(mgr, await creation, app_id)
+
+            await complete_cleanup(withdraw())
+            raise
         except (AgentConfigurationError, SessionAdmissionClosed) as exc:
             raise AppAgentError(str(exc), status_code=409) from exc
         logger.info(

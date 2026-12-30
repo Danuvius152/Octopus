@@ -24,7 +24,7 @@ from .backend_metadata import BACKEND_CREDENTIAL_STYLES
 from .sqlite_schema import definition, statements
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from .config import Settings
 
@@ -44,7 +44,9 @@ def _reader(path: Path) -> Iterator[sqlite3.Connection]:
             raise RuntimeError(f"Storage relationships are inconsistent: {path}")
 
 
-def verify_main_layout_and_facts(db: sqlite3.Connection) -> int:
+def verify_main_layout_and_facts(
+    db: sqlite3.Connection, *, after_layout: Callable[[sqlite3.Connection], None] | None = None,
+) -> int:
     """Check the layout and retained facts common to full and account inspection."""
     from .db.schema import _SCHEMA, CURRENT_VERSION
     from .message_relations import verify_message_relations
@@ -67,6 +69,11 @@ def verify_main_layout_and_facts(db: sqlite3.Connection) -> int:
         )
     if actual != expected or not ordered_layouts_match:
         raise RuntimeError("Primary database does not have the complete current structure")
+    # Archive membership is meaningful only on the exact layout. Reject
+    # excluded history before collecting any per-session verification state.
+    if after_layout is not None:
+        after_layout(db)
+    _verify_fork_facts(db)
     verify_message_relations(db)
     _verify_main_facts(db)
     _verify_acp_group_terminals(db)
@@ -467,6 +474,26 @@ def _verify_schedule_facts(db: sqlite3.Connection) -> None:
                 raise ValueError("Schedule fire and input differ")
     except (KeyError, ValueError, TypeError, AttributeError):
         raise RuntimeError("Primary database contains an active schedule fire without its original admission") from None
+
+
+def _verify_fork_facts(db: sqlite3.Connection) -> None:
+    from .db.schema import FORK_CHECKS, MOVED_FORK_FIELDS
+
+    invalid = " OR ".join(f"({rule}) IS NOT TRUE" for rule in FORK_CHECKS)
+    if db.execute(f"SELECT 1 FROM sessions WHERE {invalid} LIMIT 1").fetchone():
+        raise RuntimeError("Primary database contains inconsistent fork facts")
+    # JSON paths can miss escaped keys and choose a different duplicate from
+    # the runtime decoder. Inspect the decoded object keys before publication.
+    keys = ",".join("?" for _ in MOVED_FORK_FIELDS)
+    if db.execute(f"""
+            SELECT 1 FROM sessions WHERE
+              (fork_metadata IS NOT NULL AND EXISTS (
+                  SELECT key FROM json_each(fork_metadata) GROUP BY key
+                  HAVING count(*)>1 OR key IN ({keys})))
+              OR (fork_revert_record IS NOT NULL AND EXISTS (
+                  SELECT key FROM json_each(fork_revert_record) GROUP BY key HAVING count(*)>1))
+            LIMIT 1""", MOVED_FORK_FIELDS).fetchone():
+        raise RuntimeError("Primary database contains ambiguous fork metadata")
 
 
 def _verify_main_facts(db: sqlite3.Connection) -> None:

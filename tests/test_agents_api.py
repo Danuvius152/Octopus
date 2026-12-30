@@ -14,6 +14,7 @@ from server import agent_memory
 from server.agent_manager import AgentManager
 from server.database import Database
 from server.db.agents import AgentDeleteRefused, AgentDeletionPending
+from server.db.base import DatabaseBusy
 from server.db.schedules import schedule_delivery_id
 from server.delegations import DelegationManager
 from server.deps import set_user_manager
@@ -21,7 +22,7 @@ from server.main import app
 from server.routers import agents as agents_mod
 from server.routers import schedules as schedules_mod
 from server.scheduler import ScheduleRunner
-from server.session_manager import session_manager
+from server.session_manager import ForkError, session_manager
 from server.sessions.runtime_types import SessionAdmissionClosed
 from server.users import UserManager
 from tests.accounts import create_account
@@ -1062,6 +1063,125 @@ async def test_archive_agent_cascades_sessions(client):
         await client.get("/api/sessions?include_archived=true", headers=client.headers)
     ).json()
     assert sess["id"] in [s["id"] for s in arch]
+
+
+async def test_archive_keeps_admission_closed_until_both_schedules_recover(client, monkeypatch):
+    agent_id = (await _create_agent(client))["id"]
+    url = f"/api/agents/{agent_id}"
+    jobs = []
+    for name in ("First", "Second"):
+        response = await client.post(f"{url}/schedules", json={
+            "name": name, "prompt": "Continue", "interval_seconds": 3600,
+        })
+        assert response.status_code == 201
+        jobs.append(response.json()["id"])
+    runner = schedules_mod._get_runner()
+    db = session_manager.db
+    read = db.get_schedule_definition
+    reads = 0
+    restoring, release = asyncio.Event(), asyncio.Event()
+
+    async def busy(schedule_id, **kwargs):
+        nonlocal reads
+        if schedule_id in jobs:
+            reads += 1
+            if reads in (2, 4):
+                raise DatabaseBusy("second registration is busy")
+            if reads == 5:
+                restoring.set()
+                await release.wait()
+        return await read(schedule_id, **kwargs)
+
+    monkeypatch.setattr(db, "get_schedule_definition", busy)
+    archive = asyncio.create_task(client.post(f"{url}/archive"))
+    try:
+        async with asyncio.timeout(3):
+            while not restoring.is_set() and not archive.done():
+                await asyncio.sleep(.01)
+        assert restoring.is_set() and not archive.done()
+        with pytest.raises(SessionAdmissionClosed):
+            await session_manager.create_session(agent_id, "Must wait")
+    finally:
+        release.set()
+        await asyncio.gather(archive, return_exceptions=True)
+    assert archive.result().status_code == 409
+    assert all(schedule_job(runner, job_id) for job_id in jobs)
+    await session_manager.create_session(agent_id, "Open")
+
+
+@pytest.mark.parametrize("refusal", ["preflight", "second", "lifecycle", "schedule"])
+async def test_agent_archive_rechecks_each_session_and_recovers_only_before_retirement(client, monkeypatch, refusal):
+    agent_id = (await _create_agent(client))["id"]
+    url = f"/api/agents/{agent_id}"
+    first = await session_manager.create_session(agent_id, "First")
+    second = await session_manager.create_session(agent_id, "Second")
+    await session_manager.interrupt(first.id)
+    paused = session_manager.dispatch_snapshot(first.id)
+    assert paused["paused"]
+    schedule = await client.post(f"{url}/schedules", json={
+        "name": "Preserve", "prompt": "Continue", "interval_seconds": 3600,
+    })
+    assert schedule.status_code == 201
+    job_id = schedule.json()["id"]
+    runner = schedules_mod._get_runner()
+    db = session_manager.db
+    check = db.blocked_writer
+    blocked = True
+    checks = 0
+
+    async def writer(session_id):
+        nonlocal checks
+        if session_id == second.id and blocked:
+            checks += 1
+            return refusal == "preflight" or (refusal == "second" and checks == 2)
+        return await check(session_id)
+
+    monkeypatch.setattr(db, "blocked_writer", writer)
+    if refusal == "schedule":
+        suspend = runner.suspend_agent
+
+        async def busy_after_suspend(original):
+            await suspend(original)
+            if blocked:
+                raise DatabaseBusy("busy before checking sessions")
+
+        monkeypatch.setattr(runner, "suspend_agent", busy_after_suspend)
+    lock = session_manager._session_lifecycle_lock(second.id)
+    if refusal == "lifecycle":
+        await lock.acquire()
+    try:
+        refused = await asyncio.wait_for(client.post(f"{url}/archive"), 2)
+        assert refused.status_code == 409
+    finally:
+        if refusal == "lifecycle":
+            lock.release()
+    assert not (await db.get_agent_identity(agent_id))["archived"]
+    assert session_manager.get_session(first.id) is first
+    assert session_manager.get_session(second.id) is second
+    if refusal == "second":
+        assert schedule_job(runner, job_id) is None
+        with pytest.raises(ForkError, match="fork or archive"):
+            await session_manager.delete_session(first.id)
+        assert (await client.post(f"{url}/unarchive")).status_code == 409
+        with pytest.raises(SessionAdmissionClosed):
+            await session_manager.create_session(agent_id, "Must wait")
+        # A refused retry does not discharge the first attempt's obligations.
+        checks = 1
+        assert (await client.post(f"{url}/archive")).status_code == 409
+        assert (await client.post(f"{url}/unarchive")).status_code == 409
+    else:
+        assert schedule_job(runner, job_id)
+        assert session_manager.dispatch_snapshot(first.id) == paused
+        await session_manager.create_session(agent_id, "Still open")
+    blocked = False
+    assert (await client.post(f"{url}/archive")).status_code == 200
+    assert session_manager.get_session(first.id) is None
+    assert session_manager.get_session(second.id) is None
+    assert (await client.post(f"{url}/unarchive")).status_code == 200
+    restored = await session_manager.unarchive_session(first.id, first.user_id)
+    dispatch = session_manager.dispatch_snapshot(restored.id)
+    assert dispatch["paused"] and dispatch["revision"] > paused["revision"]
+    assert schedule_job(runner, job_id)
 
 
 @pytest.mark.parametrize("restore_first", [False, True])

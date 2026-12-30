@@ -25,6 +25,7 @@ from typing import IO, TYPE_CHECKING
 
 from .aio import complete_cleanup
 from .db.base import DatabaseBusy
+from .db.forks import RewindBinding
 from .git_view_child import (
     _DIRECTORY,
     RepositoryBinding,
@@ -32,7 +33,11 @@ from .git_view_child import (
     _open_common_directory,
     _open_git_directory,
 )
-from .process_groups import group_exists, group_has_live_members_after_kill
+from .process_groups import (
+    child_environment,
+    group_exists,
+    group_has_live_members_after_kill,
+)
 
 if TYPE_CHECKING:
     from .database import Database
@@ -111,12 +116,15 @@ class Worktree:
     identity: DirectoryIdentity | None
     ancestors: tuple[DirectoryIdentity, ...] = ()
     repository: GitRepositoryIdentity | None = None
+    require_binding: Callable[[], None] | None = None
 
     @property
     def key(self) -> tuple[int, int] | Path:
         return self.identity if self.identity is not None else self.path
 
     def require_current(self, working_dir: str) -> None:
+        if self.require_binding is not None:
+            self.require_binding()
         if not self.matches(working_dir):
             raise WorktreeChanged("The reserved Git worktree moved or was replaced")
 
@@ -145,25 +153,24 @@ class WorktreeChanged(RuntimeError):
 type GitWorktreeAuthorizer = Callable[[asyncio.Event | None], Awaitable[Worktree]]
 
 
-def matches_worktree(working_dir: str, identity: object, *, worktree: Worktree | None = None) -> bool:
-    if not isinstance(identity, list):
-        return True
-    try:
-        current = (worktree if worktree is not None else worktree_for(working_dir)).identity
-    except WorktreeChanged:
-        return False
-    return current is not None and list(current) == identity
-
-
-def require_rewind_worktree(working_dir: str, metadata: str | None, *, worktree: Worktree | None = None) -> None:
-    """Check the prepared rewind's binding at each session admission boundary."""
-    try:
-        value = json.loads(metadata or "{}")
-    except json.JSONDecodeError:
+def require_rewind_worktree(
+    working_dir: str, binding: RewindBinding | None, *, worktree: Worktree | None = None,
+) -> None:
+    """Check the original worktree and any separately witnessed App directory."""
+    if binding is None:
         return
-    identity = value.get("rewind_worktree_id") if isinstance(value, dict) else None
-    if not matches_worktree(working_dir, identity, worktree=worktree):
-        raise WorktreeChanged("The reserved Git worktree moved or cannot be verified")
+    if binding.worktree is not None:
+        current = worktree if worktree is not None else worktree_for(working_dir)
+        if current.identity != binding.worktree:
+            raise WorktreeChanged("The reserved Git worktree moved or cannot be verified")
+    if binding.application is not None:
+        try:
+            root = os.stat(working_dir, follow_symlinks=False)
+            if stat.S_ISDIR(root.st_mode) and (root.st_dev, root.st_ino) == binding.application:
+                return
+        except OSError:
+            pass
+        raise WorktreeChanged("The reserved application directory moved or cannot be verified")
 
 
 def _directory_identity(fd: int) -> DirectoryIdentity:
@@ -538,6 +545,7 @@ class GitScope:
 
 _scope: ContextVar[GitScope | None] = ContextVar("fork_git_scope", default=None)
 _executions: dict[asyncio.Task[GitResult], tuple[GitScope, asyncio.Event]] = {}
+_draining = 0
 _worktree_locks: weakref.WeakValueDictionary[tuple[int, int] | Path, asyncio.Lock] = weakref.WeakValueDictionary()
 
 
@@ -630,13 +638,25 @@ def git_executions_pending() -> bool:
     return any(not _retired(task) for task in _executions)
 
 
-async def drain_git_executions() -> None:
+@contextmanager
+def retiring_git_executions() -> Iterator[None]:
+    """Include late launches by original producers until the last drain leaves."""
+    global _draining
+    _draining += 1
+    try:
+        yield
+    finally:
+        _draining -= 1
+
+
+async def drain_git_executions(*, deadline: float | None = None) -> None:
     active = {task for task in _executions if not _retired(task)}
     if not active:
         return
     for task in active:
         _executions[task][1].set()
-    await asyncio.wait(active, timeout=_RETIRE_TIMEOUT)
+    remaining = _RETIRE_TIMEOUT if deadline is None else max(0, deadline - asyncio.get_running_loop().time())
+    await asyncio.wait(active, timeout=remaining)
     if any(not _retired(task) for task in active):
         raise RuntimeError("Git execution retirement is unconfirmed at shutdown")
 
@@ -682,7 +702,7 @@ async def _spawn_git(
 ) -> subprocess.Popen[bytes]:
     # Popen hands back the process and its pipes together. Async pipe
     # attachment starts only after this recoverable handle is captured.
-    env = os.environ.copy()
+    env = child_environment(os.environ)
     for key in _REPOSITORY_ENV:
         env.pop(key, None)
     if repository_env is not None:
@@ -692,10 +712,17 @@ async def _spawn_git(
             raise WorktreeChanged("Git was stopped before launch")
         if await scope.authorize_worktree(stopping) != scope.worktree:
             raise WorktreeChanged("The authorized Git worktree changed during anchor capture")
-    return await asyncio.to_thread(
-        subprocess.Popen, (executable, *args), cwd=_fd_path(directory_fd), stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, env=env,
-    )
+
+    def launch() -> subprocess.Popen[bytes]:
+        # The worker may have queued behind other operations since preflight.
+        if scope.worktree.require_binding is not None:
+            scope.worktree.require_binding()
+        return subprocess.Popen(
+            (executable, *args), cwd=_fd_path(directory_fd), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, env=env,
+        )
+
+    return await asyncio.to_thread(launch)
 
 
 async def _read_git_configuration(
@@ -799,6 +826,8 @@ async def _execute_git(
                         return config
                     _require_common_directory(git_fd, common_fd)
                     if (stash or store) and not reftable:
+                        if scope.worktree.require_binding is not None:
+                            scope.worktree.require_binding()
                         created_logs = _prepare_stash_logs(common_fd)
                     git_dir, repository_env = _git_directory_view(git_fd, common_fd, files, config, binding)
                     view = git_dir.parent
@@ -891,6 +920,8 @@ async def run_git(working_dir: str, *args: str, timeout: float = 10.0) -> GitRes
         return GitResult(None, "", str(error))
     execution = asyncio.create_task(_execute_git(working_dir, args, stopping, scope), name="fork-git")
     _executions[execution] = (scope, stopping)
+    if _draining:
+        stopping.set()
     execution.add_done_callback(_observe_retired)
     cancelled: asyncio.CancelledError | None = None
     timed_out = False

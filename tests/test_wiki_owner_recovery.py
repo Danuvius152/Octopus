@@ -3,7 +3,10 @@
 import asyncio
 import hashlib
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -67,6 +70,80 @@ async def finish(client, result):
         if response.json()["phase"] == "complete":
             return response.json()
     raise AssertionError("The bounded synthetic recovery did not reach its durable receipt")
+
+
+@pytest.mark.parametrize("status", ["running", "interrupted"])
+async def test_cold_recovery_classifies_missing_material_before_claim(client, tmp_path, status):
+    from server.wiki.jobs import WikiJobs
+
+    root = tmp_path / "vault"
+    root.mkdir()
+    await wiki_api.configure(client, root)
+    owner = (await wiki_api.session_manager.db.get_system_agent())["user_id"]
+    jobs = WikiJobs(owner)
+    job = jobs.maintain("recovery-ingest", "# Input\nMaterial.\n", "Review", [], "Library/input.md", [], "human")
+    assert jobs.next_queued() == job["id"]
+    doc = jobs.ingest(job["id"])
+    original = jobs.update(job["id"], status=status)
+    with jobs.store.connect() as db:
+        db.execute("UPDATE filesystem_state SET uncertain='cold event loss' WHERE singleton=1")
+    registry.close()
+    registry._recovery_results.clear()
+    registry.resume_access()
+    with pytest.raises(WikiError):
+        registry.store(owner)
+    result = await plan(client, [{"doc": doc["id"], "path": doc["path"], "expected_revision": doc["revision"]}])
+    await approve(client, result)
+    await finish(client, result)
+    jobs = WikiJobs(owner)
+    assert jobs.next_queued() is None
+    checked = await jobs.verify(job["id"], wiki_api.session_manager)
+    assert checked["receipts"] == original["receipts"]
+    item, = checked["items"]
+    assert item["doc"] == doc["id"] and item["status"] == "pending" and item["index_complete"]
+
+
+@pytest.mark.parametrize("operation", ["export", "plan", "approve", "apply"])
+async def test_recovery_refuses_revoked_owner_before_publication(uncertain, operation, monkeypatch):
+    from server import deps
+
+    client, _, store, _, _ = uncertain
+    url, body = f"/api/wiki/recovery/{operation}", {}
+    if operation in {"approve", "apply"}:
+        result = await plan(client)
+        if operation == "apply":
+            await approve(client, result)
+        url = f"/api/wiki/recovery/{result['recovery_id']}/{operation}"
+        body = {"plan_hash": result["plan_hash"]}
+    folder = store.state / "recovery-exports"
+    if operation == "export":
+        entered, release = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        fsync = os.fsync
+
+        def hold(fd):
+            fsync(fd)
+            if Path(f"/proc/self/fd/{fd}").resolve().parent == folder:
+                loop.call_soon_threadsafe(entered.set)
+                assert release.wait(5)
+
+        monkeypatch.setattr(os, "fsync", hold)
+    else:
+        field = {"plan": "plan_hash", "approve": "approved_hash", "apply": "mapping_receipt"}[operation]
+        entered, release = wiki_api.hold_wiki_sql(
+            monkeypatch, lambda sql: sql.startswith("UPDATE filesystem_recoveries SET") and field + "=?" in sql,
+        )
+    pending = asyncio.create_task(client.post(url, json=body))
+    try:
+        await asyncio.wait_for(entered.wait(), 4)
+        await deps.get_user_manager().revoke_token(client.headers["Authorization"].removeprefix("Bearer "))
+    finally:
+        release.set()
+        response = await asyncio.wait_for(pending, 5)
+    assert response.status_code == 403, response.text
+    assert not list(folder.glob("*.json"))
+    if operation != "export":
+        assert sql(store, f"SELECT {field} FROM filesystem_recoveries") == [{field: None}]
 
 
 async def test_recovery_keeps_an_undecodable_html_as_one_stable_error(uncertain):
@@ -165,7 +242,18 @@ async def test_changed_plan_and_wrong_approval_do_not_mutate_identity(uncertain)
 
 async def test_intake_remains_live_while_normal_store_writer_drains(uncertain, monkeypatch):
     client, root, store, _, _ = uncertain
-    owner = (await wiki_api.session_manager.db.get_system_agent())["user_id"]
+    from server.wiki.event_inbox import EventInbox
+
+    persisted = threading.Event()
+    receive = EventInbox.receive
+
+    def observe_receive(self, records, *args, **kwargs):
+        result = receive(self, records, *args, **kwargs)
+        if any(event.get("path") == "Library/new.md" for event in records):
+            persisted.set()
+        return result
+
+    monkeypatch.setattr(EventInbox, "receive", observe_receive)
     held, release, draining = threading.Event(), threading.Event(), threading.Event()
     original_block = registry.block
 
@@ -186,7 +274,7 @@ async def test_intake_remains_live_while_normal_store_writer_drains(uncertain, m
     try:
         assert await asyncio.to_thread(draining.wait, 5)
         (root / "Library/new.md").write_bytes(b"# New while draining\n")
-        await asyncio.to_thread(registry.recoveries().flush, owner)
+        assert await asyncio.to_thread(persisted.wait, 4)
         received = sql(store, "SELECT payload FROM filesystem_inbox WHERE status='pending'")
         assert any(record.get("path") == "Library/new.md" for row in received for record in json.loads(row["payload"])["records"])
         assert not store.events._closed and not pending.done()
@@ -198,6 +286,61 @@ async def test_intake_remains_live_while_normal_store_writer_drains(uncertain, m
         await asyncio.gather(pending, return_exceptions=True)
         await asyncio.to_thread(thread.join, 5)
         assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("stage", ["before", "install", "published"])
+async def test_cold_admission_requires_publication_after_completion(uncertain, stage):
+    _, root, store, original, config = uncertain
+    store.close()
+    code = """
+import os, sys
+from pathlib import Path
+from server.config import settings
+from server.wiki.registry import WikiRegistry
+settings.wiki_dir = sys.argv[1]
+registry = WikiRegistry()
+manager = registry.recoveries()
+plan = manager.plan(None)
+args = None, plan["recovery_id"], plan["plan_hash"]
+manager.approve(*args)
+def crash(*args):
+    path = Path(sys.argv[2])
+    raw = path.read_bytes()
+    path.unlink()
+    path.write_bytes(raw)
+    os._exit(17)
+if sys.argv[3] == "before":
+    registry.publish_recovery = crash
+elif sys.argv[3] == "install":
+    class InterruptInstallation(dict):
+        def __setitem__(self, key, store):
+            crash()
+    registry._stores = InterruptInstallation()
+for _ in range(10):
+    if manager.apply(*args)["phase"] == "complete":
+        os._exit(0)
+raise AssertionError("handoff never reached")
+"""
+    result = await asyncio.to_thread(subprocess.run, [
+        sys.executable, "-c", code, str(store.state), str(root / original["path"]), stage,
+    ], capture_output=True, text=True, timeout=20)
+    assert result.returncode == (0 if stage == "published" else 17), result.stderr
+    receipt = sql(store, "SELECT * FROM filesystem_recoveries")[0]
+    assert receipt["phase"] == "complete" and receipt["completion_receipt"]
+    if stage == "published":
+        opened = WikiStore(root, store.state, config["vault_id"])
+        try:
+            assert opened.read(original["path"])["id"] == json.loads(receipt["plan"])["files"][0]["document_id"]
+        finally:
+            opened.close()
+    else:
+        with pytest.raises(WikiError, match="recovery"):
+            WikiStore(root, store.state, config["vault_id"])
+        owner = (await wiki_api.session_manager.db.get_system_agent())["user_id"]
+        manager = registry.recoveries()
+        with pytest.raises(WikiError, match="recovery"):
+            manager.apply(owner, receipt["id"], receipt["plan_hash"])
+        assert manager.plan(owner)["recovery_id"] != receipt["id"]
 
 
 async def test_cold_handoff_stays_closed_after_uncertainty_clear_before_takeover(uncertain):

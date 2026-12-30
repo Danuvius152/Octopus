@@ -57,10 +57,12 @@ test("archived results format verified file changes and keep unrelated imported 
   const results = page.locator(".msg-tool-result");
   const short = results.nth(0);
   const long = results.nth(1);
-  await expect(short.locator(".tool-preview")).toContainText('"path": "a.py", "diff": "+native patch"');
+  await expect(short.locator(".tool-preview")).toContainText('"diff": "+native patch"');
+  await expect(short.locator(".tool-preview")).not.toContainText('"path":');
   await short.locator(".tool-header").click();
   const shortDetail = short.locator(".tool-detail");
   await expect(shortDetail).toContainText('"move_path": "moved.py"');
+  await expect(shortDetail).not.toContainText('"path":');
   await expect(shortDetail).not.toContainText("threadId");
   await expect(long.locator(".tool-preview")).toHaveText(messages[1].content.slice(0, 120));
   expect(detailRequests).toEqual([]);
@@ -69,7 +71,8 @@ test("archived results format verified file changes and keep unrelated imported 
   await expect(longDetail).toContainText("+end of saved diff");
   await expect(longDetail).not.toContainText("threadId");
   await long.locator(".tool-header").click();
-  await expect(long.locator(".tool-preview")).toContainText('"path": "a.py", "diff": "+added line');
+  await expect(long.locator(".tool-preview")).toContainText('"diff": "+added line');
+  await expect(long.locator(".tool-preview")).not.toContainText('"path":');
   expect(detailRequests).toEqual(["?view=browser"]);
 
   const unverified = results.nth(2);

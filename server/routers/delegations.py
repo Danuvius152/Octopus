@@ -18,7 +18,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel
 
-from ..auth import session_tool, verify_token
+from ..auth import session_tool
 from ..delegations import (
     DELEGATION_ADMISSION_HEADER,
     DELEGATION_CALL_ID_HEADER,
@@ -29,7 +29,7 @@ from ..delegations import (
     DelegationRunState,
     delegation_manager,
 )
-from ..deps import AccountId, ScopeUser, SessionMgr, resolve_principal
+from ..deps import HeaderAccountId, ScopeUser, SessionMgr, resolve_principal
 from ..mcp_identity import permits_session_tool, verify
 
 router = APIRouter(prefix="/api/sessions", tags=["delegations"])
@@ -164,7 +164,7 @@ async def _owned_round(
 @router.get("/{session_id}/delegations/{delegation_id}/rounds/{work_id}", response_model=DelegationResponse)
 async def get_delegation_round(
     session_manager: SessionMgr, session_id: str, delegation_id: str, work_id: str,
-    user_id: AccountId = None, _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ) -> dict[str, Any]:
     rec = await _owned_round(session_manager, session_id, user_id, delegation_id, work_id)
     return delegation_manager.public_round(rec)

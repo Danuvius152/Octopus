@@ -46,7 +46,8 @@ interface CreationWatch {
   lifetime: AbortSignal;
   id: string | null;
   facts: Map<string, Partial<Record<CreationObservation, ObservedAt>>>;
-  read?: RequestDeadline;
+  deadline?: RequestDeadline;
+  onAbort?: () => void;
 }
 interface ItemRead {
   id: string;
@@ -111,7 +112,7 @@ export class ApplicationList {
       this.confirmedDeletionRows = new WeakMap();
       if (accountChanged) {
         this.seenAlertKeys.clear();
-        for (const watch of this.creationWatches) watch.read?.finish();
+        this.retireCreations();
       }
       this.retireEventObservations();
       this.retire({ state: "obsolete" });
@@ -145,6 +146,16 @@ export class ApplicationList {
   private retireEventObservations(): void {
     for (const read of this.metadataReads) read.cancel();
     this.metadataReads.clear();
+  }
+
+  private retireCreation(watch: CreationWatch): void {
+    this.creationWatches.delete(watch);
+    if (watch.onAbort) watch.lifetime.removeEventListener("abort", watch.onAbort);
+    watch.deadline?.finish();
+  }
+
+  private retireCreations(): void {
+    for (const watch of this.creationWatches) this.retireCreation(watch);
   }
 
   private current(scope: Scope): boolean {
@@ -364,6 +375,7 @@ export class ApplicationList {
     if (this.activeItems.get(read.id) !== read) return;
     this.activeItems.delete(read.id);
     clearTimeout(read.timer);
+    read.controller.abort();
     if (!this.current(read.scope)) return;
     this.failedItems.set(read.id, read.view);
     const message = errorMessage(error, "Could not load application");
@@ -583,7 +595,8 @@ export class ApplicationList {
       return value;
     } catch (error) {
       if (!this.current(scope)) {
-        if (this.sameAccount(scope) && error instanceof ListWriteError && error.outcome === "refused") throw error;
+        if (this.sameAccount(scope) && error instanceof ListWriteError &&
+          (error.outcome === "refused" || error instanceof api.InvalidBuildReceipt)) throw error;
         throw new ListWriteError("The operation belongs to an earlier connection", "obsolete");
       }
       if (intent === this.intent && intent) {
@@ -614,7 +627,7 @@ export class ApplicationList {
       if (!this.sameAccount(watch.scope) || watch.id !== null && watch.id !== id) continue;
       this.recordCreation(watch, id, state, { scope, order });
       // Until removal is known, the dedicated read can still confirm a 404.
-      if (watch.id === id && state === "deleted") watch.read?.finish();
+      if (watch.id === id && state === "deleted") watch.deadline?.finish();
     }
   }
 
@@ -693,7 +706,7 @@ export class ApplicationList {
     const scope = this.scope();
     const order = ++this.observationOrder;
     const deadline = new RequestDeadline();
-    watch.read = deadline;
+    watch.deadline = deadline;
     try {
       const row = await deadline.wait(api.fetchApplication(scope.token, id, deadline.signal)).catch(() => null);
       const { blocked, memberOrder, membership, deleted, deleting } = this.creationEvidence(watch, id);
@@ -727,7 +740,7 @@ export class ApplicationList {
       if (membership && (newer || membership === "archived")) return this.creationResult(watch, id, membership);
       return this.creationResult(watch, id, "unconfirmed");
     } finally {
-      watch.read = undefined;
+      watch.deadline = undefined;
       deadline.finish();
     }
   }
@@ -747,10 +760,11 @@ export class ApplicationList {
       return result;
     } finally {
       if (result && result.state !== "deleted" && !lifetime.aborted && this.sameAccount(scope)) {
-        lifetime.addEventListener("abort", () => {
-          if (!watch.read) this.creationWatches.delete(watch);
-        }, { once: true });
-      } else this.creationWatches.delete(watch);
+        watch.onAbort = () => {
+          if (!watch.deadline) this.retireCreation(watch);
+        };
+        lifetime.addEventListener("abort", watch.onAbort, { once: true });
+      } else this.retireCreation(watch);
       if (this.sameAccount(scope)) this.invalidate();
     }
   }
@@ -758,6 +772,7 @@ export class ApplicationList {
   private async postCreation(watch: CreationWatch, input: api.NewApplication): Promise<ApplicationCreation> {
     const { scope } = watch;
     const deadline = new RequestDeadline();
+    watch.deadline = deadline;
     let row: Application | null;
     try {
       row = await deadline.wait(api.createApplication(scope.token, input, deadline.signal));
@@ -773,6 +788,7 @@ export class ApplicationList {
       if (error instanceof ListWriteError && error.outcome === "refused") throw error;
       row = null;
     } finally {
+      watch.deadline = undefined;
       deadline.finish();
     }
     if (!row || typeof row.id !== "string" || !row.id) {
@@ -803,14 +819,16 @@ export class ApplicationList {
   }
 
   private async confirmCreation(watch: CreationWatch, id: string): Promise<ApplicationCreation> {
-    if (watch.lifetime.aborted || !this.creationWatches.has(watch) || watch.read) {
+    if (watch.lifetime.aborted || !this.creationWatches.has(watch) || watch.deadline) {
       return this.creationResult(watch, id, "unconfirmed");
     }
     const result = await this.readCreation(watch, id);
-    if (watch.lifetime.aborted || result.state === "deleted") this.creationWatches.delete(watch);
+    if (watch.lifetime.aborted || result.state === "deleted") this.retireCreation(watch);
     return result;
   }
-  build(id: string, prompt: string): Promise<Application> { return this.write((token) => api.buildApplication(token, id, prompt), (row) => this.row(row)); }
+  build(id: string, prompt: string): Promise<Application> {
+    return this.write(token => api.buildApplication(token, id, prompt), row => this.row(row));
+  }
   async remove(id: string, keepFiles: boolean): Promise<void> {
     const scope = this.scope();
     await this.write((token) => api.deleteApplication(token, id, keepFiles), () => {
@@ -833,7 +851,15 @@ export class ApplicationList {
     }, { ids });
   }
 
-  dispose(): void { this.retireEventObservations(); this.closed = true; this.unsubscribe(); this.dirty.clear(); this.retireItems(); this.retire({ state: "obsolete" }); }
+  dispose(): void {
+    this.closed = true;
+    this.unsubscribe();
+    this.retireEventObservations();
+    this.retireCreations();
+    this.dirty.clear();
+    this.retireItems();
+    this.retire({ state: "obsolete" });
+  }
 }
 
 export const applications = new ApplicationList();

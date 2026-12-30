@@ -33,7 +33,7 @@ def test_latest_controller_preserves_unicode_embedded_delimiters_and_turn_contex
         {"type": "response_item", "payload": developer(controller_message("old"))},
         {"type": "response_item", "payload": developer(desired)},
         {"type": "response_item", "payload": developer(turn_message("Turn-specific scope"))})
-    assert _latest_checkpoint(path, "original") == desired
+    assert _latest_checkpoint(path, "original", home=tmp_path) == desired
 
 
 @pytest.mark.parametrize("reset", [
@@ -42,27 +42,27 @@ def test_latest_controller_preserves_unicode_embedded_delimiters_and_turn_contex
 ])
 def test_discarded_controller_is_not_recovered_from_older_history(tmp_path, reset):
     path = history(tmp_path, {"type": "response_item", "payload": developer(controller_message("old"))}, reset)
-    assert _latest_checkpoint(path, "original") is None
+    assert _latest_checkpoint(path, "original", home=tmp_path) is None
 
 
 def test_compacted_checkpoint_belongs_to_replacement_history(tmp_path):
     current = controller_message("replacement")
     path = history(tmp_path, {"type": "response_item", "payload": developer(controller_message("discarded"))},
         {"type": "compacted", "payload": {"replacement_history": [developer(current)]}})
-    assert _latest_checkpoint(path, "original") == current
+    assert _latest_checkpoint(path, "original", home=tmp_path) == current
 
 
 def test_corrupt_latest_checkpoint_does_not_reuse_an_older_valid_one(tmp_path):
     invalid = controller_message("new").replace("new\n</octopus_controller>", "corrupted\n</octopus_controller>")
     path = history(tmp_path, {"type": "response_item", "payload": developer(controller_message("old"))},
         {"type": "response_item", "payload": developer(invalid)})
-    assert _latest_checkpoint(path, "original") == "invalid"
+    assert _latest_checkpoint(path, "original", home=tmp_path) == "invalid"
 
 
 def test_native_history_identity_is_verified_before_reading_a_checkpoint(tmp_path):
     path = history(tmp_path, {"type": "response_item", "payload": developer(controller_message("other"))}, identity="foreign")
     with pytest.raises(RuntimeError, match="identity mismatch"):
-        _latest_checkpoint(path, "original")
+        _latest_checkpoint(path, "original", home=tmp_path)
 
 
 def test_blank_lines_are_skipped_and_all_valid_records_are_parsed(tmp_path, monkeypatch):
@@ -87,7 +87,7 @@ def test_blank_lines_are_skipped_and_all_valid_records_are_parsed(tmp_path, monk
         return real_loads(raw, *args, **kwargs)
 
     monkeypatch.setattr(codex_control.json, "loads", counting_loads)
-    assert _latest_checkpoint(str(path), "original") == desired
+    assert _latest_checkpoint(str(path), "original", home=tmp_path) == desired
     # All non-blank lines (session_meta, unrelated record, checkpoint) are parsed.
     assert calls == 3
 
@@ -111,7 +111,7 @@ def test_latest_checkpoint_streams_large_file_with_bounded_memory(tmp_path):
     assert len(data) > 5 * 1024 * 1024
     tracemalloc.start()
     try:
-        assert _latest_checkpoint(str(large), "original") == desired
+        assert _latest_checkpoint(str(large), "original", home=tmp_path) == desired
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
@@ -131,7 +131,7 @@ def test_unicode_escaped_reset_and_post_reset_checkpoint(tmp_path, escaped_reset
         + json.dumps({"type": "response_item", "payload": developer(old)}) + "\n"
         + escaped_reset + "\n"
     )
-    assert _latest_checkpoint(str(path), "original") is None
+    assert _latest_checkpoint(str(path), "original", home=tmp_path) is None
 
     escaped_new_text = json.dumps(new).replace("octopus_controller", r"\u006fctopus_controller").replace("<", r"\u003c")
     escaped_new_line = (
@@ -145,7 +145,7 @@ def test_unicode_escaped_reset_and_post_reset_checkpoint(tmp_path, escaped_reset
         + escaped_reset + "\n"
         + escaped_new_line + "\n"
     )
-    assert _latest_checkpoint(str(after), "original") == new
+    assert _latest_checkpoint(str(after), "original", home=tmp_path) == new
 
 
 def test_unicode_escaped_legacy_and_compacted_replacement_checkpoint(tmp_path):
@@ -159,7 +159,7 @@ def test_unicode_escaped_legacy_and_compacted_replacement_checkpoint(tmp_path):
         json.dumps({"type": "session_meta", "payload": {"id": "original"}}) + "\n"
         + escaped_legacy + "\n"
     )
-    assert _latest_checkpoint(str(legacy_path), "original") == "legacy"
+    assert _latest_checkpoint(str(legacy_path), "original", home=tmp_path) == "legacy"
 
     escaped_replacement = (
         json.dumps({"type": "compacted", "payload": {"replacement_history": [developer(replacement)]}})
@@ -172,7 +172,7 @@ def test_unicode_escaped_legacy_and_compacted_replacement_checkpoint(tmp_path):
         + json.dumps({"type": "response_item", "payload": developer(controller_message("old"))}) + "\n"
         + escaped_replacement + "\n"
     )
-    assert _latest_checkpoint(str(compacted_path), "original") == replacement
+    assert _latest_checkpoint(str(compacted_path), "original", home=tmp_path) == replacement
 
 
 def test_complete_last_line_without_trailing_newline_is_parsed(tmp_path):
@@ -184,7 +184,7 @@ def test_complete_last_line_without_trailing_newline_is_parsed(tmp_path):
         + json.dumps({"type": "response_item", "payload": developer(old)}) + "\n"
         + json.dumps({"type": "response_item", "payload": developer(new)})
     )
-    assert _latest_checkpoint(str(path), "original") == new
+    assert _latest_checkpoint(str(path), "original", home=tmp_path) == new
 
     reset_path = tmp_path / "no-eol-reset.jsonl"
     reset_path.write_text(
@@ -192,7 +192,7 @@ def test_complete_last_line_without_trailing_newline_is_parsed(tmp_path):
         + json.dumps({"type": "response_item", "payload": developer(old)}) + "\n"
         + json.dumps({"type": "event_msg", "payload": {"type": "thread_rolled_back"}})
     )
-    assert _latest_checkpoint(str(reset_path), "original") is None
+    assert _latest_checkpoint(str(reset_path), "original", home=tmp_path) is None
 
 
 @pytest.mark.parametrize("record", [
@@ -212,7 +212,7 @@ def test_malformed_checkpoint_shapes_do_not_crash(tmp_path, record):
     )
     # Non-compacted malformed records preserve the checkpoint; compacted resets it.
     expected = None if record["type"] == "compacted" else desired
-    assert _latest_checkpoint(path, "original") == expected
+    assert _latest_checkpoint(path, "original", home=tmp_path) == expected
 
 
 @pytest.mark.parametrize("tail", [
@@ -232,7 +232,7 @@ def test_truncated_eof_line_returns_none_for_checkpoint_reinject(tmp_path, tail)
         + json.dumps({"type": "response_item", "payload": developer(controller_message("old"))}) + "\n"
     ).encode("utf-8")
     path.write_bytes(prefix + tail)
-    assert _latest_checkpoint(str(path), "original") is None
+    assert _latest_checkpoint(str(path), "original", home=tmp_path) is None
 
 
 @pytest.mark.parametrize("corrupt_line", [
@@ -246,7 +246,7 @@ def test_mid_file_corrupt_line_raises(tmp_path, corrupt_line):
     suffix = (json.dumps({"type": "response_item", "payload": developer(controller_message("after"))}) + "\n").encode("utf-8")
     path.write_bytes(prefix + corrupt_line + suffix)
     with pytest.raises((ValueError, UnicodeError)):
-        _latest_checkpoint(str(path), "original")
+        _latest_checkpoint(str(path), "original", home=tmp_path)
 
 
 def test_compacted_line_exceeding_native_line_bytes_is_parsed(tmp_path):
@@ -267,13 +267,94 @@ def test_compacted_line_exceeding_native_line_bytes_is_parsed(tmp_path):
         handle.write(json.dumps({"type": "session_meta", "payload": {"id": "original"}}) + "\n")
         handle.write(json.dumps({"type": "response_item", "payload": developer(controller_message("old"))}) + "\n")
         handle.write(compacted_line + "\n")
-    assert _latest_checkpoint(str(path), "original") == current
+    assert _latest_checkpoint(str(path), "original", home=tmp_path) == current
 
 
 def test_missing_or_empty_checkpoint_path_returns_none(tmp_path):
-    assert _latest_checkpoint(None, "original") is None
-    assert _latest_checkpoint("", "original") is None
-    assert _latest_checkpoint(str(tmp_path / "missing.jsonl"), "original") is None
+    assert _latest_checkpoint(None, "original", home=tmp_path) is None
+    assert _latest_checkpoint("", "original", home=tmp_path) is None
+    assert _latest_checkpoint(str(tmp_path / "missing.jsonl"), "original", home=tmp_path) is None
     empty = tmp_path / "empty.jsonl"
     empty.write_text("\n   \n")
-    assert _latest_checkpoint(str(empty), "original") is None
+    assert _latest_checkpoint(str(empty), "original", home=tmp_path) is None
+
+
+@pytest.mark.parametrize("kind", ["outside", "parent", "symlink", "linked_directory", "fifo", "oversize", "replace"])
+def test_controller_scan_only_trusts_the_open_active_file(tmp_path, kind, monkeypatch):
+    import os
+    from pathlib import Path
+
+    from server.harness import codex_control
+
+    home = tmp_path / "home"
+    home.mkdir()
+    inside = Path(history(home, {"type": "response_item", "payload": developer(controller_message("active"))}))
+    outside = Path(history(tmp_path))
+    path = inside
+    if kind == "outside":
+        path = outside
+    elif kind == "parent":
+        path = home / ".." / outside.name
+    elif kind == "symlink":
+        path = home / "link"
+        path.symlink_to(outside)
+    elif kind == "linked_directory":
+        (home / "link").symlink_to(tmp_path)
+        path = home / "link" / outside.name
+    elif kind == "fifo":
+        path = home / "fifo"
+        os.mkfifo(path)
+    elif kind == "oversize":
+        with inside.open("ab") as stream:
+            stream.truncate(256 * 1024 * 1024 + 1)
+
+    if kind == "replace":
+        original = codex_control._open_segment
+
+        def replaced(root, relative):
+            handle = original(root, relative)
+            outside.replace(inside)
+            monkeypatch.setattr(codex_control, "_open_segment", original)
+            return handle
+
+        monkeypatch.setattr(codex_control, "_open_segment", replaced)
+
+    with pytest.raises((OSError, ValueError)):
+        _latest_checkpoint(str(path), "original", home=home)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_checkpoint_timeout_and_cancellation_stop_the_reader(tmp_path, monkeypatch, cancel):
+    import asyncio
+    import threading
+
+    from server.harness import codex_control
+
+    path = history(tmp_path, {"type": "response_item", "payload": developer(controller_message("active"))})
+    loads = json.loads
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+    seen = []
+
+    def blocked(data, *args, **kwargs):
+        if not isinstance(data, bytes) or b"session_meta" not in data and b"response_item" not in data:
+            return loads(data, *args, **kwargs)
+        seen.append(data)
+        started.set()
+        release.wait(3)
+        finished.set()
+        return loads(data)
+
+    monkeypatch.setattr(codex_control.json, "loads", blocked)
+    task = asyncio.create_task(codex_control.read_checkpoint(
+        path, "original", home=tmp_path, deadline=asyncio.get_running_loop().time() + (3 if cancel else .2)))
+    try:
+        assert await asyncio.to_thread(started.wait, 1)
+        if cancel:
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError if cancel else TimeoutError):
+            await asyncio.shield(task)
+        assert not finished.is_set()
+    finally:
+        release.set()
+        assert await asyncio.to_thread(finished.wait, 1)
+    assert len(seen) == 1

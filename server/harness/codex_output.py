@@ -11,6 +11,7 @@ from typing import Any
 
 from ..models import NativeSource, RuntimeMetadata
 from ..runtime_output_capture import CapturedText
+from ..unicode_text import display_identifier
 from .codex_items import ItemObservation
 from .events import MAX_SUBAGENT_STEPS, HarnessEvent, SubagentUpdate
 
@@ -102,7 +103,7 @@ class CodexNativeOutput:
             raise ValueError("Native observation identity capacity exceeded")
 
     def source(self, thread: str, turn: str, item: str | None = None, phase: str | None = None) -> NativeSource:
-        return NativeSource(thread_id=thread, turn_id=turn, item_id=item,
+        return NativeSource(thread_id=thread, turn_id=turn, item_id=display_identifier(item),
             root_thread_id=self.thread_id, root_turn_id=self.turn_id,
             parent_thread_id=self.parents.get(thread), phase=phase)
 

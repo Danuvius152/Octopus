@@ -19,6 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
+from weakref import WeakValueDictionary
 
 import httpx
 
@@ -99,6 +100,8 @@ class _GitHubRotation:
 
 @dataclass
 class _TokenResolution:
+    # Keep the same lock identity through the task's retirement callback.
+    lock: asyncio.Lock
     waiters: dict[object, ConnectorCallback | None] = field(default_factory=dict)
     task: asyncio.Task[dict[str, Any]] = field(init=False)
 
@@ -178,7 +181,9 @@ def _validate_connector_url(value: str, label: str, *, allow_query: bool) -> str
 class ConnectorManager:
     def __init__(self, db: Database) -> None:
         self.db = db
-        self._locks: dict[str | tuple[str | None, str, str], asyncio.Lock] = {}
+        # Holders and queued acquirers keep strong references, including the
+        # interval between release and the next waiter's resumption.
+        self._locks: WeakValueDictionary[str | tuple[str | None, str, str], asyncio.Lock] = WeakValueDictionary()
         self._token_tasks: dict[str, _TokenResolution] = {}
         # Replace the mapping on each boundary so a list read can detect
         # even a whole exchange that started and ended while it was waiting.
@@ -595,7 +600,7 @@ class ConnectorManager:
             raise ConnectorTokenError("Connector manager is shutting down", kind="unavailable", code="shutdown")
         operation = self._token_tasks.get(installation_id)
         if operation is None:
-            operation = _TokenResolution()
+            operation = _TokenResolution(self._lock(installation_id))
             secrets: list[str] = []
             operation.task = asyncio.create_task(self._owned_token(installation_id, user_id, secrets, operation),
                                                  name=f"connector-token-{installation_id}")
@@ -727,7 +732,7 @@ class ConnectorManager:
             raise ConnectorTokenError("Account is unavailable", kind="unavailable", code="account_unavailable") from None
         except ValueError:
             raise ConnectorTokenError("Account is unavailable", kind="unavailable", code="account_unavailable") from None
-        async with self._lock(installation_id):
+        async with operation.lock:
             # Kind deletion bypasses individual installation locks. Capture the
             # installation, endpoint and client together before remote I/O, so
             # a rebuilt kind cannot contribute credentials to an old refresh.

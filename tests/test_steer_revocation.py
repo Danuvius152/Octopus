@@ -56,7 +56,7 @@ async def client(entry):
 
 
 @pytest.mark.parametrize("change", [
-    "unbind", "scope", "reconnect", "delete", "cascade", "replace", "commit",
+    "unbind", "scope", "reconnect", "delete", "cascade", "replace", "commit", "replace-commit",
     "handoff", "handoff-rename", "handoff-rollback", "entry-first",
 ])
 async def test_worker_wait_cannot_carry_withdrawn_permission(native_runtime, tmp_path, monkeypatch, change):
@@ -81,7 +81,7 @@ async def test_worker_wait_cannot_carry_withdrawn_permission(native_runtime, tmp
             return decision
 
         monkeypatch.setattr(anyio.from_thread, "run", pause_before_worker_receives_permission)
-    if change == "commit":
+    if change in {"commit", "replace-commit"}:
         threaded = mcp_http._threaded
 
         def observe_worker(fn, limiter):
@@ -122,7 +122,7 @@ async def test_worker_wait_cannot_carry_withdrawn_permission(native_runtime, tmp
                 await until(lambda: limiter.statistics().tasks_waiting == 1)
                 if change == "unbind":
                     await db.set_owned_agent_connector(session.agent_id, "github1", False, session.user_id)
-                elif change == "commit":
+                elif change in {"commit", "replace-commit"}:
                     commit = db.conn.commit
 
                     async def hold_after_commit():
@@ -132,9 +132,14 @@ async def test_worker_wait_cannot_carry_withdrawn_permission(native_runtime, tmp
                             await release.wait()
 
                     monkeypatch.setattr(db.conn, "commit", hold_after_commit)
-                    update = asyncio.create_task(db.set_owned_agent_connector(
-                        session.agent_id, "github1", False, session.user_id))
+                    if change == "replace-commit":
+                        update = asyncio.create_task(db.replace_agent_connectors(session.agent_id, [], session.user_id))
+                    else:
+                        update = asyncio.create_task(db.set_owned_agent_connector(
+                            session.agent_id, "github1", False, session.user_id))
                     await asyncio.wait_for(committed.wait(), 3)
+                    if change == "replace-commit":
+                        update.cancel()
                 elif change == "replace":
                     await db.replace_agent_connectors(session.agent_id, [], session.user_id)
                 elif change == "scope":
@@ -161,12 +166,16 @@ async def test_worker_wait_cannot_carry_withdrawn_permission(native_runtime, tmp
                 else:
                     await db.set_owned_agent_connector(session.agent_id, "github1", False, session.user_id)
                 resume.set()
-            if change == "commit":
+            if change in {"commit", "replace-commit"}:
                 try:
                     await asyncio.wait_for(worker.wait(), 3)
                 finally:
                     release.set()
-                await update
+                if change == "replace-commit":
+                    with pytest.raises(asyncio.CancelledError):
+                        await update
+                else:
+                    await update
             result = await asyncio.wait_for(queued, 3)
             assert not (await keep.call_tool("probe", {})).isError
             await db.update_agent(session.agent_id, mcp_servers=["ask", "schedule"])

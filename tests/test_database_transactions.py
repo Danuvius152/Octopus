@@ -4,13 +4,393 @@ import asyncio
 import sqlite3
 import subprocess
 import sys
+import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
+from server.application_resources import BuildDirectory, BuildRefused
 from server.database import Database
-from server.db.base import DatabaseLockAdmission, DatabaseLockAdmissionClosed
+from server.db.base import (
+    ConfigurationGuard,
+    DatabaseAdmissionExpired,
+    DatabaseBusy,
+    DatabaseLockAdmission,
+    DatabaseLockAdmissionClosed,
+)
 from server.db.transaction import CommitReceipt
+from server.service_health import ServiceHealth
+
+
+@pytest.fixture
+async def storage(tmp_path):
+    def unexpected_exit(code):
+        pytest.fail(f"Unexpected storage exit {code}: {database.health.cause!r}")
+
+    database = Database(str(tmp_path / "transactions.db"), health=ServiceHealth(exit_process=unexpected_exit))
+    await database.initialize()
+    try:
+        yield database
+    finally:
+        if database.health.cause is None:
+            await database.close()
+        else:
+            await database.conn.close()
+
+
+@pytest.mark.parametrize("budgets,queue", [
+    ({"timeout": .15}, False),
+    ({"timeout": .35}, True),
+    ({"lock_timeout": .35}, True),
+    ({"lock_admission": DatabaseLockAdmission(wait_budget=.35)}, True),
+    ({}, False),
+], ids=["short", "queued", "independent", "shared", "default"])
+async def test_external_writer_refuses_transaction_without_poisoning_storage(storage, tmp_path, budgets, queue):
+    program = """
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as connection:
+    connection.execute("BEGIN IMMEDIATE")
+    print("locked", flush=True)
+    sys.stdin.read()
+"""
+    peer = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", program, str(tmp_path / "transactions.db"),
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    )
+
+    async def attempt():
+        with pytest.raises(DatabaseBusy) as refused:
+            async with storage.transaction(**budgets):
+                pytest.fail("SQLite did not grant the writer")
+        assert refused.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_BUSY
+
+    try:
+        assert await asyncio.wait_for(peer.stdout.readline(), 5) == b"locked\n"
+        if queue:
+            async with storage.transaction(write=False):
+                pending = asyncio.create_task(attempt())
+                await asyncio.sleep(.2)
+                assert not pending.done()
+            await asyncio.wait_for(pending, .28)
+        else:
+            await attempt()
+    finally:
+        peer.stdin.close()
+        assert await asyncio.wait_for(peer.wait(), 5) == 0
+    await storage.create_invite(code="after", created_by=None, created_at="2026-10-20")
+    assert (await storage.get_invite("after"))["code"] == "after"
+
+
+@pytest.mark.parametrize("expiry", ["backoff", "preparation"])
+async def test_retry_deadline_preserves_last_sqlite_refusal(storage, tmp_path, monkeypatch, expiry):
+    execute, prepare = storage.conn.execute, storage.conn.execute_fetchall
+    sleep = asyncio.sleep
+    refusals = []
+
+    async def observe_begin(sql, parameters=()):
+        try:
+            return await execute(sql, parameters)
+        except sqlite3.OperationalError as error:
+            assert sql == "BEGIN IMMEDIATE" and error.sqlite_errorcode == sqlite3.SQLITE_BUSY
+            refusals.append(error)
+            raise
+
+    async def delay_retry(seconds):
+        await sleep(.25 if len(refusals) == 2 else seconds)
+
+    async def delay_preparation(sql, parameters=()):
+        result = await prepare(sql, parameters)
+        if sql == "PRAGMA busy_timeout=0" and len(refusals) == 2:
+            await sleep(.25)
+        return result
+
+    with closing(sqlite3.connect(tmp_path / "transactions.db")) as peer, monkeypatch.context() as patch:
+        peer.execute("BEGIN IMMEDIATE")
+        patch.setattr(storage.conn, "execute", observe_begin)
+        if expiry == "backoff":
+            patch.setattr(asyncio, "sleep", delay_retry)
+        else:
+            patch.setattr(storage.conn, "execute_fetchall", delay_preparation)
+        with pytest.raises(DatabaseBusy) as refused:
+            async with storage.transaction(lock_timeout=.2):
+                pytest.fail("A competing writer retained ownership")
+        assert len(refusals) == 2
+        assert refused.value.__cause__ is refusals[-1]
+    await storage.create_invite(code="retry", created_by=None, created_at="2026-10-20")
+
+
+async def test_short_uncontended_transaction_still_acquires_storage(storage):
+    with pytest.raises(DatabaseBusy):
+        async with storage.transaction(timeout=.0001):
+            pytest.fail("Not enough time to confirm the driver outcome")
+    async with storage.transaction(timeout=.02) as tx:
+        assert await tx.fetch_one("SELECT 1") == (1,)
+
+
+@pytest.mark.parametrize("contended", [False, True])
+async def test_slow_directory_refusal_is_not_a_lost_driver(storage, tmp_path, contended):
+    directory = BuildDirectory(str(tmp_path / "missing"), tmp_path.stat())
+    statements = []
+    await storage.conn.set_trace_callback(statements.append)
+    checks = 0
+
+    def check_directory():
+        nonlocal checks
+        checks += 1
+        if not contended or checks == 2:
+            time.sleep(.15)
+            directory.require_current(str(tmp_path))
+
+    with closing(sqlite3.connect(tmp_path / "transactions.db")) as peer:
+        if contended:
+            peer.execute("BEGIN IMMEDIATE")
+        with pytest.raises(BuildRefused):
+            async with storage.transaction(timeout=.1, before_begin=check_directory):
+                pytest.fail("Refused build started")
+    assert statements.count("BEGIN IMMEDIATE") == int(contended)
+    assert await storage.conn.execute_fetchall("PRAGMA busy_timeout") == [(5000,)]
+    await storage.create_invite(code="healthy", created_by=None, created_at="2026-10-20")
+
+
+async def test_seal_before_begin_prevents_dispatch(storage):
+    admission = DatabaseLockAdmission()
+    statements = []
+    await storage.conn.set_trace_callback(statements.append)
+    with pytest.raises(DatabaseLockAdmissionClosed):
+        async with storage.transaction(lock_admission=admission, before_begin=admission.close):
+            pytest.fail("Observer ran after seal")
+    assert "BEGIN IMMEDIATE" not in statements
+
+
+async def test_slow_guard_cannot_extend_admission_to_start_sql(storage):
+    statements = []
+    await storage.conn.set_trace_callback(statements.append)
+    with pytest.raises(DatabaseBusy):
+        async with storage.transaction(timeout=.1, before_begin=lambda: time.sleep(.15)):
+            pytest.fail("Directory check consumed the entire admission budget")
+    assert "BEGIN IMMEDIATE" not in statements
+    assert await storage.conn.execute_fetchall("PRAGMA busy_timeout") == [(5000,)]
+    await storage.create_invite(code="restored", created_by=None, created_at="2026-10-20")
+
+
+@pytest.mark.parametrize("stop", ["cancel", "seal", "last-busy", "backoff", "release"])
+async def test_busy_acknowledgment_rechecks_observer_before_retry(storage, tmp_path, monkeypatch, stop):
+    admission = DatabaseLockAdmission()
+    refused, resume = asyncio.Event(), asyncio.Event()
+    execute = storage.conn.execute
+    attempts = []
+
+    async def hold_refusal(sql, parameters=()):
+        if sql == "BEGIN IMMEDIATE":
+            attempts.append(sql)
+        try:
+            return await execute(sql, parameters)
+        except sqlite3.OperationalError as error:
+            assert error.sqlite_errorcode == sqlite3.SQLITE_BUSY
+            refused.set()
+            await resume.wait()
+            if stop == "backoff":
+                asyncio.get_running_loop().call_soon(admission.close)
+            raise
+
+    async def writer():
+        async with storage.transaction(lock_admission=admission) as tx:
+            assert stop == "release"
+            await tx.execute("INSERT INTO invites(code,created_at,max_uses) VALUES('retry','2026-10-20',1)")
+
+    if stop == "last-busy":
+        await storage.conn.execute_fetchall("PRAGMA busy_timeout=0")
+    monkeypatch.setattr(storage.conn, "execute", hold_refusal)
+    with closing(sqlite3.connect(tmp_path / "transactions.db")) as peer:
+        peer.execute("BEGIN IMMEDIATE")
+        task = asyncio.create_task(writer())
+        await asyncio.wait_for(refused.wait(), 1)
+        peer.rollback()
+        if stop == "cancel":
+            task.cancel()
+        if stop in {"seal", "last-busy"}:
+            admission.close()
+        resume.set()
+        if stop == "release":
+            await task
+        else:
+            with pytest.raises(asyncio.CancelledError if stop == "cancel" else DatabaseLockAdmissionClosed):
+                await task
+    assert len(attempts) == (2 if stop == "release" else 1)
+    assert (await storage.get_invite("retry") is not None) is (stop == "release")
+    assert await storage.conn.execute_fetchall("PRAGMA busy_timeout") == [(0 if stop == "last-busy" else 5000,)]
+
+
+async def test_serial_reader_keeps_snapshot_across_an_external_commit(storage, tmp_path):
+    async with storage.transaction(write=False) as tx:
+        assert await tx.fetch_one("SELECT code FROM invites") is None
+        queued = asyncio.create_task(storage.get_invite("new"))
+        await asyncio.sleep(0)
+        with closing(sqlite3.connect(tmp_path / "transactions.db")) as peer:
+            peer.execute("INSERT INTO invites(code,created_at,max_uses) VALUES('new','2026-10-20',1)")
+            peer.commit()
+        assert await tx.fetch_one("SELECT code FROM invites") is None
+        assert not queued.done()
+    assert (await queued)["code"] == "new"
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["independent", "shared"])
+async def test_external_lock_wait_preserves_full_sql_deadline(storage, tmp_path, shared):
+    options = ({"lock_admission": DatabaseLockAdmission(wait_budget=.5)}
+               if shared else {"lock_timeout": .5})
+    with closing(sqlite3.connect(tmp_path / "transactions.db")) as peer:
+        peer.execute("BEGIN IMMEDIATE")
+        release = asyncio.get_running_loop().call_later(.25, peer.rollback)
+        try:
+            async with storage.transaction(timeout=.15, **options) as tx:
+                await asyncio.sleep(.09)
+                await tx.execute("INSERT INTO invites(code,created_at,max_uses) VALUES('late','2026-10-20',1)")
+        finally:
+            release.cancel()
+    assert (await storage.get_invite("late"))["code"] == "late"
+
+
+async def test_success_near_admission_cutoff_preserves_sql_and_commit_time(storage, monkeypatch):
+    execute = storage.conn.execute
+
+    async def delayed(sql, parameters=()):
+        cursor = await execute(sql, parameters)
+        if sql == "BEGIN IMMEDIATE" or sql.startswith("INSERT INTO invites"):
+            await asyncio.sleep(.14)
+        return cursor
+
+    monkeypatch.setattr(storage.conn, "execute", delayed)
+    async with storage.transaction(timeout=.22, lock_timeout=.21) as tx:
+        await tx.execute("INSERT INTO invites(code,created_at,max_uses) VALUES('full','2026-10-20',1)")
+    assert (await storage.get_invite("full"))["code"] == "full"
+
+
+@pytest.mark.parametrize("stop", ["cancel", "seal", "expire", "configuration"])
+async def test_late_begin_acknowledgment_retires_ownership_before_reuse(storage, monkeypatch, stop):
+    admission = DatabaseLockAdmission()
+    entered, release = asyncio.Event(), asyncio.Event()
+    execute = storage.conn.execute
+
+    async def delayed(sql, parameters=()):
+        cursor = await execute(sql, parameters)
+        if sql == "BEGIN IMMEDIATE":
+            entered.set()
+            await release.wait()
+        return cursor
+
+    async def writer():
+        if stop == "configuration":
+            async def authorize(tx):
+                pytest.fail("Expired configuration checked business authorization")
+            guard = ConfigurationGuard(lambda: None, authorize, asyncio.get_running_loop().time() + .1)
+            boundary = storage.configuration_write(guard)
+        else:
+            boundary = storage.transaction(lock_admission=admission, lock_timeout=.1)
+        async with boundary:
+            pytest.fail("Cancelled or expired observer started domain SQL")
+
+    monkeypatch.setattr(storage.conn, "execute", delayed)
+    owner = asyncio.create_task(writer())
+    await asyncio.wait_for(entered.wait(), 1)
+    if stop == "cancel":
+        owner.cancel()
+        expected = asyncio.CancelledError
+    elif stop == "seal":
+        admission.close()
+        expected = DatabaseLockAdmissionClosed
+    else:
+        await asyncio.sleep(.12)
+        expected = DatabaseAdmissionExpired
+    reader = asyncio.create_task(storage.get_invite("after"))
+    await asyncio.sleep(0)
+    assert not reader.done()
+    release.set()
+    with pytest.raises(expected) as result:
+        await owner
+    assert not isinstance(result.value, DatabaseBusy)
+    assert await reader is None
+    assert not storage.conn.in_transaction
+
+
+async def test_external_file_error_propagates_only_after_rollback(storage, tmp_path):
+    with pytest.raises(FileNotFoundError):
+        async with storage.transaction() as tx:
+            await tx.execute("INSERT INTO invites(code,created_at,max_uses) VALUES('file','2026-10-20',1)")
+            (tmp_path / "missing-input").read_bytes()
+    assert await storage.get_invite("file") is None
+    await storage.create_invite(code="file", created_by=None, created_at="2026-10-20")
+
+
+@pytest.mark.parametrize("stage", [
+    "driver", "begin", "begin-hung", "restore-hung", "rollback", "rollback-ack", "rollback-skipped", "transaction-lost",
+])
+def test_untrusted_driver_or_rollback_stops_service(tmp_path, stage):
+    program = """
+import asyncio, sqlite3, sys
+from server.database import Database
+
+async def main():
+    db = Database(sys.argv[1])
+    await db.initialize()
+    stage = sys.argv[2]
+    execute, rollback = db.conn.execute, db.conn.rollback
+    async def failed_execute(sql, parameters=()):
+        await execute(sql, parameters)
+        if stage == "begin-hung":
+            await asyncio.Event().wait()
+        if stage == "begin":
+            failure = sqlite3.OperationalError("busy with an active transaction")
+            failure.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            print(sql, db.conn.in_transaction, failure.sqlite_errorcode, flush=True)
+            raise failure
+        raise OSError("driver acknowledgment lost")
+    async def failed_rollback():
+        if stage == "rollback-skipped":
+            return
+        if stage == "rollback-ack":
+            await rollback()
+        raise OSError("rollback unconfirmed")
+    if stage.startswith("begin"):
+        db.conn.execute = failed_execute
+    if stage == "restore-hung":
+        execute_all = db.conn.execute_fetchall
+        async def lose_restoration(sql, parameters=()):
+            result = await execute_all(sql, parameters)
+            if sql == "PRAGMA busy_timeout=5000":
+                print("restoration queued", flush=True)
+                await asyncio.Event().wait()
+            return result
+        db.conn.execute_fetchall = lose_restoration
+        def refuse():
+            raise FileNotFoundError("guard refused")
+        async with db.transaction(timeout=.2, before_begin=refuse):
+            raise AssertionError("guard did not refuse")
+    try:
+        async with db.transaction(timeout=.4, lock_timeout=.1) as tx:
+            if stage == "driver":
+                db.conn.execute = failed_execute
+            elif stage.startswith("rollback"):
+                db.conn.rollback = failed_rollback
+            await tx.execute("INSERT INTO invites(code,created_at,max_uses) VALUES('file','2026-10-20',1)")
+            if stage == "transaction-lost":
+                await db.conn.commit()
+            raise FileNotFoundError("external input")
+    except OSError:
+        pass
+    await db.close()
+
+asyncio.run(main())
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", program, str(tmp_path / "untrusted.db"), stage],
+        capture_output=True, text=True, timeout=5,
+    )
+    assert result.returncode == 70, result.stderr
+    if stage == "begin":
+        assert result.stdout.strip() == f"BEGIN IMMEDIATE True {sqlite3.SQLITE_BUSY}"
+    if stage == "restore-hung":
+        assert result.stdout.strip() == "restoration queued"
 
 
 @pytest.mark.parametrize("refused", [False, True])
@@ -238,6 +618,78 @@ async def test_cancelling_a_lock_waiter_does_not_cancel_the_transaction_owner(tm
         assert (await database.get_invite("owner"))["code"] == "owner"
     finally:
         await database.close()
+
+
+@pytest.mark.parametrize("operation", ["statements", "pins", "bindings"])
+@pytest.mark.parametrize("phase", ["worker", "commit"])
+async def test_cancellation_in_sqlite_worker_waits_for_the_complete_batch(storage, tmp_path, monkeypatch, operation, phase):
+    from threading import Event
+
+    db = storage
+    entered, release = asyncio.Event(), Event()
+    loop = asyncio.get_running_loop()
+
+    def pause():
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(3)
+        return 1
+
+    await db.conn.create_function("pause_batch", 0, pause if phase == "worker" else lambda: 1)
+    await db.create_user(user_id="u", username="owner", password_hash="unused", created_at="now")
+    for key in ("a", "b"):
+        await db.save_agent(agent_id=key, name=key, user_id="u", created_at="now", updated_at="now")
+        await db.save_connector_installation(installation_id=key, kind="test", label=key, auth_type="oauth",
+                                             secret_encrypted="unused", created_at="now", user_id="u")
+    async with db.transaction() as tx:
+        await tx.execute("CREATE TEMP TRIGGER hold_pin AFTER UPDATE OF pin_order ON agents "
+                         "WHEN NEW.id='b' BEGIN SELECT pause_batch(); END")
+        await tx.execute("CREATE TEMP TRIGGER hold_binding AFTER INSERT ON agent_connectors "
+                         "WHEN NEW.installation_id='a' BEGIN SELECT pause_batch(); END")
+
+    async def write():
+        if operation == "statements":
+            async with db.transaction() as tx:
+                await tx.execute_statements([
+                    "UPDATE agents SET name='first' WHERE id='a'", "SELECT pause_batch()",
+                    "UPDATE agents SET name='last' WHERE id='b'",
+                ])
+        elif operation == "pins":
+            await db.reorder_agent_pins(["b", "a"], user_id="u")
+        else:
+            await db.replace_agent_connectors("a", ["a", "b"], "u")
+
+    if phase == "commit":
+        commit = db.conn.commit
+
+        async def delay_confirmation():
+            await commit()
+            entered.set()
+            await asyncio.to_thread(release.wait, 3)
+
+        monkeypatch.setattr(db.conn, "commit", delay_confirmation)
+    pending = asyncio.create_task(write())
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        pending.cancel()
+        await asyncio.sleep(0)
+        assert not pending.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    with closing(sqlite3.connect(tmp_path / "transactions.db")) as reader:
+        if operation == "statements":
+            assert reader.execute("SELECT name FROM agents WHERE id IN ('a','b') ORDER BY id").fetchall() == [
+                ("first",), ("last",),
+            ]
+        elif operation == "pins":
+            assert reader.execute("SELECT pin_order FROM agents WHERE id IN ('a','b') ORDER BY id").fetchall() == [(2,), (1,)]
+        else:
+            assert reader.execute("SELECT installation_id FROM agent_connectors ORDER BY installation_id").fetchall() == [
+                ("a",), ("b",),
+            ]
+    await db.update_agent("a", name="subsequent")
+    assert (await db.get_agent("a"))["name"] == "subsequent"
 
 
 @pytest.mark.parametrize("stage", ["sql", "cursor", "commit"])

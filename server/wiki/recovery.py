@@ -25,6 +25,7 @@ from ..service_installation import InstallationError, guard_vault
 from . import catalog, source_bindings, storage
 from . import format as document_format
 from . import recovery_state as ledger
+from .caller import WikiCaller
 from .event_inbox import EventInbox, PendingBatch, read_inbox, read_state
 from .events import VaultEvents
 from .extract import SUPPORTED, transient_failure
@@ -34,6 +35,7 @@ from .store import (
     WikiError,
     WikiStore,
     extract_for_index,
+    file_revision,
     read_document_bytes,
     revision,
 )
@@ -42,6 +44,7 @@ if TYPE_CHECKING:
     from .registry import WikiRegistry
 
 logger = logging.getLogger(__name__)
+_LOCAL_OWNER = WikiCaller()
 
 
 class RecoveryRootUnavailable(WikiError):
@@ -174,7 +177,7 @@ def summary(row):
     return result
 
 
-def check_completion(db: sqlite3.Connection, current: sqlite3.Row, expected: sqlite3.Row) -> None:
+def check_completion(db: sqlite3.Connection, current: sqlite3.Row, expected: sqlite3.Row, *, require_publication=False) -> None:
     identity = ("id", "generation", "plan_hash", "completion_receipt")
     if (current["phase"] != "complete" or not current["completion_receipt"]
             or any(current[key] != expected[key] for key in identity)):
@@ -185,6 +188,14 @@ def check_completion(db: sqlite3.Connection, current: sqlite3.Row, expected: sql
     if (audit is None or audit["sha256"] != current["completion_receipt"]
             or hashlib.sha256(audit["body"].encode()).hexdigest() != audit["sha256"]):
         raise WikiError("Filesystem recovery completion receipt is unavailable", 503)
+    # Earlier completion records predate separate transfer receipts. For new
+    # records, a later fault can replace the inbox diagnostic, not this proof.
+    if require_publication and json.loads(audit["body"]).get("requires_publication"):
+        proof = ledger.encoded({"completion_receipt": current["completion_receipt"]})
+        if not db.execute("""SELECT 1 FROM filesystem_recovery_audit
+                WHERE recovery_id=? AND generation=? AND kind='published' AND body=? AND sha256=?""",
+                (current["id"], current["generation"], proof, hashlib.sha256(proof.encode()).hexdigest())).fetchone():
+            raise WikiError("Filesystem recovery lost its publishing observer; review a new plan", 409)
 
 
 @dataclass(eq=False)
@@ -209,6 +220,13 @@ class Permit:
     @property
     def config(self):
         return self.handle.metadata.config
+
+    @property
+    def pending_publication(self):
+        return f"Filesystem recovery awaiting observer transfer: {self.recovery_id}/{self.generation}/{self.observer.epoch}"
+
+    def allows_uncertainty(self, reason):
+        return self.intake or reason == self.pending_publication
 
     def check(self, db: sqlite3.Connection, *, require_root: bool = True) -> sqlite3.Row:
         h = self.handle
@@ -274,20 +292,26 @@ class Handle:
         receiver = self.handoff_receiver
         if receiver is not None and receiver.recovery is not None:
             with receiver.connect() as db:
-                if not receiver.state(db)["uncertain"]:
+                reason = receiver.state(db)["uncertain"]
+                if not reason or receiver.recovery.allows_uncertainty(reason):
                     receiver.recovery.uncertain(db, str(error), require_root=False)
+
+    def check_root(self) -> None:
+        try:
+            stat = self.metadata.root.stat(follow_symlinks=False)
+        except OSError as error:
+            raise RecoveryRootUnavailable("Filesystem recovery root unavailable during handoff; evidence retained", 409) from error
+        if f"{stat.st_dev}:{stat.st_ino}" != self.observer.root_generation:
+            raise RecoveryRootUnavailable("Filesystem recovery root changed during handoff; evidence retained", 409)
 
     def drain(self) -> None:
         with self.observer._lock:
+            if self.published:
+                raise WikiError("Filesystem recovery receiver already transferred", 409)
             try:
                 self.observer.collect_recovery()
                 if self.handoff_receiver is not None:
-                    try:
-                        stat = self.metadata.root.stat(follow_symlinks=False)
-                    except OSError as error:
-                        raise RecoveryRootUnavailable("Filesystem recovery root unavailable during handoff; evidence retained", 409) from error
-                    if f"{stat.st_dev}:{stat.st_ino}" != self.observer.root_generation:
-                        raise WikiError("Filesystem recovery root changed during handoff; evidence retained", 409)
+                    self.check_root()
             except BaseException as exc:
                 self.error = exc
                 if isinstance(exc, WikiError):
@@ -310,14 +334,16 @@ class Handle:
         self.thread = threading.Thread(target=run, name="wiki-recovery-intake", daemon=True)
         self.thread.start()
 
-    def stop_pump(self):
+    def stop_pump(self, *, publishing=False):
         self.stop.set()
         if self.thread is not None:
             self.thread.join(10)
             if self.thread.is_alive():
                 error = WikiError("Filesystem recovery intake retirement remains unconfirmed", 503)
-                # The thread can observe stop and exit after the caller returns.
-                self.error = error
+                # Replanning may abandon an earlier approval. For a committed
+                # handoff, retain the thread and retry its join on the same receipt.
+                if not publishing:
+                    self.error = error
                 raise error
             self.thread = None
 
@@ -428,26 +454,40 @@ class RecoveryManager:
                 raise WikiError("Filesystem recovery plan hash changed; evidence retained", 503)
             return {"plan_hash": row["plan_hash"], "plan": plan}
 
-    def export(self, user_id):
-        metadata = Metadata(self.registry, user_id, health=self.health)
-        raw = (ledger.encoded(metadata.snapshot(full=True)) + "\n").encode()
-        folder = metadata.state / "recovery-exports"
-        folder.mkdir(exist_ok=True, mode=0o700)
-        if folder.is_symlink() or folder.resolve().parent != metadata.state:
-            raise WikiError("Filesystem recovery export directory escaped the account state", 409)
-        path = folder / (uuid.uuid4().hex + ".json")
-        atomic(path, raw)
-        path.chmod(0o600)
-        return {"path": str(path), "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+    def export(self, user_id, *, caller=_LOCAL_OWNER):
+        with self.gate(user_id):
+            caller.require_access()
+            metadata = Metadata(self.registry, user_id, health=self.health)
+            raw = (ledger.encoded(metadata.snapshot(full=True)) + "\n").encode()
+            folder = metadata.state / "recovery-exports"
+            path = folder / (uuid.uuid4().hex + ".json")
+
+            def check():
+                self._require_open()
+                metadata.check_binding(require_root=False)
+                caller.require_access()
+
+            with self.registry.registration_lock(user_id):
+                check()
+                folder.mkdir(exist_ok=True, mode=0o700)
+                if folder.is_symlink() or folder.resolve().parent != metadata.state:
+                    raise WikiError("Filesystem recovery export directory escaped the account state", 409)
+                atomic(path, raw, before_replace=check)
+                path.chmod(0o600)
+            return {"path": str(path), "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
 
     def flush(self, user_id):
-        with self._lock:
-            handle = self._handles.get(self.key(user_id))
-        if handle is None:
-            raise WikiError("Filesystem recovery has no live receiver; create a new plan", 409)
-        handle.drain()
+        with self.gate(user_id):
+            with self._lock:
+                handle = self._handles.get(self.key(user_id))
+            if handle is None:
+                raise WikiError("Filesystem recovery has no live receiver; create a new plan", 409)
+            with self.registry.registration_lock(user_id), handle.observer._lock:
+                self._require_open()
+                handle.metadata.check_binding()
+                handle.drain()
 
-    def _begin(self, metadata, *, renewed=False):
+    def _begin(self, metadata, *, caller, renewed=False):
         metadata.check_binding()
         if metadata.root.is_symlink() or metadata.root.resolve() != metadata.root:
             raise WikiError("Filesystem recovery root changed", 409)
@@ -475,7 +515,7 @@ class RecoveryManager:
                 h.store = None
             if h.observer.mode != "inotify" or h.observer._closed:
                 raise WikiError("Filesystem recovery requires a live continuous observer; ordinary access stays closed", 503)
-            with h.observer._lock, self.registry.registration_lock(metadata.user_id), metadata.with_inbox(write=True) as (db, state, pending):
+            with self.registry.registration_lock(metadata.user_id), h.observer._lock, metadata.with_inbox(write=True) as (db, state, pending):
                 metadata.check_binding()
                 previous = ledger.active(db)
                 if previous is None and not (state["uncertain"] or state["armed_epoch"]):
@@ -506,6 +546,7 @@ class RecoveryManager:
                 ledger.audit(db, identifier, generation, "intake_start", evidence)
                 db.execute("UPDATE filesystem_state SET armed_epoch=NULL,uncertain=? WHERE singleton=1",
                            (state["uncertain"] or "Interrupted reception retained for owner recovery",))
+                caller.require_access()
                 # Mark before exit so an ambiguous commit error keeps the handle registered.
                 committed = True
             h.metadata = metadata
@@ -560,7 +601,7 @@ class RecoveryManager:
             # The closed epoch is retained in the old intent/audit. A new
             # generation explicitly covers this unknown replacement interval;
             # none of its move cookies or identity guesses are reused.
-            return self._begin(metadata, renewed=True)
+            return self._begin(metadata, caller=caller, renewed=True)
         return h
 
     @staticmethod
@@ -584,11 +625,7 @@ class RecoveryManager:
             if body and raw is not None:
                 digest = revision(raw)
             else:
-                sha = hashlib.sha256()
-                with path.open("rb") as source:
-                    while block := source.read(1024 * 1024):
-                        sha.update(block)
-                digest = sha.hexdigest()
+                digest = file_revision(path)
         after = path.stat(follow_symlinks=False)
         if stamp != (after.st_dev, after.st_ino, after.st_mtime_ns, after.st_ctime_ns, after.st_size):
             raise WikiError("Recovery file changed while observed; create a new plan", 409)
@@ -617,10 +654,11 @@ class RecoveryManager:
             visit(h.metadata.root)
         return sorted(files, key=lambda item: item["path"]), watches
 
-    def plan(self, user_id, retain=()):
+    def plan(self, user_id, retain=(), *, caller=_LOCAL_OWNER):
         with self.gate(user_id):
+            caller.require_access()
             metadata = Metadata(self.registry, user_id, health=self.health)
-            h = self._begin(metadata)
+            h = self._begin(metadata, caller=caller)
             files, watches = self._scan(h)
             directories = [path.relative_to(metadata.root).as_posix() for path in watches.values()]
             h.drain()
@@ -660,6 +698,7 @@ class RecoveryManager:
                 ledger.audit(db, h.recovery_id, h.permit.generation, "before_mapping", before)
                 ledger.audit(db, h.recovery_id, h.permit.generation, "plan", plan)
                 ledger.update(db, current, cutoff=cutoff, plan=ledger.encoded(plan), plan_hash=ledger.digest(plan), ledger_hash=plan["ledger_hash"])
+                caller.require_access()
                 return summary(metadata.record(db, h.recovery_id))
 
     def _current(self, user_id, recovery_id, plan_hash):
@@ -682,8 +721,9 @@ class RecoveryManager:
             raise WikiError("Filesystem recovery reception is uncertain; create a new reviewed plan", 503) from h.error
         return metadata, row, h
 
-    def approve(self, user_id, recovery_id, plan_hash):
+    def approve(self, user_id, recovery_id, plan_hash, *, caller=_LOCAL_OWNER):
         with self.gate(user_id):
+            caller.require_access()
             metadata, original, h = self._current(user_id, recovery_id, plan_hash)
             if original["phase"] == "complete":
                 return summary(original)
@@ -694,6 +734,7 @@ class RecoveryManager:
                 if row["approved_hash"] != plan_hash:
                     ledger.audit(db, recovery_id, row["generation"], "owner_approval", {"plan_hash": plan_hash})
                     ledger.update(db, row, approved_hash=plan_hash)
+                caller.require_access()
                 return summary(metadata.record(db, recovery_id))
 
     @staticmethod
@@ -733,7 +774,7 @@ class RecoveryManager:
                                 on_construct=captured, recovery=h.permit, health=self.health)
         return h.store
 
-    def _map(self, h, row, plan):
+    def _map(self, h, row, plan, caller):
         store = self._store(h)
         h.drain()
         self._fence(h, row, plan, before_mapping=True)
@@ -798,6 +839,7 @@ class RecoveryManager:
                 ledger.audit(db, current["id"], current["generation"], "mapping", body)
                 ledger.update(db, current, phase="mapping_applied", mapping_receipt=ledger.digest(body))
                 db.execute("UPDATE index_state SET epoch=epoch+1,checked_at=NULL,error=NULL WHERE singleton=1")
+                caller.require_access()
 
     def _prepare(self, h, entry):
         observed, raw = self._file(h.metadata.root, entry["path"], body=True)
@@ -823,7 +865,7 @@ class RecoveryManager:
             draft = source_bindings.incoming(db, entry["document_id"], entry["path"], entry["revision"], source_bindings.entries(supplied), policy)
         return raw, {"extracted": extracted, "parsed": parsed, "source_draft": draft}
 
-    def _rebuild(self, h, row, plan):
+    def _rebuild(self, h, row, plan, caller):
         store = self._store(h)
         self._fence(h, row, plan)
         end = min(len(plan["files"]), row["rebuild_cursor"] + 16)
@@ -862,14 +904,15 @@ class RecoveryManager:
                 else:
                     ledger.audit(db, current["id"], current["generation"], "pending_after_cutoff", {"path": entry["path"]})
                 ledger.update(db, current, phase="rebuilding", rebuild_cursor=index + 1)
+                caller.require_access()
         with h.metadata.connect() as db:
             current = h.permit.check(db)
         if current["rebuild_cursor"] == len(plan["files"]):
-            self._ready_handoff(h, current, plan)
+            self._ready_handoff(h, current, plan, caller)
 
-    def _ready_handoff(self, h, row, plan):
+    def _ready_handoff(self, h, row, plan, caller):
         store = self._store(h)
-        with WikiHistory(store).locked(), h.observer._lock, self.registry.registration_lock(h.metadata.user_id):
+        with WikiHistory(store).locked(), self.registry.registration_lock(h.metadata.user_id), h.observer._lock:
             h.drain()
             self._fence(h, row, plan)
             with store.connect() as db:
@@ -898,10 +941,11 @@ class RecoveryManager:
                 # keeps handoff durable, so both warm and cold admission deny.
                 db.execute("UPDATE filesystem_state SET uncertain=NULL WHERE singleton=1")
                 db.execute("UPDATE index_state SET checked_at=?,error=NULL WHERE singleton=1", (ledger.now(),))
+                caller.require_access()
             h.observer.needs_reconciliation = False
 
-    def _handoff(self, h, row, plan):
-        with h.observer._lock, self.registry.registration_lock(h.metadata.user_id):
+    def _handoff(self, h, row, plan, caller):
+        with self.registry.registration_lock(h.metadata.user_id), h.observer._lock:
             h.drain()
             self._fence(h, row, plan)
             receiver = h.handoff_receiver
@@ -923,48 +967,61 @@ class RecoveryManager:
                 receiver.check(db)
                 h.observer.check_recovery_tail(pending)
                 body = {"plan_hash": current["plan_hash"], "mapping_receipt": current["mapping_receipt"],
+                        "requires_publication": True,
                         "observer_epoch": h.observer.epoch, "root_generation": h.observer.root_generation,
                         "received_seq": state["received_seq"], "applied_seq": state["applied_seq"]}
                 ledger.audit(db, current["id"], current["generation"], "complete", body)
                 ledger.update(db, current, phase="complete", completion_receipt=ledger.digest(body))
+                # The completion receipt proves the mapping, not transfer of
+                # unread kernel events. Only this live FD can finish the transfer.
+                db.execute("UPDATE filesystem_state SET uncertain=? WHERE singleton=1",
+                           (h.handoff_permit.pending_publication,))
+                caller.require_access()
 
-    def _finish(self, metadata, row, h):
+    def _finish(self, metadata, row, h, caller):
         if h is None:
             metadata.check_binding(require_root=False)
             with metadata.connect() as db:
-                check_completion(db, metadata.record(db, row["id"]), row)
+                check_completion(db, metadata.record(db, row["id"]), row, require_publication=True)
         else:
-            if not h.published:
-                self.registry.publish_recovery(metadata.user_id, self._store(h), h.permit, row)
-                h.published = True
-            h.stop_pump()
-            h.store = None  # Ownership transferred to the normal registry.
-            h.permit.active = False
-            if h.handoff_permit:
-                h.handoff_permit.active = False
-            h.observer.release()
-            with self._lock:
-                self._handles.pop(self.key(metadata.user_id), None)
+            # The account gate excludes flush, replan and close. The retiring
+            # thread must still be able to acquire the observer lock and drain.
+            h.stop_pump(publishing=True)
+            try:
+                self.registry.publish_recovery(metadata.user_id, self._store(h), h.permit, row, caller)
+            finally:
+                if h.published:
+                    h.store = None
+                    h.permit.active = False
+                    if h.handoff_permit:
+                        h.handoff_permit.active = False
+                    h.observer.release()
+                    with self._lock:
+                        self._handles.pop(self.key(metadata.user_id), None)
+                elif not h.observer._closed:
+                    h.start()
         return summary(row)
 
-    def apply(self, user_id, recovery_id, plan_hash):
+    def apply(self, user_id, recovery_id, plan_hash, *, caller=_LOCAL_OWNER):
         with self.gate(user_id):
+            caller.require_access()
             metadata, row, h = self._current(user_id, recovery_id, plan_hash)
             if row["phase"] == "complete":
-                return self._finish(metadata, row, h)
+                return self._finish(metadata, row, h, caller)
             if row["approved_hash"] != plan_hash:
                 raise WikiError("Approve the exact exported recovery plan before applying it", 409)
             h.drain()
             plan = json.loads(row["plan"])
+            caller.require_access()
             if row["phase"] == "prepared":
-                self._map(h, row, plan)
+                self._map(h, row, plan, caller)
             elif row["phase"] in {"mapping_applied", "rebuilding"}:
-                self._rebuild(h, row, plan)
+                self._rebuild(h, row, plan, caller)
             elif row["phase"] == "handoff":
-                self._handoff(h, row, plan)
+                self._handoff(h, row, plan, caller)
             with metadata.connect() as db:
                 current = metadata.record(db, recovery_id)
-            return self._finish(metadata, current, h) if current["phase"] == "complete" else summary(current)
+            return self._finish(metadata, current, h, caller) if current["phase"] == "complete" else summary(current)
 
     def close(self):
         with self._close_gate:

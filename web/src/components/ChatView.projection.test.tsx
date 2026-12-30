@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { VirtuosoMockContext } from "react-virtuoso";
 import * as nativeOutput from "../lib/nativeOutput";
 import * as steps from "../lib/ordinarySteps";
+import * as outcomes from "../lib/turnOutcome";
 import { detailBudget } from "./transcriptDetails";
 import { deferred } from "../test-support/deferred";
 import browserSamples from "../lib/browserProjectionReplay.json";
@@ -245,6 +246,48 @@ it("keeps a focused step visible without reopening retired details on grouping",
   expect(heading).toHaveFocus();
   expect(heading).toHaveAttribute("aria-expanded", "false");
   expect(view.queryByText("verified output")).toBeNull();
+});
+
+it("does not carry a focused step into a new service's longer group during hydration", async () => {
+  const rows = [...commandPair(1), ...commandPair(3)];
+  const get = vi.fn(() => Response.json({ ...rows[1], body_state: "inline", content: "Unexpected read" }));
+  const view = readTranscript(rows, get);
+  fireEvent.click(view.getByRole("button", { name: "Ran 2 commands" }));
+  view.getAllByRole("button", { name: "Bash" })[0].focus();
+  const window = useSessionStore.getState().messageWindows.foreground;
+  await act(async () => {
+    expect(applySessionSnapshot("foreground", { messages: [...rows, ...commandPair(5)],
+      oldest_loaded_seq: 1, next_message_seq: 7, dispatch_state: { generation: "replacement-service", revision: 0,
+        paused: false, active_request_id: null, active_operation: null, items: [] }, active_attempt: null,
+      subagents: [] })).not.toBeNull();
+  });
+  expect(useSessionStore.getState().messageWindows.foreground).toBe(window);
+  expect(view.getByRole("button", { name: "Ran 3 commands" })).toHaveAttribute("aria-expanded", "false");
+  expect(get).not.toHaveBeenCalled();
+});
+
+it("retires an open helper log even when a service change is batched with its return", async () => {
+  const pending = deferred<Response>();
+  const get = vi.fn<(url: URL, signal?: AbortSignal | null) => Response | Promise<Response>>()
+    .mockReturnValueOnce(pending.promise).mockImplementation(() => childPage(3, "new log"));
+  const view = readTranscript([childCard], get);
+  const card = () => view.getByRole("button", { name: /Reader/ });
+  fireEvent.click(card());
+  fireEvent.click(view.getByText("View saved log"));
+  await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(1));
+  const service = useSessionStore.getState().dispatchGeneration;
+  act(() => {
+    useSessionStore.setState({ dispatchGeneration: "other-service" });
+    useSessionStore.setState({ dispatchGeneration: service });
+  });
+  expect(get.mock.calls[0][1]?.aborted).toBe(true);
+  await act(async () => pending.resolve(childPage(2, "old log")));
+  expect(card()).toHaveAttribute("aria-expanded", "false");
+  fireEvent.click(card());
+  expect(view.queryByText("old log")).toBeNull();
+  expect(get).toHaveBeenCalledTimes(1);
+  fireEvent.click(view.getByText("View saved log"));
+  expect(await view.findByText("new log")).toBeVisible();
 });
 
 it("retires the actual pending history reference when an older preferred anchor is revoked", async () => {
@@ -1196,6 +1239,31 @@ it("opens the short list before revealing inputs and outputs, with failures and 
   fireEvent.click(view.getByRole("button", { name: "Read 5" }));
   expect(view.queryByText("output 2")).toBeNull();
   act(() => useSessionStore.setState({ dispatchGeneration: service }));
+});
+
+it("updates a saved form reply when paging reveals its prompt and skips unrelated appends", async () => {
+  const present = vi.spyOn(outcomes, "presentOutcome");
+  const reply = { method: "elicitation/create", connection_generation: "generation", delivery: "drained",
+    protocol_action: "cancel", rpc_key: "b", local_choice: "accept", question_id: "form", reason: "parent_stopped" };
+  const view = readTranscript([{ role: "system", type: "result", seq: 1,
+    outcome: { operation: "message", status: "interrupted", recovery: {} },
+    tool_input: { native_response_evidence: { version: 1, current: [reply] } } }], vi.fn());
+  const replies = await view.findByRole("list", { name: "Antigravity form replies" });
+  expect(replies).toHaveTextContent("Antigravity form");
+  const store = useSessionStore.getState();
+  act(() => {
+    store.prependMessages("foreground", [{ role: "assistant", type: "question_request", seq: 0, tool_use_id: "form",
+      tool_input: { form: { version: 1, message: "Choose a colour", source: { scope: "root", label: "Antigravity" },
+        requested_schema: { type: "object", properties: { blue: { type: "boolean" } } } } } }],
+    0, false, { window: store.messageWindows.foreground, beforeSeq: 1 });
+  });
+  expect(replies).toHaveTextContent("Choose a colour");
+  expect(present).toHaveBeenCalled();
+  present.mockClear();
+  act(() => store.addMessage("foreground", { role: "assistant", type: "text", content: "Next answer", seq: 2 }));
+  expect(view.getByText("Next answer")).toBeVisible();
+  expect(replies).toHaveTextContent("Choose a colour");
+  expect(present).not.toHaveBeenCalled();
 });
 
 it("does no extra foreground projection for background work or unchanged active request identity", () => {

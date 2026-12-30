@@ -16,6 +16,7 @@ from .driver import RunDriver
 from .driver_host import BusinessInputScope, DriverHost
 from .events import HarnessEvent
 from .profile import ParseOutput, RuntimeProfile, TurnContext
+from .rpc_frames import valid_method, valid_response
 
 
 @dataclass
@@ -28,6 +29,7 @@ class _ForkResponse:
 
 class HistoryDriver(RunDriver):
     input_in_argv = False
+    retire_on_incomplete_write = True
     multiplexed = True
     stdout_line_limit_bytes = NATIVE_LINE_BYTES
 
@@ -67,18 +69,19 @@ class HistoryDriver(RunDriver):
             def claim() -> None:
                 if verify is not None:
                     verify()
+                check()
                 if record_created is not None:
                     self._creation = _ForkResponse(request.identifier, record_created)
 
-            await self._io.write_active_control(self._scope, request.data,
-                prepare=checkpoint if prepare is not None else None, verify=claim)
-            async with asyncio.timeout(codex_rpc.RPC_TIMEOUT):
+            async with codex_rpc.rpc_budget() as check:
+                await self._io.write_active_control(self._scope, request.data,
+                    prepare=checkpoint if prepare is not None else None, verify=claim)
                 return await request.response
 
     def receive(self, obj: dict[str, Any]) -> ParseOutput:
         try:
             if "method" in obj:
-                if obj["method"].startswith(("turn/", "item/")) or "id" in obj:
+                if not valid_method(obj) or obj["method"].startswith(("turn/", "item/")) or "id" in obj:
                     raise NativeProtocolError("Native history operation attempted implicit execution")
             elif self._creation is not None and obj.get("id") == self._creation.request_id:
                 self._receive_creation(self._creation, obj)
@@ -102,15 +105,13 @@ class HistoryDriver(RunDriver):
                 raise NativeProtocolError("Conflicting native fork responses for the original request")
             return
         creation.fingerprint = fingerprint
+        if not valid_response(frame):
+            raise NativeProtocolError("Malformed native fork response")
         if "error" in frame:
-            if "result" in frame or not isinstance(frame["error"], dict):
-                raise NativeProtocolError("Malformed native fork response")
             assert self._io is not None
             self._rpc.receive(frame, format_error=self._io.format_provider_error)
             return
-        result = frame.get("result")
-        if not isinstance(result, dict):
-            raise NativeProtocolError("Malformed native fork response")
+        result = frame["result"]
         creation.proof = asyncio.create_task(self._record_creation(creation, result), name="native-fork-proof")
 
     async def _record_creation(self, creation: _ForkResponse, result: dict[str, Any]) -> None:

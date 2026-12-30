@@ -526,7 +526,7 @@ async def test_compaction_summary_success_does_not_complete_interrupted_streams(
 
 @pytest.mark.parametrize("ending", ["stop", "cancelled", "eof"])
 async def test_compaction_summary_status_precedes_interrupted_tail(acp_installation, ending):
-    boot, _, work, agent_id = acp_installation
+    boot, db, work, agent_id = acp_installation
     managers = []
     async with boot(managers.append, mcp=False) as (client, address), connect(address) as socket:
         sid = await _conversation(client, work, agent_id)
@@ -540,6 +540,15 @@ async def test_compaction_summary_status_precedes_interrupted_tail(acp_installat
             assert await managers[0].interrupt(sid)
         rest = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
         assert rest[-1]["content"]["status"] == ("failed" if ending == "eof" else "interrupted")
+        if ending == "cancelled":
+            # Cancellation settles the turn without proving delivery of the opening.
+            saved, = [row["content"] for row in await db.load_messages(sid) if row["type"] == "result"]
+            assert saved["status"] == saved["native_status"] == "interrupted"
+            assert not any(saved["recovery"].values())
+            proof, = (await db.get_client_submission(sid, "pending"))["native_inputs"]
+            assert (proof["state"], proof["stop_reason"]) == ("unknown", "cancelled")
+            assert (await db.read_session_result(sid, rest[-1]["request_id"])).missing == "input_unconfirmed"
+            assert [frame["prompt"] for frame in _wire(work) if "prompt" in frame] == ["fixture compaction buffered cancelled"]
         patches = [event["content"] for event in first + rest if event["type"] == "native_compaction"]
         assert patches.count(status) == 1
         assert patches[-1]["block"]["text"] == "Pending [redacted]"

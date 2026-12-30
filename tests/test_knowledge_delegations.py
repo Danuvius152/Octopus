@@ -379,7 +379,11 @@ async def test_follow_up_uses_a_new_caller_contract_and_keeps_the_previous_round
     )
     await asyncio.wait_for(starts.get(), 5)
     recorded = (await request_context(manager.db, second.delegation_id))["knowledge"]["value"]
-    assert first.owned_context is original_owned
+    # A settled round can release its execution context, but its caller
+    # must never be replaced by the follow-up's authority.
+    assert delegations.is_descendant_work(first.work_id, None, original_owned.return_binding.reference)
+    assert not delegations.is_descendant_work(first.work_id, None, second.owned_context.return_binding.reference)
+    assert first.request == "/wiki first independent brief"
     assert first.work_id != second.work_id and first is not second
     assert original_owned.execution.mode == "auto"
     assert recorded["mode"] == "maintain"

@@ -240,20 +240,31 @@ async def test_account_round_trip_preserves_pdf_and_markdown_but_rebuilds_local_
         return StreamingOriginal(handle) if path.suffix.lower() == ".pdf" and mode == "rb" else handle
 
     monkeypatch.setattr(Path, "open", bounded_original_open)
-    archive_reads = []
+    fdopen = os.fdopen
+
+    def bounded_descriptor_open(fd, mode="r", *args, **kwargs):
+        handle = fdopen(fd, mode, *args, **kwargs)
+        if mode == "rb" and os.readlink(f"/proc/self/fd/{fd}").lower().endswith(".pdf"):
+            return StreamingOriginal(handle)
+        return handle
+
+    monkeypatch.setattr(os, "fdopen", bounded_descriptor_open)
+    archive_bytes = 0
     read = zipfile.ZipExtFile.read
     readinto = zipfile.ZipExtFile.readinto
 
     def bounded_archive_read(stream, size=-1):
+        nonlocal archive_bytes
         if Path(stream.name).suffix.lower() == ".pdf":
             assert 0 < size <= 256 * 1024, "Archive integrity must stream large originals"
-            archive_reads.append(("read", size))
+            chunk = read(stream, size)
+            archive_bytes += len(chunk)
+            return chunk
         return read(stream, size)
 
     def bounded_archive_readinto(stream, buffer):
         if Path(stream.name).suffix.lower() == ".pdf":
             assert 0 < len(buffer) <= 256 * 1024, "Archive integrity must use bounded buffers"
-            archive_reads.append(("readinto", len(buffer)))
         return readinto(stream, buffer)
 
     monkeypatch.setattr(zipfile.ZipExtFile, "read", bounded_archive_read)
@@ -263,7 +274,8 @@ async def test_account_round_trip_preserves_pdf_and_markdown_but_rebuilds_local_
     assert any(operation == "readinto" for operation, _ in file_reads)
     restored_home = tmp_path / "restored"
     restored = import_account(archive, home=restored_home)
-    assert {operation for operation, _ in archive_reads} == {"read", "readinto"}
+    # Extraction and integrity verification must share a single pass.
+    assert archive_bytes == pdf.stat().st_size
     copied_pdf = restored_home / pdf.relative_to(home)
     assert copied_pdf.stat().st_mtime_ns != pdf.stat().st_mtime_ns
     with copied_pdf.open("rb") as stream:
@@ -710,6 +722,20 @@ async def test_export_rejects_metrics_alias_in_retained_wiki_history(transferabl
     assert blob.is_symlink() and metrics.read_bytes() == original
 
 
+@pytest.mark.parametrize("kind", ["document", "history", "metrics-sidecar"])
+async def test_export_reports_redirected_wiki_evidence(transferable_wiki, tmp_path, kind):
+    home, config, owner, vault, state, receipt = transferable_wiki
+    source = vault / "original.md" if kind == "document" else state / "blobs" / receipt["revision"]
+    target = Path(config.metrics_db_path + "-wal") if kind == "metrics-sidecar" else source.with_name("other.dat")
+    original = source.read_bytes()
+    source.rename(target)
+    source.symlink_to(target)
+    archive = tmp_path / "refused.zip"
+    with pytest.raises(ValueError, match="metrics" if kind == "metrics-sidecar" else "cannot be verified"):
+        export_account(config, owner["id"], archive, home=home)
+    assert not archive.exists() and source.is_symlink() and target.read_bytes() == original
+
+
 async def test_export_rejects_corrupt_retained_wiki_history(transferable_wiki, tmp_path):
     home, config, owner, vault, state, receipt = transferable_wiki
     blob = state / "blobs" / receipt["revision"]
@@ -1059,6 +1085,230 @@ async def test_export_excludes_wiki_journal_and_config_lock_and_import_rejects_w
     with pytest.raises(ValueError, match="sidecar"):
         import_account(tampered, home=destination)
     assert not destination.exists()
+
+
+def _save_unchanged(registry, user, receipt, monkeypatch, *, restore=False):
+    from server.wiki import content_mutations
+    from server.wiki.caller import WikiCaller
+    from server.wiki.store import observation_stamp
+
+    store = registry.store(user)
+    path = store.path(receipt["path"])
+    before = observation_stamp(path.stat())
+    with store.connect() as db:
+        origin, identity = origins.current(db, receipt["doc_id"])
+        assert identity["receipt_id"] == receipt["id"]
+    with monkeypatch.context() as patch:
+        patch.setattr(content_mutations, "registry", registry)
+        if restore:
+            saved = content_mutations.restore(user, change_id=receipt["change_id"], side="after",
+                                              expected_revision=receipt["output_revision"], caller=WikiCaller())
+        else:
+            saved = content_mutations.edit(user, path=receipt["path"], content=path.read_text(),
+                                           expected_revision=receipt["output_revision"], reason="Save", caller=WikiCaller())
+    assert observation_stamp(path.stat()) == before
+    assert saved["revision"] == receipt["output_revision"] and saved["change_id"] not in {None, receipt["change_id"]}
+    with store.connect() as db:
+        retained = identity if identity["local"] == list(before) else None
+        assert origins.current(db, receipt["doc_id"]) == (origin, retained)
+        assert origins.change_state(db, saved["change_id"], "before") == origin
+        assert origins.change_state(db, saved["change_id"], "after") == origin
+
+
+@pytest.mark.parametrize("scenario", ["original", "second-import", "replacement", "reexport-replacement",
+                                      "unindexed", "unindexed-replaced", "during-readmission", "verified-before-transfer",
+                                      "save-before-verify", "save-before-readmission", "restore-before-verify",
+                                      "save-reexport", "replacement-save"])
+async def test_transfer_recovers_ingest_before_item_recording(transferable_wiki, tmp_path, monkeypatch, scenario):
+    from server.wiki import job_events
+    from server.wiki.jobs import WikiJobs
+    from server.wiki.store import WikiError
+    from tests.wiki_job_runtime import Curator
+
+    home, config, owner, _, state, _ = transferable_wiki
+    user = owner["id"]
+    with closing(WikiRegistry()) as registry:
+        store = registry.store(user)
+        jobs = WikiJobs(user, store=store, registration=registry.config(user))
+        job = jobs.maintain("transfer-ingest", "# Input\nUnique material.\n", "Review", [], "Library/input.md", [], "human")
+        identifier = job["id"]
+        assert jobs.next_queued() == identifier
+        unindexed = scenario.startswith("unindexed")
+        if unindexed:
+            with monkeypatch.context() as patch:
+                patch.setattr(WikiHistory, "index_applied", _interrupt_before_binding)
+                with pytest.raises(RuntimeError, match="before binding"):
+                    jobs.ingest(identifier)
+        else:
+            jobs.ingest(identifier)
+        receipt, = jobs.get(identifier)["receipts"]
+        with store.connect() as db:
+            assert receipt["status"] == "applied"
+            reservation = db.execute("SELECT state FROM wiki_path_reservations WHERE job_id=?", (identifier,)).fetchone()
+            assert reservation[0] == ("prepared" if unindexed else "bound")
+            original = origins.get(db, receipt["doc_id"])
+            assert original == origins.change_state(db, receipt["change_id"], "after")
+        if not unindexed:
+            store.refresh()
+    with closing(WikiRegistry()) as registry:
+        jobs = WikiJobs(user, store=registry.store(user), registration=registry.config(user))
+        jobs.store.refresh()
+        cold = jobs.get(identifier)
+        assert cold["status"] == "completed_with_attention" and not cold["items"]
+        assert jobs.next_queued() is None
+        if scenario == "verified-before-transfer":
+            assert (await jobs.verify(identifier, Curator(jobs)))["items"][0]["status"] == "pending"
+
+    replaced = scenario in {"replacement", "reexport-replacement", "unindexed-replaced", "replacement-save"}
+    for hop in range(2 if scenario in {"second-import", "reexport-replacement", "save-reexport"} else 1):
+        if hop:
+            with closing(WikiRegistry()) as registry:
+                registry.store(user).refresh()
+                if scenario == "save-reexport":
+                    _save_unchanged(registry, user, receipt, monkeypatch)
+        archive = tmp_path / f"account-{hop}.zip"
+        export_account(config, user, archive, home=home)
+        if not hop:
+            with closing(sqlite3.connect(state / "index.sqlite3")) as db:
+                assert origins.get(db, receipt["doc_id"]) == original
+        home = tmp_path / f"target-{hop}"
+        config = import_account(archive, home=home)
+        for name, value in config.model_dump().items():
+            monkeypatch.setattr(settings, name, value)
+        if replaced and not hop:
+            path = home / "vault" / receipt["path"]
+            with path.open("rb") as old:
+                path.unlink()
+                path.write_bytes(old.read())
+    with closing(WikiRegistry()) as registry:
+        jobs = WikiJobs(user, store=registry.store(user), registration=registry.config(user))
+        curator = Curator(jobs)
+        with jobs.store.connect() as db:
+            assert origins.change_state(db, receipt["change_id"], "after") == original
+            assert origins.get(db, receipt["doc_id"]) == original
+        if scenario in {"save-before-verify", "restore-before-verify", "replacement-save"}:
+            _save_unchanged(registry, user, receipt, monkeypatch, restore=scenario == "restore-before-verify")
+        for _ in range(2):
+            checked = await jobs.verify(identifier, curator)
+            assert checked["receipts"] == [receipt]
+            item, = checked["items"]
+            assert item["doc"] == receipt["doc_id"] and item["receipt_id"] == receipt["id"]
+            assert item["revision"] == receipt["output_revision"]
+            assert item["status"] == ("unknown" if replaced else "pending")
+            assert item["index_complete"] == (not replaced)
+            assert jobs.next_queued() is None
+        assert curator.turns == curator.sessions == 0
+        with jobs.store.connect() as db:
+            reservation = db.execute("SELECT state FROM wiki_path_reservations WHERE job_id=?", (identifier,)).fetchone()
+            assert reservation[0] == ("prepared" if unindexed and replaced else "bound")
+            dispatch = job_events.dispatch_identity(db, identifier)
+        with pytest.raises(WikiError):
+            jobs.retry(identifier)
+        if scenario == "save-before-readmission":
+            _save_unchanged(registry, user, receipt, monkeypatch)
+        if scenario == "during-readmission":
+            find = materials._find_current
+
+            def replace_then_find(store, *args, **kwargs):
+                monkeypatch.setattr(materials, "_find_current", find)
+                path = store.path(receipt["path"])
+                with path.open("rb") as old:
+                    path.unlink()
+                    path.write_bytes(old.read())
+                return find(store, *args, **kwargs)
+
+            monkeypatch.setattr(materials, "_find_current", replace_then_find)
+        if replaced or scenario == "during-readmission":
+            with pytest.raises(WikiError) as rejected:
+                jobs.readmit(identifier, [])
+            assert rejected.value.status == 409
+            if not replaced:
+                assert materials._find_current is find
+            with jobs.store.connect() as db:
+                assert job_events.dispatch_identity(db, identifier) == dispatch
+                assert not db.execute("SELECT 1 FROM wiki_grant_readmissions WHERE job_id=?", (identifier,)).fetchone()
+            assert jobs.get(identifier)["status"] == "completed_with_attention" and jobs.next_queued() is None
+        else:
+            admitted = jobs.readmit(identifier, [])
+            assert admitted["status"] == "queued" and admitted["receipts"] == [receipt]
+            assert admitted["grant"]["registration_generation"] == registry.config(user)["registration_generation"]
+            assert [item["doc"] for item in admitted["items"]] == [receipt["doc_id"]]
+
+
+def _interrupt_before_binding(*args):
+    raise RuntimeError("exit before binding")
+
+
+@pytest.mark.parametrize("scenario", ["original", "replace", "save"])
+async def test_transfer_recovers_applied_page_before_binding(transferable_wiki, tmp_path, monkeypatch, scenario):
+    from types import SimpleNamespace
+
+    from server.mcp_identity import mint, verify
+    from server.wiki.curation import WikiCuration
+    from server.wiki.jobs import WikiJobs
+    from server.wiki.tasks import tasks
+    from tests.wiki_job_runtime import Curator
+
+    home, config, owner, _, _, _ = transferable_wiki
+    user, path = owner["id"], "Library/created.md"
+    with closing(WikiRegistry()) as registry:
+        store, registration = registry.store(user), registry.config(user)
+        jobs = WikiJobs(user, store=store, registration=registration)
+        job = jobs.maintain("transfer-page", "", "Create a concept", [], None, [], "human",
+                            creation={"purpose": "requested_knowledge_page", "paths": [path]})
+        identifier = job["id"]
+        assert jobs.next_queued() == identifier
+        session = SimpleNamespace(id="page-" + identifier, user_id=user, agent_id=registration["curator_agent_id"])
+        jobs.update(identifier, session_id=session.id)
+        tasks.assign(session.id, identifier, job["items"], registration=registration)
+        token = tasks.open(session, "maintain")
+        try:
+            task = tasks.call(tasks.active[token], verify(mint(session.id, user_id=user, wiki_task_id=token)))
+            with monkeypatch.context() as patch:
+                patch.setattr(WikiHistory, "index_applied", _interrupt_before_binding)
+                with pytest.raises(RuntimeError, match="before binding"):
+                    WikiCuration(store).publish(path, "# A concept\n", "concept", [], None, "worker", "Publish", task)
+        finally:
+            tasks.close(token)
+            tasks.unassign(session.id)
+        receipt, = jobs.get(identifier)["receipts"]
+        assert receipt["status"] == "applied"
+    with closing(WikiRegistry()) as registry:
+        jobs = WikiJobs(user, store=registry.store(user), registration=registry.config(user))
+        jobs.store.refresh()
+        assert jobs.get(identifier)["grant"]["reservations"][0]["state"] == "prepared"
+        assert jobs.next_queued() is None
+
+    archive = tmp_path / "account.zip"
+    export_account(config, user, archive, home=home)
+    target = tmp_path / "target"
+    restored = import_account(archive, home=target)
+    for name, value in restored.model_dump().items():
+        monkeypatch.setattr(settings, name, value)
+    replace = scenario == "replace"
+    if replace:
+        page = target / "vault" / path
+        with page.open("rb") as old:
+            page.unlink()
+            page.write_bytes(old.read())
+    with closing(WikiRegistry()) as registry:
+        jobs = WikiJobs(user, store=registry.store(user), registration=registry.config(user))
+        curator = Curator(jobs)
+        if scenario == "save":
+            _save_unchanged(registry, user, receipt, monkeypatch)
+        for _ in range(2):
+            checked = await jobs.verify(identifier, curator)
+            assert checked["receipts"] == [receipt]
+            item, = checked["items"]
+            assert item["status"] == ("unknown" if replace else "done")
+            reservation, = checked["grant"]["reservations"]
+            assert reservation["state"] == ("prepared" if replace else "bound")
+            assert [d["doc_id"] for d in checked["grant"]["selected_documents"]] == ([] if replace else [receipt["doc_id"]])
+            with jobs.store.connect() as db:
+                assert origins.get(db, receipt["doc_id"]) is None
+                assert origins.change_state(db, receipt["change_id"], "after") is None
+            assert jobs.next_queued() is None
+        assert curator.turns == curator.sessions == 0
 
 
 async def test_cross_home_transfer_rebinds_path_reservations_and_allows_retry_and_readmit(

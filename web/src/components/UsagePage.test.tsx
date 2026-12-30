@@ -306,3 +306,33 @@ it("shows ordinary local dates, exact rounding, partial fields and separate mode
   expect(details.getAllByText("Results")).toHaveLength(2);
   expect(details.getAllByText(/not reported or invalid/).length).toBeGreaterThan(0);
 });
+
+it("rounds decimal USD once and excludes invalid amounts from the trend scale", async () => {
+  const groups = ["1.234567890123", "1.234567499999", "999.999999500001", "9007199254740993.0000015", "invalid"]
+    .map(usd => ({ ...codex, label: usd, usd, standard_usd: null }));
+  const amounts = ["0.25", "0.50", "0", "-1", "not-a-number", "", "1e3", "9".repeat(400)];
+  const buckets = amounts.map((usd, i) => ({
+    ...snapshot.buckets[0], start_utc: snapshot.start_utc + 86400 * i, usd, standard_usd: null,
+  }));
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response({
+    ...snapshot, window: "7d", buckets, groups,
+  })));
+  render(<UsagePage />);
+  const details = within(await screen.findByRole("region", { name: "Breakdown" }));
+  expect(details.getByText("$1.234568")).toBeTruthy();
+  expect(details.getByText("$1.234567")).toBeTruthy();
+  expect(details.getByText("$1,000.00")).toBeTruthy();
+  expect(details.getByText("$9,007,199,254,740,993.000002")).toBeTruthy();
+  expect(within(details.getByText("invalid").closest("summary")!).getByText("—")).toBeTruthy();
+  const trend = within(screen.getByRole("region", { name: "Trend" }));
+  fireEvent.click(trend.getByText("USD"));
+  const points = trend.getAllByRole("button", { name: /responses priced/ });
+  expect(points).toHaveLength(amounts.length);
+  expect(points[0].querySelector("span")?.style.height).toBe("50%");
+  expect(points[1].querySelector("span")?.style.height).toBe("100%");
+  expect(points[2].getAttribute("aria-label")).toContain("$0.00");
+  for (const point of points.slice(3)) {
+    expect(point.getAttribute("aria-label")).toContain("—");
+    expect(point.querySelector("span")).toBeNull();
+  }
+});

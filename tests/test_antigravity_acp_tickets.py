@@ -1300,7 +1300,7 @@ async def test_acp_vera_returns_only_her_root_answer_and_keeps_native_details(
         harness = get_harness("codex")
         monkeypatch.setattr(harness, "profile", replace(codex_app_server.profile(),
             build_turn_argv=lambda context: ([sys.executable, "-u", str(PEER), str(work), "steer_wait"],
-                {"cwd": context.working_dir, "env": {"CODEX_HOME": str(work / "codex-home")}})))
+                {"cwd": context.working_dir, "env": {"CODEX_HOME": str(work)}})))
 
     managers = []
     async with boot(managers.append) as (client, address):

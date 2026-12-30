@@ -22,7 +22,10 @@ function Card({ card, sessionId, generation, check, details, setDetails }: {
   const currentUnavailable = card.current_state === "unavailable";
   const unavailable = currentUnavailable || (missing?.card === card && missing.generation === generation);
   const unsettled = ["pending", "attention", "unconfirmed"].includes(card.settlement_phase);
-  const cancel = ["queued", "running", "interrupted"].includes(card.status);
+  const { total, completed, attention, failed } = card.progress;
+  // A failed attempt can still hold reservations for its pending items.
+  const cancel = ["queued", "running", "interrupted"].includes(card.status)
+    || (card.status === "failed" && total > completed + attention + failed);
   return <article data-wiki-job={card.job_id} data-status={currentUnavailable ? "unavailable" : card.status}
     className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-sm">
     <div className="flex items-start gap-2">

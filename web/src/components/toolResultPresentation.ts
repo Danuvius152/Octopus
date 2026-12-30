@@ -1,7 +1,7 @@
 import type { Message, useSessionStore } from "../stores/sessionStore";
 import { effectiveToolInput } from "../lib/messagePresentation";
 import { isAcpReadOrSearch } from "../lib/ordinarySteps";
-import { nativeToolItem, projectToolCall, readRuntimeMetadata } from "../lib/toolIdentity";
+import { nativeToolItem, nativeToolSource, projectToolCall, readRuntimeMetadata } from "../lib/toolIdentity";
 
 export const toolResultCardClass = "msg msg-tool-result rounded-lg border overflow-hidden";
 export const toolResultHeaderClass = "tool-header w-full flex items-center gap-2 px-3 py-2 pr-12 text-left text-sm";
@@ -112,7 +112,7 @@ export function collaborationLabel(message: Message): string | undefined {
 
 function nativeFileChange(message: Message, content: string) {
   if (message.tool_name != null && message.tool_name !== "fileChange") return;
-  const source = readRuntimeMetadata(message.runtime_metadata)?.native;
+  const source = nativeToolSource(message);
   if (!source?.item_id) return;
 
   const nativeItem = record(message.tool_input?.native_item);
@@ -145,7 +145,7 @@ function fileChangeEntry(entry: unknown) {
   const change = record(entry);
   const kind = record(change?.kind);
   if (typeof change?.path !== "string" || typeof change.diff !== "string" || typeof kind?.type !== "string") return;
-  return { path: change.path, diff: change.diff, kind: kind.type,
+  return { diff: change.diff, kind: kind.type,
     move_path: typeof kind.move_path === "string" ? kind.move_path : undefined };
 }
 
@@ -165,22 +165,17 @@ function jsonStringPreview(value: string, budget: number) {
 
 function formatFileChange(item: Record<string, unknown> | undefined, preview = false) {
   if (!item || !Array.isArray(item.changes) || typeof item.status !== "string") return;
-  if (preview && item.changes.length) {
-    const first = fileChangeEntry(item.changes[0]);
-    if (!first) return;
-    const start = '{\n  "path": ';
-    const separator = ',\n  "diff": ';
-    const end = "\n}";
-    const valueBudget = previewLength - start.length - separator.length - end.length;
-    const path = jsonStringPreview(first.path, Math.floor(valueBudget / 2));
-    const diff = jsonStringPreview(first.diff, valueBudget - path.length);
-    return start + path + separator + diff + end;
-  }
   const changes = [];
   for (const entry of item.changes) {
     const change = fileChangeEntry(entry);
     if (!change) return;
     changes.push(change);
+  }
+  if (preview && changes.length) {
+    const start = '{\n  "diff": ';
+    const end = "\n}";
+    const valueBudget = previewLength - start.length - end.length;
+    return start + jsonStringPreview(changes[0].diff, valueBudget) + end;
   }
   return JSON.stringify({ changes, status: item.status }, null, 2);
 }

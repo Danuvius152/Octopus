@@ -15,9 +15,11 @@ async def test_startup_cleans_incomplete_fork_with_bad_agent_tools(tmp_path):
     try:
         owner, _ = await create_account(db, extra_roots=[tmp_path])
         agent = await db.get_system_agent(owner["id"])
-        await db.save_session("fork", "Interrupted fork", str(tmp_path), "2026-10-11",
-                              agent_id=agent["id"], user_id=owner["id"], origin="fork")
-        await db.update_session_field("fork", fork_status="initializing")
+        await db.save_session("parent", "Parent", str(tmp_path), "2026-10-11", agent_id=agent["id"], user_id=owner["id"])
+        await db.create_fork_session(fork_id="fork", name="Interrupted fork", working_dir=str(tmp_path),
+                                     created_at="2026-10-11", parent_id="parent", backend="claude-code",
+                                     agent_id=agent["id"], user_id=owner["id"], credential_id=None,
+                                     resume_id=None, fork_after_seq=-1)
         async with db.transaction(write=True) as tx:
             await tx.execute("UPDATE agents SET mcp_servers = 'null' WHERE id = ?", (agent["id"],))
         await SessionManager().initialize(db)
@@ -63,9 +65,10 @@ async def test_current_fork_owners_and_ambiguous_relationships_survive_repeated_
         await db.conn.execute(
             "INSERT INTO sessions "
             "(id, name, working_dir, created_at, origin, forked_from_session_id, "
-            "agent_id, user_id, archived, backend, fork_status) "
-            "VALUES (?, ?, ?, '2026-10-11', ?, ?, ?, ?, ?, 'codex', 'ready')",
-            (sid, sid, str(tmp_path), origin, parent, agent_id or system_agent["id"], owner, archived),
+            "agent_id, user_id, archived, backend, fork_status, fork_after_seq) "
+            "VALUES (?, ?, ?, '2026-10-11', ?, ?, ?, ?, ?, 'codex', ?, ?)",
+            (sid, sid, str(tmp_path), origin, parent, agent_id or system_agent["id"], owner, archived,
+             "ready" if origin == "fork" else None, 0 if origin == "fork" else None),
         )
     await db.conn.commit()
     await db.append_message(

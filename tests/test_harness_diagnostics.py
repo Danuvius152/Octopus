@@ -14,7 +14,12 @@ from typing import Any
 import pytest
 
 from server.config import settings
-from server.diagnostics import DiagnosticStream, compose_diagnostic, diagnostic_text
+from server.diagnostics import (
+    DiagnosticStream,
+    compose_diagnostic,
+    diagnostic_content,
+    diagnostic_text,
+)
 from server.harness import (
     EventParser,
     Harness,
@@ -556,7 +561,8 @@ async def test_vendor_and_proxy_header_context_in_stderr(tmp_path, caplog):
         assert not any(part in text for part in ("synthetic-vendor", "synthetic-proxy", "synthetic-quote"))
 
 
-async def test_cookie_json_credentials_never_reach_stderr_logs_or_tail(tmp_path, caplog):
+@pytest.mark.parametrize("delayed_eof", [False, True])
+async def test_cookie_json_credentials_never_reach_stderr_logs_or_tail(tmp_path, caplog, monkeypatch, delayed_eof):
     caplog.set_level(logging.INFO)
     value = "name='opaque-cookie-first-" * 1000 + '"opaque-cookie-tail'
     detail = json.dumps('Authorization: Basic\t"' + "opaque-auth-" * 2000 + '" visible')
@@ -565,11 +571,37 @@ async def test_cookie_json_credentials_never_reach_stderr_logs_or_tail(tmp_path,
     (tmp_path / "diagnostic.txt").write_text(diagnostic)
     script = ('import sys; from pathlib import Path; sys.stderr.write(Path("diagnostic.txt").read_text()); '
               'print(\'{"type":"result"}\', flush=True)')
+    waiting, release = asyncio.Event(), asyncio.Event()
+    if delayed_eof:
+        spawn = asyncio.create_subprocess_exec
+
+        async def defer_eof(*args, **kwargs):
+            proc = await spawn(*args, **kwargs)
+            read = proc.stderr.read
+
+            async def read_until_eof(size):
+                chunk = await read(size)
+                if not chunk:
+                    waiting.set()
+                    await release.wait()
+                return chunk
+
+            proc.stderr.read = read_until_eof
+            return proc
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", defer_eof)
     run = Harness(_profile(script)).create_run(RunConfig(mcp_servers=[]))
     try:
         await run.start("cookie diagnostic", str(tmp_path))
         await asyncio.wait_for(_collect(run), 3)
+        if delayed_eof:
+            await asyncio.wait_for(waiting.wait(), 2)
+            stopping = asyncio.create_task(run.stop())
+            await asyncio.wait({stopping}, timeout=.1)
+            release.set()
+            await stopping
     finally:
+        release.set()
         await run.stop()
     logged = "".join(record.getMessage().split(": ", 1)[1] for record in caplog.records
                      if record.getMessage().startswith("Harness CLI stderr "))
@@ -649,7 +681,8 @@ async def test_stream_diagnostics_keep_protocol_context_and_mask_credentials(
         await run.stop()
 
     assert events[-1].type == "result"
-    assert run.protocol_issues == {"invalid_json": 2, "parser_exception": 1}
+    issue = "malformed_content_block" if backend == "claude-code" else "parser_exception"
+    assert run.protocol_issues == {"invalid_json": 2, issue: 1}
     assert [location["line"] for location in run.protocol_locations] == [2, 3, 4]
     assert all("sha256" in location and "characters" in location for location in run.protocol_locations)
     messages = "\n".join(
@@ -660,10 +693,14 @@ async def test_stream_diagnostics_keep_protocol_context_and_mask_credentials(
     assert "unknown-bearer-46" not in caplog.text
     assert "namespace-password-46" not in caplog.text
     assert backend in caplog.text and "request-stream-46" in caplog.text
-    assert "invalid_json" in caplog.text and "parser_exception" in caplog.text
-    assert "Traceback (most recent call last):" in messages
-    assert "AttributeError: 'str' object has no attribute 'get'" in messages
-    assert "in parse" in messages and "trailing" in messages
+    assert "invalid_json" in caplog.text and f"kind={issue} line=4" in caplog.text
+    assert "trailing" in messages
+    if backend == "codex":
+        assert "Traceback (most recent call last):" in messages
+        assert "AttributeError: 'str' object has no attribute 'get'" in messages
+        assert "in parse" in messages
+    else:
+        assert f'["{PRIVATE_TOKEN}", "[redacted]"]' in messages
     assert "Unhandled" in messages
     assert f"WARNING: {PRIVATE_TOKEN} [redacted]" in messages
     if backend == "claude-code":
@@ -849,3 +886,38 @@ async def test_cancelled_waiter_keeps_late_failure_diagnostics_with_the_run(
 
 async def _collect(run) -> list[HarnessEvent]:
     return [event async for event in run.stream()]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_saved_command_preserves_literal_and_masked_diagnostic_keys(reverse):
+    details = {"�": "literal", chr(0xd800): "first", chr(0xdfff): "second", "� [1]": "reserved",
+               "Bearer [redacted]": "public", "Bearer example-private-key": "masked", "token": "secret-value"}
+    if reverse:
+        details = dict(reversed(details.items()))
+    saved = {"compact": {"native_command": {"local_command_outcome": {"details": details}}}}
+    shown = diagnostic_content(saved)
+    fields = shown["compact"]["native_command"]["local_command_outcome"]["details"]
+    assert fields["�"] == "literal" and fields["� [1]"] == "reserved"
+    assert fields["Bearer [redacted]"] == "public"
+    assert sorted(fields.values()) == sorted(["literal", "first", "second", "reserved", "public", "masked", "[redacted]"])
+    assert "example-private-key" not in json.dumps(fields, ensure_ascii=False)
+    assert diagnostic_content(shown) == shown
+
+
+def test_saved_command_without_reason_projects_nested_diagnostics_without_mutating_history():
+    native = {"input_uuid": "original", "local_command_run": {"command": "compact", "args": ""},
+              "local_command_outcome": {"kind": "failed", "details": [{"message": "end\ud800", "token": "private"}]}}
+    saved = {"compact": {"effect": "unknown", "native_command": native}}
+    shown = diagnostic_content(saved)["compact"]["native_command"]
+    assert shown["input_uuid"] == "original"
+    assert shown["local_command_outcome"] == {"kind": "failed", "details": [{"message": "end�", "token": "[redacted]"}]}
+    assert native["local_command_outcome"]["details"] == [{"message": "end\ud800", "token": "private"}]
+
+
+def test_diagnostics_mask_credentials_and_keep_text_around_surrogates():
+    run = Harness(CODEX).create_run()
+    damaged = "原文🙂\ud800尾"
+    assert run.format_diagnostic([damaged, "Next"]) == "原文🙂�尾\nNext"
+    assert run.format_provider_error({"note": [damaged], "token": "hidden"}) == {
+        "note": ["原文🙂�尾"], "token": "[redacted]"}
+    assert all(text == "原文🙂�尾" for text in _diagnostic_outputs(damaged))

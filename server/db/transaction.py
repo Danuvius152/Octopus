@@ -8,6 +8,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from threading import Event
 from typing import Any
 
 import aiosqlite
@@ -58,10 +59,10 @@ class CommitReceipt:
 
 
 class Transaction:
-    def __init__(self, connection: aiosqlite.Connection, health: ServiceHealth, deadline: float):
+    def __init__(self, connection: aiosqlite.Connection, health: ServiceHealth, timer: asyncio.Timeout):
         self._connection = connection
         self._health = health
-        self._deadline = deadline
+        self._timer = timer
         self._cursors: list[TransactionCursor] = []
         self.cancelled: asyncio.CancelledError | None = None
         self.receipt: CommitReceipt | None = None
@@ -70,17 +71,28 @@ class Transaction:
         self.tool_installations: set[str] = set()
         self.tool_kinds: set[str] = set()
         self.tool_users: set[str] = set()
+        self.revocations: set[Event] = set()
+
+    @property
+    def _deadline(self) -> float:
+        deadline = self._timer.when()
+        assert deadline is not None
+        return deadline
 
     async def _wait[T](self, operation: Awaitable[T]) -> T:
         # Cancelling a waiter must not discard the driver's acknowledgment.
-        # The outer transaction's original timeout still cancels at its total
-        # deadline. A stuck worker then enters fatal instead of ordinary close.
+        # Use the owner's active deadline for both admission and SQL. A
+        # stuck worker then enters fatal instead of ordinary close.
         if asyncio.get_running_loop().time() >= self._deadline:
             self._health.fail(TimeoutError("Database operation exceeded its total deadline"))
         driver = asyncio.ensure_future(operation)
         while True:
             try:
                 return await asyncio.shield(driver)
+            except OSError as error:
+                # Only the driver owns this failure. A file read by the
+                # transaction's caller can instead be unwound by rollback.
+                raise sqlite3.DatabaseError("Database driver I/O failed") from error
             except asyncio.CancelledError as error:
                 if driver.cancelled() or asyncio.get_running_loop().time() >= self._deadline:
                     self._health.fail(error)
@@ -144,6 +156,15 @@ class Transaction:
         cursor = await self.execute(sql, parameters)
         return await cursor.fetchall()
 
+    async def rollback(self) -> None:
+        # sqlite3.rollback() is a no-op outside a transaction. That cannot
+        # establish whether the original write was committed or rolled back.
+        if not self._connection.in_transaction:
+            raise sqlite3.DatabaseError("Transaction ended before rollback")
+        await self._wait(self._connection.rollback())
+        if self._connection.in_transaction:
+            raise sqlite3.DatabaseError("Rollback left an active transaction")
+
     async def commit(self, before_commit: Callable[[], None] | None) -> Exception | None:
         if before_commit is None:
             await self._wait(self._connection.commit())
@@ -163,7 +184,7 @@ class Transaction:
 
         refusal = await self._wait(guarded_commit())
         if refusal is not None:
-            await self._wait(self._connection.rollback())
+            await self.rollback()
         elif self.receipt is not None:
             self.receipt.confirmed = True
         return refusal

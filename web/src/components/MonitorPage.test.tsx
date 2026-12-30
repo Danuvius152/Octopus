@@ -207,3 +207,28 @@ it("skips overlapping ticks and discards a hidden read before immediate resume",
   await act(() => vi.advanceTimersByTimeAsync(5000));
   expect(fetch).toHaveBeenCalledTimes(3);
 });
+
+it("keeps anonymous connector rows distinct across refresh and sorting", async () => {
+  const warn = vi.spyOn(console, "error").mockImplementation(() => {});
+  const connectors = [
+    { installation: null, n: 2, ok_n: 1, success_pct: 50, avg_ms: 100, max_ms: 200, last_seen: 1000, legacy_failure_samples: 0 },
+    { installation: null, n: 1, ok_n: 1, success_pct: 100, avg_ms: 50, max_ms: 50, last_seen: 1001, legacy_failure_samples: 0 },
+  ];
+  const named = { ...connectors[0], installation: "unknown-0", avg_ms: 75 };
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response(snapshot))
+    .mockResolvedValueOnce(response({ ...snapshot, connectors: [...connectors, named] }))
+    .mockResolvedValueOnce(response({ ...snapshot, connectors: [named, connectors[1], connectors[0], connectors[0]] })));
+  try {
+    render(<MonitorPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Connector requests" }));
+    const first = (await screen.findByText("100ms")).closest("tr");
+    expect(screen.getAllByText("Unknown")).toHaveLength(2);
+    await act(async () => fireEvent.click(screen.getByLabelText("Refresh")));
+    expect(screen.getAllByText("Unknown")).toHaveLength(3);
+    expect(screen.getAllByText("Unknown")[1].closest("tr")).toBe(first);
+    expect(screen.getAllByText("unknown-0")).toHaveLength(1);
+    expect(warn.mock.calls.flat().join(" ")).not.toMatch(/same key|unique "key"/i);
+  } finally {
+    warn.mockRestore();
+  }
+});

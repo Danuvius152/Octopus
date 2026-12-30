@@ -7,16 +7,28 @@ Without that context only an already stopped installation can be exported.
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
+import io
 import json
 import os
+import select
 import shutil
 import sqlite3
 import stat
+import struct
 import tempfile
 import zipfile
+import zlib
 from collections.abc import Callable, Collection, Iterator
-from contextlib import AbstractContextManager, ExitStack, closing, nullcontext
+from contextlib import (
+    AbstractContextManager,
+    ExitStack,
+    closing,
+    contextmanager,
+    nullcontext,
+)
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -31,10 +43,17 @@ from .application_resources import installation_writer_runtime, runtime_dir_for
 from .config import Settings, _file_identity, _pin_dotenv
 from .db.portability import (
     read_account,
+    read_archive_paths,
     rebind_account,
     require_retired_application_writers,
     snapshot_account,
     verify_account_archive_rows,
+)
+from .directory_cleanup import (
+    OPEN_DIRECTORY,
+    empty_directory,
+    mount_id,
+    move_unoccupied,
 )
 from .fs_sync import sync_directory as _sync_directory
 from .monitor.files import SQLITE_SIDECARS as _SQLITE_SIDECARS
@@ -54,6 +73,10 @@ from .storage_verification import _reader, verify_main
 from .workspace import account_fork_root, managed_fork_entries
 
 FORMAT = 1
+_MANIFEST_LIMIT = 64 << 20
+_DIRECTORY_BYTES = 64 << 20
+_MEMBER_COUNT = 400_000
+_METADATA_LIMIT = 1 << 20
 PATH_SETTINGS = (*_DIRECTORIES, *_FILES)
 _PORTABLE_SETTINGS = {
     *PATH_SETTINGS,
@@ -161,16 +184,244 @@ def _sync_tree(root: Path, synced: dict[Path, os.stat_result]) -> None:
         _sync_directory(directory)
 
 
-def _ensure_directory(path: Path, home: Path) -> None:
-    """Confirm the involved parent chain, including earlier unconfirmed mkdirs."""
-    for parent in (*reversed(path.parents), path):
-        if parent == home or parent.is_relative_to(home):
-            if parent.is_symlink():
-                raise ValueError(f"Target path traverses a symlink: {parent}")
-            if not parent.is_dir():
-                parent.mkdir(mode=0o700)
-            _sync_directory(parent)
-            _sync_directory(parent.parent)
+class _ImportDirectories:
+    """Keep staging, publication and rollback on the inspected directory objects."""
+
+    def __init__(self, resources: ExitStack, existing: Path):
+        self.resources = resources
+        self.root = existing
+        self.fd = os.open(existing, OPEN_DIRECTORY)
+        resources.callback(os.close, self.fd)
+        self.mount = mount_id(self.fd)
+        self.parents = {existing: os.fstat(self.fd)}
+        self.staging_parent = Path(f"/proc/self/fd/{self.fd}")
+        # One queue for all publication roots and parents. A removed inode could
+        # otherwise be recycled with the same device and inode numbers.
+        self.watch = _new_watch()
+        resources.callback(os.close, self.watch)
+        self.loss = select.poll()
+        self.loss.register(self.watch, select.POLLIN)
+
+    def remember(self, fd: int) -> os.stat_result:
+        _watch_path(self.watch, Path(f"/proc/self/fd/{fd}"), _IN_DELETE_SELF)
+        info = os.fstat(fd)
+        if not info.st_nlink:
+            raise ValueError("Account publication object disappeared")
+        return info
+
+    def require_intact(self) -> None:
+        # Never drain the queue. Deletion, overflow or watch loss invalidates
+        # the evidence for the rest of this import, including rollback.
+        if self.loss.poll(0):
+            raise ValueError("Account publication object lost during import")
+
+    @contextmanager
+    def parent(self, parent: Path, *, create: bool = False, preflight: bool = False) -> Iterator[int]:
+        """Walk from the pinned ancestor. Hold only the current step and its parent."""
+        current = self.root
+        fd = os.dup(self.fd)
+        try:
+            for part in parent.relative_to(self.root).parts:
+                current /= part
+                known = self.parents.get(current)
+                try:
+                    child = os.open(part, OPEN_DIRECTORY, dir_fd=fd)
+                except FileNotFoundError:
+                    if preflight and known is None:
+                        break  # Inspect only the existing prefix before staging.
+                    if not create or known is not None:
+                        raise
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                    child = os.open(part, OPEN_DIRECTORY, dir_fd=fd)
+                except NotADirectoryError as error:
+                    raise ValueError(f"Target path traverses a symlink or non-directory: {current}") from error
+                previous, fd = fd, child
+                try:
+                    if mount_id(fd) != self.mount:
+                        raise ValueError(f"Account publication crosses a mount: {current}")
+                    if known is None:
+                        self.parents[current] = self.remember(fd)
+                    elif not os.path.samestat(known, os.fstat(fd)):
+                        raise ValueError("Target home or publication parent changed during import")
+                    self.require_intact()
+                    if create:
+                        os.fsync(fd)
+                        os.fsync(previous)
+                finally:
+                    os.close(previous)
+            yield fd
+        finally:
+            os.close(fd)
+
+    def verify(self) -> None:
+        for path, identity in self.parents.items():
+            if path.resolve() != path or not os.path.samestat(path.lstat(), identity):
+                raise ValueError("Target home or publication parent changed during import")
+        self.require_intact()
+
+
+_IN_CREATE = 0x100
+_IN_DELETE_SELF = 0x400
+_IN_ISDIR = 0x40000000
+_IN_EVENT = struct.Struct("iIII")
+
+
+def _new_watch() -> int:
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+    if fd < 0:
+        raise OSError(ctypes.get_errno(), "Cannot observe account import directories")
+    return fd
+
+
+def _watch_path(fd: int, path: Path, mask: int) -> None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.inotify_add_watch(fd, os.fsencode(path), mask) < 0:
+        raise OSError(ctypes.get_errno(), "Cannot watch account import path")
+
+
+def _observed_creation(watch: int, name: str) -> bool:
+    """Require one directory creation and no other event for this name."""
+    limit = 65536
+    try:
+        events = os.read(watch, limit)
+    except BlockingIOError:
+        return False
+    # A maximum-length name may leave the next event queued.
+    if len(events) > limit - _IN_EVENT.size - 256:
+        return False
+    expected = os.fsencode(name)
+    created = False
+    offset = 0
+    while offset < len(events):
+        if len(events) - offset < _IN_EVENT.size:
+            return False
+        descriptor, mask, _, length = _IN_EVENT.unpack_from(events, offset)
+        offset += _IN_EVENT.size
+        if descriptor < 0 or not length or offset + length > len(events):
+            return False  # queue overflow, watch loss or incomplete evidence
+        if events[offset:offset + length].rstrip(b"\0") == expected:
+            if created or mask != _IN_CREATE | _IN_ISDIR:
+                return False
+            created = True
+        offset += length
+    return created
+
+
+class _ImportStaging:
+    """Bind all temporary I/O and cleanup to the same private directory."""
+
+    def __init__(self, directories: _ImportDirectories):
+        self.parent = directories.fd
+        watch = _new_watch()
+        try:
+            # Child attributes, both sides of renames, creation and deletion.
+            _watch_path(watch, directories.staging_parent, 0x04 | 0x40 | 0x80 | _IN_CREATE | 0x200)
+            self.name = Path(tempfile.mkdtemp(prefix=".octopus-import-", dir=directories.staging_parent)).name
+            self.fd = os.open(self.name, OPEN_DIRECTORY, dir_fd=self.parent)
+            directories.resources.callback(os.close, self.fd)
+            self.identity = os.fstat(self.fd)
+            # A cached open can see a rename before fsnotify_move. Linux
+            # takes the parent lock even for a same-name rename, and queues
+            # notifications before releasing that lock. No entry is changed.
+            os.rename(self.name, self.name, src_dir_fd=self.parent, dst_dir_fd=self.parent)
+            if (not _observed_creation(watch, self.name) or self.identity.st_uid != os.geteuid()
+                    or self.identity.st_mode & 0o077):
+                raise ValueError(f"Unverified account staging directory: {directories.root / self.name}")
+        finally:
+            os.close(watch)
+        self.mount = directories.mount
+        self.path = Path(f"/proc/self/fd/{self.fd}")
+        self.verify()
+        if os.listdir(self.fd):
+            raise ValueError("Account staging directory is not empty")
+
+    def verify(self) -> None:
+        current = os.stat(self.name, dir_fd=self.parent, follow_symlinks=False)
+        if not os.path.samestat(current, self.identity) or mount_id(self.fd) != self.mount:
+            raise ValueError("Account staging directory changed during import")
+
+    def remove(self) -> None:
+        self.verify()
+        empty_directory(self.fd, self.mount, make_writable=True)
+        self.verify()
+        os.rmdir(self.name, dir_fd=self.parent)
+        os.fsync(self.parent)
+
+
+@dataclass(frozen=True)
+class _SearchOnlyDirectory:
+    relative: Path
+    identity: os.stat_result
+
+    def restore_access(self, staging: _ImportStaging) -> None:
+        # O_PATH can open a directory even after its read bit was removed.
+        fd = os.open(self.relative, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=staging.fd)
+        try:
+            if mount_id(fd) != staging.mount or not os.path.samestat(os.fstat(fd), self.identity):
+                raise ValueError("Restricted directory changed during account rollback")
+            os.chmod(f"/proc/self/fd/{fd}", 0o700)
+        finally:
+            os.close(fd)
+
+
+def _prepare_roots(
+    staging: Path, names: list[str], entries: dict, search_only: list[_SearchOnlyDirectory],
+) -> dict[str, os.stat_result]:
+    """Record roots and finish child modes in private. Moving a directory
+    between parents needs write access to the directory itself for '..'.
+    """
+    identities = {name: (staging / name).lstat() for name in names}
+    for name, entry in sorted(entries.items(), key=lambda item: len(Path(item[0]).parts), reverse=True):
+        if entry["kind"] != "directory" or name in identities:
+            continue
+        if not any(str(parent) in identities for parent in Path(name).parents):
+            continue
+        fd = os.open(staging / name, OPEN_DIRECTORY)
+        try:
+            if not entry["mode"] & stat.S_IRUSR:
+                search_only.append(_SearchOnlyDirectory(Path(name), os.fstat(fd)))
+            os.fchmod(fd, entry["mode"])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    return identities
+
+
+def _require_published(path: Path, identity: os.stat_result) -> None:
+    if not os.path.samestat(path.lstat(), identity):
+        raise ValueError("Account publication root changed during import")
+
+
+@contextmanager
+def _publication_root(
+    path: Path, identity: os.stat_result, directories: _ImportDirectories, *, publishing: bool = False,
+) -> Iterator[int]:
+    directory = stat.S_ISDIR(identity.st_mode)
+    flags = OPEN_DIRECTORY if publishing and directory else os.O_PATH | os.O_NOFOLLOW
+    fd = os.open(path, flags)
+    try:
+        if mount_id(fd) != directories.mount or not os.path.samestat(os.fstat(fd), identity):
+            raise ValueError("Account publication root changed during import")
+        if publishing:
+            # Removing a staging hard link leaves the published inode alive.
+            # Watch the inode itself (including symlinks opened O_NOFOLLOW)
+            # so losing the last link cannot pass final verification by reuse.
+            directories.remember(fd)
+        directories.require_intact()
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _verify_publication(home: Path, directories: _ImportDirectories, published: dict[str, os.stat_result]) -> None:
+    directories.verify()
+    for name, identity in published.items():
+        with directories.parent((home / name).parent) as parent:
+            path = Path(f"/proc/self/fd/{parent}") / Path(name).name
+            with _publication_root(path, identity, directories):
+                pass
+    directories.verify()
 
 
 def _entry_exists(path: Path) -> bool:
@@ -182,11 +433,19 @@ def _entry_exists(path: Path) -> bool:
     return True
 
 
-def _empty_targets(home: Path, roots: list[str]) -> None:
+def _empty_targets(location: Path | _ImportStaging, roots: list[str]) -> None:
+    if isinstance(location, _ImportStaging):
+        home = location.path
+    else:
+        home = location
+        if home.is_symlink():
+            raise ValueError(f"Target path traverses a symlink: {home}")
     for name in roots:
         path = home / _safe_relative(name)
-        for parent in (home, *path.parents):
-            if parent.is_relative_to(home) and parent.is_symlink():
+        for parent in path.parents:
+            if parent == home:
+                break
+            if parent.is_symlink():
                 raise ValueError(f"Target path traverses a symlink: {parent}")
         if _entry_exists(path):
             raise ValueError(f"Migration target is not empty: {path}")
@@ -498,7 +757,7 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path, refe
     if _entry_exists(state / "config.json"):
         from .wiki.portability import inspect_wiki
 
-        wiki = inspect_wiki(state, application_data={
+        wiki = inspect_wiki(state, metrics=metrics, application_data={
             app_id: home / data for app_id, targets in app_files.targets.items() if (data := targets.get("data"))
         })
         vault = Path(wiki["root"])
@@ -553,12 +812,19 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path, refe
             raise ValueError(f"Selected resource is not a directory: {root}")
         links.update(_copy_tree(root, staging, home, include, original_modes))
     if wiki:
+        from .wiki.portability import transfer_creation_identities
+
         target_db = staging / _relative(state / "index.sqlite3", home)
         with _reader(state / "index.sqlite3") as source, closing(sqlite3.connect(target_db)) as copied_db:
             source.backup(copied_db)
+            copied_db.row_factory = sqlite3.Row
+            with copied_db:
+                transfer_creation_identities(copied_db, Path(wiki["root"]), exporting=True)
     key = staging / key_relative
     key.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     key.write_text(source_key)
+    if key.stat().st_size > _METADATA_LIMIT:
+        raise ValueError("Account migration key file is too large")
     key.chmod(0o600)
     for directory in sorted(app_files.directories, key=lambda path: (-len(path.parts), path)):
         if _INSTALLATION_MARKER_NAME in directory.parts or any(
@@ -598,7 +864,7 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path, refe
     )
     manifest = {"format": FORMAT, "software": software_version(), "source_home": str(home), "user_id": user_id,
                 "config": values, "entries": entries, "roots": root_names, "wiki": wiki, "applications": app_files.targets}
-    _verify_archive_ownership(manifest, app_info, lambda name: (staging / name).read_bytes())
+    _verify_archive_ownership(manifest, app_info, staging)
     return manifest
 
 
@@ -669,7 +935,12 @@ def export_account(config: Settings, user_id: str, archive: Path, *, home: Path 
             created = True
             with os.fdopen(descriptor, "wb") as output:
                 with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as package:
-                    package.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False))
+                    if 1 + sum(e["kind"] == "file" for e in manifest["entries"].values()) > _MEMBER_COUNT:
+                        raise ValueError("Account archive directory has too many files")
+                    encoded = json.dumps(manifest, ensure_ascii=False).encode()
+                    if len(encoded) > _MANIFEST_LIMIT:
+                        raise ValueError("Account migration manifest is too large")
+                    package.writestr("manifest.json", encoded)
                     for name, entry in manifest["entries"].items():
                         if entry["kind"] == "file":
                             package.write(staging / name, "files/" + name)
@@ -880,7 +1151,7 @@ def _verify_archive_wiki_ownership(
 def _verify_archive_ownership(
     manifest: dict,
     app_info: _ApplicationArchiveInfo,
-    read_entry: Callable[[str], bytes],
+    staging: Path,
 ) -> Path | None:
     """Check the same source-relative inventory before export and before import."""
     source_home = Path(manifest["source_home"])
@@ -905,11 +1176,16 @@ def _verify_archive_ownership(
         if (entries.get(config_entry_name, {}).get("kind") != "file"
                 or entries.get(ledger_entry_name, {}).get("kind") != "file"):
             raise ValueError("Archive is missing the declared Wiki registration or ledger")
-        stored_registration = json.loads(read_entry(config_entry_name))
+        if entries[config_entry_name]["size"] > _METADATA_LIMIT:
+            raise ValueError("Account migration Wiki registration is too large")
+        stored_registration = json.loads((staging / config_entry_name).read_bytes())
         if stored_registration != wiki_decl:
             raise ValueError("Wiki registration differs from the archive's declared binding")
         if entries.get(wiki_vault_rel.as_posix(), {}).get("kind") != "directory":
             raise ValueError("Archive is missing the declared Wiki vault directory")
+        marker = entries.get((wiki_vault_rel / ".octopus-vault").as_posix())
+        if marker and (marker["kind"] != "file" or marker["size"] > _METADATA_LIMIT):
+            raise ValueError("Invalid account migration Wiki vault marker")
         _require_account_scope(wiki_vault_rel, account_rel, tree=True, resource="Declared Wiki vault")
 
     _verify_application_scope(
@@ -1064,8 +1340,82 @@ def _verify_staged_wiki_ownership(
                     raise ValueError("Rebound Wiki registration altered preserved binding fields")
 
 
+class _ArchiveInput(io.BufferedReader):
+    """Bound ZipFile's initial directory read before it allocates ZipInfo objects."""
+
+    def read(self, size: int | None = -1, /) -> bytes:
+        if size is not None and size > _DIRECTORY_BYTES:
+            raise ValueError("Account archive directory is too large")
+        data = super().read(_DIRECTORY_BYTES + 1 if size is None or size < 0 else size)
+        # Each central header occupies at least 46 bytes. Count signatures
+        # conservatively rather than trusting the end record's member count.
+        if len(data) > _DIRECTORY_BYTES or (
+            len(data) >= 46 * _MEMBER_COUNT and data.count(b"PK\x01\x02") > _MEMBER_COUNT
+        ):
+            raise ValueError("Account archive directory exceeds its budget")
+        return data
+
+
+def _archive_chunks(package: zipfile.ZipFile, name: str, limit: int) -> Iterator[bytes]:
+    info = copy(package.getinfo(name))
+    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        raise ValueError("Unsupported account archive compression")
+    expected = info.file_size
+    if expected > limit:
+        raise ValueError(f"Account archive member exceeds its budget: {name}")
+    # ZipExtFile silently clips decompressed output to the declared size.
+    # Probe one byte beyond it on a private copy, including for empty files.
+    info.file_size += 1
+    remaining = expected
+    try:
+        with package.open(info) as source:
+            while chunk := source.read(min(256 * 1024, remaining + 1)):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise ValueError("Archive file size mismatch")
+                yield chunk
+            # CPython's ZipExtFile accepts exhausted compressed input even
+            # when zlib never saw the final block. CRC alone cannot prove EOF.
+            if info.compress_type == zipfile.ZIP_DEFLATED:
+                decoder = getattr(source, "_decompressor", None)
+                if (decoder is None or not decoder.eof or decoder.unused_data
+                        or getattr(source, "_compress_left", None) != 0):
+                    raise ValueError("Archive contains an incomplete or trailing DEFLATE stream")
+    except (EOFError, zlib.error) as error:
+        raise ValueError("Damaged account archive stream") from error
+    if remaining:
+        raise ValueError("Archive file size mismatch")
+
+
+def _stage_files(package: zipfile.ZipFile, entries: dict, staging: Path, budget: int) -> dict[Path, os.stat_result]:
+    synced: dict[Path, os.stat_result] = {}
+    for name, entry in entries.items():
+        path = staging / name
+        if entry["kind"] == "directory":
+            path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        elif entry["kind"] == "file":
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            digest = hashlib.sha256()
+            with path.open("xb") as target:
+                for chunk in _archive_chunks(package, "files/" + name, min(entry["size"], budget)):
+                    budget -= len(chunk)
+                    digest.update(chunk)
+                    target.write(chunk)
+                if digest.hexdigest() != entry["sha256"]:
+                    raise ValueError("Archive file integrity mismatch")
+                os.fchmod(target.fileno(), entry["mode"])
+                if not entry["mode"] & stat.S_IRUSR:
+                    # A group-readable source may not be reopenable by its new owner.
+                    target.flush()
+                    os.fsync(target.fileno())
+                    synced[path] = os.fstat(target.fileno())
+    if budget:
+        raise ValueError("Archive total size mismatch")
+    return synced
+
+
 def _read_manifest(package: zipfile.ZipFile) -> dict:
-    manifest = json.loads(package.read("manifest.json"))
+    manifest = json.loads(b"".join(_archive_chunks(package, "manifest.json", _MANIFEST_LIMIT)))
     if manifest["format"] != FORMAT or manifest["software"] != software_version():
         raise ValueError("Archive requires its matching Octopus version")
     config = manifest["config"]
@@ -1087,12 +1437,10 @@ def _read_manifest(package: zipfile.ZipFile) -> dict:
         if entry["kind"] == "file":
             expected.add("files/" + name)
             info = package.getinfo("files/" + name)
-            if info.file_size != entry["size"]:
+            if not isinstance(entry["sha256"], str):
+                raise ValueError("Invalid archive file digest")
+            if type(entry["size"]) is not int or entry["size"] < 0 or info.file_size != entry["size"]:
                 raise ValueError("Archive file size mismatch")
-            with package.open(info) as stream:
-                # ZipFile.open is typed IO[bytes]; its real ZipExtFile supports readinto.
-                if hashlib.file_digest(stream, "sha256").hexdigest() != entry["sha256"]:  # type: ignore[arg-type]
-                    raise ValueError("Archive file integrity mismatch")
         elif entry["kind"] == "symlink":
             target = str(_safe_relative(entry["target"]))
             if target not in manifest["entries"] or manifest["entries"][target]["kind"] == "symlink":
@@ -1116,7 +1464,7 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
     # Keep the original spelling only for detecting a changed route. Staging,
     # configuration, publication and rollback must all use the lock's location.
     home = requested_home.resolve()
-    with zipfile.ZipFile(archive) as package:
+    with _ArchiveInput(io.FileIO(archive)) as raw, zipfile.ZipFile(raw) as package, ExitStack() as resources:
         try:
             manifest = _read_manifest(package)
         except (KeyError, TypeError, AttributeError) as error:
@@ -1164,24 +1512,50 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
                 or manifest["entries"].get(key_relative, {}).get("kind") != "file"):
             raise ValueError("Archive is missing the primary database or master key file")
         user_id = manifest["user_id"]
-        key = package.read("files/" + key_relative).decode().strip()
-        with closing(sqlite3.connect(":memory:")) as reader:
+        entries = manifest["entries"]
+        existing = home
+        while not existing.exists():
+            existing = existing.parent
+        payload = sum(entry["size"] for entry in entries.values() if entry["kind"] == "file")
+        # Allow a full journal/WAL for both ledgers, frame overhead, block
+        # rounding for small files, and room to rebind paths and write controls.
+        ledgers = sum(entries[name]["size"] for name in {db_relative, *wiki_db_relatives}
+                      if entries.get(name, {}).get("kind") == "file")
+        reserve = ledgers + ledgers // 8 + 4096 * len(entries) + (16 << 20)
+        directories = _ImportDirectories(resources, existing)
+        for root in manifest["roots"]:
+            with directories.parent((home / root).parent, preflight=True):
+                pass
+        if shutil.disk_usage(directories.staging_parent).free < payload + reserve:
+            raise OSError("Not enough disk space to stage the account import")
+        # Keep validation on the destination filesystem without creating the
+        # requested home or any links until archive ownership is established.
+        temporary = _ImportStaging(directories)
+        cleanup = resources.enter_context(ExitStack())
+        cleanup.callback(temporary.remove)
+        staging = temporary.path
+        staging_fd = temporary.fd
+        synced = _stage_files(package, entries, staging, payload)
+        temporary.verify()
+
+        if entries[key_relative]["size"] > _METADATA_LIMIT:
+            raise ValueError("Account migration key file is too large")
+        key = (staging / key_relative).read_text().strip()
+        staged_database = staging / db_relative
+        with closing(sqlite3.connect(staged_database.as_uri() + "?mode=ro&immutable=1", uri=True)) as reader:
             reader.row_factory = sqlite3.Row
-            reader.deserialize(package.read("files/" + db_relative))
-            rows = read_account(reader, user_id, key=key)
-            for value in json.loads(rows["users"][0]["extra_roots"] or "[]"):
+            grants, applications, pending_agents = read_archive_paths(reader, user_id, key=key)
+            for value in json.loads(grants):
                 root = Path(map_path(value))
                 if any(_overlaps(path, native) for path in (root, root.resolve()) for native in native_home.roots):
                     raise ValueError("An imported workspace grant overlaps the host Antigravity home")
-            applications = rows["applications"]
-            pending_agents = [agent["id"] for agent in rows["agents"] if agent["deletion_pending"]]
             if pending_agents:
                 account = Path(config.users_root) / user_id
                 _verify_agent_deletion_paths(Path(_relative(account, home)), pending_agents, manifest["entries"], manifest["roots"])
         app_info = _verify_application_archive(
             applications, manifest.get("applications"), manifest["entries"], manifest["roots"], source_home,
         )
-        wiki_vault_rel = _verify_archive_ownership(manifest, app_info, lambda name: package.read("files/" + name))
+        wiki_vault_rel = _verify_archive_ownership(manifest, app_info, staging)
         roots = list(manifest["roots"])
         writer_runtime = db_relative + ".runtime"
         if applications:
@@ -1192,9 +1566,7 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
             roots.append(writer_runtime)
         env_relative = db_relative + ".import.env"
         marker = home / (db_relative + ".importing")
-        owner = InstallationOwner(config)
-        lock_path = owner.lock_path
-        assert lock_path is not None
+        lock_path = home / (db_relative + ".owner")
         for destination in (marker, lock_path, home / env_relative):
             if native_home.file_conflicts(destination):
                 raise ValueError("Account import control files overlap the host Antigravity home")
@@ -1202,40 +1574,12 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
         for wiki_db_rel in wiki_db_relatives:
             _require_no_database_sidecars(home / wiki_db_rel)
         _empty_targets(home, [*roots, env_relative, *metrics])
-        existing = home
-        while not existing.exists():
-            existing = existing.parent
-        required = sum(entry.get("size", 0) for entry in manifest["entries"].values())
-        if shutil.disk_usage(existing).free < required:
-            raise OSError("Not enough disk space to stage the account import")
-        _ensure_directory(home, existing)
-        with tempfile.TemporaryDirectory(prefix=".octopus-import-", dir=home) as directory, ExitStack() as publication:
-            staging = Path(directory)
-            entries = manifest["entries"]
-            synced: dict[Path, os.stat_result] = {}
-            pending_slots = {
-                _relative(Path(config.users_root) / user_id / "agents" / retirement_name(identifier), home)
-                for identifier in pending_agents
-            }
-            for name, entry in sorted(entries.items(), key=lambda item: (len(Path(item[0]).parts), item[0])):
-                path = staging / name
-                if entry["kind"] == "symlink":
-                    continue
-                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                if entry["kind"] == "directory":
-                    path.mkdir(exist_ok=True)
-                    if name in pending_slots:
-                        path.chmod(entry["mode"])
-                else:
-                    with package.open("files/" + name) as source, path.open("xb") as target:
-                        shutil.copyfileobj(source, target)
-                        os.fchmod(target.fileno(), entry["mode"])
-                        if not entry["mode"] & stat.S_IRUSR:
-                            # A file readable by group on the source may no longer
-                            # be reopenable by its new owner. Sync before closing.
-                            target.flush()
-                            os.fsync(target.fileno())
-                            synced[path] = os.fstat(target.fileno())
+        directories.verify()
+        with ExitStack() as publication:
+            for identifier in pending_agents:
+                slot = _relative(Path(config.users_root) / user_id / "agents" / retirement_name(identifier), home)
+                if slot in entries:
+                    (staging / slot).chmod(entries[slot]["mode"])
             for name, entry in entries.items():
                 if entry["kind"] == "symlink":
                     path = staging / name
@@ -1244,7 +1588,6 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
             if pending_agents:
                 verify_pending_agent_paths(staging / _relative(Path(config.users_root), home), user_id, pending_agents)
             app_addresses, absent_app_paths = app_info.addresses, app_info.absent_paths
-            staged_database = staging / db_relative
             # Persist the registered spelling but inspect only the verified physical
             # code tree. Neither the old home nor the final address owns these bytes.
             rebind_account(
@@ -1290,18 +1633,27 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
                 decrypt(user[0], key)
             _require_no_database_sidecars(staged_database)
             _sync_tree(staging, synced)
+            temporary.verify()
+            directories.verify()
+            lock_parent = publication.enter_context(directories.parent(lock_path.parent, create=True))
+            directories.verify()
+            os.fsync(directories.fd)
+            _sync_directory(existing.parent)
+            owner = InstallationOwner(config, lock_parent=lock_parent)
             owner.acquire_offline()
             publication.callback(owner.close)
-            marker_created = False
-            published: list[Path] = []
-            restricted_dirs: list[Path] = []
+            marker_fd = None
+            published: dict[str, os.stat_result] = {}
+            search_only: list[_SearchOnlyDirectory] = []
             complete = False
             try:
                 # The offline lock belongs to the database resolved before
                 # staging. An ancestor of home may have changed since then.
                 if requested_home.resolve() != home or owner.offline_database() != home / db_relative:
                     raise ValueError("Target home changed while acquiring the installation lock")
-                _empty_targets(staging, metrics)
+                directories.verify()
+                temporary.verify()
+                _empty_targets(temporary, metrics)
                 # Environment serialization resolves paths. A temporary link
                 # during staging may have disappeared by the locked check.
                 if staged_env.read_text() != _service_environment(config, include=set(values)):
@@ -1326,58 +1678,77 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
                         raise ValueError("Application storage overlaps instance metrics")
                     if present:
                         raise ValueError(f"Undeclared application path already exists: {home / path}")
-                _ensure_directory(marker.parent, home)
+                directories.verify()
+                identities = _prepare_roots(staging, [*roots, env_relative], entries, search_only)
+                marker = Path(f"/proc/self/fd/{lock_parent}") / marker.name
                 with marker.open("x") as stream:
-                    marker_created = True
-                    json.dump({"archive": str(Path(archive).absolute()), "roots": roots, "environment": env_relative}, stream)
+                    marker_fd = os.dup(stream.fileno())
+                    publication.callback(os.close, marker_fd)
+                    # From here only completed publication or a verified
+                    # rollback can retire staging and then release the guard.
+                    cleanup.pop_all()
+                    json.dump({"archive": str(Path(archive).absolute()), "roots": roots, "environment": env_relative,
+                               "staging": str(existing / temporary.name),
+                               "staging_identity": [temporary.identity.st_dev, temporary.identity.st_ino]}, stream)
                     stream.flush()
                     os.fsync(stream.fileno())
                 _sync_directory(marker.parent)
-                for name in [*roots, env_relative]:
-                    source, target = staging / name, home / name
-                    _ensure_directory(target.parent, home)
-                    if source.is_dir() and not source.is_symlink():
-                        target.mkdir(mode=0o700)
-                        published.append(target)
-                        for child in source.iterdir():
-                            os.rename(child, target / child.name)
-                        _sync_directory(target)
-                    else:
-                        os.link(source, target, follow_symlinks=False)
-                        published.append(target)
-                    _sync_directory(target.parent)
-                for name, entry in sorted(entries.items(), key=lambda item: len(Path(item[0]).parts), reverse=True):
-                    if entry["kind"] == "directory" and any(Path(name).is_relative_to(Path(root)) for root in roots):
-                        restored_dir = home / name
-                        # Open while the private directory is still readable.
-                        # Restoring its mode can leave only search permission.
-                        fd = os.open(restored_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                        try:
-                            os.fchmod(fd, entry["mode"])
-                            if entry["mode"] & stat.S_IRWXU != stat.S_IRWXU:
-                                restricted_dirs.append(restored_dir)
+                for name, identity in identities.items():
+                    source = staging / name
+                    with (directories.parent((home / name).parent, create=True) as parent,
+                          _publication_root(source, identity, directories, publishing=True) as fd):
+                        target = Path(f"/proc/self/fd/{parent}") / source.name
+                        directory = stat.S_ISDIR(identity.st_mode)
+                        if directory:
+                            move_unoccupied(staging_fd, name, parent, target.name)
+                        else:
+                            os.link(source, target, follow_symlinks=False)
+                        published[name] = identity
+                        _require_published(target, identity)
+                        if directory:
+                            if name in entries:
+                                os.fchmod(fd, entries[name]["mode"])
                             os.fsync(fd)
-                        finally:
-                            os.close(fd)
-                # All published data is durable. From here the only remaining
-                # operation enables it; failures must never dismantle it.
+                            _sync_directory(source.parent)
+                        _sync_directory(target.parent)
+                # All published data is durable. A cleanup or activation
+                # failure must never dismantle the completed publication.
+                _verify_publication(home, directories, published)
                 complete = True
+                temporary.remove()
+                _verify_publication(home, directories, published)
+                _require_published(marker, os.fstat(marker_fd))
+                directories.require_intact()
                 marker.unlink()
                 _sync_directory(marker.parent)
             except BaseException:
                 if complete:
                     raise
-                # Modes were applied children first. Restore cleanup access
-                # from the top down, only inside roots we just published.
-                for restored_dir in reversed(restricted_dirs):
-                    restored_dir.chmod(0o700, follow_symlinks=False)
-                for path in reversed(published):
-                    if path.is_dir() and not path.is_symlink():
-                        shutil.rmtree(path)
-                    else:
-                        path.unlink()
-                    _sync_directory(path.parent)
-                if marker_created and marker.exists():
+                # Reclaim each root into private storage before deleting it.
+                # A replacement racing the move must survive cleanup as well.
+                for index, name in enumerate(reversed(published)):
+                    identity = published[name]
+                    with directories.parent((home / name).parent) as parent:
+                        path = Path(f"/proc/self/fd/{parent}") / Path(name).name
+                        with _publication_root(path, identity, directories) as fd:
+                            directory = stat.S_ISDIR(identity.st_mode)
+                            if directory:
+                                os.chmod(f"/proc/self/fd/{fd}", 0o700)
+                            # Directories return to their original private paths.
+                            # Hard-linked files still have a staging entry.
+                            retired = name if directory else f"{temporary.name}-{index}"
+                            move_unoccupied(parent, path.name, staging_fd, retired)
+                            try:
+                                _require_published(staging / retired, identity)
+                            except BaseException:
+                                move_unoccupied(staging_fd, retired, parent, path.name)
+                                raise
+                            _sync_directory(path.parent)
+                for child in reversed(search_only):
+                    child.restore_access(temporary)
+                if marker_fd is not None:
+                    temporary.remove()
+                    _require_published(marker, os.fstat(marker_fd))
                     marker.unlink()
                     _sync_directory(marker.parent)
                 raise

@@ -12,7 +12,7 @@ from pathlib import Path
 os.environ.pop("CLAUDECODE", None)
 
 import uvicorn
-from fastapi import Depends, FastAPI, Request, status
+from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette._utils import get_route_path
@@ -30,7 +30,6 @@ from .aio import complete_cleanup
 from .app_agent import app_agent_manager
 from .app_backends import backend_supervisor
 from .applications import application_manager
-from .auth import verify_token
 from .bg_tasks import bg_task_manager
 from .config import settings
 from .connector_manager import ConnectorManager
@@ -109,6 +108,8 @@ def _log_turn_watchdogs() -> None:
 
 
 def _begin_shutdown(app: FastAPI) -> None:
+    if quotas := getattr(app.state, "quotas", None):
+        quotas.begin_shutdown()
     sampler_task = getattr(app.state, "metrics_sampler", None)
     if sampler_task is not None:
         # Pending cancellation hasn't necessarily reached the sampler's finally.
@@ -358,6 +359,7 @@ async def _shutdown_service(db, started, schedule_runner, metrics, sampler_task,
             application_manager.shutdown()
         return
     owners = []
+    recording_deadline = delegation_manager.recording_deadline() if "delegations" in started else None
     if quotas := getattr(app.state, "quotas", None):
         owners.append(("subscription probes", quotas.shutdown()))
     if "sessions" in started:
@@ -406,19 +408,19 @@ async def _shutdown_service(db, started, schedule_runner, metrics, sampler_task,
 
     await attempt("held processes", session_manager.stop_all_held_processes(), writer=True)
     if "delegations" in started:
-        await attempt("delegation recording", delegation_manager.confirm_recording(), writer=True)
+        await attempt("delegation recording", delegation_manager.confirm_recording(deadline=recording_deadline), writer=True)
     if not any(name == "application processes" for name, _ in writer_failures):
         await attempt("Wiki application writers", shutdown_wiki_app_writers(), writer=True)
     if not writer_failures and "wiki_registry" in started:
         await attempt("Wiki registry", wiki_registry.stop(), writer=True)
     if not writer_failures and "applications" in started:
         await attempt("application build recording", application_manager.confirm_shutdown_projections(), writer=True)
+    if not writer_failures and "app_agent" in started:
+        await attempt("application agent", app_agent_manager.confirm_shutdown(), writer=True)
     if writer_failures:
         names = ", ".join(name for name, _ in failures)
         logger.error("Service shutdown cleanup unconfirmed: %s; database kept open", names)
         raise RuntimeError(f"Service shutdown cleanup unconfirmed: {names}") from failures[0][1]
-    if "app_agent" in started:
-        app_agent_manager.shutdown()
     if "applications" in started:
         application_manager.shutdown()
     if "delegations" in started:
@@ -635,7 +637,7 @@ app.include_router(notifiers.router)
 app.include_router(ws.router)
 
 
-def _installation_blockers(request: Request) -> tuple[str, ...]:
+def _installation_blockers(request: Request, notices, journals) -> tuple[str, ...]:
     """Each domain explains its own live execution and delivery obligations."""
     from .codex_login import codex_login_manager
     from .oauth_login import oauth_login_manager
@@ -655,9 +657,9 @@ def _installation_blockers(request: Request) -> tuple[str, ...]:
         ("background", bg_task_manager.drain_blockers()),
         ("delegations", delegation_manager.drain_blockers()),
         ("wiki worker", worker.drain_blockers()),
-        ("wiki notifications", job_notifications.drain_blockers()),
+        ("wiki notifications", notices or job_notifications.active_blockers()),
         ("wiki registry", registry.drain_blockers()),
-        ("wiki app bridge", app_bridge.drain_blockers()),
+        ("wiki app bridge", journals or app_bridge.active_blockers()),
         ("app agent", app_agent_manager.drain_blockers()),
         ("app backends", backend_supervisor.drain_blockers()),
         ("login", codex_login_manager.drain_blockers()),
@@ -685,25 +687,39 @@ async def quiesce_installation(request: Request, user: deps.CurrentUser):
         request_id = str(UUID((await request.json())["request_id"]))
     except (ValueError, KeyError, TypeError, AttributeError):
         return JSONResponse({"detail": "A valid request_id is required"}, status_code=400)
-    if owner.offline_request is not None:
-        if owner.offline_request == request_id:
-            return {"status": "stopping", "request_id": request_id}
-        return JSONResponse({"detail": "Installation handoff belongs to another request"}, status_code=409)
-    if health.state != "ready":
-        return JSONResponse({"detail": "Installation is unavailable; handoff was not confirmed"}, status_code=503)
+
+    def prior_result():
+        if owner.offline_request is not None:
+            if owner.offline_request == request_id:
+                return {"status": "stopping", "request_id": request_id}
+            return JSONResponse({"detail": "Installation handoff belongs to another request"}, status_code=409)
+        if health.state != "ready":
+            return JSONResponse({"detail": "Installation is unavailable; handoff was not confirmed"}, status_code=503)
+        return None
+
+    if result := prior_result():
+        return result
     from .codex_login import codex_login_manager
     from .oauth_login import oauth_login_manager
-    from .wiki import app_bridge
+    from .wiki import app_bridge, job_notifications
     from .wiki.jobs import worker
     from .wiki.registry import registry
     from .wiki.store import WikiError
 
     delegation_manager.resume_question_parent_observations()
     try:
-        # No await through observation, producer sealing and receipt publication.
-        # Registry/Store guards also serialize actual cross-thread admission.
-        with registry.handoff_guard():
-            if blockers := _installation_blockers(request):
+        with registry.handoff_guard() as before:
+            pass
+        notices, journals = await registry.run_sync(
+            lambda: (job_notifications.drain_blockers(), app_bridge.drain_blockers())
+        )
+        if result := prior_result():
+            return result
+        # No await from validating the disk observation through sealing and receipt.
+        with registry.handoff_guard() as after:
+            if before != after:
+                raise WikiError("Wiki activity during ledger inspection; retry handoff", 409)
+            if blockers := _installation_blockers(request, notices, journals):
                 return JSONResponse({"detail": "Installation still has work; wait for natural completion", "blockers": blockers}, status_code=409)
             _begin_shutdown(request.app)
             for harness in all_harnesses():
@@ -734,7 +750,7 @@ async def quiesce_installation(request: Request, user: deps.CurrentUser):
 
 
 @app.get("/api/backends", response_model=backends.BackendCatalog)
-async def list_backends(_account: deps.CurrentUser, _: str = Depends(verify_token)):
+async def list_backends(_account: deps.HeaderAccountId):
     """List registered engines, local CLI discovery and the deployment preference."""
     from .harness import all_backends, available_backends, get_harness
 
@@ -791,6 +807,8 @@ def run():
         "server.main:app",
         host=settings.host,
         port=settings.port,
+        # Login admission needs the socket peer before it can trust any hop.
+        proxy_headers=False,
         reload=settings.debug,
     )
 

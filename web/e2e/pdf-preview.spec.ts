@@ -101,14 +101,21 @@ test("one workspace chat opens tool deliveries from its workspace and an authori
 
     await openDelivery(workspaceReport);
     await expect(dialog.getByRole("heading", { name: "Workspace report" })).toBeVisible();
-    expectSource(new URL((await dialog.getByRole("link", { name: "Download file" }).getAttribute("href"))!), directory);
+    const workspaceRead = page.waitForResponse(response => new URL(response.url()).pathname === files);
+    const workspaceDownload = page.waitForEvent("download");
+    await dialog.getByRole("button", { name: "Download file" }).click();
+    expectSource(new URL((await workspaceRead).url()), directory);
+    expect((await workspaceDownload).suggestedFilename()).toBe(path.basename(workspaceReport));
     await closeViewer();
 
+    const inlineImage = page.waitForResponse(response => new URL(response.url()).searchParams.get("path") === "../logo.svg");
     await openDelivery(repoReport);
     await expect(dialog.getByRole("heading", { name: "Repository report" })).toBeVisible();
     const diagram = dialog.getByRole("img", { name: "Repository diagram" });
     await expect.poll(() => diagram.evaluate((node) => (node as HTMLImageElement).naturalWidth)).toBe(13);
-    const diagramUrl = new URL((await diagram.getAttribute("src"))!);
+    await expect(diagram).toHaveAttribute("src", /^data:image\/svg\+xml;/);
+    const diagramUrl = new URL((await inlineImage).url());
+    expect(diagramUrl.searchParams.has("token")).toBe(false);
     expectSource(diagramUrl, repo);
     expect(diagramUrl.searchParams.get("source_directory")).toBe("team");
     await dialog.getByRole("button", { name: "Open file: Appendix", exact: true }).press("Enter");
@@ -138,9 +145,9 @@ test("one workspace chat opens tool deliveries from its workspace and an authori
     await dialog.getByRole("button", { name: "Zoom in" }).click();
     await expect(dialog.getByRole("button", { name: "Zoom out" })).toBeVisible();
     await dialog.getByRole("button", { name: "Zoom out" }).click();
-    await expect(dialog.getByRole("link", { name: "Open in new tab" })).toHaveCount(0);
+    await expect(dialog.getByRole("button", { name: "Open in new tab" })).toHaveCount(0);
     const svgDownload = page.waitForEvent("download");
-    await dialog.getByRole("link", { name: "Download file" }).click();
+    await dialog.getByRole("button", { name: "Download file" }).click();
     const svgAttachment = await svgDownload;
     expect(svgAttachment.suggestedFilename()).toBe("logo.svg");
     expect(readFileSync((await svgAttachment.path())!)).toEqual(readFileSync(repoImage));
@@ -168,12 +175,14 @@ test("one workspace chat opens tool deliveries from its workspace and an authori
     expect(range.headers()["cache-control"]).toBe("no-store");
     expect(range.headers()["etag"]).toBeTruthy();
     expect(range.headers()["etag"]).toBe(authenticatedRead.headers()["etag"]);
-    const downloadLink = dialog.getByRole("link", { name: "Download file" });
-    const downloadUrl = new URL((await downloadLink.getAttribute("href"))!);
-    expectSource(downloadUrl, repo);
-    expect(downloadUrl.searchParams.get("canonical_path_id")).toBe(pdfUrl.searchParams.get("canonical_path_id"));
+    const downloadLink = dialog.getByRole("button", { name: "Download file" });
+    const downloadRead = page.waitForResponse(response => new URL(response.url()).pathname === files);
     const downloading = page.waitForEvent("download");
     await downloadLink.click();
+    const downloadUrl = new URL((await downloadRead).url());
+    expectSource(downloadUrl, repo);
+    expect(downloadUrl.searchParams.has("token")).toBe(false);
+    expect(downloadUrl.searchParams.get("canonical_path_id")).toBe(pdfUrl.searchParams.get("canonical_path_id"));
     const download = await downloading;
     expect(download.suggestedFilename()).toBe("report.pdf");
     expect(readFileSync((await download.path())!)).toEqual(document);
@@ -213,7 +222,7 @@ test("one workspace chat opens tool deliveries from its workspace and an authori
     }
     expect((await deniedRead).status()).toBe(403);
     await expect(dialog.getByRole("alert")).toHaveText("You don't have access to this file.");
-    await expect(dialog.getByRole("link", { name: "Download original PDF" })).toHaveCount(0);
+    await expect(dialog.getByRole("button", { name: "Download original PDF" })).toHaveCount(0);
     await expect(dialog.getByRole("button", { name: "Edit path" })).toBeVisible();
     await closeViewer();
 
@@ -336,26 +345,29 @@ withoutNativePdf("an unreadable PDF opened from Markdown leaves the original tex
     await expect(reader.getByRole("heading", { name: "Original guide" })).toBeVisible();
     await expect(reader.getByRole("tab", { name: "guide.md" })).toHaveAttribute("aria-selected", "true");
     await expect(reader.getByTitle("PDF preview")).toHaveCount(0);
-    const open = reader.getByRole("link", { name: "Open original PDF" });
-    await expect(open).toHaveAttribute("target", "_blank");
-    const openUrl = new URL((await open.getAttribute("href"))!);
-    expect(openUrl.searchParams.get("preview")).toBe("true");
-    const inline = await request.get(openUrl.href);
+    const open = reader.getByRole("button", { name: "Open original PDF" });
+    const preview = page.waitForResponse(response => isPdfPreviewRead(new URL(response.url())));
+    const fallback = page.waitForEvent("download");
+    await open.click();
+    const inline = await preview;
+    const openUrl = new URL(inline.url());
     expect(inline.status()).toBe(200);
     expect(inline.headers()["content-disposition"]).toMatch(/^inline;/);
-    expect(await inline.body()).toEqual(damaged);
+    const original = await fallback;
+    expect(original.suggestedFilename()).toBe(filename);
+    expect(readFileSync((await original.path())!)).toEqual(damaged);
     const download = page.waitForEvent("download");
-    const downloadLink = reader.getByRole("link", { name: "Download original PDF" });
-    await downloadLink.click();
+    const read = page.waitForResponse(response => new URL(response.url()).pathname.endsWith("/files"));
+    await reader.getByRole("button", { name: "Download original PDF" }).click();
     const saved = await download;
     expect(saved.suggestedFilename()).toBe(filename);
     expect(readFileSync((await saved.path())!)).toEqual(damaged);
-    const downloadUrl = new URL((await downloadLink.getAttribute("href"))!);
+    const downloadUrl = new URL((await read).url());
     expect(downloadUrl.searchParams.has("preview")).toBe(false);
     writeFileSync(pdfPath, Buffer.alloc(2 * 1024 * 1024 + 1));
     for (const url of [openUrl, downloadUrl]) {
-      expect((await request.get(url.href)).status()).toBe(413);
-      url.searchParams.delete("token");
+      expect(url.searchParams.has("token")).toBe(false);
+      expect((await request.get(url.href, { headers })).status()).toBe(413);
       expect((await request.get(url.href)).status()).toBe(401);
     }
   }, { fromMarkdown: true, bytes: damaged });
@@ -383,8 +395,8 @@ withoutNativePdf("a first-page drawing failure leaves Markdown readable", async 
     await expect(reader.getByRole("tab", { name: "guide.md" })).toHaveAttribute("aria-selected", "true");
     await expect(reader.getByRole("heading", { name: "Original guide" })).toBeVisible();
     await expect(reader.getByTitle("PDF preview")).toHaveCount(0);
-    await expect(reader.getByRole("link", { name: "Open original PDF" })).toBeVisible();
-    await expect(reader.getByRole("link", { name: "Download original PDF" })).toBeVisible();
+    await expect(reader.getByRole("button", { name: "Open original PDF" })).toBeVisible();
+    await expect(reader.getByRole("button", { name: "Download original PDF" })).toBeVisible();
   }, { fromMarkdown: true });
 });
 
@@ -397,8 +409,8 @@ test("a transient linked PDF read failure keeps the original file actions availa
     await reader.getByRole("button", { name: "Open file: Read the PDF" }).click();
     await expect(reader.getByRole("alert")).toContainText("PDF bytes temporarily unavailable.");
     await expect(reader.getByRole("heading", { name: "Original guide" })).toBeVisible();
-    await expect(reader.getByRole("link", { name: "Open original PDF" })).toBeVisible();
-    await expect(reader.getByRole("link", { name: "Download original PDF" })).toBeVisible();
+    await expect(reader.getByRole("button", { name: "Open original PDF" })).toBeVisible();
+    await expect(reader.getByRole("button", { name: "Download original PDF" })).toBeVisible();
   }, { fromMarkdown: true });
 });
 
@@ -786,7 +798,7 @@ test("a background PDF reload replaces only its own preview on success or failur
 
 async function downloadPdf(page: Page) {
   const pending = page.waitForEvent("download");
-  await page.getByRole("link", { name: "Download file" }).click();
+  await page.getByRole("button", { name: "Download file" }).click();
   const download = await pending;
   expect(download.suggestedFilename()).toBe(filename);
   const saved = await download.path();
@@ -795,28 +807,77 @@ async function downloadPdf(page: Page) {
 }
 
 test("PDF renders inline in Chromium and explicit Download saves the original name and bytes", async ({ page, request }, info) => {
-  await withPdf(page, request, async () => {
+  await withPdf(page, request, async pdfPath => {
     expect(await page.evaluate(() => navigator.pdfViewerEnabled)).toBe(true);
     const viewer = page.getByRole("dialog");
     const pdf = await expectPdf(viewer);
     const pixel = await pdf.locator("canvas").evaluate((node: HTMLCanvasElement) =>
       [...node.getContext("2d")!.getImageData(node.width / 2, node.height * .6, 1, 1).data]);
     expect(pixel).toEqual([0, 153, 0, 255]);
-    const src = (await viewer.getByRole("link", { name: "Open in new tab" }).getAttribute("href"))!;
-    expect(new URL(src).searchParams.get("preview")).toBe("true");
-    const response = await request.get(src);
+    const openButton = viewer.getByRole("button", { name: "Open in new tab" });
+    await expect(openButton).not.toHaveAttribute("href");
+    const read = page.waitForResponse(response => isPdfPreviewRead(new URL(response.url())));
+    const popup = page.context().waitForEvent("page");
+    await openButton.click();
+    const response = await read;
+    expect(new URL(response.url()).searchParams.has("token")).toBe(false);
     expect(response.status()).toBe(200);
     expect(response.headers()["content-disposition"]).toMatch(/^inline;/);
-    expect(await response.body()).toEqual(document);
+    const original = await popup;
+    await original.waitForURL(/^blob:/);
+    expect(await original.evaluate(() => window.opener === null)).toBe(true);
+    await page.bringToFront();
     await page.screenshot({ path: info.outputPath("pdf-preview.png") });
     await downloadPdf(page);
     await page.setViewportSize({ width: 320, height: 520 });
     await viewer.getByRole("button", { name: "File actions" }).click();
     const open = viewer.getByRole("menuitem", { name: "Open in new tab" });
-    await expect(open).toHaveAttribute("href", src);
-    await expect(open).toHaveAttribute("target", "_blank");
-    const download = new URL((await viewer.getByRole("menuitem", { name: "Download file" }).getAttribute("href"))!);
-    expect(download.searchParams.has("preview")).toBe(false);
+    const fromMenu = page.context().waitForEvent("page");
+    await open.click();
+    const narrow = await fromMenu;
+    await narrow.waitForURL(/^blob:/);
+    expect(narrow.url()).not.toBe(original.url());
+    expect(await narrow.evaluate(() => window.document.contentType)).toBe("application/pdf");
+    await narrow.close();
+    await page.bringToFront();
+    await viewer.getByRole("button", { name: "File actions" }).click();
+    const menuDownload = page.waitForEvent("download");
+    await viewer.getByRole("menuitem", { name: "Download file" }).click();
+    expect((await menuDownload).suggestedFilename()).toBe(filename);
+    await viewer.getByRole("button", { name: "Close", exact: true }).click();
+    await original.bringToFront();
+    await original.reload();
+    // Chromium's PDF viewer can live outside the document DOM. Wait for
+    // the green rectangle in the actual page before printing it.
+    const greenPixels = async (target: Page) => page.evaluate(async png => {
+      const bitmap = await createImageBitmap(await (await fetch(png)).blob());
+      const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+      const context = canvas.getContext("2d")!;
+      context.drawImage(bitmap, 0, 0);
+      bitmap.close();
+      const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
+      let green = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i] < 10 && Math.abs(data[i + 1] - 153) < 10 && data[i + 2] < 10) green++;
+      }
+      return green;
+    }, `data:image/png;base64,${(await target.screenshot()).toString("base64")}`);
+    await expect.poll(() => greenPixels(original)).toBeGreaterThan(5000);
+    writeFileSync(path.join(path.dirname(pdfPath), "printed.pdf"), await original.pdf());
+    const src = original.url();
+    const bytes = () => page.evaluate(async url => {
+      const file = await fetch(url).catch(() => null);
+      return file && [...new Uint8Array(await file.arrayBuffer())];
+    }, src);
+    expect(await bytes()).toEqual([...document]);
+    await original.close();
+    await page.bringToFront();
+    await expect.poll(bytes).toBeNull();
+    await page.setViewportSize({ width: 1100, height: 800 });
+    await page.locator(".chat-input-bar textarea").fill("/showme printed.pdf");
+    await page.locator("button.btn-send").click();
+    await expect(page.getByRole("dialog", { name: "printed.pdf" })).toBeVisible();
+    await expect.poll(() => greenPixels(page)).toBeGreaterThan(5000);
   });
 });
 
@@ -831,7 +892,7 @@ withoutNativePdf("disabled native PDF handling still renders PDF.js and retains 
     expect(pixel).toEqual([0, 153, 0, 255]);
     await expect(reader.getByRole("tab", { name: filename })).toHaveAttribute("aria-selected", "true");
     const opened = page.waitForEvent("download");
-    await reader.getByRole("link", { name: "Open in new tab" }).click();
+    await reader.getByRole("button", { name: "Open in new tab" }).click();
     const file = await opened;
     expect(file.suggestedFilename()).toBe(filename);
     expect(readFileSync((await file.path())!)).toEqual(document);

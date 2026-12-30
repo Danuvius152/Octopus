@@ -6,12 +6,14 @@ import os
 import re
 import stat
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from .store import WikiError, WikiStore, file_revision, revision, wiki_file_stat
+from ..directory_cleanup import OPEN_DIRECTORY
+from .store import WikiError, WikiStore, file_revision, open_wiki_file, revision
 
 
 def conflict(detail):
@@ -69,42 +71,57 @@ def verify_offline_intent(entry, state, registration):
         raise conflict("audit terminal receipt changed")
 
 
-def _inspect_file(path, *, capture=False):
+def _inspect_file(path, *, capture=False, dir_fd=None):
     """Bind the digest and any retained bytes to one open, singly linked file."""
     def identity(info):
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise conflict("file is redirected or has ambiguous links")
         return WikiStore.file_key(info), info.st_ctime_ns, info.st_size
 
-    expected = identity(path.lstat())
-    with path.open("rb") as handle:
-        opened = wiki_file_stat(handle.fileno())
-        if identity(opened) != expected:
-            raise conflict("file changed while opening")
-        raw = handle.read() if capture else None
-        digest = revision(raw) if raw is not None else hashlib.file_digest(handle, "sha256").hexdigest()
-        if identity(os.fstat(handle.fileno())) != expected or identity(path.lstat()) != expected:
-            raise conflict("file changed while reading")
-        return opened, digest, raw
+    def current():
+        return identity(os.stat(path, dir_fd=dir_fd, follow_symlinks=False))
+
+    expected = current()
+    try:
+        with open_wiki_file(path, dir_fd=dir_fd) as (handle, opened):
+            if identity(opened) != expected:
+                raise conflict("file changed while opening")
+            raw = handle.read() if capture else None
+            digest = revision(raw) if raw is not None else hashlib.file_digest(handle, "sha256").hexdigest()
+            if identity(os.fstat(handle.fileno())) != expected or current() != expected:
+                raise conflict("file changed while reading")
+            return opened, digest, raw
+    except WikiError as error:
+        if error.status != 404:
+            raise
+        raise conflict("file changed while opening") from error
 
 
-def snapshot(root, tid):
+def snapshot(root, tid, *, staging=None):
     """Sapphire writes info.json and renames the original file into this directory."""
     if not valid_id(tid):
         raise conflict("ID is invalid")
     directory = root / tid
-    info = directory / "info.json"
-    archive = directory / "file"
     try:
-        if (directory.resolve() != directory or info.is_symlink() or archive.is_symlink()
-                or not info.is_file() or not archive.is_file()):
-            raise conflict("item is missing or redirected")
-        _, info_hash, info_bytes = _inspect_file(info, capture=True)
-        metadata = json.loads(info_bytes)
-        if (not isinstance(metadata, dict) or metadata.get("id") != tid
-                or not isinstance(metadata.get("path"), str)):
-            raise conflict("metadata does not identify the item")
-        archived, digest, _ = _inspect_file(archive)
+        with ExitStack() as stack:
+            fd = None
+            base = directory
+            if staging is not None:
+                # Only the trusted staging prefix may be a descriptor alias.
+                physical = staging.resolve(strict=True) / directory.relative_to(staging)
+                fd = os.open(directory, OPEN_DIRECTORY)
+                stack.callback(os.close, fd)
+                if os.readlink(f"/proc/self/fd/{fd}") != str(physical):
+                    raise conflict("item is missing or redirected")
+                base = Path()
+            elif directory.resolve() != directory:
+                raise conflict("item is missing or redirected")
+            _, info_hash, info_bytes = _inspect_file(base / "info.json", capture=True, dir_fd=fd)
+            metadata = json.loads(info_bytes)
+            if (not isinstance(metadata, dict) or metadata.get("id") != tid
+                    or not isinstance(metadata.get("path"), str)):
+                raise conflict("metadata does not identify the item")
+            archived, digest, _ = _inspect_file(base / "file", dir_fd=fd)
         return {"path": metadata["path"], "file_key": WikiStore.file_key(archived),
                 "hash": digest, "ctime_ns": archived.st_ctime_ns, "info_hash": info_hash}
     except (OSError, ValueError) as error:

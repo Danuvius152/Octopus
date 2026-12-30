@@ -2,10 +2,12 @@
 
 import asyncio
 import json
+from dataclasses import replace
 
 import pytest
 
 from server.config import settings
+from server.harness import get_harness
 from tests import native_app_server as native_tests
 from tests.native_app_server import (
     ROOT,
@@ -26,6 +28,57 @@ def failed(info, message="Provider refused the request"):
     frame = terminal("failed")
     frame["params"]["turn"]["error"] = {"message": message, "codexErrorInfo": info}
     return frame
+
+
+@pytest.mark.parametrize("error", [
+    {"message": "connection reset"},
+    {"message": "401 Unauthorized", "codexErrorInfo": "unauthorized"},
+])
+async def test_interrupted_root_cannot_retry_or_reject_login(native_runtime, tmp_path, monkeypatch, error):
+    manager, database, session, mode, starts, events = native_runtime
+    monkeypatch.setattr(manager, "_TRANSIENT_RETRY_BASE_DELAY", .001)
+    credential = await _bind_credential(manager, "codex")
+    await manager.update_session_configuration(session.id, {
+        "expected_backend": session.backend, "expected_configuration_version": session.configuration_version,
+        "credential_id": credential,
+    }, session.user_id)
+    mode[0] = "control_output"
+    receipt = await manager.start_message(session.id, "Keep the interrupted request")
+    await until(lambda: session._run.backend is not None and session._run.backend.active_turn is not None)
+    mode[0] = "normal"
+    frame = terminal("interrupted")
+    frame["params"]["turn"]["error"] = error
+    inject(tmp_path, frame)
+    await asyncio.wait_for(receipt.wait(), 4)
+    saved = await database.read_session_result(session.id, receipt.request_id)
+    submission = await database.get_submission_for_request(session.id, receipt.request_id)
+    assert len(starts) == 1
+    assert [entry["state"] for entry in submission["native_inputs"]] == ["accepted"]
+    assert saved.outcome.status == saved.outcome.native_status == "interrupted"
+    assert error["message"] in saved.outcome.message
+    assert saved.outcome.code not in {"auth_failed", "auth_expired"}
+    assert not any(saved.outcome.recovery.values())
+    assert not (await database.get_credential(credential))["needs_reconnect"]
+    assert not any(event.get("code") in {"auth_failed", "auth_expired"} for event in events)
+
+
+@pytest.mark.parametrize("status", ["interrupted", "failed"])
+async def test_only_failed_root_can_classify_auth_diagnostic(native_runtime, tmp_path, monkeypatch, status):
+    # Enable a controlled text match to exercise the shared Owner policy.
+    # Real Codex authentication rejections require typed provider evidence.
+    harness = get_harness("codex")
+    monkeypatch.setattr(harness, "profile", replace(harness.profile, auth_error_patterns=("login expired",)))
+    manager, _, session, mode, starts, _ = native_runtime
+    mode[0] = "control_output"
+    receipt = await manager.start_message(session.id, "Check the authenticated session")
+    await until(lambda: session._run.backend is not None and session._run.backend.active_turn is not None)
+    frame = terminal(status)
+    frame["params"]["turn"]["error"] = {"message": "Login expired"}
+    inject(tmp_path, frame)
+    outcome = (await asyncio.wait_for(receipt.wait(), 4)).outcome
+    assert outcome.status == status
+    assert outcome.code == ("auth_failed" if status == "failed" else None)
+    assert len(starts) == 1 and not any(outcome.recovery.values())
 
 
 async def test_unrelated_401_in_failed_root_does_not_revoke_credential(native_runtime, tmp_path):
@@ -413,3 +466,21 @@ async def test_retry_notification_before_ack_is_bound_and_retained_without_becom
     assert diagnostics[0]["tool_input"]["provider_error"]["willRetry"] is True
     assert (await database.get_submission_for_request(session.id, receipt.request_id))["native_inputs"][0]["state"] == "accepted"
     assert len(starts) == 1
+
+
+async def test_codex_keeps_escaped_surrogates_readable_through_terminal(native_runtime, tmp_path):
+    from server.routers.sessions import get_session
+
+    manager, database, session, mode, _, events = native_runtime
+    mode[0] = "control_delayed_ack"
+    receipt = await manager.start_message(session.id, "Save all text")
+    await until(lambda: (tmp_path / "native-business.jsonl").exists())
+    start, = [frame for frame in native_tests.wire_frames(tmp_path) if frame.get("method") == "turn/start"]
+    inject(tmp_path, {"id": "other", "result": []}, item(ROOT, "turn-1", "final", "中\ud800🙂\udfff尾"),
+           {"id": start["id"], "result": {"turn": {"id": "turn-1"}}}, terminal())
+    assert (await asyncio.wait_for(receipt.wait(), 4)).outcome.status == "success"
+    saved = await database.read_session_result(session.id, receipt.request_id)
+    assert saved.reply_text() == "中�🙂�尾"
+    assert any(row.get("content") == "中�🙂�尾" for row in events)
+    detail = await get_session(manager, session.id, user_id=session.user_id, view="browser")
+    assert any(row.content == "中�🙂�尾" for row in detail.messages)

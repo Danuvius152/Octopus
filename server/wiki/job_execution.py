@@ -50,6 +50,8 @@ def control_jobs(captured):
     """Reacquire control metadata in the same vault, without renewing write grants."""
     if not captured.store._retired and registry.config(captured.user_id) == captured.registration:
         return captured
+    if captured.caller is not None:
+        raise WikiError("The original Wiki control registration changed", 409)
     from .jobs import WikiJobs
 
     current = WikiJobs(captured.user_id)
@@ -110,8 +112,7 @@ def transition(jobs, job_id, reference, phase, *, recording_state=None, disposit
         "unknown": {"unknown", "accepted", "rejected", "settled"},
         "rejected": {"rejected"}, "settled": {"settled"},
     }
-    with jobs.store.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+    with jobs.admission_write() as db:
         current = jobs.get(job_id, db=db)
         if current["attempt"] != reference["attempt"]:
             raise WikiError("Original worker attempt was superseded", 409)
@@ -208,8 +209,7 @@ def require_retired(store, job, *, manager=None):
     from .tasks import tasks
 
     if ((str(store.state.resolve()), job["id"]) in WikiWorker.executing
-            or any(assignment["job_id"] == job["id"] for assignment in list(tasks.assignments.values()))
-            or any(task.job_id == job["id"] for task in list(tasks.active.values()))):
+            or tasks.owns_job(job["id"])):
         raise WikiError("The previous maintenance assignment has not retired", 409)
     manager = manager or worker.manager
     references = job_items.references(job.get("items", []))
@@ -343,8 +343,7 @@ def reconcile_cancelled_effects(jobs, captured, *, manager):
                 output = jobs.store.read(receipt["doc_id"], length=1, expected_revision=receipt["output_revision"])
                 if output["path"] != receipt["path"]:
                     raise WikiError("Original output path or identity changed", 409)
-                with jobs.store.connect() as db:
-                    db.execute("BEGIN IMMEDIATE")
+                with jobs.admission_write() as db:
                     jobs.settle_index(db, job["id"], output)
                 checked[output["id"]] = output["revision"]
                 if receipt["operation"] == "ingest":
@@ -362,8 +361,7 @@ def reconcile_cancelled_effects(jobs, captured, *, manager):
             verified = verified and pending_index_count(db, job["id"], checked) == 0
         after = json.dumps(job["items"], ensure_ascii=False)
         if after != before:
-            with jobs.store.connect() as db:
-                db.execute("BEGIN IMMEDIATE")
+            with jobs.admission_write() as db:
                 current = jobs.get(job["id"], db=db)
                 jobs.require_retired(current, manager=manager)
                 if ((current["attempt"], current["status"]) != (job["attempt"], "cancelled")

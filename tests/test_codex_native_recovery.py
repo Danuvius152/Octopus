@@ -148,6 +148,7 @@ def test_structured_provider_failure_is_transient_without_matching_text(info):
 
 
 @pytest.mark.parametrize("error", [
+    pytest.param({"message": "connection reset"}, id="connection-reset"),
     pytest.param({"message": "bad gateway", "codexErrorInfo": "other"}, id="legacy-text"),
     pytest.param({"message": "Provider failure", "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 503}}},
                  id="structured-code"),

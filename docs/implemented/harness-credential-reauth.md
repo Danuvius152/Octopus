@@ -256,7 +256,7 @@ conflicting parameters return 409 and another account sees no such login.
 | HTTP completion waiter disconnects | Only that wait ends; the original task continues and blocks drain. |
 | Explicit cancel before committing | Revoke subsequent stages first, cancel provider work once, then wait for actual retirement; a late exchange cannot mint or commit. |
 | Explicit cancel after committing begins | Keep the only committer alive and wait for its actual result. A cancelled cancel-waiter does not withdraw it. |
-| `POST /credentials/oauth/cancel` succeeds | HTTP 200 with `status=cancelled` or `already_completed`; errors and unconfirmed retirement are explicit failures. |
+| `POST /credentials/oauth/cancel` succeeds | HTTP 200 with `cancelled`, `already_completed` or `already_failed` according to the original task. For a failed login, **Wait again** reads the original diagnostic without repeating the write. |
 | Retirement exceeds five seconds | Return 503 and retain the original task/blocker; repeated observation can confirm its later result. |
 
 Cancellation does not undo provider effects already sent. The check and transition

@@ -108,6 +108,18 @@ def _project(text: str, fields: dict, position: int = 0) -> tuple[dict[str, Any]
     raise ValueError("incomplete object")
 
 
+def rollout_timestamp(value: object, now: float) -> float:
+    if not isinstance(value, str):
+        raise ValueError("Missing rollout timestamp")
+    stamp = datetime.fromisoformat(value)
+    if stamp.tzinfo is None:
+        raise ValueError("Missing rollout time zone")
+    ts = stamp.timestamp()
+    if not math.isfinite(ts) or ts > now:
+        raise ValueError("Invalid rollout time")
+    return ts
+
+
 class CodexResponseMetrics:
     """One verified native turn; callers own file and subprocess identity."""
 
@@ -126,21 +138,17 @@ class CodexResponseMetrics:
     def feed_line(self, line: bytes, now: float) -> list[HarnessEvent]:
         try:
             obj, _ = _project(line.decode("utf-8"), _FIELDS)
-            stamp = datetime.fromisoformat(obj["timestamp"].replace("Z", "+00:00"))
-            if stamp.tzinfo is None:
-                return []
-            ts = stamp.timestamp()
-            if not math.isfinite(ts) or ts < self.started or ts > now + 2:
-                return []
             payload = obj.get("payload")
-            if not isinstance(payload, dict):
+            if isinstance(payload, dict) and (payload.get("thread_id", self.thread_id) != self.thread_id
+                                              or payload.get("turn_id", self.turn_id) != self.turn_id):
                 return []
-            if payload.get("thread_id", self.thread_id) != self.thread_id or payload.get("turn_id", self.turn_id) != self.turn_id:
+            ts = rollout_timestamp(obj.get("timestamp"), now)
+            if ts < self.started or not isinstance(payload, dict):
                 return []
             return self._feed(obj.get("type"), payload, ts)
-        except (ValueError, KeyError, TypeError, UnicodeError, RecursionError, OverflowError):
+        except (ValueError, KeyError, TypeError, AttributeError, UnicodeError, RecursionError, OverflowError):
             # A broken metadata record invalidates its window, not the turn.
-            self._start = None
+            self.missing_boundary()
             return []
 
     def missing_boundary(self) -> None:
@@ -276,7 +284,7 @@ class CodexResponseMetrics:
             tier = None
             reason = "unsupported_tier"
         if writes is not None and count(writes) is None:
-            reason = "invalid_writes"
+            reason = "invalid_counts"
         measurement = Measurement(
             source_identity=json.dumps(["codex", self.thread_id, self.turn_id, identifier], separators=(",", ":")),
             unit="response", model=model if isinstance(model, str) and 0 < len(model) <= 200 and is_utf8_text(model) else None,

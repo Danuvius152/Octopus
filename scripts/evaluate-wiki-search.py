@@ -16,9 +16,11 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from statistics import median
 from typing import Any
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from scripts.wiki_byte_reads import byte_read_hooks
 from scripts.wiki_eval_corpus import CASES, populate
 from server.wiki import protocols
 from server.wiki.store import WikiError, WikiStore
@@ -42,41 +44,14 @@ def capture_limit(row: dict[str, Any]) -> Iterator[None]:
 
 @contextmanager
 def observe_file_reads(tracked: Callable[[Path], bool], record: Callable[[Path, int], None]) -> Iterator[None]:
-    """Observe binary read() calls on Path.open handles without pytest."""
-    opened = Path.open
+    """Count actual bytes returned by path and descriptor reads in this sample."""
+    def observe(path: Path, raw: bytes) -> None:
+        if tracked(path):
+            record(path, len(raw))
 
-    class ObservedFile:
-        def __init__(self, path: Path, stream: Any) -> None:
-            self.path, self.stream = path, stream
-
-        def __enter__(self) -> Any:
-            self.stream.__enter__()
-            return self
-
-        def __exit__(self, *args: Any) -> Any:
-            return self.stream.__exit__(*args)
-
-        def __getattr__(self, name: str) -> Any:
-            return getattr(self.stream, name)
-
-        def __iter__(self) -> Any:
-            return iter(self.stream)
-
-        def read(self, size: int = -1) -> bytes:
-            raw = self.stream.read(size)
-            if tracked(self.path):
-                record(self.path, len(raw))
-            return raw
-
-    def open_file(path: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
-        stream = opened(path, mode, *args, **kwargs)
-        return ObservedFile(path, stream) if mode == "rb" else stream
-
-    Path.open = open_file
-    try:
+    open_file, open_descriptor = byte_read_hooks(after=observe)
+    with patch.object(Path, "open", open_file), patch.object(os, "fdopen", open_descriptor):
         yield
-    finally:
-        Path.open = opened
 
 
 def baseline(rows, query):

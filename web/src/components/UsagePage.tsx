@@ -17,11 +17,16 @@ const scopes: Record<string, string> = {
 };
 const number = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
 const amount = (value: number | null, suffix = "") => value == null ? "—" : number.format(value) + suffix;
+function dollarValue(value: string | null) {
+  if (typeof value !== "string" || !/^\d+(?:\.\d+)?$/.test(value)) return null;
+  const numeric = Number(value);
+  return Number.isFinite(numeric) ? numeric : null;
+}
 function dollars(value: string | null) {
-  if (value === null) return "—";
+  if (value === null || dollarValue(value) === null) return "—";
   // Round the API's decimal text once, including values above Number's safe integer range.
   const [whole, fraction = ""] = value.split(".");
-  const micros = (BigInt(whole + fraction.padEnd(9, "0")) + 500n) / 1000n;
+  const micros = (BigInt(whole + fraction.slice(0, 9).padEnd(9, "0")) + 500n) / 1000n;
   const digits = String(micros % 1000000n).padStart(6, "0").replace(/0+$/, "").padEnd(2, "0");
   return "$" + number.format(micros / 1000000n) + "." + digits;
 }
@@ -201,7 +206,7 @@ function Trend({ data, usd, setUsd }: { data: Summary; usd: boolean; setUsd: (us
     const coverage = b.coverage.some(c => c[count] < c.observed)
       ? b.coverage.map(c => `${c[count]}/${c.observed} ${units[c.unit].toLowerCase()} ${usd ? "priced" : "with totals"}`).join(", ")
       : "";
-    return { at: b.start_utc, label, partial: b.partial, value: usd ? b.usd === null ? null : Number(b.usd) : b.total_tokens,
+    return { at: b.start_utc, label, partial: b.partial, value: usd ? dollarValue(b.usd) : b.total_tokens,
       text: [label, b.partial && partialPeriod, value, estimate, coverage].filter(Boolean).join(" · ") };
   });
   const max = Math.max(...points.map(p => p.value ?? 0));

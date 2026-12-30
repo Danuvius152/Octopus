@@ -28,7 +28,12 @@ from enum import Enum
 from .harness.login import OAuthCompletion, OAuthCredentialWriter
 from .models import CredentialInfo, OAuthCancelResponse
 from .oauth_errors import OAuthCancelled, OAuthLoginError, ScopeMissingError
-from .oauth_providers import OAuthProvider, OAuthTokenSet, get_provider
+from .oauth_providers import (
+    OAuthProvider,
+    OAuthTokenSet,
+    ProviderHTTPError,
+    get_provider,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +59,7 @@ class LoginState(str, Enum):
 @dataclass
 class LoginSession:
     id: str
-    url: str
+    url: str = field(repr=False)
     provider_name: str = DEFAULT_PROVIDER
     state: LoginState = LoginState.awaiting_code
     message: str | None = None
@@ -68,6 +73,11 @@ class LoginSession:
     _created_at: float = field(default=0.0, repr=False)
     _request: OAuthCompletion | None = field(default=None, repr=False)
     _task: asyncio.Task[CredentialInfo] | None = field(default=None, repr=False)
+
+
+def _provider_failure(stage: str, error: Exception) -> OAuthLoginError:
+    reason = f"HTTP {error.status}" if isinstance(error, ProviderHTTPError) else type(error).__name__
+    return OAuthLoginError(f"{stage} failed: {reason}")
 
 
 class OAuthLoginManager:
@@ -113,9 +123,7 @@ class OAuthLoginManager:
         self._sessions[login_id] = session
         self._gc()
 
-        logger.info(
-            "OAuth login %s: started (%s), url=%s", login_id, provider_name, url
-        )
+        logger.info("OAuth login %s: started (%s)", login_id, provider_name)
         return session
 
     async def complete(self, request: OAuthCompletion, credentials: OAuthCredentialWriter) -> CredentialInfo:
@@ -144,9 +152,14 @@ class OAuthLoginManager:
     @staticmethod
     async def _wait(session: LoginSession) -> CredentialInfo:
         assert session._task is not None
+        caller = asyncio.current_task()
+        assert caller is not None
+        prior = caller.cancelling()
         try:
             return await asyncio.shield(session._task)
         except asyncio.CancelledError:
+            if caller.cancelling() > prior:
+                raise
             if session._task.cancelled() and session.state == LoginState.cancelled:
                 raise OAuthCancelled() from None
             raise
@@ -167,19 +180,19 @@ class OAuthLoginManager:
             try:
                 tokens = await provider.exchange_code(code=code, code_verifier=session._verifier, state=session._state)
             except Exception as error:
-                raise OAuthLoginError(f"token exchange failed: {error}") from error
+                raise _provider_failure("token exchange", error) from None
             self._require_active(session)
             material: str | OAuthTokenSet
             try:
                 material = await provider.mint_api_key(tokens.access_token)
                 if not material:
                     raise OAuthLoginError("API key creation returned no usable token")
-            except ScopeMissingError as error:
+            except ScopeMissingError:
                 if tokens.refresh_token is None:
-                    raise OAuthLoginError("API key creation failed and the OAuth response didn't include a refresh token") from error
+                    raise OAuthLoginError("API key creation failed and the OAuth response didn't include a refresh token") from None
                 material = tokens
             except Exception as error:
-                raise OAuthLoginError(f"API key creation failed: {error}") from error
+                raise _provider_failure("API key creation", error) from None
             self._require_active(session)
             # Explicit cancellation and this transition run without an await.
             session.state = LoginState.committing
@@ -190,7 +203,11 @@ class OAuthLoginManager:
         except asyncio.CancelledError:
             if session.state == LoginState.cancelled:
                 raise OAuthCancelled() from None
-            raise
+            # A provider or writer may itself be interrupted. Its observers
+            # did not ask to be cancelled, and the operation is now terminal.
+            session.message = f"Login interrupted while {session.state.value}"
+            session.state = LoginState.error
+            raise OAuthLoginError(session.message, status_code=500) from None
         except OAuthCancelled:
             raise
         except Exception as error:
@@ -211,15 +228,17 @@ class OAuthLoginManager:
             session.message = "cancelled by user"
             if session._task is not None:
                 session._task.cancel()
-        if session._task is not None:
-            try:
-                async with asyncio.timeout(_CANCEL_TIMEOUT_SECONDS):
-                    await self._wait(session)
-            except OAuthCancelled:
-                pass
-            except TimeoutError as error:
-                raise OAuthLoginError("Login retirement is not confirmed; wait and try again", status_code=503) from error
-        return OAuthCancelResponse(status="already_completed" if session.state == LoginState.success else "cancelled")
+        # Retirement observes completion, never the login's result. Only a
+        # successful commit tells the caller to refresh its credential list.
+        if session._task is not None and not session._task.done():
+            _, pending = await asyncio.wait({session._task}, timeout=_CANCEL_TIMEOUT_SECONDS)
+            if pending:
+                raise OAuthLoginError("Login retirement is not confirmed; wait and try again", status_code=503)
+        if session.state == LoginState.success:
+            return OAuthCancelResponse(status="already_completed")
+        if session.state == LoginState.error:
+            return OAuthCancelResponse(status="already_failed")
+        return OAuthCancelResponse(status="cancelled")
 
     def get(self, login_id: str) -> LoginSession | None:
         return self._sessions.get(login_id)

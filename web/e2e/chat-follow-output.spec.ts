@@ -1481,6 +1481,63 @@ test("a tall replacement reaches its actual tail without paging before navigatio
   await expect(scroller.getByText("Earlier replacement history", { exact: true })).toBeAttached();
 });
 
+for (const keepFocus of [true, false]) {
+  test(`history retry preserves the reader and hands off only its own focus (keepFocus=${keepFocus})`, async ({ page }) => {
+    const pages = await mockHistoryPages(page);
+    const row = (seq: number): Message => ({ role: "assistant", type: "text", seq, content: `History ${seq}` });
+    const { scroller, gap } = await openChat(page, {
+      messages: [row(200), { role: "tool", type: "tool_result", seq: 201, tool_name: "Read", content: "Opened preview",
+        runtime_metadata: { request_id: "request", attempt_id: "attempt", tool_call_id: "read" } }, row(202)],
+      oldest_loaded_seq: 200, next_message_seq: 203, has_more_messages: true,
+    });
+    const toggle = scroller.getByRole("button", { name: /^Result/ });
+    await toggle.click();
+    const detail = scroller.locator(".tool-detail").filter({ hasText: "Opened preview" });
+    await expect(detail).toBeInViewport();
+    const top = () => detail.evaluate(el => el.getBoundingClientRect().top);
+    const load = scroller.getByRole("button", { name: "Load earlier messages" });
+    const busy = scroller.getByRole("button", { name: "Loading earlier messages…" });
+    await load.focus();
+    await observeFrames(scroller);
+    const original = await load.evaluateHandle(button => button);
+    const initial = await top();
+    await page.keyboard.press("Enter");
+    await expect.poll(() => pages.length).toBe(1);
+    await expect(busy).toBeDisabled();
+    await expect(busy).toBeFocused();
+    await page.keyboard.press("Enter");
+    await observeFrames(scroller);
+    expect(pages).toHaveLength(1);
+    expect(Math.abs(await top() - initial)).toBeLessThanOrEqual(2);
+    await pages[0].fulfill({ status: 503, json: { detail: "Unavailable" } });
+    await expect(load).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect.poll(() => pages.length).toBe(2);
+    await pages[1].fulfill({ json: { messages: Array.from({ length: 20 }, (_, i) => row(180 + i)),
+      oldest_loaded_seq: 180, has_more_messages: true } });
+    await expect(load).toBeFocused();
+    // A short tail can only be restored as far as the physical bottom.
+    await expect.poll(gap).toBeLessThanOrEqual(2);
+    await observeFrames(scroller);
+    expect(await original.evaluate(el => el === document.activeElement)).toBe(true);
+    await expect(detail).toBeInViewport();
+    await expect(toggle).toHaveAttribute("aria-expanded", "true");
+
+    await page.keyboard.press("Enter");
+    await expect.poll(() => pages.length).toBe(3);
+    if (!keepFocus) await toggle.focus();
+    await observeFrames(scroller);
+    const beforeEnd = await top();
+    await pages[2].fulfill({ json: { messages: [], oldest_loaded_seq: null, has_more_messages: false } });
+    await expect(busy).toHaveCount(0);
+    await expect(load).toHaveCount(0);
+    await expect(keepFocus ? scroller : toggle).toBeFocused();
+    await observeFrames(scroller);
+    expect(Math.abs(await top() - beforeEnd)).toBeLessThanOrEqual(2);
+    await expect(detail).toBeInViewport();
+  });
+}
+
 test("an empty displayed window keeps manual history retry and later automatic paging usable", async ({ page }) => {
   const pages = await mockHistoryPages(page);
   const { scroller, gap, replaceOnReconnect } = await openChat(page);

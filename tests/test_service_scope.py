@@ -25,6 +25,8 @@ def scope_files(tmp_path, *, count):
     (unit / "pids.current").write_text(str(count) + "\n")
     (control / "pids.current").write_text("1\n")
     (control / "cgroup.procs").write_text(str(os.getpid()) + "\n")
+    (control / "cgroup.threads").write_text(f"{os.getpid()}\n")
+    (proc / "self/task" / str(os.getpid())).mkdir(parents=True)
     (unit / "cgroup.procs").write_text("")
     return proc, unit
 
@@ -78,12 +80,24 @@ def test_checker_runs_without_site_packages_and_refuses_an_unrelated_scope():
     assert "Traceback" not in result.stderr
 
 
-@pytest.mark.parametrize("membership,invocation_matches", [(1, True), (2, True), (1, False)])
-def test_managed_git_proof_requires_empty_scope_and_current_invocation(tmp_path, monkeypatch, membership, invocation_matches):
+@pytest.mark.parametrize("case", ["single", "threads", "other_process", "sibling", "missing", "unknown_tid", "stale", "replaced"])
+def test_managed_git_proof_requires_empty_scope_and_current_invocation(tmp_path, monkeypatch, case):
     from server import service_installation as installation
     from server import service_scope
 
-    proc, _ = scope_files(tmp_path, count=membership)
+    proc, root = scope_files(tmp_path, count=1 if case in {"single", "stale"} else 2)
+    current = root / ".control"
+    tid = os.getpid() + 100000
+    if case == "sibling":
+        (root / "cgroup.procs").write_text(f"{tid}\n")
+    elif case == "missing":
+        (current / "cgroup.threads").unlink()
+    elif case in {"threads", "other_process", "unknown_tid", "replaced"}:
+        (current / "cgroup.threads").write_text(f"{os.getpid()}\n{tid}\n")
+        if case == "other_process":
+            (current / "cgroup.procs").write_text(f"{os.getpid()}\n{tid}\n")
+        if case in {"threads", "replaced"}:
+            (proc / "self/task" / str(tid)).mkdir()
     unit = "octopus-test.service"
     scope = service_scope.current_scope(unit, proc_root=proc)
     invocation = "12" * 16
@@ -97,6 +111,11 @@ def test_managed_git_proof_requires_empty_scope_and_current_invocation(tmp_path,
     read_text = Path.read_text
 
     def load_file(path, *args, **kwargs):
+        if case == "replaced" and path == root / "pids.current":
+            # A sibling process keeps the total at two after our worker exits.
+            (proc / "self/task" / str(tid)).rmdir()
+            (current / "cgroup.threads").write_text(f"{os.getpid()}\n")
+            (root / "cgroup.procs").write_text(f"{tid + 1}\n")
         if path == Path("/etc/machine-id"):
             return "machine\n"
         return read_text(path, *args, **kwargs)
@@ -105,9 +124,14 @@ def test_managed_git_proof_requires_empty_scope_and_current_invocation(tmp_path,
     monkeypatch.setattr(installation, "current_scope", lambda unit: service_scope.current_scope(unit, proc_root=proc))
     monkeypatch.setattr(installation, "check_prestart", lambda unit: service_scope.check_prestart(unit, proc_root=proc))
     monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0, properties))
-    monkeypatch.setenv("INVOCATION_ID", invocation if invocation_matches else "23" * 16)
+    monkeypatch.setenv("INVOCATION_ID", "23" * 16 if case == "stale" else invocation)
     proof = installation._verify_service(profile)
-    if membership == 1 and invocation_matches:
+    if case == "replaced":
+        (proc / "self/task" / str(tid)).mkdir(exist_ok=True)
+        (current / "cgroup.threads").write_text(f"{os.getpid()}\n{tid}\n")
+        with pytest.raises(service_scope.ScopeError):
+            service_scope.check_prestart(unit, proc_root=proc)
+    if case in {"single", "threads"}:
         assert proof.invocation == invocation
         assert proof.covers_previous({"installation": proof.installation, "invocation": "older"})
     else:

@@ -1168,3 +1168,102 @@ async def test_ack_updates_saved_input_notices_while_root_remains_active(native_
     assert not (await database.list_recoverable_submissions(session.id))[0]
     stored = next(row for row in await database.load_messages(session.id) if row["content"] == "Confirm acceptance live")
     assert (stored["git_head"], stored["git_status_clean"]) == ("a" * 40, False)
+
+
+async def test_steer_deadline_retires_blocked_writer_without_replay(native_runtime, tmp_path, monkeypatch):
+    manager, _, session, mode, starts, _ = native_runtime
+    mode[0] = "steer_lost"
+    await active_root(native_runtime, tmp_path)
+    run = session._run.backend
+    stdin = run._process.stdin
+    started = asyncio.Event()
+
+    async def blocked():
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(stdin, "drain", blocked)
+    await submit_client_message(manager, session.id, "One steer", [], "blocked", wiki_mode=None)
+    await asyncio.wait_for(started.wait(), 3)
+    await native_tests.until(lambda: run.admission_closed_at is not None and stdin.is_closing())
+    assert len((tmp_path / "native-steers.jsonl").read_text().splitlines()) == 1
+    saved = await submission_status(manager, session.id, "blocked")
+    assert [item["state"] for item in saved["execution"]["native_inputs"]] == ["unknown"]
+    assert len(starts) == 1
+
+
+async def test_steer_expiring_in_write_queue_is_rejected_before_submission(native_runtime, tmp_path):
+    manager, _, session, _, _, _ = native_runtime
+    await active_root(native_runtime, tmp_path)
+    run = session._run.backend
+    async with run._write_lock:
+        await submit_client_message(manager, session.id, "Before writing", [], "queued", wiki_mode=None)
+
+        async def rejected():
+            saved = await submission_status(manager, session.id, "queued")
+            return [entry["state"] for entry in saved["execution"]["native_inputs"]] == ["rejected"]
+
+        await wait_until(rejected)
+    assert run.admission_closed_at is None and not (tmp_path / "native-steers.jsonl").exists()
+
+
+@pytest.mark.parametrize("phase", ["configuration", "drain"])
+@pytest.mark.parametrize(("peer", "state"), [("steer_wait", "accepted"), ("steer_reject", "rejected")])
+async def test_steer_proof_outlives_interrupted_write(native_runtime, tmp_path, monkeypatch, phase, peer, state):
+    from contextlib import asynccontextmanager
+
+    manager, database, session, mode, starts, _ = native_runtime
+    mode[0] = peer
+    await active_root(native_runtime, tmp_path)
+    run = session._run.backend
+    stdin = run._process.stdin
+    boundary, record = run._configuration_write, database.record_native_input
+    matched, release = asyncio.Event(), asyncio.Event()
+
+    @asynccontextmanager
+    async def stall_exit():
+        async with boundary():
+            yield
+        await asyncio.Event().wait()
+
+    async def hold_proof(session_id, request_id, evidence, **kwargs):
+        if evidence.kind == "steer" and evidence.state == state:
+            matched.set()
+            await release.wait()
+        await record(session_id, request_id, evidence, **kwargs)
+
+    if phase == "configuration":
+        run.bind_configuration_write(stall_exit)
+    else:
+        monkeypatch.setattr(stdin, "drain", asyncio.Event().wait)
+    monkeypatch.setattr(database, "record_native_input", hold_proof)
+    try:
+        await submit_client_message(manager, session.id, "One follow up", [], "proof", wiki_mode=None)
+        await asyncio.wait_for(matched.wait(), 3)
+        await native_tests.until(lambda: run.admission_closed_at is not None and stdin.is_closing())
+    finally:
+        release.set()
+    await wait_dispatch_idle(manager, session.id)
+    saved = await submission_status(manager, session.id, "proof")
+    assert [item["state"] for item in saved["execution"]["native_inputs"]] == [state]
+    assert len(starts) == 1 and native_tests.wire_frames(tmp_path)[-1]["method"] == "turn/steer"
+
+
+@pytest.mark.parametrize("malformed", [{"error": "bad"}, {"result": [1]}, {"params": [1], "result": {}},
+                                       {"error": {"code": -32600}, "result": {}}])
+async def test_malformed_steer_response_leaves_the_original_root_active(native_runtime, tmp_path, malformed):
+    manager, _, session, mode, _, _ = native_runtime
+    mode[0] = "steer_lost"
+    await active_root(native_runtime, tmp_path)
+    run = session._run.backend
+    await submit_client_message(manager, session.id, "Keep root", [], "uncertain", wiki_mode=None)
+    await native_tests.until(lambda: (tmp_path / "native-steers.jsonl").exists())
+    frame, = [f for f in native_tests.wire_frames(tmp_path) if f.get("method") == "turn/steer"]
+    native_tests.inject(tmp_path, {"id": frame["id"], **malformed})
+
+    async def uncertain():
+        saved = await submission_status(manager, session.id, "uncertain")
+        return saved["execution"]["state"] == "unknown"
+
+    await wait_until(uncertain)
+    assert run.admission_closed_at is None and run.active_turn is not None

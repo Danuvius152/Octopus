@@ -9,8 +9,6 @@ import pytest
 from server.jsonl_parser import (
     _consolidate_messages,
     _convert_line,
-    _extract_session_metadata,
-    _find_primary_session_id,
     parse_jsonl_file,
     parse_jsonl_lines,
 )
@@ -198,16 +196,15 @@ class TestConvertLine:
                 [{"type": "thinking", "thinking": "hmm..."}],
             )
         )
-        result = _convert_line(data)
-        assert result is None
+        assert parse_jsonl_lines([json.dumps(data)]).messages == []
 
 
 class TestExtractMetadata:
     def test_basic_metadata(self):
         lines = [
-            json.loads(_make_line("user", "user", "hello world", session_id="sid-1"))
+            _make_line("user", "user", "hello world", session_id="sid-1")
         ]
-        meta = _extract_session_metadata(lines)
+        meta = parse_jsonl_lines(lines).metadata
         assert meta.session_id == "sid-1"
         assert meta.cwd == "/home/user/project"
         assert meta.first_user_message == "hello world"
@@ -215,10 +212,10 @@ class TestExtractMetadata:
 
     def test_skips_non_message_lines(self):
         lines = [
-            {"type": "file-history-snapshot", "snapshot": {}},
-            json.loads(_make_line("user", "user", "first msg", session_id="s1")),
+            '{"type": "file-history-snapshot", "snapshot": {}}',
+            _make_line("user", "user", "first msg", session_id="s1"),
         ]
-        meta = _extract_session_metadata(lines)
+        meta = parse_jsonl_lines(lines).metadata
         assert meta.session_id == "s1"
         assert meta.first_user_message == "first msg"
 
@@ -226,27 +223,27 @@ class TestExtractMetadata:
 class TestFindPrimarySessionId:
     def test_uses_hint_when_present(self):
         lines = [
-            json.loads(_make_line("user", "user", "stray", session_id="other")),
-            json.loads(_make_line("user", "user", "main1", session_id="target")),
-            json.loads(_make_line("assistant", "assistant", [{"type": "text", "text": "r"}], session_id="target")),
+            _make_line("user", "user", "stray", session_id="other"),
+            _make_line("user", "user", "main1", session_id="target"),
+            _make_line("assistant", "assistant", [{"type": "text", "text": "r"}], session_id="target"),
         ]
-        assert _find_primary_session_id(lines, hint="target") == "target"
+        assert parse_jsonl_lines(lines, session_id_hint="target").metadata.session_id == "target"
 
     def test_falls_back_to_most_common(self):
         lines = [
-            json.loads(_make_line("user", "user", "stray", session_id="rare")),
-            json.loads(_make_line("user", "user", "a", session_id="common")),
-            json.loads(_make_line("assistant", "assistant", [{"type": "text", "text": "b"}], session_id="common")),
-            json.loads(_make_line("assistant", "assistant", [{"type": "text", "text": "c"}], session_id="common")),
+            _make_line("user", "user", "stray", session_id="rare"),
+            _make_line("user", "user", "a", session_id="common"),
+            _make_line("assistant", "assistant", [{"type": "text", "text": "b"}], session_id="common"),
+            _make_line("assistant", "assistant", [{"type": "text", "text": "c"}], session_id="common"),
         ]
-        assert _find_primary_session_id(lines, hint=None) == "common"
+        assert parse_jsonl_lines(lines, session_id_hint=None).metadata.session_id == "common"
 
     def test_hint_not_in_file_uses_most_common(self):
         lines = [
-            json.loads(_make_line("user", "user", "a", session_id="actual")),
-            json.loads(_make_line("assistant", "assistant", [{"type": "text", "text": "b"}], session_id="actual")),
+            _make_line("user", "user", "a", session_id="actual"),
+            _make_line("assistant", "assistant", [{"type": "text", "text": "b"}], session_id="actual"),
         ]
-        assert _find_primary_session_id(lines, hint="nonexistent") == "actual"
+        assert parse_jsonl_lines(lines, session_id_hint="nonexistent").metadata.session_id == "actual"
 
 
 class TestConsolidateMessages:
@@ -338,6 +335,239 @@ class TestConsolidateMessages:
 
 
 class TestParseJsonlLines:
+    @pytest.mark.parametrize("content, valid", [
+        pytest.param([None], False, id="null-member"),
+        pytest.param([{"type": "text", "text": "ok"}, {"type": "text", "text": 42}], False, id="bad-tail"),
+        pytest.param([{"type": "image", "source": {"type": "url"}}], False, id="missing-url"),
+        pytest.param([{"type": "image", "source": {"type": "content", "content": "wrong"}}], False, id="wrong-source"),
+        pytest.param([{"type": "image", "source": {"type": "base64", "media_type": False, "data": "YQ=="}}],
+                     False, id="boolean-media-type"),
+        pytest.param([{"type": "image", "source": {"type": "base64", "data": "YQ=="}}],
+                     False, id="missing-media-type"),
+        pytest.param([{"type": "image", "source": {"type": "base64", "media_type": "application/pdf", "data": "YQ=="}}],
+                     False, id="non-image-media-type"),
+        pytest.param([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "YQ=="}}],
+                     True, id="base64-image"),
+        pytest.param([{"type": "tool_use", "id": "t", "name": "Read"}], False, id="tool-in-document"),
+        pytest.param("plain", True, id="string"),
+        pytest.param([{"type": "text", "text": "page"}], True, id="text-block"),
+        pytest.param([{"type": "image", "source": {"type": "url", "url": "https://example.org/1.png"}}],
+                     True, id="image-block"),
+    ])
+    @pytest.mark.parametrize("entry", ["session", "result"])
+    def test_document_source_must_be_valid_before_selection_or_pairing(self, content, valid, entry):
+        document = {"type": "document", "source": {"type": "content", "content": content}}
+        if entry == "session":
+            parsed = parse_jsonl_lines([
+                _make_line("user", "user", [document], session_id="hint", cwd="/document"),
+                _make_line("user", "user", "other", session_id="other", cwd="/other"),
+            ], session_id_hint="hint")
+            assert parsed.metadata.session_id == ("hint" if valid else "other")
+            assert parsed.metadata.cwd == ("/document" if valid else "/other")
+            assert [m.content for m in parsed.messages] == ([] if valid else ["other"])
+        else:
+            result = {"type": "tool_result", "tool_use_id": "t"}
+            parsed = parse_jsonl_lines([
+                _make_line("assistant", "assistant", [{"type": "tool_use", "id": "t", "name": "Read"}]),
+                _make_line("user", "user", [{**result, "content": [document]}]),
+                _make_line("user", "user", [{**result, "content": "later"}]),
+            ])
+            expected = [("tool_use", str([document])), ("tool_result", "later")] if valid else [("tool_use", "later")]
+            assert [(m.type, m.content) for m in parsed.messages] == expected
+
+    @pytest.mark.parametrize("bad", [None, {"type": "tool_result", "tool_use_id": 42, "content": "bad"}])
+    def test_damaged_neighbor_preserves_the_user_boundary_and_valid_blocks(self, bad):
+        result = parse_jsonl_lines([
+            _make_line("assistant", "assistant", [{"type": "tool_use", "name": "Read", "id": "t"}]),
+            _make_line("user", "user", [bad, {"type": "text", "text": "next question"}]),
+            _make_line("user", "user", [{"type": "tool_result", "tool_use_id": "t", "content": "later"}, bad]),
+        ])
+        assert result.metadata.first_user_message == "next question"
+        assert [(m.type, m.content) for m in result.messages] == [
+            ("tool_use", None), ("text", "next question"), ("tool_result", "later"),
+        ]
+
+    @pytest.mark.parametrize("empty", [{}, {"content": None}], ids=["omitted", "null"])
+    @pytest.mark.parametrize("raw_id", ["t", None])
+    def test_empty_result_closes_its_call_before_a_later_result(self, empty, raw_id):
+        row = {} if raw_id else {"octopusRuntime": {"request_id": "r", "attempt_id": "a", "tool_call_id": "c"}}
+        start = {"type": "tool_use", "id": raw_id, "name": "Read", "input": {}}
+        result = {"type": "tool_result", "tool_use_id": raw_id}
+        parsed = parse_jsonl_lines([
+            _make_line("assistant", "assistant", [start], **row),
+            _make_line("user", "user", [{**result, **empty}], **row),
+            _make_line("user", "user", [{**result, "content": "later"}], **row),
+        ])
+        assert [(m.type, m.tool_use_id, m.content) for m in parsed.messages] == [
+            ("tool_use", raw_id, None), ("tool_result", raw_id, "later"),
+        ]
+
+    @pytest.mark.parametrize("hint", [None, "bad"])
+    @pytest.mark.parametrize("role, block", [
+        ("user", {"type": "tool_result"}),
+        ("user", {"type": "tool_result", "tool_use_id": None}),
+        ("user", {"type": "tool_result", "content": None}),
+        ("assistant", {"type": "tool_use", "name": "Read"}),
+        ("assistant", {"type": "tool_use", "name": "Read", "id": None}),
+        ("assistant", {"type": "tool_use", "name": "Read", "input": {}}),
+    ])
+    def test_incomplete_unidentified_tool_cannot_determine_the_session(self, role, block, hint):
+        bad = _make_line(role, role, [block], session_id="bad", cwd="/wrong", timestamp="wrong")
+        parsed = parse_jsonl_lines([
+            bad, bad, bad,
+            _make_line(role, role, [block], cwd="/wrong", timestamp="wrong"),
+            _make_line("user", "user", "kept"),
+        ], session_id_hint=hint)
+        assert parsed.metadata.session_id == "sess-1"
+        assert parsed.metadata.cwd == "/home/user/project"
+        assert parsed.metadata.timestamp == "2026-01-01T00:00:00Z"
+        assert parsed.metadata.first_user_message == "kept"
+        assert [m.content for m in parsed.messages] == ["kept"]
+
+    @pytest.mark.parametrize("raw_id", ["t", None])
+    def test_preserves_explicit_null_result_from_writer(self, tmp_path, raw_id):
+        from server.jsonl_writer import write_jsonl_file
+
+        path = tmp_path / "session.jsonl"
+        write_jsonl_file(path, [
+            MessageContent(role=MessageRole.assistant, type="tool_use", tool_name="Read"),
+            MessageContent(role=MessageRole.tool, type="tool_result", tool_use_id=raw_id),
+        ], "session", "/test")
+        start, result = parse_jsonl_file(path).messages
+        assert (start.type, start.tool_use_id, start.tool_input) == ("tool_use", None, {})
+        assert (result.type, result.tool_use_id, result.content) == ("tool_result", raw_id, None)
+
+    @pytest.mark.parametrize("role, block", [
+        ("assistant", {"type": "thinking", "thinking": "private"}),
+        ("assistant", {"type": "redacted_thinking", "data": "opaque"}),
+        ("user", {"type": "image", "source": {"type": "url", "url": "https://example.org/1.png"}}),
+        ("user", {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "plain text"}}),
+        ("user", {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "YQ=="}}),
+    ])
+    def test_valid_non_displayed_message_still_identifies_the_hinted_session(self, role, block):
+        result = parse_jsonl_lines([
+            _make_line(role, role, [block]),
+            _make_line("user", "user", "from another conversation", session_id="stray"),
+        ], session_id_hint="sess-1")
+        assert result.metadata.session_id == "sess-1"
+        assert result.messages == []
+
+    @pytest.mark.parametrize("hint", [None, "bad"])
+    @pytest.mark.parametrize("block", [
+        {"type": "thinking", "thinking": 42},
+        {"type": "thinking"},
+        {"type": "redacted_thinking", "data": []},
+        {"type": "image", "source": {"type": "url"}},
+        {"type": "document", "source": {"type": ["text"], "data": "wrong"}},
+        {"type": "document", "source": {"type": "text", "media_type": False, "data": "wrong"}},
+        {"type": "document", "source": {"type": "base64", "media_type": "image/png", "data": "YQ=="}},
+        {"type": "unknown"},
+        {"type": "tool_use", "name": "Read", "input": {"nested": [float("inf")]}},
+    ])
+    def test_unusable_blocks_cannot_identify_a_session_or_supply_metadata(self, hint, block):
+        bad = _make_line("assistant", "assistant", [block], session_id="bad", cwd="/wrong", timestamp="wrong")
+        result = parse_jsonl_lines([
+            bad, bad, bad,
+            _make_line("assistant", "assistant", [block], cwd="/wrong", timestamp="wrong"),
+            _make_line("user", "user", "kept"),
+        ], session_id_hint=hint)
+        assert result.metadata.session_id == "sess-1"
+        assert result.metadata.cwd == "/home/user/project"
+        assert result.metadata.timestamp == "2026-01-01T00:00:00Z"
+        assert [m.content for m in result.messages] == ["kept"]
+
+    @pytest.mark.parametrize("damage", [
+        {"tool_use_id": 1}, {"content": 1}, {"content": [None]},
+        {"content": [{"type": "search_result", "title": "title", "source": "source", "content": [None]}]},
+        {"content": [{"type": "tool_reference", "tool_name": 42}]},
+        {"content": [{"type": "tool_use", "name": "Read", "id": "nested"}]},
+        {"content": [{"type": "browser_state", "tabs": [None]}]},
+        {"content": [{"type": "browser_state", "tabs": [], "state_changes": [{"type": "tab_opened"}]}]},
+        {"content": [{"type": "text", "text": "invalid", "metadata": [float("nan")]}]},
+        {"content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": 123}}]},
+        {"content": [{"type": "thinking", "thinking": 42}]},
+        {"content": [{"type": "text", "text": 42}]}, {"is_error": "false"},
+        {"octopusRuntime": {}}, {"octopusRuntime": []},
+        {"octopusRuntime": {"request_id": "r", "attempt_id": "a", "record": {
+            "version": 1, "source": {"kind": "claude", "session_id": "sess-1"},
+        }}},
+    ])
+    def test_invalid_result_cannot_claim_a_valid_tool_call(self, damage):
+        bad = {"type": "tool_result", "tool_use_id": "t", "content": "wrong", **damage}
+        blocks = [{"type": "text", "text": "real result"}]
+        messages = parse_jsonl_lines([
+            _make_line("assistant", "assistant", [{"type": "tool_use", "id": "t", "name": "Read"}]),
+            _make_line("user", "user", [bad]),
+            _make_line("user", "user", [{"type": "tool_result", "tool_use_id": "t", "content": blocks}]),
+            _make_line("user", "user", [{"type": "tool_result", "tool_use_id": "other", "content": blocks}]),
+        ]).messages
+        assert [(m.type, m.tool_use_id, m.content) for m in messages] == [
+            ("tool_use", "t", str(blocks)), ("tool_result", "other", blocks),
+        ]
+
+    @pytest.mark.parametrize("part", [
+        {"type": "search_result", "title": "title", "source": "source", "content": [{"type": "text", "text": "ok"}]},
+        {"type": "tool_reference", "tool_name": "Read"},
+        {"type": "browser_state", "tabs": [{"tab_id": "1", "active": True, "title": "", "url": ""}],
+         "state_changes": [{"type": "tab_opened", "tab_id": "1"},
+                           {"type": "download_started", "url": "https://example.org", "download_id": "d"}]},
+    ])
+    def test_valid_structured_results_still_pair(self, part):
+        parsed = parse_jsonl_lines([
+            _make_line("assistant", "assistant", [{"type": "tool_use", "id": "t", "name": "Lookup"}]),
+            _make_line("user", "user", [{"type": "tool_result", "tool_use_id": "t", "content": [part]}]),
+            _make_line("user", "user", [{"type": "tool_result", "tool_use_id": "other", "content": [part]}]),
+        ])
+        assert [(m.type, m.content) for m in parsed.messages] == [
+            ("tool_use", str([part])[:200]), ("tool_result", [part]),
+        ]
+
+    def test_valid_start_survives_a_damaged_sibling_and_pairs_by_versioned_identity(self):
+        runtime = {"request_id": "r", "attempt_id": "a", "tool_call_id": "t", "record": {
+            "version": 1, "source": {"kind": "claude", "session_id": "sess-1"},
+        }}
+        start = {"type": "tool_use", "name": "Read"}
+        messages = parse_jsonl_lines([
+            _make_line("assistant", "assistant", [start, {"type": "text", "text": 42}], octopusRuntime=runtime),
+            _make_line("user", "user", [{"type": "tool_result", "content": "matched"}], octopusRuntime=runtime),
+        ]).messages
+        assert [(m.type, m.content) for m in messages] == [("tool_use", "matched")]
+
+    def test_invalid_opening_cannot_claim_a_result(self):
+        start = {"type": "tool_use", "id": "t", "name": "Read"}
+        messages = parse_jsonl_lines([
+            _make_line("user", "assistant", [start]),
+            _make_line("assistant", "assistant", [{**start, "name": []}, {"type": "text", "text": 42}]),
+            _make_line("assistant", "assistant", [{**start, "input": "bad"}]),
+            _make_line("assistant", "assistant", [{**start, "input": None}]),
+            _make_line("assistant", "assistant", [{"type": "tool_use", "id": "t"}]),
+            _make_line("user", "user", [{"type": "tool_result", "tool_use_id": "t", "content": "unpaired"}]),
+        ]).messages
+        assert [(m.type, m.content) for m in messages] == [("tool_result", "unpaired")]
+
+    def test_only_valid_messages_choose_the_session_and_supply_metadata(self):
+        bad_message = {"type": "user", "sessionId": "bad", "cwd": "/bad", "timestamp": "bad"}
+        lines = [
+            "null", "3", '"text"', "[]", "{broken", "9" * 5000,
+            *(json.dumps({**bad_message, "message": value}) for value in (None, 5, "x", [], {})),
+            _make_line("user", "user", "wrong ID", session_id=["bad"]),
+            _make_line("user", "user", [{"type": "text", "text": []}], cwd="/bad", timestamp="bad"),
+            _make_line("user", "user", "question", timestamp="2026-01-01T08:00:00Z"),
+            _make_line("user", "user", "other", session_id="stray"),
+            json.dumps({**bad_message, "message": None}),
+            _make_line("assistant", "assistant", [{"type": "text", "text": "reply"}],
+                       timestamp="2026-01-01T08:00:01Z"),
+        ]
+        result = parse_jsonl_lines(lines, session_id_hint="bad")
+        assert result.metadata.session_id == "sess-1"
+        assert result.metadata.cwd == "/home/user/project"
+        assert result.metadata.timestamp == "2026-01-01T08:00:00Z"
+        assert result.metadata.first_user_message == "question"
+        assert [(m.role, m.content, m.created_at) for m in result.messages] == [
+            ("user", "question", "2026-01-01T08:00:00Z"),
+            ("assistant", "reply", "2026-01-01T08:00:01Z"),
+        ]
+
     def test_full_conversation(self):
         lines = [
             _make_line("user", "user", "hello"),

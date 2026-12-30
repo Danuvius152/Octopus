@@ -111,7 +111,10 @@ interface SourceProps {
 
 export function FileSourceView({ raw, highlight, language, position, onPosition, sectionStart, onSectionChange }: SourceProps) {
   const { text, starts, rawStarts } = useMemo(() => sourceLines(raw), [raw]);
-  const [tokens, setTokens] = useState<SyntaxToken[]>([]);
+  const [highlighted, setHighlighted] = useState<{ text: string; language: string | null; tokens: SyntaxToken[] } | null>(null);
+  const tokens = highlight && highlighted && highlighted.text === text && highlighted.language === language
+    ? highlighted.tokens
+    : [];
   const endLine = position?.end ?? position?.start;
   const located = position && endLine !== undefined && endLine <= starts.length ? position : undefined;
   const initial = firstSourceSection(located);
@@ -130,27 +133,35 @@ export function FileSourceView({ raw, highlight, language, position, onPosition,
     // Keep the source readable and positioned even when a grammar takes time.
     const worker = new Worker(new URL("./fileSourceHighlight.worker.ts", import.meta.url), { type: "module" });
     const owner = root.ownerDocument;
+    let active = true;
     let pending: string | undefined;
+    const retire = () => {
+      if (!active) return;
+      active = false;
+      if (pending === undefined) worker.terminate();
+      pending = undefined;
+      owner.removeEventListener("selectionchange", applyHighlight);
+    };
     const applyHighlight = () => {
-      if (pending === undefined) return;
+      if (!active || pending === undefined) return;
       const selection = owner.getSelection();
       // Replacing text nodes during a selection would change what gets copied.
-      if (selection && !selection.isCollapsed && selection.rangeCount && selection.getRangeAt(0).intersectsNode(root)) return;
-      setTokens(syntaxTokens(owner, text, pending));
-      pending = undefined;
+      if (selection && !selection.isCollapsed && selection.rangeCount && selection.getRangeAt(0).intersectsNode(root)) {
+        owner.addEventListener("selectionchange", applyHighlight);
+        return;
+      }
+      setHighlighted({ text, language, tokens: syntaxTokens(owner, text, pending) });
+      retire();
     };
     worker.onmessage = ({ data }: MessageEvent<string>) => {
+      if (!active) return;
       worker.terminate();
       pending = data;
       applyHighlight();
     };
-    worker.onerror = () => worker.terminate();
-    owner.addEventListener("selectionchange", applyHighlight);
+    worker.onerror = retire;
     worker.postMessage({ text, language });
-    return () => {
-      worker.terminate();
-      owner.removeEventListener("selectionchange", applyHighlight);
-    };
+    return retire;
   }, [text, highlight, language]);
 
   useLayoutEffect(() => {

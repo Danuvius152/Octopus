@@ -16,7 +16,6 @@ for request construction and error handling.
 from __future__ import annotations
 
 import asyncio
-import json
 import signal
 from pathlib import Path
 
@@ -36,6 +35,7 @@ from server.main import app
 from server.session_manager import SessionManager, session_manager
 from server.sessions.submission import ReturnRefused, SubmissionReceipt
 from tests.accounts import create_account
+from tests.harness_profiles import claude_config
 from tests.session_runtime import fail_destination_owner
 
 # ---------------------------------------------------------------------------
@@ -166,6 +166,8 @@ async def test_completed_command_retries_recording_after_retiring_resources(
     from server.process_groups import group_has_live_members_after_kill
 
     await _make_session_row(db, "record-failure", str(tmp_path))
+    exits = []
+    manager.on_work_retired("observe-writer", exits.append)
     real_update = db.update_bg_task
     recording_failed = asyncio.Event()
 
@@ -181,6 +183,7 @@ async def test_completed_command_retries_recording_after_retiring_resources(
         working_dir=str(tmp_path),
     )
     await asyncio.wait_for(recording_failed.wait(), 2)
+    assert exits == [None]
     pgid = int(ready.read_text())
     assert not group_has_live_members_after_kill(pgid)
     assert not manager._delivered_
@@ -189,34 +192,40 @@ async def test_completed_command_retries_recording_after_retiring_resources(
     result = await manager.get_task(record.id)
     assert (result.status, result.stop_reason) == ("completed", None)
     assert (tmp_path / "executions").read_text() == "x\n"
+    assert exits == [None]
     assert [item.id for item in manager._delivered_] == [record.id]
 
 
-async def test_delivery_retry_preserves_original_completed_command(db, tmp_path, monkeypatch):
-    from server import bg_tasks
+async def test_shutdown_ends_delivery_backoff_and_preserves_original_completed_command(db, tmp_path, monkeypatch):
+    from server.db.base import DatabaseBusy
     from server.sessions.runtime_types import SessionMailboxFull
 
     await _make_session_row(db, "delivery-retry", str(tmp_path))
     manager = BgTaskManager()
     failed = asyncio.Event()
-    succeeded = asyncio.Event()
     attempts, broadcasts = [], []
-    allow_delivery = False
 
     async def deliver(record):
         attempts.append(record.id)
-        if not allow_delivery:
-            failed.set()
-            return ReturnRefused("capacity", SessionMailboxFull("delivery unavailable before acceptance"))
-        succeeded.set()
-        return ReturnRefused("source_withdrawn")
+        failed.set()
+        return ReturnRefused("capacity", SessionMailboxFull("delivery unavailable before acceptance"))
 
     async def broadcast(event):
         broadcasts.append(event)
 
+    update = db.update_bg_task
+    writes = []
+
+    async def retain(task_id, **fields):
+        if "delivery_disposition" in fields:
+            writes.append(fields)
+            if len(writes) == 1:
+                raise DatabaseBusy("Record temporarily busy")
+        await update(task_id, **fields)
+
+    monkeypatch.setattr(db, "update_bg_task", retain)
     manager.bind(db, deliver, broadcast)
     await manager.start()
-    monkeypatch.setattr(bg_tasks, "_ORCHESTRATION_DRAIN_SECONDS", 0.03)
     record = await manager.start_task(
         session_id="delivery-retry", command="echo x >> executions", working_dir=str(tmp_path),
     )
@@ -224,16 +233,15 @@ async def test_delivery_retry_preserves_original_completed_command(db, tmp_path,
         await asyncio.wait_for(failed.wait(), 2)
         result = await manager.get_task(record.id)
         assert result.status == "completed" and result.stop_reason is None
-        with pytest.raises(RuntimeError, match="shutdown incomplete"):
-            await manager.shutdown()
-        allow_delivery = True
-        await asyncio.wait_for(succeeded.wait(), 2)
+        await asyncio.wait_for(manager.shutdown(), .7)
         await manager.shutdown()
-        assert len(attempts) >= 2 and set(attempts) == {record.id}
+        result = await manager.get_task(record.id)
+        assert result.delivery_disposition == "stopped" and "shutdown" in result.delivery_error
+        assert attempts == [record.id] and manager.drain_blockers() == ()
+        assert len(writes) == 2 and writes[0] == writes[1]
         assert len([event for event in broadcasts if event["type"] == "bg_completed"]) == 1
         assert (tmp_path / "executions").read_text() == "x\n"
     finally:
-        allow_delivery = True
         await manager.shutdown()
 
 
@@ -662,10 +670,20 @@ async def test_shutdown_retains_completed_task_until_its_callback_finishes(db, t
 
 async def test_start_task_returns_immediately_and_completes(manager, db, tmp_path, monkeypatch):
     monkeypatch.setenv("OCTOPUS_MASTER_KEY", "synthetic-signing-key")
+    monkeypatch.setenv("octopus_github_oauth_client_secret", "synthetic-github")
+    monkeypatch.setenv("OCTOPUS_MCP_BEARER_ASK", "previous-call")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-example")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "claude-example")
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-example")
     await _make_session_row(db, "s1", str(tmp_path))
     rec = await manager.start_task(
         session_id="s1",
-        command='test -z "${OCTOPUS_MASTER_KEY+x}" && echo hello world',
+        command=(
+            'test -z "${OCTOPUS_MASTER_KEY+x}${OCTOPUS_AUTH_TOKEN+x}${octopus_github_oauth_client_secret+x}'
+            '${OCTOPUS_MCP_BEARER_ASK+x}" && '
+            'test "$OPENAI_API_KEY/$ANTHROPIC_AUTH_TOKEN/$GEMINI_API_KEY" = '
+            'openai-example/claude-example/gemini-example && echo hello world'
+        ),
         working_dir=str(tmp_path),
         description="say hi",
     )
@@ -2124,8 +2142,7 @@ def test_build_args_registers_bg_mcp_over_http_scoped_to_the_session(tmp_path):
     argv, spawn = run.build_argv(
         prompt="hi", working_dir=str(tmp_path), resume_id=None, credential=None
     )
-    cfg_idx = argv.index("--mcp-config") + 1
-    cfg = json.loads(argv[cfg_idx])
+    cfg = claude_config(argv, spawn)
     assert "bg" in cfg["mcpServers"], "the key is what the tool name is built from"
 
     entry = cfg["mcpServers"]["bg"]
@@ -2142,11 +2159,12 @@ def test_build_args_omits_session_env_when_none(tmp_path):
     from server.harness import RunConfig, get_harness
 
     run = get_harness("claude-code").create_run(RunConfig())  # no session_id
-    argv, _ = run.build_argv(
+    argv, spawn = run.build_argv(
         prompt="hi", working_dir=str(tmp_path), resume_id=None, credential=None
     )
-    cfg = json.loads(argv[argv.index("--mcp-config") + 1])
+    cfg = claude_config(argv, spawn)
     env = cfg["mcpServers"]["bg"]["env"]
+    assert "OCTOPUS_AUTH_TOKEN" not in env
     assert "OCTOPUS_SESSION_ID" not in env
 
 

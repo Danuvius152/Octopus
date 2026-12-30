@@ -56,7 +56,7 @@ from ..acp_form import (
     validate_form_answer_numbers,
 )
 from ..auth import session_tool, verify_token
-from ..deps import AccountId, ScopeUser, SessionMgr, resolve_principal
+from ..deps import HeaderAccountId, ScopeUser, SessionMgr, resolve_principal
 from ..mcp_identity import verify
 from ..question_resolution import AccountQuestionDeleteReason, QuestionAnswerInvalid
 from ..sessions.questions import QuestionClosedError
@@ -171,8 +171,8 @@ async def submit_answer(
     session_id: str,
     question_id: str,
     req: SubmitAnswerRequest,
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
+    bearer: str = Depends(verify_token),
 ) -> dict[str, Any]:
     """Frontend-facing. The user pressed submit; route into the
     session_manager which formats the answer, persists the chat
@@ -180,7 +180,7 @@ async def submit_answer(
     Event that wakes the MCP server's long-poll."""
     if session_manager.get_session(session_id, user_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Session not found")
-    principal = await resolve_principal(_)
+    principal = await resolve_principal(bearer)
     if principal is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token")
     answers = (req.answers.model_dump() if isinstance(req.answers, (AcpFormAccept, AcpFormDismiss))
@@ -208,7 +208,7 @@ router.add_api_route("/{session_id}/questions/{question_id}/answer", submit_answ
 @router.get("/{session_id}/questions/{question_id}/result")
 async def question_result(
     session_manager: SessionMgr, session_id: str, question_id: str,
-    user_id: AccountId = None, _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ) -> dict[str, Any]:
     """Observe the original committed resolution without polling or resubmitting."""
     if not await session_manager.session_belongs_to(session_id, user_id):
@@ -233,12 +233,12 @@ async def close_question(
     session_id: str,
     question_id: str,
     reason: AccountQuestionDeleteReason = Query("cancelled"),
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
+    bearer: str = Depends(verify_token),
 ) -> dict[str, bool]:
     if session_manager.get_session(session_id, user_id) is None:
         raise HTTPException(404, "Session not found")
-    principal = await resolve_principal(_)
+    principal = await resolve_principal(bearer)
     if principal is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token")
     if not await session_manager.close_pending_question(session_id, question_id, reason=reason, source=principal.answer_source()):

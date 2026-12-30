@@ -5,7 +5,7 @@ import math
 from dataclasses import dataclass
 
 from ..monitor import UsageObservation
-from . import COLLECTION_ISSUES, ObservationUnit, count
+from . import COLLECTION_ISSUES, ObservationUnit, cache_conflict, count
 from .pricing import price
 
 
@@ -80,12 +80,14 @@ def observation(binding: UsageBinding, measurement: Measurement, completed_at: f
             return None
         total = count(inputs + output)
     reads, writes = count(measurement.cache_read_tokens), count(measurement.cache_write_tokens)
-    if inputs is not None:
-        if reads is not None and reads > inputs:
-            reads = None
-        if writes is not None and writes > inputs:
-            writes = None
+    short = count(measurement.cache_write_5m_tokens)
+    hourly = count(measurement.cache_write_1h_tokens)
     reason = measurement.unpriced_reason
+    if measurement.cache_write_tokens is not None and writes is None:
+        reason = "invalid_counts"
+    if cache_conflict(inputs, reads, writes):
+        reason = "conflicting_counts"
+        reads = writes = short = hourly = None
     reasoning = count(measurement.reasoning_tokens)
     if reasoning is not None and output is not None and reasoning > output:
         reason = reason or "conflicting_counts"
@@ -93,15 +95,12 @@ def observation(binding: UsageBinding, measurement: Measurement, completed_at: f
     elapsed = measurement.response_ms
     if output is None or elapsed is None or not 0 < elapsed < 1e12:
         elapsed = None
-    invalid_writes = measurement.cache_write_tokens is not None and writes is None
     sample = UsageObservation(
         **vars(binding), completed_at=completed_at, source_identity=measurement.source_identity,
         unit=measurement.unit, scope=measurement.scope, model=measurement.model, service_tier=measurement.service_tier,
         input_tokens=inputs, output_tokens=output, total_tokens=total, reasoning_tokens=reasoning, response_ms=elapsed,
         cache_read_tokens=reads, cache_write_tokens=writes,
         first_output_ms=measurement.first_output_ms, turn_ms=measurement.turn_ms,
-        cache_write_5m_tokens=count(measurement.cache_write_5m_tokens),
-        cache_write_1h_tokens=count(measurement.cache_write_1h_tokens),
-        unpriced_reason="invalid_writes" if invalid_writes else reason,
+        cache_write_5m_tokens=short, cache_write_1h_tokens=hourly, unpriced_reason=reason,
     )
     return price(sample)

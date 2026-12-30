@@ -434,8 +434,12 @@ async def start_and_wait_for_compacting(manager, session_id, client_request_id):
         manager.remove_broadcast("observe-compacting")
 
 
-@pytest.mark.parametrize("finish", ["success", "failure", "stop_tail"])
-async def test_effect_survives_failure_or_stop_and_app_only_observes_business_work(native_runtime, tmp_path, monkeypatch, finish):
+@pytest.mark.parametrize(("finish", "identifier"), [
+    ("success", "compact-item"), ("success", "compact\ud800"), ("failure", "compact-item"), ("stop_tail", "compact-item"),
+])
+async def test_effect_survives_failure_or_stop_and_app_only_observes_business_work(
+    native_runtime, tmp_path, monkeypatch, finish, identifier,
+):
     from server.applications import ApplicationManager
 
     manager, database, session, mode, _, _ = native_runtime
@@ -453,7 +457,7 @@ async def test_effect_survives_failure_or_stop_and_app_only_observes_business_wo
     receipt = await start_and_wait_for_compacting(manager, session.id, "compact-original")
     assert (await database.get_application("original-app"))["status"] == "ready"
     boundary = {"method": "item/completed", "params": {"threadId": ROOT, "turnId": "compact-turn",
-        "item": {"id": "compact-item", "type": "contextCompaction"}}}
+        "item": {"id": identifier, "type": "contextCompaction"}}}
     terminal = {"method": "turn/completed", "params": {"threadId": ROOT,
         "turn": {"id": "compact-turn", "status": "failed" if finish == "failure" else "completed"}}}
     if finish == "failure":
@@ -470,7 +474,10 @@ async def test_effect_survives_failure_or_stop_and_app_only_observes_business_wo
         if finish == "failure":
             assert completion.outcome.native_status == "failed"
         assert completion.outcome.compact.effect == "applied" and completion.outcome.final_answer is None
-        assert completion.outcome.compact.item_ids == ["compact-item"]
+        recorded, = completion.outcome.compact.item_ids
+        assert recorded.encode()
+        if identifier == "compact-item":
+            assert recorded == identifier
         assert len((tmp_path / "native-compacts.jsonl").read_text().splitlines()) == 1
         assert completion.outcome.recovery == {"transient": 0, "idle": 0, "stale_session": 0, "premature_exit": 0}
         assert (await database.read_session_result(session.id, receipt.request_id)).reply_text() == ""
@@ -568,6 +575,7 @@ async def test_copied_compact_result_keeps_its_original_binding_after_source_del
         await database.create_fork_session(fork_id=fork_id, name="Compact fork", working_dir=str(tmp_path),
             created_at=session.created_at, parent_id=parent_id, backend=session.backend, user_id=session.user_id,
             agent_id=session.agent_id, credential_id=None, resume_id=None, fork_after_seq=last_seq)
+        await database.finish_rewind_fork(fork_id, require_current_directory=lambda: None)
         if parent_id != session.id:
             await database.delete_session(parent_id)
         parent_id = fork_id

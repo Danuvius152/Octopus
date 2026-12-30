@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from ..session_operations import CompactResult
 from .driver_host import DriverHost
 from .profile import EventParser, ParseOutput, RuntimeProfile, TurnContext
+from .spawn import launch_secrets
 
 if TYPE_CHECKING:
     from ..mcp_identity import McpInputBinding
@@ -69,6 +70,7 @@ class RunDriver(ABC):
     retire_on_result = False
     requests_process_hold = False
     accepts_retirement_requests = False
+    retire_on_incomplete_write = False
     strict_json = False
     strict_event_budget = False
     # Some JSONL runtimes also report irreversible history changes while
@@ -266,14 +268,17 @@ class RunDriver(ABC):
         return self.receive(obj)
 
     def receive_frame_batches(self, io: DriverHost, obj: dict[str, Any], *, raw: str) -> Iterable[ParseOutput]:
-        return (self.receive_frame(io, obj, raw=raw),)
+        output = self.receive_frame(io, obj, raw=raw)
+        if output.protocol_issue is not None:
+            io.note_protocol_issue(output.protocol_issue, raw)
+        return (output,)
 
     def bind_launch(self, context: TurnContext, env: dict[str, str]) -> tuple[str, ...]:
         """Capture per-launch observations and return secrets to mask before validation.
 
         Command previews and replay validation do not bind a running driver.
         """
-        return ()
+        return (*context.mcp_diagnostic_secrets(), *launch_secrets(env))
 
     @property
     def private_protocol_diagnostics(self) -> bool:
@@ -321,6 +326,10 @@ class RunDriver(ABC):
     def release_output(self) -> None:
         """The original consumer has finished its finite collection."""
         return None
+
+    @property
+    def reply_timeout(self) -> float:
+        return 0.5
 
     def question_open(self, ref: NativeQuestionRef) -> bool:
         return False

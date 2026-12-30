@@ -30,6 +30,46 @@ async def backend(tmp_path, monkeypatch):
         await supervisor.shutdown()
 
 
+async def test_large_ordinary_upload_and_response_stream_preserve_every_block(backend, monkeypatch):
+    block = b"x" * (64 * 1024)
+    blocks_in = 512  # 32 MiB at the request boundary.
+    blocks_out = 80  # 5 MiB, larger than the managed receipt budget.
+    received = delivered = 0
+
+    async def receive():
+        nonlocal received
+        received += 1
+        return {"type": "http.request", "body": block, "more_body": received < blocks_in}
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for index in range(blocks_out):
+                assert delivered == index
+                yield block
+
+    def upstream(request):
+        assert int(request.headers["content-length"]) == len(request.content) == blocks_in * len(block)
+        assert request.content.count(b"x") == len(request.content)
+        return httpx.Response(200, stream=Stream())
+
+    async def send(message):
+        nonlocal delivered
+        if message.get("body"):
+            assert message["body"] == block
+            delivered += 1
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(**{**kw, "transport": httpx.MockTransport(upstream)}))
+    request = Request({
+        "type": "http", "method": "POST", "path": "/apps/app/api/data",
+        "headers": [], "query_string": b"", "asgi": {"spec_version": "2.4"},
+    }, receive)
+    response = await route.proxy_application_api(request, "app", "data")
+    await response(request.scope, request.receive, send)
+    assert received == blocks_in and delivered == blocks_out
+    assert not backend.drain_blockers()
+
+
 async def test_ordinary_proxy_retains_transport_cleanup_through_repeated_cancellation(backend, monkeypatch):
     sending, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     retired = []

@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import sqlite3
 import subprocess
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
@@ -12,6 +14,7 @@ from server.codex_login import codex_home_for
 from server.harness import codex_app_server, get_harness
 from server.harness.codex import _cleanup_legacy_fork
 from server.harness.codex_history_driver import HistoryDriver
+from server.routers.sessions import get_handoff_draft
 from server.sessions import ForkError, SessionManager
 from server.sessions.client_submissions import submission_status, submit_client_message
 from tests import native_app_server as native_tests
@@ -119,19 +122,21 @@ async def test_compact_in_native_fork_preserves_product_history_and_fork_metadat
     runtime, _ = fork_source
     manager, database, parent, mode, _, _ = runtime
     branch = await manager.duplicate_session(parent.id, user_id=parent.user_id)
-    metadata = branch.fork_metadata
-    assert json.loads(metadata)["full_copy"]
+    # SQLite removes the delivery marker with json_remove, which also
+    # compacts whitespace when metadata is read back from the database.
+    metadata = json.loads(branch.fork_metadata)
+    assert metadata["full_copy"] and "copy_delivery_pending" not in metadata
     original = await database.load_messages(branch.id)
     mode[0] = "compact_ack_first"
     receipt = await manager.start_compact(branch.id, client_request_id="fork-compact")
     completion = await asyncio.wait_for(receipt.wait(), 4)
     assert completion.outcome.status == "success" and completion.outcome.compact.effect == "applied"
-    assert branch.fork_metadata == metadata
+    assert json.loads(branch.fork_metadata) == metadata
     assert (await database.load_messages(branch.id))[:len(original)] == original
     await wait_dispatch_idle(manager, branch.id)
     await manager.archive_session(branch.id, replace=False)
     restored = await manager.unarchive_session(branch.id, branch.user_id)
-    assert restored.fork_metadata == metadata
+    assert json.loads(restored.fork_metadata) == metadata
 
 
 async def test_full_fork_saves_actual_native_id_without_starting_a_turn(fork_source, tmp_path):
@@ -305,7 +310,8 @@ async def test_native_fork_never_writes_after_implicit_execution_seals_the_host(
     assert (tmp_path / "native-history.jsonl").exists()
 
 
-async def test_native_fork_keeps_ack_when_its_write_drain_fails(fork_source, tmp_path, monkeypatch):
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_native_fork_keeps_ack_when_its_write_drain_fails(fork_source, tmp_path, monkeypatch, timeout):
     runtime, _ = fork_source
     manager, database, parent, *_ = runtime
     ack_seen, exiting, release_exit = (asyncio.Event() for _ in range(3))
@@ -328,6 +334,8 @@ async def test_native_fork_keeps_ack_when_its_write_drain_fails(fork_source, tmp
             await drain()
             if fork_written:
                 await asyncio.wait_for(ack_seen.wait(), 3)
+                if timeout:
+                    await asyncio.Event().wait()
                 raise OSError("fork writer failed after sending the frame")
 
         monkeypatch.setattr(process.stdin, "write", observe_write)
@@ -358,8 +366,9 @@ async def test_native_fork_keeps_ack_when_its_write_drain_fails(fork_source, tmp
         assert not any(frame.get("method") == "thread/delete" for frame in wire_frames(tmp_path))
     finally:
         release_exit.set()
-    with pytest.raises(OSError, match="fork writer failed"):
+    with pytest.raises(TimeoutError if timeout else OSError, match=None if timeout else "fork writer failed"):
         await asyncio.wait_for(operation, 4)
+    assert not operation.cancelled()
     assert not await database.load_incomplete_forks()
     deletions = [frame["params"]["threadId"] for frame in wire_frames(tmp_path) if frame.get("method") == "thread/delete"]
     assert deletions == ["actual-native-fork"]
@@ -456,7 +465,14 @@ async def test_unknown_creation_keeps_saga_and_never_deletes_the_hint(
     assert copied_rollout.exists()
     assert manager.get_session(row["id"]) is None
     if blank_metadata:
-        await database.update_session_field(row["id"], fork_metadata="")
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint"):
+            await database.update_session_field(row["id"], fork_metadata="")
+        # Simulate damage on disk after startup. Keep checks enabled on the
+        # service connection that will attempt recovery.
+        with closing(sqlite3.connect(tmp_path / "product.db")) as damaged:
+            damaged.execute("PRAGMA ignore_check_constraints=ON")
+            damaged.execute("UPDATE sessions SET fork_metadata='' WHERE id=?", (row["id"],))
+            damaged.commit()
     else:
         # Changing strategies must still use the saved unknown checkpoint.
         select_legacy_cleanup(monkeypatch)
@@ -939,7 +955,44 @@ async def test_unproven_native_patch_discloses_without_authorizing_revert(native
         assert Path(path).read_text() == "agent external edit\n"
 
 
-async def test_native_patch_never_authorizes_reverting_unrelated_user_edits(native_runtime, tmp_path):
+@pytest.mark.parametrize("rename", [False, True])
+@pytest.mark.parametrize("damaged", [False, True])
+async def test_only_lossless_patch_paths_authorize_rewind(native_runtime, tmp_path, rename, damaged):
+    manager, _, parent, mode, _, _ = native_runtime
+    repo = tmp_path / "git-work"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    file = repo / "human�.py"
+    file.write_text("original\n")
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.email=test@example.test", "-c", "user.name=Test", "commit", "-qm", "Initial state")
+    parent = await manager.create_session(parent.agent_id, "Patch evidence", str(repo), backend="codex")
+    mode[0] = "control_output"
+    receipt = await manager.start_message(parent.id, "Apply patch")
+    await until(lambda: parent._run.backend is not None and parent._run.backend.active_turn is not None)
+    file.write_text("only dirty file\n")
+    target = str(file).replace("�", "\ud800") if damaged else str(file)
+    old = str(repo / "old.py")
+    change = {"path": old if rename else target, "diff": "+edit\udfff",
+              "kind": {"type": "update", "move_path": target if rename else None}}
+    inject(tmp_path, {"method": "item/completed", "params": {
+        "threadId": ROOT, "turnId": "turn-1", "item": {
+            "id": "patch", "type": "fileChange", "status": "completed", "changes": [change]}}}, terminal())
+    assert (await asyncio.wait_for(receipt.wait(), 4)).outcome.status == "success"
+    preview = await manager.fork_preview(parent.id, 0, user_id=parent.user_id)
+    summary = preview["side_effect_summary"]
+    assert str(file) in {entry["path"] for entry in summary["file_edits"]}
+    assert set(summary["agent_touched_paths"]) == ({old} if rename else set()) | (set() if damaged else {str(file)})
+    assert preview["revert"]["available"] is (not damaged)
+    draft = await get_handoff_draft(manager, parent.id, parent.user_id, request_id=None, attempt_id=None)
+    evidence = draft.prompt.split("## Recorded file evidence")[1].split("## Unknown inputs")[0]
+    assert (str(file) in evidence) is (not damaged)
+    assert (old in evidence) is rename
+    assert file.read_text() == "only dirty file\n"
+
+
+@pytest.mark.parametrize("patch_id", ["patch", "patch\ud800"])
+async def test_native_patch_never_authorizes_reverting_unrelated_user_edits(native_runtime, tmp_path, patch_id):
     manager, _, parent, mode, _, _ = native_runtime
     repo = tmp_path / "git-work"
     repo.mkdir()
@@ -962,7 +1015,7 @@ async def test_native_patch_never_authorizes_reverting_unrelated_user_edits(nati
         "changes": [{"path": str(user_file), "kind": {"type": "update"}}]}}
     inject(tmp_path,
         {"method": "item/completed", "params": {"threadId": ROOT, "turnId": "turn-1", "item": {
-            "id": "patch", "type": "fileChange", "status": "completed", "changes": [
+            "id": patch_id, "type": "fileChange", "status": "completed", "changes": [
                 {"path": str(file), "kind": {"type": "update", "move_path": None}, "diff": "+native patch"}]}}},
         {"method": "item/completed", "params": {"threadId": ROOT, "turnId": "turn-1", "item": {
             "id": "connector", "type": "mcpToolCall", "server": "external", "tool": "inspect",

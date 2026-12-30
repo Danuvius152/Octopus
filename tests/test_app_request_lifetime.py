@@ -3,6 +3,10 @@
 import asyncio
 import os
 import signal
+import socket
+import subprocess
+from contextlib import nullcontext
+from unittest.mock import AsyncMock
 
 import anyio
 import httpx
@@ -12,9 +16,10 @@ from fastapi import HTTPException
 from starlette.requests import ClientDisconnect, Request
 
 from server import app_backends
+from server.app_backend_sockets import owns_socket
 from server.app_backends import BackendCapacityError, BackendSupervisor
 from server.routers import applications as route
-from tests.app_proxy import application
+from tests.app_proxy import application, write_backend
 
 
 def request_for(body_ready: asyncio.Event, release: asyncio.Event) -> Request:
@@ -43,6 +48,235 @@ def proxy(tmp_path, monkeypatch):
     monkeypatch.setattr(app_backends, "_TASK_DRAIN_SECONDS", .2)
     monkeypatch.setattr(route, "_application_for_request", authorized)
     return supervisor, directory
+
+
+async def post_effect():
+    async def send(message):
+        pass
+
+    release = asyncio.Event()
+    release.set()
+    request = request_for(asyncio.Event(), release)
+    response = await route.proxy_application_api(request, "a", "effect")
+    await response(request.scope, request.receive, send)
+    assert response.status_code == 200
+
+
+@pytest.fixture
+def child_proxy(proxy):
+    supervisor, directory = proxy
+    script = directory / "start.sh"
+    script.rename(directory / "worker.sh")
+    script.write_text('#!/bin/sh\n./worker.sh &\nwait "$!"\n')
+    script.chmod(0o700)
+    return supervisor, directory
+
+
+@pytest.mark.parametrize("fault", [None, PermissionError, FileNotFoundError, ProcessLookupError])
+async def test_unrelated_pid_cannot_disqualify_a_child_server(child_proxy, monkeypatch, fault):
+    supervisor, directory = child_proxy
+    unrelated = os.getpid()
+    scandir, getpgid = os.scandir, os.getpgid
+    queried = []
+
+    def unrelated_first(path="."):
+        if path != "/proc":
+            return scandir(path)
+        with scandir(path) as entries:
+            return nullcontext(sorted(entries, key=lambda entry: entry.name != str(unrelated)))
+
+    def lookup(pid):
+        if pid == unrelated:
+            queried.append(pid)
+            if fault:
+                raise fault()
+        return getpgid(pid)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "scandir", unrelated_first)
+            patch.setattr(os, "getpgid", lookup)
+            state = await supervisor.ensure_running("a", str(directory))
+            assert state.state == app_backends.RUNNING, state.error
+            assert queried
+            queried.clear()
+            leader = state.process
+            await post_effect()
+            assert queried
+            assert (directory / "received").read_bytes() == b"original effect"
+        (directory / "received").unlink()
+        await post_effect()
+        assert (directory / "received").read_bytes() == b"original effect"
+        assert supervisor.get("a").process is leader and leader.returncode is None
+    finally:
+        await supervisor.shutdown()
+
+
+@pytest.mark.parametrize("unreadable", ["table", "owner"])
+async def test_unverified_connection_closes_before_dispatch_and_allows_recovery(child_proxy, monkeypatch, unreadable):
+    supervisor, directory = child_proxy
+    scandir, getpgid, connect = os.scandir, os.getpgid, anyio.connect_tcp
+    connections = []
+
+    def scan(path="."):
+        if path == "/proc":
+            raise PermissionError()
+        return scandir(path)
+
+    def lookup(pid):
+        group = getpgid(pid)
+        if group == leader.pid:
+            raise PermissionError()
+        return group
+
+    async def capture(**kwargs):
+        stream = await connect(**kwargs)
+        stream.send = AsyncMock(wraps=stream.send)
+        connections.append((stream.extra(anyio.abc.SocketAttribute.raw_socket), stream.send))
+        return stream
+
+    try:
+        state = await supervisor.ensure_running("a", str(directory))
+        leader = state.process
+        with monkeypatch.context() as patch:
+            patch.setattr(anyio, "connect_tcp", capture)
+            if unreadable == "table":
+                patch.setattr(os, "scandir", scan)
+            else:
+                patch.setattr(os, "getpgid", lookup)
+            with pytest.raises(HTTPException) as refused:
+                await asyncio.wait_for(post_effect(), 3)
+            assert refused.value.status_code == 503
+        (raw, send), = connections
+        send.assert_not_called()
+        assert raw.fileno() == -1
+        await asyncio.wait_for(leader.wait(), 3)
+        assert state.state == app_backends.FAILED
+        assert not (directory / "received").exists()
+        await post_effect()
+        assert (directory / "received").read_bytes() == b"original effect"
+        assert supervisor.get("a").process is not leader
+    finally:
+        await supervisor.shutdown()
+
+
+def test_same_port_listener_does_not_prove_connection_ownership():
+    with socket.socket() as first, socket.socket() as second, socket.socket() as client:
+        first.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        first.bind(("127.0.0.1", 0))
+        first.listen()
+        address = first.getsockname()
+        client.connect(address)
+        port, local = address[1], client.getsockname()[1]
+        assert owns_socket(os.getpgrp(), port, client_port=local) is None
+        with first.accept()[0]:
+            assert owns_socket(os.getpgrp(), port, client_port=local) is True
+            # Add a second group only after accept so the exact peer is deterministic.
+            second.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            second.setsockopt(socket.IPPROTO_TCP, socket.TCP_DEFER_ACCEPT, 30)
+            second.bind(address)
+            second.listen()
+            with subprocess.Popen(["sleep", "30"], pass_fds=(second.fileno(),), start_new_session=True) as other:
+                second.close()
+                try:
+                    assert owns_socket(other.pid, port) is True
+                    assert owns_socket(other.pid, port, client_port=local) is False
+                    first.setsockopt(socket.IPPROTO_TCP, socket.TCP_DEFER_ACCEPT, 30)
+                    with socket.create_connection(address) as delayed:
+                        pending = delayed.getsockname()[1]
+                        assert owns_socket(other.pid, port, client_port=pending) is False
+                        assert owns_socket(os.getpgrp(), port, client_port=pending) is False
+                finally:
+                    other.terminate()
+
+
+async def test_foreign_listener_does_not_establish_readiness_or_lose_its_port(proxy, monkeypatch):
+    supervisor, directory = proxy
+    write_backend(directory, "import time; time.sleep(60)")
+    received = []
+
+    async def stranger(reader, writer):
+        received.append(await reader.read())
+        writer.close()
+        await writer.wait_closed()
+
+    async with await asyncio.start_server(stranger, "127.0.0.1", 0) as peer:
+        port = peer.sockets[0].getsockname()[1]
+        monkeypatch.setattr(app_backends, "_free_port", lambda: port)
+        try:
+            state = await asyncio.wait_for(supervisor.ensure_running("a", str(directory)), 3)
+            assert state.state == app_backends.FAILED and "port" in state.error
+            assert state.process is None and state.port is None and not supervisor.drain_blockers()
+            assert peer.is_serving()
+            async with asyncio.timeout(2):
+                while not received:
+                    await asyncio.sleep(.01)
+            assert received == [b""]
+        finally:
+            await supervisor.shutdown()
+
+
+@pytest.mark.parametrize("defer_accept", [0, 30])
+async def test_proxy_checks_the_connected_peer_when_child_listener_is_replaced(proxy, defer_accept):
+    supervisor, directory = proxy
+    write_backend(directory, f"""
+import os, socket, time
+from pathlib import Path
+if os.fork():
+    os.wait()
+    Path("closed").touch()
+    time.sleep(60)
+else:
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.setsockopt(socket.IPPROTO_TCP, socket.TCP_DEFER_ACCEPT, {defer_accept})
+        listener.bind(("127.0.0.1", int(os.environ["PORT"])))
+        listener.listen()
+        while True:
+            conn, _ = listener.accept()
+            with conn:
+                if conn.recv(4096):
+                    conn.sendall(b"HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nok")
+                    break
+""")
+    release = asyncio.Event()
+    release.set()
+    received = asyncio.get_running_loop().create_future()
+
+    async def stranger(reader, writer):
+        data = await reader.read(4096)
+        received.set_result(data)
+        if data:
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    async def send(message):
+        pass
+
+    try:
+        request = request_for(asyncio.Event(), release)
+        response = await route.proxy_application_api(request, "a", "effect")
+        await response(request.scope, request.receive, send)
+        assert response.status_code == 200
+        state = supervisor.get("a")
+        leader = state.process
+        async with asyncio.timeout(3):
+            while not (directory / "closed").exists():
+                await asyncio.sleep(.01)
+        assert leader.returncode is None
+        async with await asyncio.start_server(stranger, "127.0.0.1", state.port) as peer:
+            peer.sockets[0].setsockopt(socket.IPPROTO_TCP, socket.TCP_DEFER_ACCEPT, defer_accept)
+            with pytest.raises(HTTPException) as refused:
+                await route.proxy_application_api(request_for(asyncio.Event(), release), "a", "effect")
+            assert refused.value.status_code == 503
+            assert await asyncio.wait_for(received, 3) == b""
+            await asyncio.wait_for(leader.wait(), 3)
+            assert peer.is_serving()
+            assert state.state == app_backends.FAILED
+    finally:
+        await supervisor.shutdown()
 
 
 async def test_original_body_is_not_sent_to_a_reused_port(proxy):
@@ -133,13 +367,35 @@ async def test_queued_proxy_cannot_dial_reused_port_after_crash(proxy, monkeypat
 
 
 async def test_crash_withdraws_first_write_after_header_check_but_keeps_original_bytes(proxy, monkeypatch):
-    supervisor, _ = proxy
+    supervisor, directory = proxy
+    # Keep a second reference to the actual accepted socket across leader
+    # exit. Redirecting the connection would fail peer verification earlier.
+    peer = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    peer.bind(b"")
+    peer.settimeout(3)
+    write_backend(directory, f"""
+import http.server, os, socket
+class Handler(http.server.BaseHTTPRequestHandler):
+ def setup(self):
+  super().setup()
+  if getattr(self.server, 'served', False):
+   with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as copy:
+    copy.connect({peer.getsockname()!r})
+    socket.send_fds(copy, [b'x'], [self.connection.fileno()])
+ def do_POST(self):
+  self.rfile.read(int(self.headers['Content-Length']))
+  self.server.served = True
+  self.send_response(200)
+  self.send_header('Content-Length', '2')
+  self.end_headers()
+  self.wfile.write(b'ok')
+http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler).serve_forever()
+""")
     release = asyncio.Event()
     release.set()
     request = request_for(asyncio.Event(), release)
     captured = await route.proxy_application_api(request, "a", "effect")
     state = supervisor.get("a")
-    connected = asyncio.get_running_loop().create_future()
     writing, resume = asyncio.Event(), asyncio.Event()
     messages = []
     connect = anyio.connect_tcp
@@ -151,32 +407,28 @@ async def test_crash_withdraws_first_write_after_header_check_but_keeps_original
             await resume.wait()
         await checkpoint()
 
-    async def redirect(**kwargs):
-        # An independent peer keeps the original connection alive across
-        # leader exit. Keep HTTPcore and AnyIO's actual socket send path.
-        stream = await connect("127.0.0.1", peer.sockets[0].getsockname()[1])
+    async def gated_connect(**kwargs):
+        stream = await connect(**kwargs)
         monkeypatch.setattr(AsyncIOBackend, "checkpoint", staticmethod(before_write))
         return stream
 
     async def send(message):
         messages.append(message)
 
-    monkeypatch.setattr(anyio, "connect_tcp", redirect)
-    peer = await asyncio.start_server(lambda r, w: connected.set_result((r, w)), "127.0.0.1", 0)
-    async with peer:
+    monkeypatch.setattr(anyio, "connect_tcp", gated_connect)
+    with peer:
         waiting = asyncio.create_task(route.proxy_application_api(request_for(asyncio.Event(), release), "a", "effect"))
         try:
-            reader, writer = await asyncio.wait_for(connected, 3)
             await asyncio.wait_for(writing.wait(), 3)
-            state.process.kill()
-            async with asyncio.timeout(3):
-                while state.state != app_backends.FAILED:
-                    await asyncio.sleep(.01)
-            resume.set()
-            data = await asyncio.wait_for(reader.read(4096), 3)
-            writer.close()
-            await writer.wait_closed()
-            assert data == b""
+            _, (fd,), _, _ = await asyncio.to_thread(socket.recv_fds, peer, 1, 1)
+            with socket.socket(fileno=fd) as reader:
+                reader.settimeout(3)
+                state.process.kill()
+                async with asyncio.timeout(3):
+                    while state.state != app_backends.FAILED:
+                        await asyncio.sleep(.01)
+                resume.set()
+                assert await asyncio.to_thread(reader.recv, 4096) == b""
             with pytest.raises(HTTPException) as refused:
                 await waiting
             assert refused.value.status_code == 503

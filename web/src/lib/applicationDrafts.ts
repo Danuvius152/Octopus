@@ -1,4 +1,5 @@
 import { createStore } from "zustand/vanilla";
+import { InvalidBuildReceipt } from "../api/applications";
 import { applications } from "./applicationList";
 import { ListWriteError } from "./listState";
 import { textDrafts, type TextDraft } from "./textDrafts";
@@ -30,18 +31,21 @@ class ApplicationDraft {
   async build(): Promise<boolean> {
     const { text, version } = this.text.store.getState();
     if (!text.trim()) return false;
+    // Restoring tab text can replace the initial draft without a user edit.
+    const sameText = () => this.text.store.getState().text === text;
     const accepted = await this.perform(async () => {
       this.text.consume(version);
       try {
         await applications.build(this.id, text.trim());
       } catch (error) {
+        if (error instanceof InvalidBuildReceipt && sameText()) this.text.restoreConsumed(version);
         if (error instanceof ListWriteError && error.outcome !== "refused") {
           throw new Error("Outcome unknown. Refresh applications and check the original build session before sending again.");
         }
         throw error;
       }
     }, "Failed to start the build");
-    return accepted && this.text.clear(version);
+    return accepted && sameText() && this.text.clear(version);
   }
   archive() { return this.perform(() => applications.archive(this.id), "Failed to archive"); }
   remove(keepFiles: boolean) { return this.perform(() => applications.remove(this.id, keepFiles), "Deletion is unfinished"); }

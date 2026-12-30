@@ -6,22 +6,28 @@ import asyncio
 import logging
 import os
 import signal
+import socket
+import tempfile
 from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Coroutine,
     Hashable,
     Iterable,
     Iterator,
+    Mapping,
 )
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal
+
+import anyio
 
 from .. import process_groups
 from ..aio import await_owned_task
-from ..diagnostics import exception_diagnostic
+from ..diagnostics import diagnostic_text, exception_diagnostic
 from .events import HarnessOneshotError
 from .launch_limits import LaunchConfigurationError, validate_launch
 from .profile import OneshotLaunch, PreparedOneshot, SpawnAuthorizer
@@ -31,6 +37,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_STREAM_LIMIT = 64 * 1024
 _MAX_STREAM_LIMIT = 4 * 1024 * 1024
+type ProbeLaunchCheck = Callable[[str, Mapping[str, str], bool], None]
 
 
 class ManagedExecutionTimeout(TimeoutError):
@@ -114,6 +121,7 @@ class ManagedOperation:
     retired: asyncio.Future[None]
     initial_cancellations: int
     probe_resource: Hashable | None = None
+    oneshot: bool = False
     admitting: bool = True
     children: int = 0
     retirement_error: BaseException | None = None
@@ -175,7 +183,8 @@ class ManagedProcesses:
             raise error
 
     @contextmanager
-    def admit(self, timeout: float | None, *, probe_resource: Hashable | None = None) -> Iterator[ManagedOperation]:
+    def admit(self, timeout: float | None, *, probe_resource: Hashable | None = None,
+              oneshot: bool = False) -> Iterator[ManagedOperation]:
         if self.closing:
             raise HarnessOneshotError("unavailable", "Harness is shutting down")
         waiter = asyncio.current_task()
@@ -183,7 +192,7 @@ class ManagedProcesses:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout if timeout is not None else None
         self.require_probe_available(probe_resource)
-        operation = ManagedOperation(waiter, deadline, loop.create_future(), waiter.cancelling(), probe_resource)
+        operation = ManagedOperation(waiter, deadline, loop.create_future(), waiter.cancelling(), probe_resource, oneshot)
         self._operations.add(operation)
         operation.retired.add_done_callback(retirement_failure)
         try:
@@ -210,8 +219,10 @@ class ManagedProcesses:
         stream_limit: int = DEFAULT_STREAM_LIMIT,
         collection_timeout: float | None = None,
         require_cwd_authorization: bool = False,
-        before_spawn: Callable[[str], None] | None = None,
+        before_spawn: ProbeLaunchCheck | None = None,
         discard_stderr: bool = False,
+        control_argv: list[str] | None = None,
+        offload_preparation: bool = False,
     ) -> T:
         operation.check_launch()
         if type(stream_limit) is not int or not 0 < stream_limit <= _MAX_STREAM_LIMIT:
@@ -225,47 +236,83 @@ class ManagedProcesses:
         options = dict(options)
         private_settings = options.pop("private_settings", None)
         try:
-            if options.get("env") is not None:
-                options["env"] = dict(options["env"])
-            argv, options = prepare_spawn(argv, options, create_cwd=False)
+            if offload_preparation:
+                async with execution_budget(asyncio.timeout_at(operation.deadline)):
+                    argv, options = await asyncio.to_thread(prepare_spawn, argv, options, create_cwd=False)
+                operation.check_launch()
+            else:
+                argv, options = prepare_spawn(argv, options, create_cwd=False)
+            if control_argv is not None:
+                validate_launch(control_argv, options["env"])
         except LaunchConfigurationError as error:
             raise HarnessOneshotError("configuration", str(error)) from error
 
         launch_open = True
-        submitted = False
+        # Authorization errors retain caller semantics. Setup already handles
+        # credentials, but only OS submission can require proof of process exit.
+        phase: Literal["authorization", "setup", "submitted"] = "authorization"
         captured: asyncio.subprocess.Process | None = None
+        control: asyncio.subprocess.Process | None = None
+        control_dir: tempfile.TemporaryDirectory[str] | None = None
+
+        async def authorized_cwd(stack: ExitStack) -> str | None:
+            operation.check_launch()
+            try:
+                directory = await authorize() if authorize is not None else None
+            except ValueError as error:
+                raise HarnessOneshotError("unauthorized", str(error)) from error
+            if not launch_open or waiter.cancelling() > initial_cancellations:
+                raise asyncio.CancelledError
+            operation.check_launch()
+            cwd = options.get("cwd")
+            if directory is not None:
+                return f"/proc/self/fd/{stack.enter_context(directory)}"
+            if cwd is not None and require_cwd_authorization:
+                raise HarnessOneshotError("unauthorized", "The launch working directory has no authorization")
+            if cwd and cwd != "/":
+                os.makedirs(cwd, exist_ok=True)
+            return cwd
 
         async def spawn_process() -> asyncio.subprocess.Process | None:
-            nonlocal submitted, captured
-            operation.check_launch()
-            directory = None
-            if authorize is not None:
-                try:
-                    directory = await authorize()
-                except asyncio.CancelledError:
-                    return None  # No OS submission took place.
-                except ValueError as error:
-                    raise HarnessOneshotError("unauthorized", str(error)) from error
-            if not launch_open or waiter.cancelling() > initial_cancellations:
-                return None
-            operation.check_launch()
+            nonlocal phase, captured, control, control_dir
             with ExitStack() as stack:
-                cwd = options.get("cwd")
-                if directory is not None:
-                    cwd = f"/proc/self/fd/{stack.enter_context(directory)}"
-                elif cwd is not None and require_cwd_authorization:
-                    raise HarnessOneshotError("unauthorized", "The launch working directory has no authorization")
-                elif cwd:
-                    os.makedirs(cwd, exist_ok=True)
+                stdin = asyncio.subprocess.PIPE if interactive else asyncio.subprocess.DEVNULL
+                if control_argv is not None:
+                    try:
+                        await authorized_cwd(stack)
+                    except asyncio.CancelledError:
+                        return None
+                    # The worker may be killed in a blocking HTTP call. Keep
+                    # both groups in this owner, with no credential relay.
+                    phase = "setup"
+                    control_dir = tempfile.TemporaryDirectory(prefix="octopus-text-control-")
+                    worker_end, control_end = socket.socketpair()
+                    stdin = stack.enter_context(worker_end).fileno()
+                    with control_end:
+                        phase = "submitted"
+                        control = await asyncio.create_subprocess_exec(
+                            *control_argv, cwd=control_dir.name, env=options["env"], start_new_session=True,
+                            stdin=control_end.fileno(), stdout=control_end.fileno(), stderr=asyncio.subprocess.DEVNULL,
+                        )
+                    phase = "authorization"
+                try:
+                    cwd = await authorized_cwd(stack)
+                except asyncio.CancelledError:
+                    return None
+                phase = "setup"
                 launch_argv = private_settings.materialize(argv) if private_settings else argv
                 try:
                     validate_launch(launch_argv, options["env"])
                 except LaunchConfigurationError as error:
                     raise HarnessOneshotError("configuration", str(error)) from error
                 if prepared is not None:
+                    settings_path = None
+                    if private_settings:
+                        # The prepared one-shot contract verifies one settings input.
+                        index, = private_settings.files
+                        settings_path = launch_argv[index]
                     launch = OneshotLaunch(tuple(launch_argv), MappingProxyType(options["env"]),
-                                           os.fspath(cwd or os.getcwd()),
-                                           launch_argv[private_settings.argument_index] if private_settings else None)
+                                           os.fspath(cwd or os.getcwd()), settings_path)
                     try:
                         valid = prepared.verify_launch(launch)
                     except (OSError, ValueError) as error:
@@ -275,13 +322,13 @@ class ManagedProcesses:
                 operation.check_launch()
                 self.require_probe_available(operation.probe_resource)
                 if before_spawn is not None:
-                    before_spawn(launch_argv[0])
-                submitted = True
+                    before_spawn(launch_argv[0], options["env"], interactive)
                 # A directory context can fail during exit after OS submission.
                 # Publish the handle to retirement before that cleanup runs.
+                phase = "submitted"
                 captured = await asyncio.create_subprocess_exec(
                     *launch_argv,
-                    stdin=asyncio.subprocess.PIPE if interactive else asyncio.subprocess.DEVNULL,
+                    stdin=stdin,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL if discard_stderr else asyncio.subprocess.PIPE,
                     cwd=cwd, env=options["env"], start_new_session=options["start_new_session"], limit=stream_limit,
@@ -300,41 +347,52 @@ class ManagedProcesses:
             if not done.cancelled() and (error := done.exception()) is not None:
                 report_spawn_failure(error)
 
-        async def retire() -> None:
-            if not submitted and not spawn.done():
-                # Only authorization can be waiting here. Admission was
-                # closed before retirement started, so a late return has no
-                # authority to enter the OS or create private settings.
+        async def retire_worker() -> None:
+            if phase != "submitted" and not spawn.done():
+                # Only authorization can be waiting here. A late return
+                # cannot submit another command after admission closed.
                 spawn.cancel()
-                spawn.add_done_callback(observe_closed_authorization)
-                return
+                if control is None:
+                    spawn.add_done_callback(observe_closed_authorization)
+                    return
+                # During the second authorization the launch stack owns
+                # the first directory and the worker socket. Join its exit.
             try:
                 await await_owned_task(spawn)
             except asyncio.CancelledError:
-                if captured is None and (submitted or not spawn.cancelled()):
+                if captured is None and (phase == "submitted" or not spawn.cancelled()):
                     raise
             except ManagedExecutionTimeout:
                 pass
             except Exception as error:
                 report_spawn_failure(error)
             if captured is not None:
-                process_groups.signal_process_group(captured, signal.SIGKILL)
-                if captured.stdin is not None:
-                    captured.stdin.close()
-                await process_groups.drain_process_pipes(captured)
-                await process_groups.wait_group_exit(captured.pid, timeout=2.0, after_kill=True)
-            if private_settings is not None:
-                private_settings.close()
+                await _retire_command(captured)
 
-        def retirement_finished(done: asyncio.Task[None]) -> None:
-            operation.children -= 1
-            error = asyncio.CancelledError() if done.cancelled() else done.exception()
-            if error is not None:
-                operation.retirement_error = error
-                logger.error("Harness short process retirement failed provider=%s error_type=%s\n%s",
-                             self._backend, type(error).__name__,
-                             exception_diagnostic(error, secrets=diagnostic_secrets))
-            self._finished(operation)
+        async def retire_control() -> None:
+            try:
+                if control is not None:
+                    await _retire_command(control)
+            finally:
+                if control_dir is not None:
+                    control_dir.cleanup()
+
+        async def retire() -> None:
+            # A submitted second spawn can deliver its handle arbitrarily
+            # late. The first group owns its directory independently.
+            stopping = asyncio.create_task(retire_control()) if control is not None else None
+            try:
+                await retire_worker()
+            finally:
+                try:
+                    if stopping is not None:
+                        await stopping
+                    elif control_dir is not None:
+                        # The first submission itself was late or failed.
+                        await retire_control()
+                finally:
+                    if private_settings is not None:
+                        private_settings.close()
 
         interruption: ManagedExecutionTimeout | asyncio.CancelledError | None = None
         try:
@@ -348,34 +406,96 @@ class ManagedProcesses:
         except (ManagedExecutionTimeout, asyncio.CancelledError) as interrupted:
             interruption = interrupted
             raise
-        finally:
-            launch_open = False
-            retirement = asyncio.create_task(retire(), name="harness-short-process-retirement")
-            retirement.add_done_callback(retirement_finished)
-            await self._await_retirement(retirement, interruption)
-
-    @staticmethod
-    async def _await_retirement(
-        retirement: asyncio.Task[None], interruption: ManagedExecutionTimeout | asyncio.CancelledError | None,
-    ) -> None:
-        cleanup_deadline = asyncio.get_running_loop().time() + 2.0
-
-        async def confirm() -> None:
-            async with asyncio.timeout_at(cleanup_deadline):
-                await await_owned_task(retirement)
-
-        try:
-            await confirm()
-        except asyncio.CancelledError as cancellation:
-            if interruption is not None or retirement.cancelled():
-                first = interruption if isinstance(interruption, asyncio.CancelledError) else cancellation
-                raise RetirementUnconfirmed(first) from cancellation
-            # The first interruption can arrive after collection completed, for
-            # example when a discovery budget expires during probe retirement.
-            try:
-                await confirm()
-            except (asyncio.CancelledError, Exception) as error:
-                raise RetirementUnconfirmed(cancellation) from error
+        except (HarnessOneshotError, FileNotFoundError):
             raise
         except Exception as error:
+            # Authorization failures belong to the caller (e.g. a revoked
+            # directory or a busy database). During launch only this owner
+            # knows which credentials the text worker could have echoed.
+            if not operation.oneshot or phase == "authorization":
+                raise
+            if spawn.exception() is None:
+                logger.error("Harness one-shot collection failed provider=%s error_type=%s\n%s",
+                             self._backend, type(error).__name__,
+                             exception_diagnostic(error, secrets=diagnostic_secrets))
+            # Retirement reports startup failures, including late ones.
+            raise HarnessOneshotError("process_failed", "The text helper failed.") from None
+        finally:
+            launch_open = False
+            await self.retire_child(operation, retire(), interruption, diagnostic_secrets=diagnostic_secrets)
+
+    async def retire_child(
+        self, operation: ManagedOperation, cleanup: Coroutine[Any, Any, None],
+        interruption: ManagedExecutionTimeout | asyncio.CancelledError | None,
+        *, timeout: float = 2.0, diagnostic_secrets: tuple[str, ...] = (),
+    ) -> None:
+        """Keep the child's receipt even if its observer cancels or times out."""
+        def retirement_finished(done: asyncio.Task[None]) -> None:
+            operation.children -= 1
+            error = asyncio.CancelledError() if done.cancelled() else done.exception()
+            if error is not None:
+                # Shutdown can observe the same failure after the caller has
+                # left. Keep permission and I/O failures distinguishable, but
+                # leave the original traceback only in the redacted log.
+                operation.retirement_error = error
+                if operation.oneshot and isinstance(error, Exception):
+                    detail = diagnostic_text(str(error), secrets=diagnostic_secrets)
+                    if isinstance(error, PermissionError):
+                        operation.retirement_error = PermissionError(detail)
+                    elif isinstance(error, OSError):
+                        operation.retirement_error = OSError(detail)
+                    else:
+                        operation.retirement_error = RuntimeError(f"{type(error).__name__}: {detail}")
+                logger.error("Harness short process retirement failed provider=%s error_type=%s\n%s",
+                             self._backend, type(error).__name__,
+                             exception_diagnostic(error, secrets=diagnostic_secrets))
+            self._finished(operation)
+
+        retirement = asyncio.create_task(cleanup, name="harness-short-process-retirement")
+        retirement.add_done_callback(retirement_finished)
+        cleanup_deadline = asyncio.get_running_loop().time() + timeout
+
+        # Repeated observer cancellation cannot shorten or extend this
+        # operation's original cleanup budget.
+        with anyio.CancelScope(shield=True):
+            while not retirement.done():
+                try:
+                    async with asyncio.timeout_at(cleanup_deadline):
+                        await asyncio.wait({retirement})
+                except asyncio.CancelledError as cancellation:
+                    if not isinstance(interruption, asyncio.CancelledError):
+                        interruption = cancellation
+                except TimeoutError as error:
+                    raise RetirementUnconfirmed(interruption) from error
+        try:
+            retirement.result()
+        except (asyncio.CancelledError, Exception) as error:
             raise RetirementUnconfirmed(interruption) from error
+        if isinstance(interruption, asyncio.CancelledError):
+            raise interruption
+
+
+async def _retire_command(proc: asyncio.subprocess.Process) -> None:
+    async def drain() -> None:
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        finally:
+            async with asyncio.timeout(process_groups.PIPE_DRAIN_TIMEOUT):
+                await process_groups.drain_process_pipes(proc)
+
+    try:
+        async with process_groups.observe_signal_failure(proc.pid):
+            killed = process_groups.signal_process_group(proc, signal.SIGKILL)
+    except OSError as refused:
+        try:
+            await drain()
+        finally:
+            raise refused
+
+    # Group confirmation is the last exit receipt observed by catalog
+    # readers. A failed pipe join must still reach that check.
+    try:
+        await drain()
+    finally:
+        await process_groups.wait_group_exit(proc.pid, timeout=2.0, after_kill=killed)

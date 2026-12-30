@@ -19,7 +19,9 @@ from server.harness import (
     RunConfig,
     get_harness,
 )
+from server.harness.events import HarnessDeadlineExceeded
 from server.harness.private_settings import PrivateSettings
+from server.harness.profile import McpServerEntry
 from server.harness.spawn import prepare_spawn
 from tests.harness_profiles import oneshot_with_builder
 
@@ -34,6 +36,10 @@ def settings_harness(tmp_path):
         "settings=json.loads(path.read_text())\n"
         "assert settings['env']['ANTHROPIC_API_KEY']=='selected-key'\n"
         "assert settings['env']['ANTHROPIC_AUTH_TOKEN']==''\n"
+        "if '--input-format' in sys.argv:\n"
+        "    mcp=Path(sys.argv[sys.argv.index('--mcp-config')+1])\n"
+        "    assert mcp.parent==path.parent and mcp!=path\n"
+        "    assert json.loads(mcp.read_text())=={'mcpServers':{}}\n"
         f"Path({str(evidence)!r}).write_text(str(path))\n"
         "if '--hang' in sys.argv: time.sleep(30)\n"
         "print(json.dumps({'type':'result','is_error':False,'session_id':'settings-thread','result':'OK'}),flush=True)\n"
@@ -44,7 +50,6 @@ def settings_harness(tmp_path):
     def wrap(render):
         def argv(context):
             args, kwargs = render(context)
-            kwargs["private_settings"].argument_index += 1
             return [sys.executable, str(script), *args[1:]], kwargs
         return argv
 
@@ -58,6 +63,51 @@ def settings_harness(tmp_path):
 
 def _credential():
     return HarnessCredential(backend="claude-code", auth_type="api_key", secret="selected-key")
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_large_mcp_files_are_private_and_cleaned_on_spawn_failure(tmp_path, monkeypatch, explicit):
+    profile = get_harness("claude-code").profile
+    payload = "private-mcp-值" * 20000
+    observed = []
+
+    def render(context):
+        context.mcp_servers.extend([
+            McpServerEntry("local", command="example", env={"API_KEY": payload}),
+            McpServerEntry("remote", url="https://example.invalid/mcp", credential=payload),
+        ])
+        argv, options = profile.build_turn_argv(context)
+        return [sys.executable, *argv[1:]], options
+
+    async def refuse(*argv, **kwargs):
+        assert "private-mcp-" not in str(argv) and "selected-key" not in str(argv)
+        path = Path(argv[argv.index("--mcp-config") + 1])
+        observed.append(path)
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+        servers = json.loads(path.read_text())["mcpServers"]
+        assert servers["local"]["env"] == {"API_KEY": payload}
+        assert servers["remote"]["headers"]["Authorization"] == f"Bearer {payload}"
+        if explicit:
+            settings = Path(argv[argv.index("--settings") + 1])
+            assert settings.parent == path.parent and settings != path
+            assert stat.S_IMODE(settings.stat().st_mode) == 0o600
+            assert json.loads(settings.read_text())["env"]["ANTHROPIC_API_KEY"] == "selected-key"
+        else:
+            assert "--settings" not in argv
+        raise OSError("synthetic refusal")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", refuse)
+    harness = Harness(replace(profile, build_turn_argv=render))
+    config = RunConfig(mcp_servers=[])
+    harness.validate_configuration(config)
+    run = harness.create_run(config)
+    try:
+        with pytest.raises(OSError, match="synthetic refusal"):
+            await run.start("hi", str(tmp_path), credential=_credential() if explicit else None)
+    finally:
+        await run.stop()
+    assert len(observed) == 1 and not observed[0].parent.exists()
 
 
 async def _settings_path(evidence):
@@ -78,6 +128,7 @@ async def test_streaming_settings_persist_until_retirement(settings_harness, tmp
         path = await _settings_path(evidence)
         assert [event.type async for event in run.stream()] == ["result"]
         assert path.exists(), "a held CLI can reread its settings"
+        assert len(list(path.parent.iterdir())) == 2
     finally:
         await run.stop()
     assert not path.parent.exists()
@@ -101,7 +152,7 @@ async def test_oneshot_settings_cleanup_on_exit_and_cancel(settings_harness, tmp
 
 
 @pytest.mark.parametrize("oneshot", [False, True])
-async def test_settings_cleanup_when_os_spawn_fails(settings_harness, tmp_path, monkeypatch, oneshot):
+async def test_settings_cleanup_when_os_spawn_fails(settings_harness, tmp_path, monkeypatch, oneshot, caplog):
     harness, _evidence = settings_harness
     observed = []
 
@@ -113,8 +164,10 @@ async def test_settings_cleanup_when_os_spawn_fails(settings_harness, tmp_path, 
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fail)
     if oneshot:
-        with pytest.raises(OSError, match="synthetic"):
+        with pytest.raises(HarnessOneshotError) as caught:
             await harness.run_oneshot(OneShotContext(prompt="hello", credential=_credential()))
+        assert caught.value.code == "process_failed"
+        assert "OSError: synthetic spawn failure" in caplog.text
         assert not harness.drain_blockers(), "a failed launch with cleaned settings has no remaining writer"
     else:
         run = harness.create_run(RunConfig(mcp_servers=[]))
@@ -151,7 +204,7 @@ async def test_oneshot_final_settings_budget_is_configuration_error(settings_har
 
     def capture(settings, args):
         rendered = materialize(settings, args)
-        observed.append(Path(rendered[settings.argument_index]))
+        observed.append(Path(rendered[rendered.index("--settings") + 1]))
         return rendered
 
     async def forbidden_spawn(*_args, **_kwargs):
@@ -199,6 +252,7 @@ async def test_cancelled_late_spawn_keeps_settings_until_process_retired(setting
     task.cancel()
     await asyncio.sleep(0)
     assert path.exists(), "a late process handle still owns its credential input"
+    assert len(list(path.parent.iterdir())) == (1 if oneshot else 2)
     release.set()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -207,17 +261,52 @@ async def test_cancelled_late_spawn_keeps_settings_until_process_retired(setting
     assert not path.parent.exists()
 
 
-async def test_oneshot_io_failure_retires_process_and_settings(settings_harness, tmp_path, monkeypatch):
+async def test_oneshot_io_failure_retires_process_and_settings(settings_harness, tmp_path, monkeypatch, caplog):
     harness, evidence = settings_harness
+    spawn = asyncio.create_subprocess_exec
 
-    async def fail(process, *args, **kwargs):
+    async def fail(size):
         await _settings_path(evidence)
-        raise OSError("synthetic pipe failure")
+        raise OSError("synthetic pipe failure selected-key west")
 
-    monkeypatch.setattr(asyncio.subprocess.Process, "communicate", fail)
-    with pytest.raises(OSError, match="synthetic pipe failure"):
+    async def broken_stdout(*args, **kwargs):
+        process = await spawn(*args, **kwargs)
+        monkeypatch.setattr(process.stdout, "readexactly", fail)
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", broken_stdout)
+    with pytest.raises(HarnessOneshotError) as caught:
         await harness.run_oneshot(OneShotContext(prompt="--hang", credential=_credential(), working_dir=str(tmp_path)))
+    assert caught.value.code == "process_failed"
+    assert "OSError: synthetic pipe failure [redacted] west" in caplog.text
+    assert "selected-key" not in caplog.text
     assert not Path(evidence.read_text()).parent.exists()
+
+
+async def test_deadline_after_authorization_retires_both_files(settings_harness, tmp_path, monkeypatch):
+    harness, _ = settings_harness
+    observed = []
+    write = PrivateSettings.materialize
+
+    def capture(private, args, **kwargs):
+        argv = write(private, args, **kwargs)
+        for flag in ("--settings", "--mcp-config"):
+            path = Path(argv[argv.index(flag) + 1])
+            assert path.exists()
+            observed.append(path)
+        return argv
+
+    async def authorize():
+        run.bind_turn_deadline(0)
+
+    monkeypatch.setattr(PrivateSettings, "materialize", capture)
+    run = harness.create_run(RunConfig(mcp_servers=[], authorize_spawn=authorize))
+    try:
+        with pytest.raises(HarnessDeadlineExceeded):
+            await run.start("hello", str(tmp_path), credential=_credential())
+    finally:
+        await run.stop()
+    assert len(observed) == 2 and all(not path.parent.exists() for path in observed)
 
 
 @pytest.mark.parametrize("oneshot", [False, True])
@@ -242,16 +331,53 @@ async def test_authorization_refusal_creates_no_settings(settings_harness, tmp_p
         await run.stop()
 
 
+async def test_cancelled_settings_before_submission_does_not_block_shutdown(settings_harness, monkeypatch):
+    harness, _ = settings_harness
+    materialize = PrivateSettings.materialize
+    paths = []
+
+    def cancel(settings, argv):
+        result = materialize(settings, argv)
+        paths.append(Path(result[result.index("--settings") + 1]))
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(PrivateSettings, "materialize", cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await harness.run_oneshot(OneShotContext(prompt="hello", credential=_credential()))
+    assert paths and not paths[0].parent.exists()
+    assert not harness.drain_blockers()
+    await harness.shutdown()
+
+
+async def test_schedule_parser_masks_one_shot_settings_write_error(settings_harness, tmp_path, monkeypatch, caplog):
+    from server.schedule_ai import ScheduleParseError, parse_schedule_text
+
+    harness, _ = settings_harness
+
+    def refuse(values, stream):
+        raise OSError("write failure west " + values["env"]["ANTHROPIC_API_KEY"])
+
+    monkeypatch.setattr(json, "dump", refuse)
+    with pytest.raises(ScheduleParseError, match="Couldn't reach the AI"):
+        await parse_schedule_text("remind me tomorrow", harness=harness, credential=_credential(), working_dir=str(tmp_path))
+    assert "OSError: write failure west [redacted]" in caplog.text
+    assert "selected-key" not in caplog.text
+    assert not harness.drain_blockers()
+
+
 def test_partial_settings_write_rolls_back(tmp_path, monkeypatch):
     import tempfile
 
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    settings = PrivateSettings(1, {"env": {"ANTHROPIC_API_KEY": "selected-key"}})
+    settings = PrivateSettings({1: {"env": {"ANTHROPIC_API_KEY": "selected-key"}}, 2: {"mcpServers": {}}})
+    dump = json.dump
 
-    def failed_write(*_args):
+    def failed_write(values, stream):
+        if "env" in values:
+            return dump(values, stream)
         raise OSError("synthetic settings write failure")
 
     monkeypatch.setattr(json, "dump", failed_write)
     with pytest.raises(OSError, match="synthetic settings write failure"):
-        settings.materialize(["claude", "<settings>"])
+        settings.materialize(["claude", "<settings>", "<mcp-config>"])
     assert list(tmp_path.iterdir()) == []

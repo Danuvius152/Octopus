@@ -42,7 +42,8 @@ def validate_launch(argv: list[str], env: Mapping[str, str] | None = None) -> No
             )
         total += size
 
-    labels = {"--append-system-prompt": "system_prompt", "--agents": "subagents", "--mcp-config": "MCP configuration"}
+    labels = {"--append-system-prompt": "system_prompt", "--agents": "subagents",
+              "--mcp-config": "MCP configuration path", "--settings": "settings path"}
     for index, argument in enumerate(argv):
         label = labels.get(argv[index - 1], f"argument #{index}") if index else "executable"
         if argument.startswith("developer_instructions="):

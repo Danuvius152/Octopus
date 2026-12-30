@@ -1,7 +1,7 @@
 """Authenticated knowledge API shared by human clients and task-scoped agents."""
 
-import asyncio
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -14,10 +14,10 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from ..auth import verify_token
 from ..deps import ScopeUser, SessionMgr
 from ..mcp_identity import McpScope, permits_session_tool, scope_is_authorized, verify
-from ..monitor.files import check_public_file
 from ..wiki import WikiError, registry
 from ..wiki.caller import AppBinding, WikiCaller
 from ..wiki.contracts import (
+    IMAGE_MEDIA_TYPES,
     CreationRequest,
     GrantReadmissionRequest,
     GuideModule,
@@ -37,6 +37,7 @@ from ..wiki.curation import WikiCuration
 from ..wiki.effects import WikiEffects
 from ..wiki.history import WikiHistory
 from ..wiki.jobs import WikiJobs
+from ..wiki.store import open_wiki_file
 from ..wiki.tasks import tasks
 from ..workspace import confine
 
@@ -50,22 +51,22 @@ app_router = APIRouter(tags=["wiki-app"])
     include_in_schema=False,
 )
 async def app_wiki(request: Request, app_id: str, operation: str, session_mgr: SessionMgr):
-    import anyio
     from pydantic import ValidationError
 
     from .applications import _application_for_request, _get_manager
 
-    row = await _application_for_request(request, app_id)
+    row = await _application_for_request(request, app_id, capture_owner=True)
     user_id = row.get("user_id")
-    registration = registry.config(user_id)
+    registration = await registry.run_sync(registry.config, user_id)
     if registration.get("app_id") != app_id:
         raise WikiError("This application is not bound to this wiki", 403)
     # Capture original eligibility before waiting for any request body. A later
     # A -> B -> A binding is a new registration, even for the same application.
     request.state.wiki_caller = WikiCaller(_mcp_scope(request), AppBinding(app_id, registration["registration_generation"]))
-    request.state.wiki_effects = WikiEffects(user_id, request.state.wiki_caller, _get_manager())
     route, path = _app_route(request.method, operation)
     function = route.endpoint
+    if request.method != "GET" and function not in (read_many, snapshot):
+        request.state.wiki_effects = await _wiki_effects(request, user_id, _get_manager())
     kwargs: dict[str, Any] = {"request": request, "user_id": user_id, "_": "app", **path}
     if function is retry_job:
         kwargs["session_mgr"] = session_mgr
@@ -92,7 +93,7 @@ async def app_wiki(request: Request, app_id: str, operation: str, session_mgr: S
 
     if inspect.iscoroutinefunction(function):
         return await function(**kwargs)
-    return await anyio.to_thread.run_sync(lambda: function(**kwargs))
+    return await registry.run_sync(lambda: function(**kwargs))
 
 
 def _mcp_scope(request: Request) -> McpScope | None:
@@ -159,15 +160,21 @@ def recovery_inspect(request: Request, user_id: ScopeUser = None, _: str = Depen
 
 
 @router.post("/recovery/export")
-def recovery_export(request: Request, user_id: ScopeUser = None, _: str = Depends(verify_token)):
+async def recovery_export(request: Request, user_id: ScopeUser = None, _: str = Depends(verify_token)):
     access(request, human_only=True)
-    return registry.recoveries().export(user_id)
+    effects = await _wiki_effects(request, user_id)
+    return await effects.run_sync(
+        lambda: registry.recoveries().export(user_id, caller=effects.caller)
+    )
 
 
 @router.post("/recovery/plan")
-def recovery_plan(body: RecoveryPlan, request: Request, user_id: ScopeUser = None, _: str = Depends(verify_token)):
+async def recovery_plan(body: RecoveryPlan, request: Request, user_id: ScopeUser = None, _: str = Depends(verify_token)):
     access(request, human_only=True)
-    return registry.recoveries().plan(user_id, [entry.model_dump() for entry in body.retain])
+    effects = await _wiki_effects(request, user_id)
+    return await effects.run_sync(
+        lambda: registry.recoveries().plan(user_id, [entry.model_dump() for entry in body.retain], caller=effects.caller)
+    )
 
 
 @router.get("/recovery/{recovery_id}/plan")
@@ -177,17 +184,23 @@ def recovery_full_plan(recovery_id: str, request: Request, user_id: ScopeUser = 
 
 
 @router.post("/recovery/{recovery_id}/approve")
-def recovery_approve(recovery_id: str, body: RecoveryApproval, request: Request,
+async def recovery_approve(recovery_id: str, body: RecoveryApproval, request: Request,
                      user_id: ScopeUser = None, _: str = Depends(verify_token)):
     access(request, human_only=True)
-    return registry.recoveries().approve(user_id, recovery_id, body.plan_hash)
+    effects = await _wiki_effects(request, user_id)
+    return await effects.run_sync(
+        lambda: registry.recoveries().approve(user_id, recovery_id, body.plan_hash, caller=effects.caller)
+    )
 
 
 @router.post("/recovery/{recovery_id}/apply")
-def recovery_apply(recovery_id: str, body: RecoveryApproval, request: Request,
+async def recovery_apply(recovery_id: str, body: RecoveryApproval, request: Request,
                    user_id: ScopeUser = None, _: str = Depends(verify_token)):
     access(request, human_only=True)
-    return registry.recoveries().apply(user_id, recovery_id, body.plan_hash)
+    effects = await _wiki_effects(request, user_id)
+    return await effects.run_sync(
+        lambda: registry.recoveries().apply(user_id, recovery_id, body.plan_hash, caller=effects.caller)
+    )
 
 
 @router.get("/recovery/{recovery_id}")
@@ -266,7 +279,7 @@ async def create_maintenance_selection(
 ):
     from ..wiki.maintenance_observation import create
 
-    effects = _wiki_effects(request, user_id)
+    effects = await _wiki_effects(request, user_id)
     return await effects.run_sync(create, user_id, caller=effects.caller, directory=body.directory, limit=body.limit)
 
 
@@ -294,24 +307,35 @@ async def configure_wiki(
     _: str = Depends(verify_token),
 ):
     access(request, human_only=True)
+    effects = await _wiki_effects(request, user_id)
     if (
         session_manager.db is None
         or await session_manager.db.get_agent_identity(body.curator_agent_id, user_id) is None
     ):
         raise HTTPException(404, "Curator agent not found")
     roots = await session_manager._owner_extra_roots(user_id)
-    root = confine(body.root, user_id=user_id, extra_roots=roots)
+
+    def configure():
+        root = confine(body.root, user_id=user_id, extra_roots=roots)
+        return registry.configure(user_id, Path(root), body.curator_agent_id, body.app_id,
+                                  authorize=effects.caller.require_access)
+
+    async def commit():
+        return await effects.run_sync(configure)
+
     if body.app_id:
+        from ..applications import ApplicationError
+        from .applications import _get_manager
+
+        manager = _get_manager()
         application = await session_manager.db.get_application(body.app_id, user_id)
         if application is None:
             raise WikiError("Application not found", 404)
-    import anyio
-
-    return await anyio.to_thread.run_sync(
-        lambda: registry.configure(
-            user_id, Path(root), body.curator_agent_id, body.app_id
-        )
-    )
+        try:
+            return await manager.run_effect(body.app_id, user_id, commit)
+        except ApplicationError as error:
+            raise WikiError(error.message, error.status_code) from error
+    return await commit()
 
 
 @router.get("/config")
@@ -544,14 +568,7 @@ def image(
     access(request)
     store = registry.store(user_id)
     target = store.path(path)
-    formats = {
-        ".png": "image/png",
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".webp": "image/webp",
-        ".gif": "image/gif",
-    }
-    mime = formats.get(target.suffix.lower())
+    mime = IMAGE_MEDIA_TYPES.get(target.suffix.lower())
     if mime is None:
         raise WikiError(
             "Inspect associated PNG/JPEG/WebP/GIF images; PDF content is excluded", 422
@@ -563,8 +580,7 @@ def image(
             raise WikiError("Image not found", 404)
         limit = 10 * 1024 * 1024
         try:
-            with target.open("rb") as source:
-                check_public_file(target, source.fileno())
+            with open_wiki_file(target) as (source, _info):
                 content = source.read(limit + 1)
         except OSError as error:
             raise WikiError("Image not found", 404) from error
@@ -585,35 +601,28 @@ def _wiki_caller(request: Request) -> WikiCaller:
     return captured if captured is not None else WikiCaller(_mcp_scope(request), tool=getattr(request.state, "wiki_tool", None))
 
 
-def _wiki_effects(request: Request, user_id: str | None) -> WikiEffects:
+async def _wiki_effects(request: Request, user_id: str | None, applications=None) -> WikiEffects:
+    from ..applications import is_app_scope_token
+    from ..deps import get_user_manager, presented_token
+    from ..users import token_digest
+
     captured = getattr(request.state, "wiki_effects", None)
-    return captured if captured is not None else WikiEffects(user_id, _wiki_caller(request))
-
-
-def _wiki_write_check(request: Request, user_id: str | None, caller: WikiCaller) -> Callable[[], None]:
-    loop = asyncio.get_running_loop()
-
-    async def verify_access():
-        if caller.app_id is not None:
-            from .applications import _application_for_request
-
-            application = await _application_for_request(request, caller.app_id)
-            allowed = application["user_id"] == user_id
-        elif caller.scope is not None:
-            allowed = caller.scope.user_id == user_id
-        else:
-            from ..deps import scope_user_id_for
-            from .applications import _presented_token
-
-            allowed, owner = await scope_user_id_for(_presented_token(request))
-            allowed = allowed and owner == user_id
-        if not allowed or caller.scope is not None and not await scope_is_authorized(caller.scope):
-            raise WikiError("The original Wiki credential is no longer authorized", 403)
-
-    def check():
-        asyncio.run_coroutine_threadsafe(verify_access(), loop).result()
-
-    return check
+    if captured is not None:
+        captured.caller.require_access()
+        return captured
+    caller = _wiki_caller(request)
+    token = presented_token(request)
+    scoped = request.headers.get("x-octopus-app-token") or token
+    app_token = caller.app_id is not None and is_app_scope_token(caller.app_id, scoped)
+    original_task = tasks.require(caller.scope) if caller.scope is not None else None
+    if caller.scope is not None:
+        if caller.scope.user_id != user_id or not await scope_is_authorized(caller.scope):
+            raise WikiError("The original Wiki caller is no longer authorized", 403)
+    digest = None if app_token or caller.scope is not None else token_digest(token)
+    account = request.state.app_owner_access if app_token else await get_user_manager().db.capture_account_access(user_id, digest)
+    if account is None:
+        raise WikiError("The original Wiki credential is no longer authorized", 403)
+    return WikiEffects(user_id, replace(caller, account=account, original_task=original_task), applications)
 
 
 @router.put("/document")
@@ -626,10 +635,9 @@ async def edit_document(
     access(request, human_only=True)
     from ..wiki.content_mutations import edit
 
-    effects = _wiki_effects(request, user_id)
+    effects = await _wiki_effects(request, user_id)
     return await effects.run_sync(edit, user_id, path=body.path, content=body.content, expected_revision=body.expected_revision,
-                                  reason=body.reason, caller=effects.caller,
-                                  check_access=_wiki_write_check(request, user_id, effects.caller))
+                                  reason=body.reason, caller=effects.caller)
 
 
 @router.get("/history")
@@ -663,7 +671,7 @@ async def restore(
     access(request, human_only=True)
     from ..wiki.content_mutations import restore
 
-    effects = _wiki_effects(request, user_id)
+    effects = await _wiki_effects(request, user_id)
     return await effects.run_sync(restore, user_id, change_id=body.change_id, expected_revision=body.expected_revision,
                                   side=body.side, caller=effects.caller)
 
@@ -700,7 +708,7 @@ async def restore_snapshot(
     access(request, human_only=True)
     from ..wiki.content_mutations import restore_snapshot
 
-    effects = _wiki_effects(request, user_id)
+    effects = await _wiki_effects(request, user_id)
     return await effects.run_sync(restore_snapshot, user_id, snapshot_id=body.snapshot_id, paths=body.paths,
                                   expected_revisions=body.expected_revisions, caller=effects.caller)
 
@@ -724,7 +732,7 @@ async def publish(
 ):
     from ..wiki.content_mutations import publish
 
-    effects = _wiki_effects(request, user_id)
+    effects = await _wiki_effects(request, user_id)
     return await effects.run_sync(publish, user_id, caller=effects.caller, **body.model_dump())
 
 
@@ -751,7 +759,7 @@ def get_blocks(
 async def revise_document(body: Revision, request: Request, user_id: ScopeUser = None, _: str = Depends(wiki_tool("revise"))):
     from ..wiki.content_mutations import revise
 
-    effects = _wiki_effects(request, user_id)
+    effects = await _wiki_effects(request, user_id)
     return await effects.run_sync(revise, user_id, body, caller=effects.caller)
 
 
@@ -788,9 +796,8 @@ async def organize(
 ):
     from ..wiki.content_mutations import organize
 
-    effects = _wiki_effects(request, user_id)
-    return await effects.run_sync(organize, user_id, caller=effects.caller,
-                                  check_access=_wiki_write_check(request, user_id, effects.caller), **body.model_dump())
+    effects = await _wiki_effects(request, user_id)
+    return await effects.run_sync(organize, user_id, caller=effects.caller, **body.model_dump())
 
 
 class Restructure(BaseModel):
@@ -814,7 +821,7 @@ async def restructure(
 ):
     from ..wiki.content_mutations import restructure
 
-    effects = _wiki_effects(request, user_id)
+    effects = await _wiki_effects(request, user_id)
     return await effects.run_sync(restructure, user_id, caller=effects.caller, **body.model_dump())
 
 
@@ -842,7 +849,7 @@ async def maintain(
 ):
     from ..wiki.maintenance_admission import submit
 
-    effects = _wiki_effects(request, user_id)
+    effects = await _wiki_effects(request, user_id)
     return await effects.run_sync(
         submit, user_id,
         body.idempotency_key,
@@ -864,7 +871,7 @@ async def maintain(
 async def maintain_batch(body: MaintenanceBatchRequest, request: Request, user_id: ScopeUser = None, _: str = Depends(wiki_tool("maintain_batch"))):
     from ..wiki.maintenance_admission import submit_batch
 
-    effects = _wiki_effects(request, user_id)
+    effects = await _wiki_effects(request, user_id)
     return await effects.run_sync(submit_batch, user_id, body.selection_id, body.ordinals, caller=effects.caller)
 
 
@@ -883,7 +890,7 @@ async def curate(
     access(request, human_only=True)
     from ..wiki.maintenance_admission import curate
 
-    effects = _wiki_effects(request, user_id)
+    effects = await _wiki_effects(request, user_id)
     return await effects.run_sync(curate, user_id, body.idempotency_key, body.scope, caller=effects.caller)
 
 
@@ -959,7 +966,7 @@ async def cancel_job(
     from ..wiki.job_controls import control
 
     return await control(user_id, job_id, "cancel", body.model_dump() if body else {},
-                         effects=_wiki_effects(request, user_id))
+                         effects=await _wiki_effects(request, user_id))
 
 
 @router.post("/jobs/{job_id}/retry")
@@ -974,7 +981,7 @@ async def retry_job(
     from ..wiki.job_controls import control
 
     return await control(user_id, job_id, "retry", body.model_dump() if body else {}, manager=session_mgr,
-                         effects=_wiki_effects(request, user_id))
+                         effects=await _wiki_effects(request, user_id))
 
 
 @router.post("/jobs/{job_id}/verify")
@@ -986,7 +993,7 @@ async def verify_job(
     from ..wiki.job_controls import control
 
     return await control(user_id, job_id, "verify", body.model_dump(),
-                         effects=_wiki_effects(request, user_id))
+                         effects=await _wiki_effects(request, user_id))
 
 
 @router.post("/jobs/{job_id}/readmit")
@@ -1002,7 +1009,7 @@ async def readmit_job(
     from ..wiki.job_controls import control
 
     return await control(user_id, job_id, "readmit", body.model_dump(), manager=session_mgr,
-                         effects=_wiki_effects(request, user_id))
+                         effects=await _wiki_effects(request, user_id))
 
 
 def _app_operations() -> Iterator[tuple[str, list[str], APIRoute]]:

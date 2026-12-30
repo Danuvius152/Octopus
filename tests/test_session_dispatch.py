@@ -10,6 +10,7 @@ import pytest
 from fastapi import FastAPI
 
 from server import monitor
+from server.agent_manager import AgentManager
 from server.database import Database
 from server.deps import get_session_manager
 from server.harness import HarnessEvent
@@ -219,6 +220,83 @@ async def test_owner_loss_counts_final_terminal_evidence_once(dispatch, outcomes
         assert observed.completed_at == previous.timestamp() and observed.backend is None and observed.duration_ms is None
     if proof == "original":
         assert observed.duration_ms is not None and observed.backend == session.backend
+
+
+@pytest.mark.parametrize("failed", [False, True])
+async def test_released_account_slot_progresses_all_queued_sessions(dispatch, monkeypatch, failed):
+    from server.config import settings
+    from tests.session_runtime import fail_destination_owner
+
+    manager, active, started, holds = dispatch
+    monkeypatch.setattr(settings, "max_concurrent_turns_per_user", 1)
+    waiting = [await manager.create_session(active.agent_id, f"waiter-{i}") for i in range(3)]
+    await manager.start_message(active.id, "first")
+    assert await asyncio.wait_for(started.get(), 2) == "first"
+    receipts = [await manager.start_message(s.id, s.name, source="bg") for s in waiting]
+    assert all(receipt.accepted for receipt in receipts)
+    assert started.empty()
+    if failed:
+        owner = await fail_destination_owner(manager, active, monkeypatch)
+        await owner.join_failed_cleanup()
+        assert await manager.delete_session(active.id)
+    else:
+        holds["first"].set()
+    async with asyncio.timeout(4):
+        await asyncio.gather(*(receipt.wait() for receipt in receipts))
+    assert sorted(started.get_nowait() for _ in receipts) == [s.name for s in waiting]
+    assert started.empty()
+
+
+@pytest.mark.parametrize("dispatch", [True], indirect=True)
+async def test_last_held_backend_exit_releases_slot_for_paused_priority(dispatch, monkeypatch):
+    from server.config import settings
+    from server.sessions.runtime_types import QuotaExceeded
+
+    manager, active, started, holds = dispatch
+    monkeypatch.setattr(settings, "max_concurrent_turns_per_user", 1)
+    monkeypatch.setattr("server.sessions.processes._HELD_PROCESS_IDLE_SECONDS", 0)
+    paused = await manager.create_session(active.agent_id, "Paused")
+    warm = await manager.start_message(active.id, "warm")
+    assert await asyncio.wait_for(started.get(), 2) == "warm"
+    await asyncio.wait_for(warm.wait(), 2)
+    await manager.await_session_execution(active.id, timeout=2)
+    await manager.interrupt(paused.id)
+    blocked = await manager.start_message(paused.id, "ordinary", source="bg")
+    current = await manager.start_message(paused.id, "correction held")
+    assert await asyncio.wait_for(started.get(), 2) == "correction held"
+    priority = await manager.start_message(paused.id, "priority")
+    waiting = asyncio.Event()
+    check = manager._check_turn_quota
+
+    def observe_quota(session):
+        try:
+            check(session)
+        except QuotaExceeded:
+            if session is paused:
+                waiting.set()
+            raise
+
+    monkeypatch.setattr(manager, "_check_turn_quota", observe_quota)
+    holds["stop"].clear()
+    reaper = asyncio.create_task(manager.reap_held_processes())
+    try:
+        await asyncio.wait_for(holds["stop entered"].wait(), 2)
+        assert holds["stop calls"] == ["warm"]
+        holds["correction held"].set()
+        await asyncio.wait_for(current.wait(), 2)
+        await asyncio.wait_for(waiting.wait(), 2)
+        assert manager.session_is_executing(active) and not manager.session_is_executing(paused)
+        assert manager.dispatch_health().waiting == 1
+        assert started.empty()
+    finally:
+        holds["stop"].set()
+        await asyncio.wait_for(reaper, 2)
+    assert await asyncio.wait_for(started.get(), 2) == "priority"
+    assert (await asyncio.wait_for(priority.wait(), 2)).outcome.status == "success"
+    snapshot = manager.dispatch_snapshot(paused.id)
+    assert snapshot["paused"] and [item["request_id"] for item in snapshot["items"]] == [blocked.request_id]
+    assert await manager.cancel_request(paused.id, blocked.request_id)
+    await manager.drain_turns()
 
 
 async def test_dispatch_health_counts_messages_and_blocked_sessions_separately(dispatch, monkeypatch):
@@ -963,6 +1041,57 @@ async def test_withdrawn_queued_receipt_has_no_model_outcome(dispatch, outcomes)
     assert completion.outcome is None
     observed, = outcomes
     assert observed.outcome == "not_executed" and observed.backend is None and observed.time_basis == "observed"
+
+
+@pytest.mark.parametrize("refuse", [False, True])
+async def test_archive_stops_claim_during_load_and_wakes_only_after_refusal(dispatch, monkeypatch, refuse):
+    manager, original, started, _ = dispatch
+    db = manager.input_database()
+    agent = await AgentManager(db).create_agent(name="Queued", user_id=original.user_id)
+    session = await manager.create_session(agent["id"])
+    await manager.interrupt(session.id)
+    receipt = await manager.start_message(session.id, "queued", source="bg")
+    loading, release, checking, proceed = (asyncio.Event() for _ in range(4))
+    read = db.get_submission_for_request
+
+    async def hold_input(sid, request_id):
+        row = await read(sid, request_id)
+        if request_id == receipt.request_id:
+            loading.set()
+            await release.wait()
+        return row
+
+    async def hold_check(sid):
+        if session.id == sid and not checking.is_set():
+            checking.set()
+            await proceed.wait()
+            return refuse
+        return False
+
+    monkeypatch.setattr(db, "get_submission_for_request", hold_input)
+    monkeypatch.setattr(db, "blocked_writer", hold_check)
+    await manager.resume_dispatch(session.id)
+    await asyncio.wait_for(loading.wait(), 2)
+    closing = asyncio.create_task(manager.archive_agent(agent["id"]))
+    try:
+        await asyncio.wait_for(checking.wait(), 2)
+        release.set()
+        await asyncio.wait_for(manager.resume_dispatch(session.id), 2)
+        state = manager.dispatch_snapshot(session.id)
+        assert state["active_request_id"] is None
+        assert [item["request_id"] for item in state["items"]] == [receipt.request_id]
+    finally:
+        proceed.set()
+        release.set()
+        await asyncio.gather(closing, return_exceptions=True)
+    if refuse:
+        with pytest.raises(ValueError):
+            closing.result()
+        assert await asyncio.wait_for(started.get(), 2) == "queued"
+        assert (await receipt.wait()).outcome.status == "success"
+    else:
+        assert closing.result()["archived"]
+        assert started.empty() and (await receipt.wait()).outcome is None
 
 
 async def test_cancel_request_withdraws_input_while_owner_loads_it(dispatch, monkeypatch):

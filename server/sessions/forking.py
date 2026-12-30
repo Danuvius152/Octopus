@@ -8,26 +8,33 @@ import os
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, nullcontext
-from dataclasses import asdict, replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .. import fork_helpers
 from ..aio import complete_cleanup
+from ..application_resources import BuildDirectory, BuildRefused, data_dir_for
 from ..attachments import AttachmentError
 from ..attachments import get_path as get_attachment_path
 from ..credential_bindings import CredentialBindingError
-from ..db.applications import ApplicationDeleting
+from ..db.applications import (
+    ApplicationDeleting,
+    require_application_writable,
+    writer_application,
+    writer_role,
+)
 from ..db.base import DatabaseBusy
-from ..db.sessions import DuplicateMessageSequences
+from ..db.forks import RevertState, RewindBinding
+from ..db.sessions import DuplicateMessageSequences, live_fork_metadata
 from ..fork_git import (
     GitRetirementCancelled,
     GitRetirementPending,
     StashObservation,
     WorktreeChanged,
     git_scope,
-    matches_worktree,
     require_rewind_worktree,
     worktree_blocked,
     worktree_for,
@@ -72,6 +79,53 @@ def _duplicate_transcript_error() -> ForkError:
     )
 
 
+def _require_app_directory(directory: BuildDirectory, working_dir: str) -> None:
+    try:
+        directory.require_current(working_dir)
+    except BuildRefused as error:
+        raise WorktreeChanged(str(error)) from error
+
+
+@dataclass(frozen=True)
+class _RewindApplication:
+    app_id: str
+    address: str
+    data_chat: bool
+
+    def directory(self) -> BuildDirectory:
+        try:
+            return BuildDirectory(self.address, os.stat(self.address))
+        except OSError as error:
+            raise WorktreeChanged("The original application directory is unavailable") from error
+
+
+async def _rewind_application(db: Database, session_id: str, *, writing: bool) -> _RewindApplication | None:
+    """Resolve the original App role independently of the enclosing Git root."""
+    async with db.transaction(write=False) as tx:
+        if writing:
+            await require_application_writable(tx, session_id)
+        owner = await writer_application(tx, session_id)
+        if owner is None:
+            return None
+        app_id, app_dir = owner
+        data_chat = await writer_role(tx, session_id, app_id) == "data"
+    return _RewindApplication(app_id, data_dir_for(app_dir) if data_chat else app_dir, data_chat)
+
+
+async def _recover_revert_directory(
+    db: Database, original: RevertState,
+) -> BuildDirectory | None:
+    app = await _rewind_application(db, original.id, writing=False)
+    if app is None:
+        if original.app_id is None:
+            return None
+        raise WorktreeChanged("The original application is no longer available")
+    if app.app_id != original.app_id or original.app_role != ("data" if app.data_chat else "code"):
+        raise WorktreeChanged("The original application binding changed")
+    directory = app.directory()
+    return directory
+
+
 class ForkingMixin(SessionManagerBase):
 
     async def _validate_fork_replay(self, candidate: Session, messages: list[MessageContent]) -> None:
@@ -109,7 +163,9 @@ class ForkingMixin(SessionManagerBase):
             serialized = json.dumps(metadata)
             identity = artifact.get("thread_id") if artifact["phase"] == "created" else None
             await self.db.update_session_field(fork.id, fork_metadata=serialized, claude_session_id=identity)
-            fork.fork_metadata, fork.claude_session_id = serialized, identity
+            if fork is not owner.session:
+                # Only an unpublished copy candidate needs a cleanup hint.
+                fork.fork_metadata, fork.claude_session_id = serialized, identity
 
         @asynccontextmanager
         async def manage(backend: HarnessRun) -> AsyncIterator[None]:
@@ -144,6 +200,8 @@ class ForkingMixin(SessionManagerBase):
             delete the row + copied messages.
           - 'reverting': retain the history until evidence covers the original
             Git writer, then finalize without repeating the file effects.
+            A pending publication can only be compensated. Refusal is final
+            even if the original directory becomes available again.
         Idempotent — safe on every boot."""
         if self.db is None:
             return
@@ -188,7 +246,8 @@ class ForkingMixin(SessionManagerBase):
                     if artifact is not None:
                         recovery = Session(id=fork_id, name="Incomplete fork cleanup", working_dir=row["working_dir"],
                             backend=row["backend"], user_id=row["user_id"], agent_id=row["agent_id"],
-                            origin="fork", fork_status="initializing")
+                            origin="fork", fork_status="initializing", fork_metadata=saved_metadata,
+                            claude_session_id=row["resume_id"])
                         recovery_owner = self._session_owner(recovery)
                         hooks = self._fork_hooks(recovery_owner, recovery, metadata)
                     await harness.cleanup_incomplete_fork_artifacts(
@@ -196,7 +255,7 @@ class ForkingMixin(SessionManagerBase):
                         credential=cred, artifact=artifact, hooks=hooks,
                     )
                     remove_copy(row["working_dir"], row["user_id"], fork_id, metadata)
-                    await self.db.delete_session(fork_id)
+                    await self.db.delete_session(fork_id, initializing_fork=True)
                 except Exception:
                     logger.exception(
                         "fork %s: cleanup failed; leaving "
@@ -208,40 +267,47 @@ class ForkingMixin(SessionManagerBase):
                     if recovery is not None:
                         self._session_removed(recovery)
                 logger.info("fork %s: purged incomplete (initializing) saga", fork_id)
-            elif status == "reverting":
-                try:
-                    metadata = json.loads(row["fork_metadata"] or "{}")
-                except json.JSONDecodeError:
-                    metadata = {}
+            elif status != "refused":
+                original = RevertState.from_row(row)
+                if status == "pending":
+                    assert original.fork_revert_record is not None
+                    await self._retry_rewind_restore(partial(
+                        self.db.retain_fork_revert, original, original.fork_revert_record,
+                    ))
+                    continue
                 scope = self._git_writer_scope
-                retired = isinstance(metadata, dict) and (
-                    metadata.get("revert_git_retired") is True
-                    or (scope is not None and scope.covers_previous(metadata.get("revert_writer")))
-                )
-                if not retired:
+                if status != "retired" and (scope is None or not scope.covers_previous({
+                    "installation": original.revert_installation, "invocation": original.revert_invocation,
+                })):
                     self.sessions.pop(fork_id, None)
                     continue
-                try:
-                    record = json.loads(row["fork_revert_record"] or "{}")
-                except json.JSONDecodeError:
-                    record = {}
+                metadata = json.loads(original.fork_metadata or "{}")
+                record = json.loads(original.fork_revert_record or "{}")
                 self._record_interrupted_revert(fork_id, record)
                 result, details = self._revert_fields(
-                    row["forked_from_session_id"], (row["fork_after_seq"] or 0) + 1, metadata, record,
+                    original.forked_from_session_id, original.fork_after_seq + 1, metadata, record,
                 )
-                saved_identity = metadata.get("rewind_worktree_id")
-
-                def require_directory(identity=saved_identity, working_dir=row["working_dir"]) -> None:
-                    if not matches_worktree(working_dir, identity):
-                        raise WorktreeChanged("The reserved Git worktree moved or was replaced")
-
+                pending = None
                 try:
-                    await self.db.finish_fork_revert(fork_id, result, details, require_current_directory=require_directory)
-                    require_directory()
+                    directory = await self._retry_rewind_restore(partial(
+                        _recover_revert_directory, self.db, original,
+                    ))
+
+                    def require_directory(state=original, app=directory) -> None:
+                        if app is not None:
+                            _require_app_directory(app, state.working_dir)
+                        require_rewind_worktree(state.working_dir, state.binding)
+
+                    pending = await self._retry_rewind_restore(partial(
+                        self.db.finish_fork_revert, original, result, require_current_directory=require_directory,
+                    ))
+                    admission = await self._retry_rewind_restore(partial(
+                        self.db.admit_fork_revert, pending, require_directory,
+                    ))
                 except WorktreeChanged:
-                    metadata["revert_git_retired"] = True
-                    await self.db.update_session_field(fork_id, fork_status="reverting",
-                                                       fork_revert_record=result, fork_metadata=json.dumps(metadata))
+                    await self._retry_rewind_restore(partial(self.db.retain_fork_revert, pending or original, result))
+                else:
+                    await self._retry_rewind_restore(partial(self.db.publish_fork_revert, admission, details))
 
     @staticmethod
     def _record_interrupted_revert(fork_id: str, record: dict[str, Any]) -> None:
@@ -261,9 +327,6 @@ class ForkingMixin(SessionManagerBase):
         parent_label: str, message_number: int, metadata: dict[str, Any], record: dict[str, Any],
     ) -> tuple[str, str]:
         metadata = metadata.copy()
-        metadata.pop("revert_worktree", None)
-        metadata.pop("revert_writer", None)
-        metadata.pop("revert_git_retired", None)
         metadata["first_turn_note"] = fork_helpers.render_first_turn_note(
             parent_label=parent_label, n=message_number,
             summary=metadata.get("side_effect_summary", {}), revert_record=record,
@@ -278,7 +341,7 @@ class ForkingMixin(SessionManagerBase):
         )
 
     async def _install_reverted_fork(
-        self, db: Database, fork: Session, *, parent_label: str, message_number: int,
+        self, db: Database, fork: Session, original: RevertState, *, parent_label: str, message_number: int,
         metadata: dict[str, Any], record: dict[str, Any], worktree: Worktree, interrupted: bool = False,
     ) -> bool:
         result, details = self._revert_fields(parent_label, message_number, metadata, record)
@@ -286,28 +349,22 @@ class ForkingMixin(SessionManagerBase):
         def require_directory() -> None:
             worktree.require_current(fork.working_dir)
 
+        pending_details = admission = None
         while True:
             try:
                 async with self._agent_lifecycle_lock if interrupted else nullcontext(), db.configuration_lock:
                     admit = not interrupted or (
                         not self._admission_closed and fork.agent_id not in self._closed_agents
                     )
-                    try:
-                        disposition = await db.finish_fork_revert(
-                            fork.id, result, details, require_current_directory=require_directory,
+                    if pending_details is None:
+                        pending_details = await db.finish_fork_revert(
+                            original, result, require_current_directory=require_directory,
                         )
-                        require_directory()
-                    except WorktreeChanged:
-                        # Exit is proved, but this candidate cannot use today's
-                        # path. Retain the file result without fencing the tree.
-                        metadata["revert_git_retired"] = True
-                        await db.update_session_field(fork.id, fork_status="reverting",
-                                                      fork_revert_record=result, fork_metadata=json.dumps(metadata))
-                        if interrupted:
-                            return False
-                        raise
-                    if disposition is None:
-                        raise RuntimeError(f"Fork {fork.id} no longer has its original reverting state")
+                    if admission is None:
+                        admission = await db.admit_fork_revert(
+                            pending_details, require_directory,
+                        )
+                    disposition = await db.publish_fork_revert(admission, details)
                     archived, application_deleting, fork.credential_id, fork.configuration_version = disposition
                     fork.fork_revert_record = result
                     fork.fork_metadata = details
@@ -317,13 +374,18 @@ class ForkingMixin(SessionManagerBase):
                         self.sessions[fork.id] = fork
                         self._session_owner(fork)
                     return not archived
+            except WorktreeChanged:
+                await self._retry_rewind_restore(partial(db.retain_fork_revert, pending_details or original, result))
+                if interrupted:
+                    return False
+                raise
             except DatabaseBusy:
                 # BEGIN never acquired the write. Keep the original result
                 # and retry only this commit, without replaying any Git work.
                 await asyncio.sleep(0.05)
 
     async def _finish_interrupted_revert(
-        self, db: Database, fork: Session, worktree: Worktree, *,
+        self, db: Database, fork: Session, worktree: Worktree, original: RevertState, *,
         execution: asyncio.Task[GitResult] | None, timed_out: bool, file_operation: bool,
         stash: StashObservation | None,
         parent_label: str, message_number: int, metadata: dict[str, Any], record: dict[str, Any],
@@ -339,7 +401,9 @@ class ForkingMixin(SessionManagerBase):
             if file_operation and not partial.get("ran"):
                 partial.pop("ran", None)
             try:
-                await db.update_session_field(fork.id, fork_revert_record=json.dumps(partial))
+                saved = json.dumps(partial)
+                original = await db.observe_fork_revert(original, saved)
+                fork.fork_revert_record = saved
             except DatabaseBusy:
                 # Optional partial observation. The original owner still holds
                 # the record for the required terminal commit.
@@ -353,7 +417,7 @@ class ForkingMixin(SessionManagerBase):
             self._record_interrupted_revert(fork.id, record)
             async with worktree_lock(worktree):
                 await self._install_reverted_fork(
-                    db, fork, parent_label=parent_label, message_number=message_number, metadata=metadata, record=record,
+                    db, fork, original, parent_label=parent_label, message_number=message_number, metadata=metadata, record=record,
                     worktree=worktree, interrupted=True,
                 )
         finally:
@@ -382,7 +446,7 @@ class ForkingMixin(SessionManagerBase):
 
         async def rewind() -> Session:
             worktree = worktree_for(parent.working_dir)
-            require_rewind_worktree(parent.working_dir, parent.fork_metadata, worktree=worktree)
+            require_rewind_worktree(parent.working_dir, parent.rewind_binding, worktree=worktree)
             with ExitStack() as relationship:
                 async with worktree_lock(worktree):
                     if await worktree_blocked(self.input_database(), worktree):
@@ -486,21 +550,38 @@ class ForkingMixin(SessionManagerBase):
         rewind_holder: Any = None
         fork_id = uuid.uuid4().hex[:12]
         try:
-            if revert_files and self._application_manager is not None:
+            assert self.db is not None  # The reservation retains its database binding.
+            try:
+                app = await _rewind_application(self.db, parent.id, writing=revert_files)
+            except ApplicationDeleting as error:
+                raise ForkError(str(error), reason="application_busy", status_code=409) from error
+            if revert_files and app is not None:
                 from ..app_backends import BackendPauseError
                 from ..applications import ApplicationError
 
-                rewind_app_id = await self._application_manager.resolve_writable_app_id(parent)
-                if rewind_app_id is not None:
+                if app.data_chat or self._application_manager is None:
+                    try:
+                        directory = app.directory()
+                        _require_app_directory(directory, source.working_dir)
+                    except WorktreeChanged as error:
+                        raise ForkError(str(error), reason="application_busy", status_code=409) from error
+                else:
                     try:
                         rewind_holder = await self._application_manager.acquire_rewind_write_lease(
-                            rewind_app_id, source.working_dir, parent,
+                            app.app_id, source.working_dir, parent,
                         )
                     except ApplicationError as error:
                         raise ForkError(str(error), reason="application_busy", status_code=error.status_code) from error
                     except BackendPauseError as error:
                         raise ForkError(str(error), reason="backend_pause_failed", status_code=409) from error
-            assert self.db is not None  # The reservation retains its database binding.
+                    directory = rewind_holder.rewind_directory
+                    assert directory is not None
+
+                # Only code writers need a pause. Both roles must retain
+                # their registered address through every Git effect.
+                worktree = replace(worktree, require_binding=partial(
+                    _require_app_directory, directory, source.working_dir,
+                ))
             summary = await fork_helpers.classify_side_effects(self.db, parent_id, M, backend=source.backend)
             metadata: dict[str, Any] = {
                 "prefilled_prompt": prefilled_prompt,
@@ -509,8 +590,7 @@ class ForkingMixin(SessionManagerBase):
                 "first_turn_note": fork_helpers.render_first_turn_note(
                     parent_label=source.name, n=M, summary=summary),
             }
-            if worktree.identity is not None:
-                metadata["rewind_worktree_id"] = worktree.identity
+            role = ("data" if app.data_chat else "code") if app else None
             unverified = await verify_reserved_acp_history(self, owner, source, fork_after_seq)
             snapshot = await self.db.snapshot_fork_messages(parent_id, fork_after_seq)
             copied = [MessageContent(**row) for row in snapshot.messages]
@@ -545,7 +625,8 @@ class ForkingMixin(SessionManagerBase):
                 credential_id=source.credential_id,
                 resume_id=None,
                 fork_after_seq=fork_after_seq,
-                message_snapshot=snapshot,
+                message_snapshot=snapshot, rewind_identity=worktree.identity,
+                expected_app_id=app.app_id if app else None, app_role=role,
             )
             fork = Session(
                 id=fork_id,
@@ -565,6 +646,7 @@ class ForkingMixin(SessionManagerBase):
                 forked_from_session_id=parent_id,
                 fork_after_seq=fork_after_seq,
                 fork_status="initializing",
+                rewind_binding=RewindBinding(worktree.identity, None) if worktree.identity else None,
             )
             # Copied M messages (seq 0..M-1); next assigned seq is M.
             fork.restore_message_state(len(copied), M, 0)
@@ -576,16 +658,30 @@ class ForkingMixin(SessionManagerBase):
                 fork_id, fork_metadata=fork.fork_metadata, fork_needs_replay=True
             )
             if revert_files:
-                fork.fork_status = "reverting"
-                metadata["revert_worktree"] = str(worktree.path)
-                if self._git_writer_scope is not None:
-                    metadata["revert_writer"] = asdict(self._git_writer_scope)
-                fork.fork_metadata = json.dumps(metadata)
+                scope = self._git_writer_scope
+                app_identity = (directory.identity.st_dev, directory.identity.st_ino) if app is not None else None
+                original = RevertState(
+                    id=fork_id, user_id=fork.user_id, agent_id=fork.agent_id, backend=fork.backend,
+                    working_dir=fork.working_dir, forked_from_session_id=parent_id, fork_after_seq=fork_after_seq,
+                    app_id=app_id, app_role=role, fork_status="initializing", fork_metadata=fork.fork_metadata,
+                    fork_revert_record=None, rewind_device=worktree.identity[0] if worktree.identity else None,
+                    rewind_inode=worktree.identity[1] if worktree.identity else None,
+                )
+
+                async def begin_revert(db: Database) -> None:
+                    # Keep the committed identity even when complete_cleanup propagates cancellation.
+                    nonlocal original
+                    original = await db.begin_fork_revert(
+                        original, root=str(worktree.path), app_identity=app_identity,
+                        installation=scope.installation if scope else None, invocation=scope.invocation if scope else None,
+                        require_current_directory=lambda: worktree.require_current(fork.working_dir),
+                    )
+                    fork.rewind_binding = original.binding
+                    fork.fork_status = "reverting"
+
                 progress: dict[str, Any] = {"ran": False}
                 try:
-                    await complete_cleanup(self.db.update_session_field(
-                        fork_id, fork_status="reverting", fork_metadata=fork.fork_metadata,
-                    ))
+                    await complete_cleanup(begin_revert(self.db))
                     with git_scope(worktree, self.db, parent.id):
                         record = await fork_helpers.safe_revert_files(
                             source.working_dir, summary["agent_touched_paths"], target.get("git_head"),
@@ -598,7 +694,7 @@ class ForkingMixin(SessionManagerBase):
                     rewind_holder = None
                     self._own_task(asyncio.create_task(
                         self._finish_interrupted_revert(
-                            self.db, fork, worktree, execution=pending.execution if pending else None,
+                            self.db, fork, worktree, original, execution=pending.execution if pending else None,
                             timed_out=pending.timed_out if pending else False,
                             file_operation=pending.file_operation if pending else False,
                             stash=pending.stash if pending else None,
@@ -611,7 +707,7 @@ class ForkingMixin(SessionManagerBase):
                         raise self._retirement_pending() from error
                     raise
                 if not await complete_cleanup(self._install_reverted_fork(
-                    self.db, fork, parent_label=source.name, message_number=M, metadata=metadata, record=record,
+                    self.db, fork, original, parent_label=source.name, message_number=M, metadata=metadata, record=record,
                     worktree=worktree,
                 )):
                     raise ForkError("The fork was archived during file revert", reason="fork_archived", status_code=409)
@@ -622,18 +718,20 @@ class ForkingMixin(SessionManagerBase):
                     def require_directory() -> None:
                         worktree.require_current(source.working_dir)
 
+                    promoted = False
                     try:
                         if await worktree_blocked(db, worktree):
                             raise self._retirement_pending()
                         async with db.configuration_lock:
                             binding = await db.finish_rewind_fork(fork_id, require_current_directory=require_directory)
+                            promoted = True
                             require_directory()
                             fork.credential_id, fork.configuration_version = binding
                             fork.fork_status = "ready"
                             self.sessions[fork_id] = fork
                             self._session_owner(fork)
                     except (WorktreeChanged, ForkError):
-                        await db.delete_session(fork_id)
+                        await db.delete_session(fork_id, initializing_fork=not promoted)
                         raise
 
                 await complete_cleanup(admit_rewind())
@@ -645,10 +743,12 @@ class ForkingMixin(SessionManagerBase):
 
             return parent, fork
         finally:
-            if rewind_holder is not None and self._application_manager is not None:
-                await complete_cleanup(self._application_manager.release_write_holder(rewind_holder))
-            if reservation_held and self.sessions.get(parent.id) is parent:
-                await self._release_session_reservation(owner, ReserveFork(False))
+            try:
+                if rewind_holder is not None and self._application_manager is not None:
+                    await complete_cleanup(self._application_manager.release_write_holder(rewind_holder))
+            finally:
+                if reservation_held and self.sessions.get(parent.id) is parent:
+                    await complete_cleanup(self._release_session_reservation(owner, ReserveFork(False)))
 
     @staticmethod
     def _fork_copy_dest(src_working_dir: str, fork_id: str, user_id: str | None) -> str:
@@ -837,14 +937,14 @@ class ForkingMixin(SessionManagerBase):
             except OSError as error:
                 if isinstance(error, CopyDestinationExists):
                     # Exclusive installation found an existing entry.
-                    await self.db.delete_session(fork_id)
+                    await self.db.delete_session(fork_id, initializing_fork=True)
                 else:
                     try:
                         remove_copy(dest, parent.user_id, fork_id, fork_meta_dict)
                     except (OSError, ForkDirectoryError):
                         logger.exception("fork %s: allocation outcome retained for recovery", fork_id)
                     else:
-                        await self.db.delete_session(fork_id)
+                        await self.db.delete_session(fork_id, initializing_fork=True)
                 raise ForkError(
                     f"Failed to allocate the working directory: {error}",
                     reason="copy_failed", status_code=500,
@@ -899,11 +999,12 @@ class ForkingMixin(SessionManagerBase):
                         # The bound cwd must still name this copy at admission.
                         owned.require_current()
                     except ForkDirectoryError:
-                        await self.db.update_session_field(fork_id, fork_status="initializing")
+                        await self.db.retract_full_copy(fork_id, fork.fork_metadata)
                         raise
                     fork.credential_id, fork.configuration_version = binding
                     fork.claude_session_id = artifact.resume_id
                     fork.fork_needs_replay = artifact.needs_replay
+                    fork.fork_metadata = live_fork_metadata(fork.fork_metadata)
                     fork.fork_status = "ready"
                     self.sessions[fork_id] = fork
                     self._session_owner(fork)
@@ -923,7 +1024,7 @@ class ForkingMixin(SessionManagerBase):
                             hooks=self._fork_hooks(owner, fork, fork_meta_dict),
                         )
                     remove_copy(dest, parent.user_id, fork_id, fork_meta_dict)
-                    await self.db.delete_session(fork_id)
+                    await self.db.delete_session(fork_id, initializing_fork=True)
                 except ForkDirectoryError:
                     logger.exception("fork %s: directory ownership could not be verified", fork_id)
                 except Exception:
@@ -947,10 +1048,7 @@ class ForkingMixin(SessionManagerBase):
             }, user_id=parent.user_id)
             # If the process exits before recording delivery, startup must
             # check the saved binding or use this fork's own admitted input.
-            before = fork.fork_metadata
-            acknowledged = await self.db.acknowledge_full_copy_delivery(fork.id)
-            if acknowledged is not None and fork.fork_metadata == before:
-                fork.fork_metadata = acknowledged
+            await self.db.acknowledge_full_copy_delivery(fork.id)
             return fork
         finally:
             directory.close()
@@ -979,7 +1077,7 @@ class ForkingMixin(SessionManagerBase):
         summary = await fork_helpers.classify_side_effects(self.db, parent_id, M, backend=parent.backend)
         try:
             worktree = worktree_for(parent.working_dir)
-            require_rewind_worktree(parent.working_dir, parent.fork_metadata, worktree=worktree)
+            require_rewind_worktree(parent.working_dir, parent.rewind_binding, worktree=worktree)
         except WorktreeChanged as error:
             raise ForkError(str(error), reason="fork_worktree_changed", status_code=409) from error
         async with worktree_lock(worktree):
@@ -1013,12 +1111,7 @@ class ForkingMixin(SessionManagerBase):
         first), including archived rows. Consume each link once even for a cycle."""
         if self.db is None:
             return []
-        parents = await self.db.fork_ancestor_links(session_id)
-        out: list[str] = []
-        while parent := parents.pop(session_id, None):
-            out.append(parent)
-            session_id = parent
-        return out
+        return [parent for parent, _ in await self.db.fork_ancestors(session_id)]
 
     async def fork_descendant_ids(self, session_id: str) -> list[str]:
         """Visit each parent's children once in breadth-first order, including archives."""
@@ -1038,8 +1131,7 @@ class ForkingMixin(SessionManagerBase):
         """Authorize only the ancestry prefix actually needed to find a file."""
         if self.db is None:
             return None
-        for ancestor_id in await self.fork_ancestor_ids(session_id):
-            owner_id = await self.db.get_session_owner(ancestor_id)
+        for ancestor_id, owner_id in await self.db.fork_ancestors(session_id):
             if owner_id is None:
                 # Deleted parents are valid dangling links, not permission to
                 # guess the owner of files beyond this point.

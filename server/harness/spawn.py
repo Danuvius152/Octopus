@@ -3,10 +3,36 @@
 import glob
 import os
 import shutil
+from collections.abc import Mapping
 from typing import Any
 
-from ..process_groups import child_environment
+from ..diagnostics import header_secrets
+from ..process_groups import (
+    AGY_TOKENS,
+    CLAUDE_TOKENS,
+    CODEX_TOKENS,
+    ChildEnvironment,
+    child_environment,
+)
 from .launch_limits import validate_launch
+
+
+def launch_environment(source: Mapping[str, str] | None) -> ChildEnvironment:
+    # A bound adapter has already discarded ambient grants and may have
+    # installed a per-session MCP bearer. Only raw environments need filtering.
+    if isinstance(source, ChildEnvironment):
+        return source
+    return child_environment(os.environ if source is None else source)
+
+
+def launch_secrets(env: Mapping[str, str]) -> tuple[str, ...]:
+    """Register only actual credential values, leaving ordinary headers readable."""
+    tokens = (*CLAUDE_TOKENS, *CODEX_TOKENS, *AGY_TOKENS)
+    return (
+        *(value for key, value in env.items() if value and key.upper() in tokens),
+        *(secret for key, headers in env.items() if key.upper() == "ANTHROPIC_CUSTOM_HEADERS"
+          for secret in header_secrets(headers)),
+    )
 
 
 def fallback_path_dirs() -> list[str]:
@@ -76,7 +102,7 @@ def prepare_spawn(
     cwd = kwargs.get("cwd")
     if create_cwd and cwd:
         os.makedirs(cwd, exist_ok=True)
-    env = child_environment(kwargs.get("env") or os.environ)
+    env = dict(launch_environment(kwargs.get("env")))
     cli_dir = os.path.dirname(argv[0]) if argv and os.path.isabs(argv[0]) else None
     env["PATH"] = augmented_path(env.get("PATH"), cli_dir)
     validate_launch(argv, env)

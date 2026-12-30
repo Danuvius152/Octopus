@@ -105,6 +105,165 @@ async def test_runtime_text_subscriber_can_stop_its_original_request(question_ho
         await manager.interrupt(session.id)
 
 
+@pytest.mark.parametrize("stage", ["registration", "selection"])
+async def test_stop_during_next_message_wiki_admission(question_host, monkeypatch, stage):
+    from server import knowledge
+    from server.wiki import tasks as wiki_tasks
+    from tests.fake_run import capture_model_runs
+
+    manager, session, *_ = question_host
+    runs = capture_model_runs(manager, monkeypatch, hold=True)
+    first = await manager.start_message(session.id, "First request")
+    async with asyncio.timeout(3):
+        while not runs:
+            await asyncio.sleep(0.01)
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    lookup, confirm = knowledge.for_entry, wiki_tasks.confirm_selection
+
+    def slow_lookup(*args, **kwargs):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(6)
+        return lookup(*args, **kwargs)
+
+    async def slow_selection(*args):
+        entered.set()
+        assert await asyncio.to_thread(release.wait, 6)
+        await confirm(*args)
+
+    if stage == "registration":
+        monkeypatch.setattr(knowledge, "for_entry", slow_lookup)
+    else:
+        monkeypatch.setattr(wiki_tasks, "confirm_selection", slow_selection)
+    work_id = f"admission-{session.id}"
+    second = asyncio.create_task(manager.start_message(
+        session.id, "Second request", request_id="second", client_request_id="next-input", work_id=work_id,
+    ))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        assert await asyncio.wait_for(manager.interrupt(session.id), 2)
+        terminal = await manager.db.get_committed_terminal(session.id, first.request_id)
+        assert terminal and terminal["status"] == "interrupted"
+        assert not second.done() and len(runs) == 1
+        if stage == "selection":
+            await asyncio.wait_for(manager.close_work(work_id), 2)
+    finally:
+        release.set()
+        receipt = await asyncio.wait_for(second, 3)
+    assert receipt.request_id == "second"
+    saved = await manager.db.get_client_submission(session.id, "next-input")
+    if stage == "selection":
+        assert receipt.disposition == "closed" and saved is None
+    else:
+        assert receipt.accepted and saved["request_id"] == "second"
+        await manager.interrupt(session.id)
+
+
+async def test_admission_preserves_first_client_identity_while_wiki_waits(question_host, monkeypatch):
+    from server import knowledge
+    from tests.fake_run import capture_model_runs
+
+    manager, session, *_ = question_host
+    capture_model_runs(manager, monkeypatch)
+    loop = asyncio.get_running_loop()
+    entered, queued, release = asyncio.Event(), asyncio.Event(), threading.Event()
+    lookup = knowledge.for_entry
+    seen = []
+
+    def hold_original(*args, **kwargs):
+        seen.append(kwargs["request_id"])
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(6)
+        return lookup(*args, **kwargs)
+
+    monkeypatch.setattr(knowledge, "for_entry", hold_original)
+    original = asyncio.create_task(manager.start_message(
+        session.id, "Same message", request_id="first", client_request_id="retry-key",
+    ))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        replay = asyncio.create_task(manager.start_message(
+            session.id, "Same message", request_id="retry", client_request_id="retry-key", before_submit=queued.set,
+        ))
+        await asyncio.wait_for(queued.wait(), 3)
+        await asyncio.wait_for(manager.interrupt(session.id), 2)
+        assert not replay.done() and seen == ["first"]
+    finally:
+        release.set()
+    accepted, duplicate = await asyncio.wait_for(asyncio.gather(original, replay), 3)
+    assert accepted.accepted and duplicate.disposition == "duplicate"
+    assert accepted.request_id == duplicate.request_id == "first"
+    assert seen == ["first"]
+    await asyncio.wait_for(accepted.wait(), 3)
+
+
+async def test_failed_owner_joins_original_wiki_admission(question_host, monkeypatch):
+    from server import knowledge
+
+    manager, session, *_ = question_host
+    owner = manager._session_owner(session)
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    lookup = knowledge.for_entry
+
+    def hold_entry(*args, **kwargs):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(6)
+        return lookup(*args, **kwargs)
+
+    async def fail_refresh(original):
+        assert original is session
+        raise RuntimeError("Context refresh failed during admission")
+
+    monkeypatch.setattr(knowledge, "for_entry", hold_entry)
+    submitted = asyncio.create_task(manager.start_message(session.id, "Pending", client_request_id="pending"))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        monkeypatch.setattr(manager, "_read_context_owned", fail_refresh)
+        owner.refresh_context()
+        with pytest.raises(SessionOwnerUnavailable):
+            await asyncio.wait_for(submitted, 2)
+        await asyncio.wait_for(owner.wait_failure_handoff(), 2)
+        assert owner.resource_cleanup is not None and not owner.resource_cleanup.done()
+        assert await manager.db.get_client_submission(session.id, "pending") is None
+    finally:
+        release.set()
+    await asyncio.wait_for(owner.join_failed_cleanup(), 3)
+
+
+async def test_stop_settles_while_wiki_mode_lookup_waits(question_host, monkeypatch):
+    from server.wiki.registry import registry
+    from server.wiki.tasks import tasks
+    from tests.fake_run import capture_model_runs
+
+    manager, session, *_ = question_host
+    runs = capture_model_runs(manager, monkeypatch)
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+    policy = tasks.entry_policy
+
+    def slow_policy(*args, **kwargs):
+        # Admission looks up the mode first. Block only the claimed input.
+        if manager.dispatch_snapshot(session.id)["active_request_id"] == kwargs.get("request_id"):
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+        return policy(*args, **kwargs)
+
+    monkeypatch.setattr(tasks, "entry_policy", slow_policy)
+    receipt = await manager.start_message(session.id, "Prepare this request")
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        assert await asyncio.wait_for(manager.interrupt(session.id), 2)
+        terminal = await manager.db.get_committed_terminal(session.id, receipt.request_id)
+        assert terminal and terminal["status"] == "interrupted"
+        assert registry.drain_blockers()
+    finally:
+        release.set()
+        await asyncio.wait_for(manager.await_session_execution(session.id), 3)
+    assert (await receipt.wait()).outcome.status == "interrupted"
+    assert not runs
+
+
 async def test_initial_stdout_is_delivered_before_a_blocked_initial_stdin_drains(
     question_host, tmp_path, monkeypatch,
 ):

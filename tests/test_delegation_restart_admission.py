@@ -11,6 +11,7 @@ import pytest
 from server.agent_manager import AgentManager
 from server.delegations import DelegationError
 from server.mcp_identity import revoke_run, verify
+from server.submission_models import SubmissionConflict
 from tests.test_delegation_restart import runtime as runtime
 from tests.test_delegation_restart import wait_finished
 from tests.test_delegation_restart_nested import gated_cli as gated_cli
@@ -52,7 +53,7 @@ async def test_reference_diagnostics_keep_one_original_delegation(runtime, monke
     assert starts.empty()
 
 
-@pytest.mark.parametrize("error_type", [ValueError, ConnectionError])
+@pytest.mark.parametrize("error_type", [ValueError, ConnectionError, SubmissionConflict])
 async def test_committed_child_admission_is_observed_without_a_memory_queue(runtime, monkeypatch, error_type):
     boot, starts = runtime
     current = await boot()
@@ -86,6 +87,84 @@ async def test_committed_child_admission_is_observed_without_a_memory_queue(runt
     reply = await manager.source_receipt("delegation", f"agent-terminal:{work_id}", session_id=parent_id)
     assert reply is not None and reply[1].accepted
     assert len(attempts) == 1 and starts.empty() and not delegations.drain_blockers()
+
+
+@pytest.mark.parametrize("follow_up", [False, True])
+@pytest.mark.parametrize("collision", ["absent", "accepted", "other-input"])
+async def test_child_conflict_reconciles_the_exact_request_once(runtime, monkeypatch, caplog, follow_up, collision):
+    from server.sessions.client_submissions import input_digest
+
+    accepted = collision == "accepted"
+    boot, starts = runtime
+    current = await boot()
+    manager, delegations = current.manager, current.delegations
+    previous = None
+    if follow_up:
+        previous = await delegations.start_delegation(parent_session_id=current.parent_id, agent_name="Worker", request="first")
+        await asyncio.wait_for(starts.get(), 3)
+        await wait_finished(manager, previous)
+        await delegations.confirm_recording()
+    submit = manager.start_message
+    attempts = []
+
+    admit = current.database.admit_client_submission
+
+    async def occupy_key(sid, client_id, digest, request_id, **kwargs):
+        if sid != current.parent_id:
+            payload = kwargs["payload"]
+            other = dict(payload["operation"], content="Another submission")
+            other_digest = input_digest({"content": other["content"], "attachment_ids": [], "wiki_mode": None})
+            created, _ = await admit(sid, client_id, other_digest, request_id,
+                                     **{**kwargs, "payload": dict(payload, operation=other)})
+            assert created and client_id == request_id
+        return await admit(sid, client_id, digest, request_id, **kwargs)
+
+    async def conflict(sid, prompt, **kwargs):
+        if sid == current.parent_id:
+            return await submit(sid, prompt, **kwargs)
+        attempts.append((sid, kwargs["request_id"], kwargs["work_id"]))
+        if collision == "other-input":
+            return await submit(sid, prompt, **kwargs)
+        if accepted:
+            await submit(sid, prompt, **kwargs)
+        raise SubmissionConflict("Conflict at original child admission")
+
+    if collision == "other-input":
+        monkeypatch.setattr(current.database, "admit_client_submission", occupy_key)
+    monkeypatch.setattr(manager, "start_message", conflict)
+    if previous is None:
+        operation = delegations.start_delegation(parent_session_id=current.parent_id, agent_name="Worker", request="second")
+    else:
+        operation = delegations.follow_up_delegation(
+            parent_session_id=current.parent_id, delegation_id=previous.delegation_id, request="second",
+        )
+    if accepted:
+        rec = await operation
+        await asyncio.wait_for(starts.get(), 3)
+        await wait_finished(manager, rec)
+        assert rec.state == "completed" and rec.request == "second"
+    else:
+        with pytest.raises(DelegationError) as rejected:
+            await operation
+        assert rejected.value.status_code == 409 and not rejected.value.admission_uncertain
+    await delegations.confirm_recording()
+    (child, request, work), = attempts
+    latest = delegations.get_delegation(child)
+    if accepted:
+        assert latest.work_id == work
+    elif previous is not None:
+        assert latest is previous
+    else:
+        assert latest.state == "cancelled" and latest.request == "second"
+    if collision == "other-input":
+        existing = await current.database.get_submission_for_request(child, request)
+        assert existing["payload"]["operation"]["content"] == "Another submission"
+        assert "already belongs to different input" in caplog.text
+    else:
+        assert "Conflict at original child admission" in caplog.text
+    assert request in caplog.text and work in caplog.text
+    assert len(manager.dispatch_snapshot(current.parent_id)["items"]) == int(follow_up) + int(accepted)
+    assert starts.empty() and not delegations.drain_blockers()
 
 
 async def test_confirmed_child_refusal_withdraws_the_published_setup(runtime, monkeypatch):

@@ -161,7 +161,7 @@ async def native_runtime(tmp_path, monkeypatch, request):
 
     def argv(context):
         return [sys.executable, "-u", str(PEER), str(tmp_path), mode[0]], {
-            "cwd": context.working_dir, "env": {**os.environ, "CODEX_HOME": str(tmp_path / "codex-home")},
+            "cwd": context.working_dir, "env": {**os.environ, "CODEX_HOME": str(tmp_path)},
         }
 
     peer = NativePeer(tmp_path, monkeypatch, request)

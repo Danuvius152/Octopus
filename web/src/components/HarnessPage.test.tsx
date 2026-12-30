@@ -460,6 +460,33 @@ it("waits again with the original Claude request and confirms current credential
   expect(screen.getByText(/no longer in your credential list/)).toBeTruthy();
 });
 
+it("keeps the original Claude request when cancellation observes a failed commit", async () => {
+  const completion = deferred<Response>();
+  const requests: unknown[] = [];
+  const refused = () => Response.json({ detail: "Account is unavailable" }, { status: 403 });
+  vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(url);
+    if (path.endsWith("/oauth/start")) return Response.json({ login_id: "original-login", device_url: "https://claude.ai/oauth/authorize" });
+    if (path.endsWith("/oauth/complete")) {
+      requests.push(JSON.parse(String(init?.body)));
+      return requests.length === 1 ? completion.promise : refused();
+    }
+    if (path.endsWith("/oauth/cancel")) return Response.json({ status: "already_failed" });
+    return Response.json([]);
+  }));
+  await enterClaudeCode();
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Finish sign-in" })); });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Cancel sign-in" })); });
+  await act(async () => { completion.resolve(refused()); });
+  expect(screen.getByText(/Sign-in failed/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Cancel sign-in" })).toBeNull();
+  expect(requests).toHaveLength(1);
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Wait again" })); });
+  expect(requests).toHaveLength(2);
+  expect(requests[1]).toEqual(requests[0]);
+  expect(screen.getByText("Account is unavailable")).toBeVisible();
+});
+
 it.each(["cancelled", "already_completed", "unconfirmed"])("consumes the explicit Claude cancellation result: %s", async (status) => {
   const credential: CredentialInfo = { id: "committed", backend: "claude-code", label: "Personal", auth_type: "oauth", created_at: "now", status: "active", needs_reconnect: false };
   let committed = false;

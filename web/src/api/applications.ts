@@ -155,6 +155,44 @@ export async function updateApplication(
   );
 }
 
+export class InvalidBuildReceipt extends ListWriteError {
+  constructor() { super("Build response did not match the target application", "unknown"); }
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+const optionalText = (value: unknown) => value == null || typeof value === "string";
+
+function validBackend(value: unknown): boolean {
+  if (!isObject(value)) return false;
+  const { state, error, port, uptime_s, log_tail } = value;
+  return typeof state === "string" && optionalText(error) &&
+    (port == null || Number.isInteger(port)) && (uptime_s == null || Number.isFinite(uptime_s)) &&
+    (log_tail === undefined || (Array.isArray(log_tail) && log_tail.every(line => typeof line === "string")));
+}
+
+// This receipt authorizes both a list update and clearing the submitted draft.
+// The builder can already be detached and latest_build may refer to a later input.
+function matchesBuild(row: unknown, id: string): row is ApplicationRead {
+  if (!isObject(row) || row.id !== id) return false;
+  const { latest_build: build, backend, deletion } = row;
+  if (!isObject(build) || typeof build.state !== "string" ||
+    !["building", "succeeded", "failed", "interrupted", "unconfirmed", "unknown"].includes(build.state) ||
+    !optionalText(build.request_id) || !optionalText(build.error)) return false;
+  if (backend !== undefined && !validBackend(backend)) return false;
+  if (deletion != null && (!isObject(deletion) || (deletion.phase !== "retiring" && deletion.phase !== "files") ||
+    typeof deletion.keep_files !== "boolean" || !optionalText(deletion.error))) return false;
+  return typeof row.name === "string" && typeof row.description === "string" &&
+    typeof row.app_dir === "string" && typeof row.entrypoint === "string" &&
+    (row.status === "building" || row.status === "ready" || row.status === "failed") &&
+    typeof row.writer_exit_unconfirmed === "boolean" && typeof row.archived === "boolean" &&
+    typeof row.pinned === "boolean" && typeof row.created_at === "string" && typeof row.updated_at === "string" &&
+    (row.pin_order == null || Number.isInteger(row.pin_order)) &&
+    [row.icon, row.icon_src, row.agent_id, row.session_id, row.error, row.last_built_at].every(optionalText);
+}
+
 export async function buildApplication(
   token: string,
   id: string,
@@ -168,9 +206,17 @@ export async function buildApplication(
       body: JSON.stringify({ prompt }),
       signal: deadline.signal,
     });
-    const row = await deadline.wait(response.then(json<ApplicationRead>));
-    if (!row) throw new ListWriteError("Build response timed out or missing", "unknown");
+    // Validate before RequestDeadline uses null to signal expiry.
+    const row = await deadline.wait(response.then(async res => {
+      const body = await json<unknown>(res);
+      if (!matchesBuild(body, id)) throw new InvalidBuildReceipt();
+      return body;
+    }));
+    if (row === null) throw new ListWriteError("Build response timed out", "unknown");
     return row;
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new InvalidBuildReceipt();
+    throw error;
   } finally {
     deadline.finish();
   }

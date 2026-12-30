@@ -8,6 +8,7 @@ from uuid import UUID
 
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Discriminator,
     Field,
@@ -107,7 +108,7 @@ SessionDefaultsSource = Literal["agent", "backend"]
 
 
 class OAuthCancelResponse(BaseModel):
-    status: Literal["cancelled", "already_completed"]
+    status: Literal["cancelled", "already_completed", "already_failed"]
 
 
 class CreateAgentSessionRequest(BaseModel):
@@ -151,11 +152,20 @@ class SessionUpdate(BaseModel):
     service_tier: Literal["default", "fast"] | None = None
 
 
+def _reject_boolean(value: Any) -> Any:
+    if isinstance(value, bool):
+        raise ValueError("Expected an integer")
+    return value
+
+
+_IntegerInput = Annotated[int, BeforeValidator(_reject_boolean)]
+
+
 class ForkSessionRequest(BaseModel):
     """Body for `POST /api/sessions/{id}/fork` (session-rewind.md §5.1).
     Rewind to *before* the user message at `rewind_to_msg_seq` and re-spawn."""
 
-    rewind_to_msg_seq: int
+    rewind_to_msg_seq: _IntegerInput
     revert_files: bool = False
     label: str | None = None
 
@@ -1370,8 +1380,8 @@ class PasswordChangeRequest(BaseModel):
 
 
 class InviteCreateRequest(BaseModel):
-    max_uses: int = 1
-    ttl_days: int | None = 14
+    max_uses: _IntegerInput = 1
+    ttl_days: _IntegerInput | None = 14
 
 
 class InviteInfo(BaseModel):

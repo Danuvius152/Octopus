@@ -444,3 +444,70 @@ async def test_startup_quarantines_orphans_and_bad_relationships_without_hiding_
         current = await db.get_schedule_definition("schedule")
         assert current["enabled"] is False and current["invalid_reason"] == "origin_agent_mismatch"
         assert runner._scheduler.get_job("schedule") is None
+
+
+async def test_delete_schedule_with_caller_and_no_expected_authorizes_target(domain):
+    from server.db.schedules import (
+        ScheduleCaller,
+        ScheduleChangedError,
+        ScheduleNotFound,
+    )
+
+    db, _, runner, agent, other = domain
+    await save(db, agent)
+    await runner.initialize(paused=True)
+    original = await db.get_schedule_definition("schedule")
+    next_run = runner.next_run_at("schedule")
+    assert next_run
+    foreign, _ = await create_account(db, username="foreign-planner")
+    for user_id, agent_id in [(foreign["id"], None), (agent["user_id"], other["id"])]:
+        caller = ScheduleCaller(db, user_id, agent_id, None, None)
+        with pytest.raises(ScheduleChangedError):
+            await runner.delete("schedule", caller=caller)
+        assert await db.get_schedule_definition("schedule") == original
+        assert runner.next_run_at("schedule") == next_run
+
+    owner = ScheduleCaller(db, agent["user_id"], None, None, None)
+    await runner.delete("schedule", caller=owner)
+    assert await db.get_schedule_definition("schedule") is None
+    assert runner.next_run_at("schedule") is None
+    with pytest.raises(ScheduleNotFound):
+        await db.delete_schedule("schedule", caller=owner)
+
+
+@pytest.mark.parametrize("first", ["edit", "replace_agent", "delete"])
+async def test_delete_without_snapshot_uses_the_owner_at_write_and_stale_edits_cannot_restore(domain, first):
+    from server.db.schedules import ScheduleCaller, ScheduleChangedError
+
+    db, _, runner, agent, other = domain
+    await save(db, agent)
+    await runner.initialize(paused=True)
+    next_run = runner.next_run_at("schedule")
+    assert next_run
+    caller = ScheduleCaller(db, agent["user_id"], agent["id"], None, None)
+    original = await db.get_schedule_definition("schedule")
+
+    async with db.transaction(write=True) as tx:
+        if first == "replace_agent":
+            await tx.execute("UPDATE schedules SET agent_id=? WHERE id='schedule'", (other["id"],))
+        elif first == "edit":
+            await tx.execute("UPDATE schedules SET name='edited' WHERE id='schedule'")
+        deletion = asyncio.create_task(runner.delete("schedule", caller=caller))
+        async with asyncio.timeout(3):
+            while not runner.drain_blockers():
+                await asyncio.sleep(0)
+        if first == "delete":
+            edit = asyncio.create_task(runner.update(original, {"name": "late"}, caller=caller))
+            await asyncio.sleep(0)
+    if first == "replace_agent":
+        with pytest.raises(ScheduleChangedError):
+            await deletion
+        assert (await db.get_schedule_definition("schedule"))["agent_id"] == other["id"]
+        assert runner.next_run_at("schedule") == next_run
+    else:
+        await deletion
+        if first == "delete":
+            with pytest.raises(ScheduleChangedError):
+                await edit
+        assert await db.get_schedule_definition("schedule") is None
+        assert runner.next_run_at("schedule") is None

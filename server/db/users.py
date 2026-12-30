@@ -15,7 +15,7 @@ from typing import Any
 from ..account_baseline import retained_account_data_probe
 from ..expiry import is_expired
 from .agents import create_default_agent
-from .base import DatabaseBase
+from .base import AccountAccess, DatabaseBase
 from .transaction import Transaction
 
 
@@ -81,6 +81,27 @@ def active_token_user(row: dict[str, Any] | None) -> dict[str, Any] | None:
 
 
 class UsersMixin(DatabaseBase):
+    async def capture_account_access(self, user_id: str | None, token_hash: str | None) -> AccountAccess | None:
+        """Validate and subscribe under the same DB lock, before taking external locks."""
+        if user_id is None:
+            return None
+        async with self.transaction(write=False) as tx:
+            access = AccountAccess(user_id, token_hash)
+            if token_hash is None:
+                if not await owner_is_available(tx, user_id):
+                    return None
+            else:
+                row = await self._get_token_user(tx, token_hash)
+                user = active_token_user(row)
+                if row is None or user is None or user["id"] != user_id:
+                    return None
+                access.expires_at = row["expires_at"]
+            self.account_access.add(access)
+            return access
+
+    def _revoke_owner_access(self, tx: Transaction, user_id: str) -> None:
+        tx.revocations.update(access.revoked for access in tuple(self.account_access) if access.user_id == user_id)
+
     # -- users --------------------------------------------------------------
 
     async def _has_setup_data(self, tx: Transaction) -> bool:
@@ -170,6 +191,8 @@ class UsersMixin(DatabaseBase):
             assignments = ", ".join(f"{name} = ?" for name in fields)
             if "disabled_at" in fields:
                 tx.tool_users.add(user_id)
+                if fields["disabled_at"] is not None:
+                    self._revoke_owner_access(tx, user_id)
             await tx.execute(
                 f"UPDATE users SET {assignments} WHERE id = ?",
                 (*fields.values(), user_id),
@@ -201,6 +224,7 @@ class UsersMixin(DatabaseBase):
             if not cursor.rowcount:
                 return False
             if at is not None:
+                self._revoke_owner_access(tx, user_id)
                 await self._revoke_all_tokens(tx, user_id, at=at, keep=None)
             return True
 
@@ -374,6 +398,7 @@ class UsersMixin(DatabaseBase):
 
     async def revoke_token(self, token_hash: str, *, at: str) -> None:
         async with self.transaction(write=True) as tx:
+            tx.revocations.update(access.revoked for access in tuple(self.account_access) if access.token_hash == token_hash)
             await tx.execute(
                 "UPDATE auth_tokens SET revoked_at = ? WHERE token_hash = ? "
                 " AND revoked_at IS NULL",
@@ -399,4 +424,6 @@ class UsersMixin(DatabaseBase):
             sql += " AND token_hash != ?"
             params.append(keep)
         cursor = await tx.execute(sql, params)
+        tx.revocations.update(access.revoked for access in tuple(self.account_access)
+                              if access.user_id == user_id and access.token_hash is not None and access.token_hash != keep)
         return cursor.rowcount or 0

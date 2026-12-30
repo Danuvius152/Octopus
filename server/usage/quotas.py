@@ -3,10 +3,14 @@
 import asyncio
 import math
 import sqlite3
+from collections.abc import AsyncIterator
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import BoundedSemaphore, Lock
 from time import monotonic, time
 from typing import Literal
+from weakref import WeakValueDictionary
 
 from pydantic import BaseModel
 
@@ -19,6 +23,7 @@ from ..harness.managed_process import (
     probe_exit_error,
     retirement_failure,
 )
+from ..harness.path_observation import Entries, PathObservation, unchanged
 from ..harness.quota import (
     Login,
     Provider,
@@ -32,6 +37,9 @@ from ..harness.quota import (
 from ..models import MeasurementStatus
 
 PROBE_SECONDS = 10.0
+# Inotify instances are shared by the UID, including ACP. Count even
+# abandoned disk reads and queued closes against the quota service's budget.
+_watch_slots = BoundedSemaphore(16)
 type Mode = Literal["open", "manual"]
 type Reason = Literal["unverified", "api_key", "not_provided", "failed"]
 type Outcome = Literal["complete", "failed", "cooldown", "busy", "exit_failed", "pending"]
@@ -83,6 +91,9 @@ class Target:
     owner: str | None = None
     credential: str | None = None
 
+    def codex_home(self) -> Path | None:
+        return Path(codex_login.codex_home_for(self.credential)) if self.credential else None
+
 
 @dataclass(frozen=True, repr=False)
 class Binding:
@@ -91,17 +102,84 @@ class Binding:
     publication: bytes | None
 
 
+@dataclass(frozen=True, repr=False)
+class Observation:
+    binding: Binding | None = None
+    api_key: bool = False
+
+
+@dataclass(repr=False)
+class Overlap:
+    """Shared only while file reads overlap, including GETs without a sample."""
+
+    latest: Observation | None = None
+
+
+def observe(target: Target, publication: bytes | None, api_key: bool, paths: PathObservation) -> Observation:
+    try:
+        credential = target.credential
+        if credential is not None and (not credential or not publication):
+            raise Unverified
+        login = None if api_key else resolve(target.backend, target.codex_home(), paths)
+        if login is None:
+            return Observation(api_key=True)
+        return Observation(Binding(target, login, publication))
+    except (OSError, ValueError, RuntimeError):
+        return Observation()
+
+
+@asynccontextmanager
+async def observe_files(
+    inputs: dict[Target, tuple[bytes | None, bool]],
+) -> AsyncIterator[dict[Target, Observation]]:
+    """Keep kernel watches through delivery, including cache hits and API keys."""
+    handoff = Lock()
+    abandoned = False
+    cleanup: ExitStack | None = None
+
+    def read() -> tuple[dict[Target, tuple[Observation, Entries]], PathObservation]:
+        nonlocal cleanup
+        observed = {}
+        with ExitStack() as owned:
+            if not _watch_slots.acquire(blocking=False):
+                raise OSError("Quota file observation busy")
+            owned.callback(_watch_slots.release)
+            paths = PathObservation()
+            owned.callback(paths.close)
+            for target, args in inputs.items():
+                with handoff:
+                    if abandoned:
+                        break
+                candidate = observe(target, *args, paths)
+                observed[target] = (candidate, paths.take_selection())
+            # Cancellation cannot stop a disk read. Transfer only the completed
+            # batch, otherwise this worker closes it without touching the loop.
+            with handoff:
+                if not abandoned:
+                    cleanup = owned.pop_all()
+        return observed, paths
+
+    try:
+        async with asyncio.timeout(PROBE_SECONDS):
+            results, paths = await asyncio.to_thread(read)
+        changes = paths.changes()
+        yield {target: candidate for target, (candidate, selected) in results.items() if unchanged(selected, changes)}
+    finally:
+        with handoff:
+            abandoned = True
+        if cleanup is not None:
+            # Removing kernel watches can block even on a nonblocking fd.
+            asyncio.get_running_loop().run_in_executor(None, cleanup.close)
+
+
 @dataclass(repr=False)
 class Sample:
     binding: Binding
     reading: Reading | None
     error: Reason | None = None
-
-
-@dataclass(frozen=True, repr=False)
-class Unconfirmed:
-    binding: Binding
-    recipients: frozenset[str]
+    # Private retry notices belong to this reading (or the wait for a first
+    # reading). Replacement, withdrawal and binding changes retire them together.
+    unconfirmed: set[str] = field(default_factory=set)
 
 
 @dataclass(eq=False, repr=False)
@@ -120,11 +198,11 @@ class Flight:
         return proof is not None and proof.done() and retirement_failure(proof) is not None
 
 
-def display(source: QuotaSource, sample: Sample | None, now: float, unconfirmed: bool) -> None:
+def display(source: QuotaSource, sample: Sample | None, now: float, token_hash: str) -> None:
     source.can_refresh = True
     source.needs_refresh = True
     source.reason = sample.error if sample else None
-    if unconfirmed:
+    if sample and sample.error is None and token_hash in sample.unconfirmed:
         source.reason = "failed"
     reading = sample.reading if sample else None
     if not reading:
@@ -149,21 +227,25 @@ def display(source: QuotaSource, sample: Sample | None, now: float, unconfirmed:
 
 
 class Quotas:
-    """One event-loop owner per service. Only grant reads and probes yield."""
+    """File workers return evidence. Only the service loop applies it."""
 
     def __init__(self, db: Database):
         self.db = db
         self.samples: dict[Target, Sample] = {}
-        self.unconfirmed: dict[Target, Unconfirmed] = {}
         self.cooldown: dict[Target, float] = {}
         self.flights: dict[Target, Flight] = {}
+        self._overlap: WeakValueDictionary[Target, Overlap] = WeakValueDictionary()
         self.closing = False
 
     def drain_blockers(self) -> tuple[str, ...]:
         return ("subscription probe",) if self.flights else ()
 
-    async def shutdown(self) -> None:
+    def begin_shutdown(self) -> None:
+        """Seal probe admission without cancelling an admitted refresh."""
         self.closing = True
+
+    async def shutdown(self) -> None:
+        self.begin_shutdown()
         tasks = [f.task for f in self.flights.values()]
         for task in tasks:
             if not task.done() and not task.cancelling():
@@ -174,12 +256,11 @@ class Quotas:
 
     def _invalidate(self, target: Target) -> None:
         self.samples.pop(target, None)
-        self.unconfirmed.pop(target, None)
         if flight := self.flights.get(target):
             flight.invalidated = True
 
-    def _source(self, caller: Caller, target: Target, name: str | None = None, publication: bytes | None = None,
-                api_key: bool = False) -> tuple[QuotaSource, Binding | None]:
+    def _source(self, caller: Caller, target: Target, name: str | None,
+                observation: Observation | None) -> tuple[QuotaSource, Binding | None]:
         source = QuotaSource(backend=target.backend, label=name, shared=target.owner is None)
         credential = target.credential
         if credential and codex_login.codex_login_manager.reads_blocked(credential):
@@ -188,29 +269,18 @@ class Quotas:
             if flight := self.flights.get(target):
                 flight.invalidated = True
             return source, None
-        binding = None
-        try:
-            if credential is not None and (not credential or not publication):
-                raise Unverified
-            home = Path(codex_login.codex_home_for(credential)) if credential else None
-            login = None if api_key else resolve(target.backend, home)
-            if login is None:
-                source.reason = "api_key"
-                source.status = MeasurementStatus.unsupported
-            else:
-                binding = Binding(target, login, publication)
-        except (OSError, ValueError, AttributeError, TypeError, RuntimeError):
-            pass
+        if observation is None:
+            return source, None
+        binding = observation.binding
+        if observation.api_key:
+            source.reason = "api_key"
+            source.status = MeasurementStatus.unsupported
         if (sample := self.samples.get(target)) and sample.binding != binding:
             self.samples.pop(target)
-        notice = self.unconfirmed.get(target)
-        if notice and notice.binding != binding:
-            self.unconfirmed.pop(target)
-            notice = None
         if (flight := self.flights.get(target)) and flight.binding != binding:
             flight.invalidated = True
         if binding:
-            display(source, self.samples.get(target), time(), notice is not None and caller.token_hash in notice.recipients)
+            display(source, self.samples.get(target), time(), caller.token_hash)
             source.retry_after = self._retry(target)
             # Project current capacity on GET. A POST receipt can belong to a
             # previous login with an indistinguishable display name.
@@ -223,23 +293,48 @@ class Quotas:
         return source, binding
 
     async def _scope(self, caller: Caller) -> dict[Target, tuple[QuotaSource, Binding | None]] | None:
-        rows = await self.db.quota_credentials(caller.owner, caller.token_hash)
-        if rows is None:
+        access = await self.db.quota_credentials(caller.owner, caller.token_hash)
+        if access is None:
             return None
-        targets = (Target("codex"), Target("antigravity-cli"))
-        scope = {target: self._source(caller, target) for target in targets}
-        for row in rows:
+        names: dict[Target, str | None] = {Target("codex"): None, Target("antigravity-cli"): None}
+        inputs: dict[Target, tuple[bytes | None, bool]] = {target: (None, False) for target in names}
+        for row in access.rows:
             target = Target("codex", caller.owner, row["id"])
             secret = row["secret_encrypted"]
             name = label(row["label"], "Subscription")
             if row["id"] in name or caller.owner in name:
                 name = "Subscription"
-            scope[target] = self._source(caller, target, name,
-                                         digest(secret) if secret else None, row["auth_type"] == "api_key")
-        for target in self.samples.keys() | self.flights.keys() | self.unconfirmed.keys():
-            if target.owner == caller.owner and target not in scope:
+            names[target] = name
+            if not codex_login.codex_login_manager.reads_blocked(row["id"]):
+                inputs[target] = (digest(secret) if secret else None, row["auth_type"] == "api_key")
+        # Absence is authoritative only here, before any later publication.
+        for target in self.samples.keys() | self.flights.keys():
+            if target.owner == caller.owner and target not in names:
                 self._invalidate(target)
-        return scope
+        pending = {}
+        for target in inputs:
+            overlap = self._overlap.setdefault(target, Overlap())
+            pending[target] = (overlap, overlap.latest)
+
+        async with observe_files(inputs) as results:
+            self.db.health.require_healthy()
+            if not access.current():
+                return None
+            scope = {}
+            for target, source_name in names.items():
+                credential = target.credential
+                if credential is not None and access.changed[credential].is_set():
+                    continue
+                result = None
+                if target in results:
+                    candidate = results[target]
+                    overlap, initial = pending[target]
+                    # A token rotation may keep the same subscription. Hide a
+                    # disrupted read until a stable successor compares identities.
+                    if overlap.latest is initial or overlap.latest == candidate:
+                        overlap.latest = result = candidate
+                scope[target] = self._source(caller, target, source_name, result)
+            return scope
 
     async def snapshot(self, caller: Caller) -> QuotaSnapshot | None:
         scope = await self._scope(caller)
@@ -252,11 +347,13 @@ class Quotas:
 
     async def _eligible(self, flight: Flight) -> bool:
         checked: set[Caller] = set()
-        while not flight.invalidated and not self.closing and (remaining := flight.callers - checked):
+        # Closing prevents admission and joining. An existing flight still
+        # checks the original callers and login before launch and publication.
+        while not flight.invalidated and (remaining := flight.callers - checked):
             caller = remaining.pop()
             checked.add(caller)
             scope = await self._scope(caller)
-            if (scope and caller in flight.callers and not flight.invalidated and not self.closing
+            if (scope and caller in flight.callers and not flight.invalidated
                     and flight.binding.target in scope and scope[flight.binding.target][1] == flight.binding):
                 return True
         return False
@@ -267,16 +364,32 @@ class Quotas:
 
         async def authorize() -> None:
             if not await self._eligible(flight):
+                flight.invalidated = True
                 raise ValueError("Subscription unavailable")
 
         def track(proof: asyncio.Future[None]) -> None:
             flight.retired = proof
             if target.credential:
-                codex_login.codex_login_manager.track_catalog_read(target.credential, proof)
+                codex_login.codex_login_manager.track_native_reader(target.credential, proof)
+
+        def withdraw() -> None:
+            # A negative identity check can withdraw only this flight's old
+            # numbers. Publishing a new sample still needs fresh authorization.
+            previous = self.samples.get(target)
+            if self.flights.get(target) is flight and previous and previous.binding == binding:
+                self.samples[target] = Sample(binding, None, "unverified")
+
+        def timed_out() -> Outcome:
+            # No time remains for publication. Let the next authorized view
+            # flag the old numbers for retry without reviving withdrawn ones.
+            previous = self.samples.get(target)
+            if previous and previous.binding == binding and previous.reading is not None:
+                self._warn_unconfirmed(flight, {caller.token_hash for caller in flight.callers})
+            return "exit_failed" if flight.exit_failed else "failed"
 
         try:
             reading = await get_harness(target.backend).read_quota(
-                binding.login, flight.deadline - asyncio.get_running_loop().time(), authorize, track)
+                binding.login, flight.deadline - asyncio.get_running_loop().time(), authorize, track, withdraw)
             sample = Sample(binding, reading)
         except (DatabaseBusy, sqlite3.Error):
             # Authorization failed before the OS launch. Let the account
@@ -289,21 +402,38 @@ class Quotas:
         except Exception:
             previous = self.samples.get(target)
             sample = Sample(binding, previous.reading if previous and previous.binding == binding else None, "failed")
-        if await self._eligible(flight):
-            self.unconfirmed.pop(target, None)
+        if asyncio.get_running_loop().time() >= flight.deadline:
+            return timed_out()
+        timer = asyncio.timeout_at(flight.deadline)
+        try:
+            async with timer:
+                eligible = await self._eligible(flight)
+        except TimeoutError:
+            if not timer.expired():
+                raise
+            return timed_out()
+        if eligible:
             self.samples[target] = sample
             if flight.exit_failed:
                 return "exit_failed"
             return "failed" if sample.error else "complete"
+        flight.invalidated = True
         return "failed"
 
+    def _warn_unconfirmed(self, flight: Flight, recipients: set[str]) -> None:
+        # Missing final authorization cannot change the shared reading or error.
+        target = flight.binding.target
+        if not recipients or flight.invalidated or self.flights.get(target) is not flight:
+            return
+        sample = self.samples.setdefault(target, Sample(flight.binding, None))
+        if sample.binding == flight.binding and sample.error is None:
+            sample.unconfirmed.update(recipients)
+
     def _completed(self, flight: Flight) -> None:
-        # A pending receipt cannot be changed to a 503. Keep only its
-        # audience and binding for the next authorized read, never a result
-        # from the unconfirmed probe or an error on the shared sample.
+        # A pending receipt cannot be changed to a 503.
         error = None if flight.task.cancelled() else flight.task.exception()
-        if error and flight.pending and not flight.invalidated:
-            self.unconfirmed[flight.binding.target] = Unconfirmed(flight.binding, frozenset(flight.pending))
+        if error:
+            self._warn_unconfirmed(flight, flight.pending)
         flight.pending.clear()
         flight.callers.clear()
         if flight.retired and not flight.retired.done():

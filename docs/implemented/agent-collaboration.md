@@ -291,7 +291,17 @@ Only existing settlement reentry can observe again through the same operation,
 with preparation returning a skip; a later refusal cannot erase the original
 uncertainty. There is no extra source-side lookup, polling task, return
 resubmission or child rerun. Only proven pre-effect busy/capacity/quota refusals
-without an unknown history retry, under the original identity.
+without an unknown history retry, under the original identity and the
+[shared refusal budget](input-reliability.md#公共返回接管). Cancelling the child
+ends question forwarding while leaving its cancellation result eligible for
+delivery. A still-open question remains answerable in the child session.
+
+A conflicting initial or follow-up submission requires checking the original
+request, session, work, submission key and digest. Resume observation of an
+accepted input, compensate a confirmed refusal and keep responsibility for an
+uncertain outcome. Release the live round only after delivery, child work and
+required writes settle. Retained identities still support exact lookup and
+cancellation.
 
 An observed disposition remains in the original control object if recording
 fails, so reentry can finish that recording without submitting again. Conflicts

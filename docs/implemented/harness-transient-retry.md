@@ -72,6 +72,11 @@ authentication retain precedence. Exact source rules belong to
 <a id="4-recovery-evidence-in-the-original-owner"></a>
 ## Recovery evidence in the original Owner
 
+A native root interruption blocks automatic recovery even if the diagnostic
+describes a transient failure. Only a local request to cancel for idle expiry
+can use the idle retry path in this case. A late terminal cannot override a
+selected Stop or deadline.
+
 The original Owner resolves each attempt in this order.
 
 1. Fatal protocol ownership failure selects `protocol_failed`. An independently

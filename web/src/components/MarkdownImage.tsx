@@ -1,7 +1,11 @@
-import { Fragment, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { IconExternalLink, IconReload } from "@tabler/icons-react";
 import type { Element } from "hast";
 import type { Components, ExtraProps, Options } from "react-markdown";
+import { useFileTransfer } from "../hooks/useFileTransfer";
+import { sessionFileTarget } from "../lib/privateFile";
+import { useSessionStore } from "../stores/sessionStore";
+import { PrivateImage } from "./PrivateImage";
 
 const iconClass = "absolute bottom-2 inline-flex size-8 items-center justify-center rounded-md border border-border bg-background text-foreground shadow-sm";
 const focusClass = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary";
@@ -30,28 +34,49 @@ function standaloneImage(children: Element["children"]): ParagraphImage | undefi
 }
 
 const paragraphImages = new WeakMap<Element, ParagraphImage>();
+const PreviewFailure = createContext<(() => void) | undefined>(undefined);
+
+export function MarkdownImage({ node, src, ...props }: ComponentProps<"img"> & ExtraProps) {
+  void node;
+  const target = sessionFileTarget(src);
+  const token = useSessionStore(state => target ? state.token : "");
+  const onFailure = useContext(PreviewFailure);
+  if (!target) return <img {...props} src={src || undefined} />;
+  return <PrivateImage key={target.url} {...props} {...target} token={token} onFailure={onFailure} />;
+}
 
 function ImagePreview({ src, alt, authoredLink, children }: {
   src: string; alt: string; authoredLink: boolean; children: ReactNode;
 }) {
   const [attempt, setAttempt] = useState(0);
   const [failed, setFailed] = useState(false);
-  const original = useRef<HTMLAnchorElement>(null);
+  const original = useRef<HTMLAnchorElement | HTMLButtonElement | null>(null);
+  const target = sessionFileTarget(src);
+  const token = useSessionStore(state => target ? state.token : "");
+  const transfer = useFileTransfer(target, token, "Image");
+  const fail = useCallback(() => setFailed(true), []);
   const description = alt.trim();
   const label = description ? `Open original image: ${description}` : "Open original image";
   const retryLabel = description ? `Retry image: ${description}` : "Retry image";
-  const media = <Fragment key={attempt}>{children}</Fragment>;
+  const media = <PreviewFailure key={attempt} value={fail}>{children}</PreviewFailure>;
+  const entry = {
+    ref: (node: HTMLAnchorElement | HTMLButtonElement | null) => { original.current = node; },
+    "aria-label": label, title: label,
+    className: `${authoredLink ? `${iconClass} right-2` : "absolute inset-0 rounded-md"} ${focusClass}`,
+  };
+  const content = <>
+    {!authoredLink && media}
+    <span className={authoredLink ? undefined : `${iconClass} right-2`} aria-hidden="true">
+      <IconExternalLink size={16} />
+    </span>
+  </>;
 
   return <span className="markdown-image-preview relative block aspect-[8/5] w-full max-w-lg rounded-md border border-border bg-muted/40"
-    onErrorCapture={() => setFailed(true)}>
+    onErrorCapture={fail}>
     {authoredLink && <span className="markdown-image-author-link">{media}</span>}
-    <a ref={original} href={src} target="_blank" rel="noreferrer" aria-label={label} title={label}
-      className={`${authoredLink ? `${iconClass} right-2` : "absolute inset-0 rounded-md"} ${focusClass}`}>
-      {!authoredLink && media}
-      <span className={authoredLink ? undefined : `${iconClass} right-2`} aria-hidden="true">
-        <IconExternalLink size={16} />
-      </span>
-    </a>
+    {target ? <button {...entry} type="button" onClick={() => void transfer.run("image")}>{content}</button>
+      : <a {...entry} href={src} target="_blank" rel="noreferrer">{content}</a>}
+    {transfer.error && <span role="alert" className="absolute left-2 top-2 bg-background">{transfer.error}</span>}
     {failed && <button type="button" className={`${iconClass} right-12 cursor-pointer ${focusClass}`}
       aria-label={retryLabel} title={retryLabel} onClick={() => {
         original.current?.focus({ preventScroll: true });
@@ -75,6 +100,7 @@ function renderImagePreview({ node, children }: ExtraProps & { children?: ReactN
 }
 
 const components: Components & { [imagePreviewTag]: typeof renderImagePreview } = {
+  img: MarkdownImage,
   [imagePreviewTag]: renderImagePreview,
 };
 

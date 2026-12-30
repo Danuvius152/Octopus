@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict
 
 from .. import monitor
 from ..config import settings
+from ..db.schema import UnsupportedMainStorage
 from ..deps import AdminUser, ReadOnlyAdmin, SessionMgr
 from ..models import BackendKind, MeasurementStatus
 from ..monitor import query, read_snapshot
@@ -27,7 +28,7 @@ from ..monitor.store import CollectionHealth, FailureKind
 from ..sessions.ownership import DispatchHealth
 
 router = APIRouter(prefix="/api/monitor", tags=["monitor"])
-_READ_ERRORS = (aiosqlite.Error, OSError, ValueError)
+_READ_ERRORS = (aiosqlite.Error, OSError, ValueError, UnsupportedMainStorage)
 
 
 @asynccontextmanager
@@ -183,4 +184,5 @@ async def report(
             f"Unknown report {report!r}. Available: {', '.join(sorted(query.REPORTS))}",
         )
     async with _connect() as conn:
+        window, _ = query.report_window(window)
         return {"report": report, "window": window, "rows": await fn(conn, window)}

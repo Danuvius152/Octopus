@@ -83,7 +83,7 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler).serve_fo
 """)
     supervisor = BackendSupervisor()
 
-    async def authorized(*args):
+    async def authorized(*args, **kwargs):
         return row
 
     monkeypatch.setattr(route, "backend_supervisor", supervisor)
@@ -120,6 +120,106 @@ async def wait_until(predicate):
     async with asyncio.timeout(4):
         while not predicate():
             await asyncio.sleep(.01)
+
+
+@pytest.mark.parametrize("poll", [False, True], ids=["mutation", "poll"])
+async def test_wiki_never_sends_to_a_foreign_listener_with_a_live_leader(bridge, poll):
+    supervisor, row, history = bridge
+    directory = Path(row["app_dir"])
+    write_backend(directory, """
+import http.server, os, time
+from pathlib import Path
+class Handler(http.server.BaseHTTPRequestHandler):
+ def do_POST(self):
+  self.rfile.read(int(self.headers['Content-Length']))
+  Path('mutations').open('a').write('once')
+  self.send_response(202)
+  self.end_headers()
+  self.wfile.write(b'{"id":"original-job"}')
+with http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler) as server:
+ server.timeout = .02
+ while not Path('close').exists():
+  server.handle_request()
+Path('closed').touch()
+time.sleep(60)
+""")
+    state = await supervisor.ensure_running(row["id"], str(directory))
+    leader = state.process
+    if poll:
+        assert (await dispatch(row)).status_code == 202
+    (directory / "close").touch()
+    await wait_until(lambda: (directory / "closed").exists())
+    assert leader.returncode is None
+    received = []
+
+    async def stranger(reader, writer):
+        received.append(await reader.read(4096))
+        writer.close()
+        await writer.wait_closed()
+
+    async with await asyncio.start_server(stranger, "127.0.0.1", state.port) as peer:
+        if not poll:
+            with pytest.raises(HTTPException) as refused:
+                await dispatch(row)
+            assert refused.value.status_code == 503
+        await wait_until(lambda: received and not supervisor.drain_blockers() and not app_bridge.drain_blockers())
+        assert received == [b""] and peer.is_serving()
+        assert leader.returncode is not None and state.state == app_backends.FAILED
+        assert history.store.path("note.md").read_bytes() == b"original"
+        assert not (history.state / "external-change.json").exists()
+        if poll:
+            assert (directory / "mutations").read_text() == "once"
+        else:
+            assert not (directory / "mutations").exists()
+
+
+async def test_history_reader_cannot_starve_locked_sapphire_retirement(bridge, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from server.routers.wiki import app_wiki
+
+    supervisor, row, history = bridge
+    directory = Path(row["app_dir"])
+    (directory / "hold-receipt").touch()
+    sending = asyncio.create_task(dispatch(row))
+    await wait_until(lambda: (directory / "receipt-started").exists())
+    loop = asyncio.get_running_loop()
+    blocked = asyncio.Event()
+    flock = fcntl.flock
+
+    def observe(handle, mode):
+        if mode == fcntl.LOCK_SH and getattr(handle, "name", None) is not None:
+            if os.readlink(f"/proc/self/fd/{handle.fileno()}") == str(history.state / "vault.lock"):
+                loop.call_soon_threadsafe(blocked.set)
+        return flock(handle, mode)
+
+    request = Request({"type": "http", "method": "GET", "path": "/apps/sapphire/wiki/history",
+                       "query_string": b"path=note.md", "headers": []})
+    with ThreadPoolExecutor(max_workers=1) as pool, monkeypatch.context() as patch:
+        patch.setattr(loop, "_default_executor", pool)
+        patch.setattr(registry, "_wiki_threads", anyio.CapacityLimiter(1))
+        patch.setattr(fcntl, "flock", observe)
+        reading = asyncio.create_task(app_wiki(request, row["id"], "history", None))
+        try:
+            await asyncio.wait_for(blocked.wait(), 3)
+            assert not reading.done() and registry.drain_blockers()
+            (directory / "release-receipt").touch()
+            (directory / "complete").touch()
+            await wait_until(lambda: sending.done() and reading.done())
+        finally:
+            (directory / "release-receipt").touch()
+            (directory / "complete").touch()
+            # Let a regressed implementation unwind instead of wedging pytest.
+            if not reading.done():
+                for mutation in list(app_bridge._active):
+                    if mutation.history.store is history.store and not mutation.handle.closed:
+                        flock(mutation.handle, fcntl.LOCK_UN)
+            await asyncio.wait_for(asyncio.gather(sending, reading, return_exceptions=True), 5)
+    assert sending.result().status_code == 202
+    assert len(reading.result()["items"]) == 1
+    await wait_until(lambda: not supervisor.drain_blockers() and not app_bridge.drain_blockers()
+                     and not registry.drain_blockers())
+    assert not (history.state / "external-change.json").exists()
 
 
 async def test_202_handoff_protects_capacity_and_drain_until_effect_and_journal_finish(bridge, tmp_path):
@@ -593,7 +693,7 @@ async def test_follower_exit_keeps_original_target_and_never_replays_mutation(br
             await replacement.wait_closed()
 
 
-@pytest.mark.parametrize("trigger", ["disconnect", "stop"])
+@pytest.mark.parametrize("trigger", ["disconnect", "stop", "before-headers"])
 async def test_partial_mutation_receipt_keeps_original_cleanup_without_stop_wait_cycle(bridge, monkeypatch, trigger):
     supervisor, row, history = bridge
     directory = Path(row["app_dir"])
@@ -607,13 +707,29 @@ async def test_partial_mutation_receipt_keeps_original_cleanup_without_stop_wait
         await stop_process(state)
 
     monkeypatch.setattr(supervisor, "_stop_process", hold_before_process_exit)
+    if trigger == "before-headers":
+        receiving = asyncio.Event()
+        trace = app_backends.BackendUse._check_dispatch
+
+        async def pause_headers(use, event, info):
+            await trace(use, event, info)
+            if event == "http11.receive_response_headers.started":
+                receiving.set()
+                await confirm_exit.wait()
+
+        monkeypatch.setattr(app_backends.BackendUse, "_check_dispatch", pause_headers)
     pending = asyncio.create_task(dispatch(row))
     stop = None
     journal = history.state / "external-change.json"
     try:
         await wait_until(lambda: (directory / "receipt-started").exists())
+        if trigger == "before-headers":
+            await asyncio.wait_for(receiving.wait(), 4)
+        else:
+            # The backend can flush a byte before the proxy receives the 202.
+            await wait_until(lambda: json.loads(journal.read_bytes())["phase"] == "dispatched")
         original = supervisor.get(row["id"]).process
-        if trigger == "disconnect":
+        if trigger != "stop":
             pending.cancel()
         else:
             stop = asyncio.create_task(supervisor.stop(row["id"]))
@@ -622,7 +738,9 @@ async def test_partial_mutation_receipt_keeps_original_cleanup_without_stop_wait
         assert not pending.done()
         assert journal.exists()
         assert supervisor.drain_blockers() and app_bridge.drain_blockers()
-        assert app_bridge.registry.drain_blockers() == ("Wiki Store still owns operations or observer cleanup",)
+        assert app_bridge.registry.drain_blockers()
+        with pytest.raises(WikiError, match="Store still owns"), history.store.handoff_guard():
+            pytest.fail("The original Store borrow ended before process exit")
         with (history.state / "vault.lock").open("a+b") as probe:
             with pytest.raises(BlockingIOError):
                 fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -632,10 +750,16 @@ async def test_partial_mutation_receipt_keeps_original_cleanup_without_stop_wait
             await asyncio.wait_for(stop, 4)
     result = (await asyncio.gather(pending, return_exceptions=True))[0]
     assert isinstance(result, BaseException)
-    await wait_until(lambda: not supervisor.drain_blockers() and not app_bridge.drain_blockers())
+    await wait_until(lambda: not supervisor.drain_blockers() and not app_bridge.active_blockers())
     assert original.returncode is not None
     assert not app_bridge.registry.drain_blockers()
     assert (directory / "mutations").read_text() == "once\n"
+    if trigger == "before-headers":
+        assert json.loads(journal.read_bytes())["phase"] == "sending"
+        assert app_bridge.drain_blockers() == ("unconfirmed external-change journal",)
+        assert history.store.path("note.md").read_bytes() == b"original"
+        return
+    assert not app_bridge.drain_blockers()
     assert history.store.read("note.md")["content"] == "original"
     assert not journal.exists()
 
@@ -936,7 +1060,7 @@ async def test_unsent_request_cannot_claim_external_edit(bridge, monkeypatch, ta
             owner, = app_bridge._preparations
             (owner if target == "inner" else request).cancel()
             if change == "late":
-                read = Path.read_bytes
+                read = wiki_history._history_bytes
                 checks = 0
 
                 def after_check(file):
@@ -948,7 +1072,7 @@ async def test_unsent_request_cannot_claim_external_edit(bridge, monkeypatch, ta
                             edit()
                     return data
 
-                patch.setattr(Path, "read_bytes", after_check)
+                patch.setattr(wiki_history, "_history_bytes", after_check)
             elif change == "unlink":
                 unlink = Path.unlink
 

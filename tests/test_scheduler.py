@@ -2,12 +2,13 @@
 
 import asyncio
 import sqlite3
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
+from apscheduler.events import EVENT_JOB_MAX_INSTANCES
 from apscheduler.schedulers import base as apscheduler_base
 from apscheduler.triggers import cron as apscheduler_cron
 from httpx import ASGITransport, AsyncClient
@@ -351,6 +352,53 @@ async def open_schedule_database(path):
         yield db
     finally:
         await db.close()
+
+
+async def test_restart_rechecks_unconsumed_date_and_resets_cadence_after_credential_repair(tmp_path, monkeypatch, schedule_clock):
+    from server.crypto import encrypt
+
+    path = tmp_path / "unconsumed.db"
+    schedule_clock.current = datetime(2035, 1, 1, 12, tzinfo=UTC)
+    due = "2020-01-01T00:00:00Z"
+    delivery = f"schedule:repair:{due}"
+    for restart in (False, True):
+        async with open_schedule_database(path) as db:
+            if not restart:
+                owner, _ = await create_account(db, extra_roots=[tmp_path])
+                agent = await db.get_system_agent(owner["id"])
+                await db.save_credential("selected", "claude-code", "Saved", "api_key", "unused", due, user_id=owner["id"])
+                await db.update_agent(agent["id"], backend="claude-code", credential_id="selected")
+                async with db.transaction() as tx:
+                    await tx.execute("DELETE FROM credential_secrets WHERE credential_id='selected'")
+                await save_schedule(db, schedule_id="repair", agent_id=agent["id"], name="Repair", prompt="Once",
+                                    run_at=due, created_at=due)
+                await save_schedule(db, schedule_id="cadence", agent_id=agent["id"], name="Cadence", prompt="Periodic",
+                                    interval_seconds=60, created_at=due)
+            manager = SessionManager()
+            await manager.initialize(db)
+            runner = ScheduleRunner(manager, db)
+            runs = capture_model_runs(manager, monkeypatch)
+            try:
+                await runner.initialize(paused=True)
+                assert datetime.fromisoformat(runner.next_run_at("repair")) == schedule_clock.current
+                assert datetime.fromisoformat(runner.next_run_at("cadence")) == schedule_clock.current + timedelta(minutes=1)
+                if not restart:
+                    for key in ("repair", "cadence"):
+                        await dispatch_schedule(runner, key)
+                    assert not runs and await manager.source_receipt("schedule", delivery) is None
+                    assert (await db.get_schedule_definition("cadence"))["active_fire_id"] is None
+                    assert datetime.fromisoformat(runner.next_run_at("repair")) == schedule_clock.current + timedelta(seconds=5)
+                    schedule_clock.current += timedelta(hours=2)
+                else:
+                    key = await UserManager(db).data_key_for(owner["id"])
+                    await db.update_credential("selected", secret_encrypted=encrypt("repaired", key))
+                    await dispatch_schedule(runner, "repair")
+                    _, receipt = await manager.source_receipt("schedule", delivery)
+                    assert (await receipt.wait()).outcome.status == "success"
+                    assert [item.request_id for item in runs] == [receipt.request_id]
+                    assert await db.get_schedule_definition("repair") is None
+            finally:
+                await runner.shutdown()
 
 
 @asynccontextmanager
@@ -1378,6 +1426,70 @@ async def test_app_batch_delete_settles_two_active_fires_for_a_cold_archived_ses
                 )
 
 
+@pytest.mark.parametrize("busy_refresh", [False, True])
+async def test_deleted_session_owns_the_fire_notice_when_runner_returns_late(setup, monkeypatch, busy_refresh):
+    manager, db, runner = setup
+    agent = await db.get_system_agent()
+    origin = await manager.create_session(agent["id"])
+    capture_model_runs(manager, monkeypatch)
+    identifier = "delete-before-settle"
+    await save_schedule(db, schedule_id=identifier, agent_id=agent["id"], name="Run", prompt="Check",
+                        interval_seconds=3600, origin_session_id=origin.id, created_at="2026-01-01T01:00:00+00:00")
+    await runner.initialize(paused=True)
+    settling, resume = asyncio.Event(), asyncio.Event()
+    original = scheduler.settle_original_fire
+    notices, foreign = [], []
+    read = db.get_schedule_definition
+    busy = asyncio.Event()
+
+    async def late_read(schedule_id):
+        if busy_refresh and not busy.is_set():
+            busy.set()
+            raise DatabaseBusy("refresh after deletion")
+        return await read(schedule_id)
+
+    async def hold_runner(*args, **kwargs):
+        settling.set()
+        await resume.wait()
+        result = await original(*args, **kwargs)
+        monkeypatch.setattr(db, "get_schedule_definition", late_read)
+        return result
+
+    async def observe(frame):
+        if frame["type"] == "schedules_changed":
+            snapshot = await db.get_schedule_definition(identifier)
+            notices.append((snapshot["active_fire_id"], snapshot["last_completed_fire_id"]))
+
+    async def other(frame):
+        if frame["type"] == "schedules_changed":
+            foreign.append(frame)
+
+    monkeypatch.setattr(scheduler, "settle_original_fire", hold_runner)
+    manager.on_broadcast("owner", observe, user_id=origin.user_id)
+    manager.on_broadcast("other", other, user_id="another-account")
+    task = asyncio.create_task(dispatch_schedule(runner, identifier))
+    try:
+        await asyncio.wait_for(settling.wait(), 3)
+        fire = (await db.get_schedule_definition(identifier))["active_fire_id"]
+        assert fire and notices == [(fire, None)]
+        assert await manager.delete_session(origin.id)
+        assert await db.get_session_binding(origin.id) is None
+        assert (await db.get_schedule_definition(identifier))["last_completed_fire_id"] == fire
+        async with asyncio.timeout(3):
+            while len(notices) < 3:
+                await asyncio.sleep(.01)
+    finally:
+        resume.set()
+        await asyncio.wait_for(task, 3)
+        assert busy.is_set() == busy_refresh
+        await runner._recheck_active_fires()
+        manager.remove_broadcast("owner")
+        manager.remove_broadcast("other")
+    # Admission, settlement and loss of the history link each committed once.
+    assert notices == [(fire, None), (None, fire), (None, fire)]
+    assert not foreign
+
+
 async def test_schedule_change_is_published_when_a_later_fire_handoff_is_busy(setup, monkeypatch):
     manager, db, _runner = setup
     agent = await db.get_system_agent()
@@ -1429,7 +1541,61 @@ async def test_schedule_change_is_published_when_a_later_fire_handoff_is_busy(se
         manager.remove_broadcast("foreign-fire-handoff-notice")
 
 
-async def test_periodic_empty_lookup_waits_for_original_admission_and_revisits_unavailable(setup, monkeypatch):
+async def test_busy_pending_notice_releases_the_executor_for_the_next_tick(setup, monkeypatch):
+    manager, db, runner = setup
+    agent = await db.get_system_agent()
+    origin = await manager.create_session(agent["id"])
+    runs = capture_model_runs(manager, monkeypatch)
+    identifier = "notice-and-next-tick"
+    await save_schedule(db, schedule_id=identifier, agent_id=agent["id"], name="Run", prompt="Check",
+                        interval_seconds=3600, origin_session_id=origin.id, created_at="2026-01-01T01:00:00+00:00")
+    await runner.initialize(paused=True)
+    read, settle = db.get_schedule_definition, scheduler.settle_original_fire
+    busy = asyncio.Event()
+    notices = asyncio.Queue()
+
+    async def competing_settlement(*args, **kwargs):
+        # The other writer has won the CAS before the Runner checks for a
+        # still-active occurrence. Only the second tick owns its result.
+        committed = await settle(*args, **kwargs)
+        return committed and busy.is_set()
+
+    async def busy_after_settlement(schedule_id):
+        row = await read(schedule_id)
+        if row["last_completed_fire_id"] and not busy.is_set():
+            busy.set()
+            raise DatabaseBusy("pending notice read")
+        return row
+
+    async def observe(frame):
+        if frame["type"] == "schedules_changed":
+            notices.put_nowait((await read(identifier))["active_fire_id"])
+
+    monkeypatch.setattr(scheduler, "settle_original_fire", competing_settlement)
+    monkeypatch.setattr(db, "get_schedule_definition", busy_after_settlement)
+    manager.on_broadcast("owner", observe, user_id=origin.user_id)
+    runner._scheduler.add_listener(lambda event: notices.put_nowait("skipped"), EVENT_JOB_MAX_INSTANCES)
+    job = schedule_job(runner, identifier)
+    job.modify(next_run_time=datetime.now(UTC))
+    runner.start()
+    try:
+        first = await asyncio.wait_for(notices.get(), 3)
+        await asyncio.wait_for(busy.wait(), 3)
+        await runner._recheck_active_fires()
+        assert (await read(identifier))["last_completed_fire_id"] == first
+        assert notices.empty()
+        job.modify(next_run_time=datetime.now(UTC))
+        second = await asyncio.wait_for(notices.get(), 3)
+        assert second and second not in (first, "skipped")
+        assert await asyncio.wait_for(notices.get(), 3) is None
+        assert (await read(identifier))["last_completed_fire_id"] == second
+        assert len(runs) == 2
+    finally:
+        manager.remove_broadcast("owner")
+
+
+@pytest.mark.parametrize("busy_refresh", [False, True])
+async def test_periodic_empty_lookup_waits_for_original_admission_and_revisits_unavailable(setup, monkeypatch, busy_refresh):
     from server.sessions.submission import receipt_for_input
 
     manager, db, runner = setup
@@ -1442,6 +1608,29 @@ async def test_periodic_empty_lookup_waits_for_original_admission_and_revisits_u
     monkeypatch.setattr(scheduler, "_RETRY_DELAY", timedelta(milliseconds=20))
     await runner.initialize(paused=True)
     writing, allow_commit, empty_lookup = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    pending = []
+    foreign = []
+    read = db.get_schedule_definition
+    busy = asyncio.Event()
+
+    async def read_schedule(identifier):
+        row = await read(identifier)
+        if busy_refresh and not busy.is_set() and runner.fire_reconciliation_pending(row):
+            busy.set()
+            raise DatabaseBusy("first pending notification read")
+        return row
+
+    async def observe_pending(frame):
+        if frame["type"] == "schedules_changed":
+            pending.append(runner.fire_reconciliation_pending(await read(schedule_id)))
+
+    async def observe_other(frame):
+        if frame["type"] == "schedules_changed":
+            foreign.append(frame)
+
+    monkeypatch.setattr(db, "get_schedule_definition", read_schedule)
+    manager.on_broadcast("pending", observe_pending, user_id=origin.user_id)
+    manager.on_broadcast("other", observe_other, user_id="another-account")
     admit, start, observe = db.admit_client_submission, manager.start_message, manager.source_receipt
     original = None
     delivery = None
@@ -1484,6 +1673,13 @@ async def test_periodic_empty_lookup_waits_for_original_admission_and_revisits_u
         input_row = await db.get_source_submission("schedule", delivery)
         assert input_row["execution_state"] in {"pending", "running"}
         assert waiting["active_request_id"] == input_row["request_id"] and runner.fire_reconciliation_pending(waiting)
+        assert busy.is_set() == busy_refresh
+        if busy_refresh:
+            assert pending == [False]
+            await runner._recheck_active_fires()
+        await runner._recheck_active_fires()
+        assert pending == [False, True]
+        assert not foreign
         runner.start()
         async with asyncio.timeout(3):
             while not runs:
@@ -1499,6 +1695,8 @@ async def test_periodic_empty_lookup_waits_for_original_admission_and_revisits_u
         for run in runs:
             run.release.set()
         await asyncio.gather(dispatch, *([original] if original is not None else []), return_exceptions=True)
+        manager.remove_broadcast("pending")
+        manager.remove_broadcast("other")
 
 
 @pytest.mark.asyncio
@@ -1918,6 +2116,187 @@ def schedule_clock(monkeypatch):
     monkeypatch.setattr(apscheduler_base, "datetime", Clock)
     monkeypatch.setattr("server.sessions.owner_runtime.datetime", Clock)
     return Clock
+
+
+async def test_maintenance_skips_overlap_and_resumes_after_a_failed_sweep(setup, schedule_clock, monkeypatch):
+    from apscheduler.events import EVENT_JOB_EXECUTED
+
+    from server import monitor
+
+    _, _, runner = setup
+    start = datetime(2035, 1, 1, 12, tzinfo=UTC)
+    schedule_clock.current = start - timedelta(minutes=1)
+    monkeypatch.setattr("apscheduler.executors.base.datetime", schedule_clock)
+    entered, release = asyncio.Event(), asyncio.Event()
+    sweeps = []
+
+    class Store:
+        async def prune(self):
+            sweeps.append(schedule_clock.current)
+            if len(sweeps) == 1:
+                entered.set()
+                await release.wait()
+                raise OSError("retention unavailable")
+
+    monkeypatch.setattr(monitor, "monitor", Store())
+    await runner.initialize(paused=True)
+    jobs = runner._scheduler
+    metrics = "__metrics_retention__"
+    events = asyncio.Queue()
+
+    def observe(event):
+        if event.job_id == metrics:
+            events.put_nowait(event.code)
+
+    jobs.add_listener(observe, EVENT_JOB_MAX_INSTANCES | EVENT_JOB_EXECUTED)
+    try:
+        schedule_clock.current = start
+        runner.start()
+        await asyncio.wait_for(entered.wait(), 3)
+        schedule_clock.current += timedelta(days=1)
+        jobs.wakeup()
+        assert await asyncio.wait_for(events.get(), 3) == EVENT_JOB_MAX_INSTANCES
+        assert sweeps == [start]
+        release.set()
+        assert await asyncio.wait_for(events.get(), 3) == EVENT_JOB_EXECUTED
+        schedule_clock.current += timedelta(days=1)
+        jobs.wakeup()
+        assert await asyncio.wait_for(events.get(), 3) == EVENT_JOB_EXECUTED
+        assert sweeps == [start, start + timedelta(days=2)]
+        assert datetime.fromisoformat(runner.next_run_at(metrics)) == start + timedelta(days=3)
+    finally:
+        release.set()
+
+
+async def _completed_fire_awaiting_publication(manager, db, agent, fired_at):
+    from server.crypto import encrypt
+
+    owner = agent["user_id"]
+    key = await UserManager(db).data_key_for(owner)
+    await db.save_credential("prior", "claude-code", "Prior", "api_key", encrypt("selected", key), fired_at, user_id=owner)
+    origin = await manager.create_session(agent["id"], backend="claude-code", credential_id="prior")
+    await save_schedule(db, schedule_id="prior", agent_id=agent["id"], name="Prior", prompt="Original",
+                        interval_seconds=3600, created_at=fired_at, origin_session_id=origin.id)
+    fire = ScheduleFire.periodic("prior", fired_at)
+    definition = await db.get_schedule_definition("prior")
+    _, receipt = await manager.start_schedule_fire(fire, definition, "Original", decode_context(definition["knowledge_context"]))
+    assert (await asyncio.wait_for(receipt.wait(), 3)).outcome.status == "success"
+    await db.update_credential("prior", needs_reconnect=True, status="needs_reconnect")
+    return fire, origin.id
+
+
+@pytest.mark.parametrize("late_ms", [1000, 1001])
+async def test_periodic_and_maintenance_coalesce_then_check_the_latest_tick(
+    setup, schedule_clock, monkeypatch, tmp_path, late_ms,
+):
+    import time
+
+    from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_EXECUTED, EVENT_JOB_MISSED
+
+    from server import monitor
+    from server.wiki import cleanup
+    from server.wiki.history import WikiHistory
+    from server.wiki.registry import WikiRegistry
+
+    manager, db, runner = setup
+    agent = await db.get_system_agent()
+    runs = capture_model_runs(manager, monkeypatch)
+    noon = datetime(2035, 1, 1, 12, tzinfo=UTC)  # 04:00 local in the fixture.
+    schedule_clock.current = noon - timedelta(minutes=3)
+    monkeypatch.setattr("apscheduler.executors.base.datetime", schedule_clock)
+    monkeypatch.setattr("apscheduler.triggers.interval.datetime", schedule_clock)
+    await save_schedule(db, schedule_id="minute", agent_id=agent["id"], name="Minute", prompt="Periodic",
+                        interval_seconds=60, created_at=schedule_clock.current.isoformat())
+    fire, target = await _completed_fire_awaiting_publication(manager, db, agent, schedule_clock.current.isoformat())
+    settle = db.settle_schedule_fire
+    attempts = []
+
+    async def busy_until_after_noon(original, **fields):
+        if original.schedule_id == fire.schedule_id:
+            attempts.append(original)
+            if len(attempts) <= 2:  # Initialization and the first registered sweep.
+                raise DatabaseBusy("Publication delayed")
+        return await settle(original, **fields)
+
+    monkeypatch.setattr(db, "settle_schedule_fire", busy_until_after_noon)
+    await runner.initialize(paused=True)
+    assert attempts == [fire]
+    jobs = runner._scheduler
+    metrics, wiki, check = "__metrics_retention__", "__wiki_text_retention__", "__schedule_fire_reconciliation__"
+    # Include a previous daily tick without accumulating a day's worth of 5s checks.
+    jobs.modify_job(metrics, next_run_time=noon - timedelta(days=1))
+    events = asyncio.Queue()
+    jobs.add_listener(events.put_nowait, EVENT_JOB_EXECUTED | EVENT_JOB_MISSED | EVENT_JOB_ERROR)
+    due = late_ms == 1000
+
+    async def advance(when, daily):
+        schedule_clock.current = when + timedelta(milliseconds=late_ms)
+        runner.start()
+        async with asyncio.timeout(5):
+            results = [await events.get() for _ in range(3)]
+        jobs.pause()
+        assert {event.job_id for event in results} == {daily, "minute", check}
+        assert all(event.scheduled_run_time == when for event in results)
+        assert {event.code for event in results} == {EVENT_JOB_EXECUTED if due else EVENT_JOB_MISSED}
+        assert events.empty()
+        for job_id, interval in [(daily, 86400), ("minute", 60), (check, 5)]:
+            assert datetime.fromisoformat(runner.next_run_at(job_id)) == when + timedelta(seconds=interval)
+
+    path = tmp_path / "metrics.db"
+    store = monitor.MetricsStore(str(path), retention_days=30)
+    await store.initialize()
+    monkeypatch.setattr(monitor, "monitor", store)
+    registry = WikiRegistry()
+    monkeypatch.setattr(cleanup, "registry", registry)
+    try:
+        store.record(monitor.Event("expired", ts=time.time() - 31 * 86400))
+        store.record(monitor.Event("recent"))
+        await store.drain()
+        root = tmp_path / "vault"
+        root.mkdir()
+        registry.configure(agent["user_id"], root, agent["id"])
+        vault = registry.store(agent["user_id"])
+        history = WikiHistory(vault)
+        for name in ("expired", "recent"):
+            result = history.write(f"{name}.md", f"# {name}".encode(), None, "human", name)
+            if name == "expired":
+                with vault.connect() as conn:
+                    conn.execute("UPDATE changes SET created_at='2000-01-01T00:00:00+00:00' WHERE id=?", (result["change_id"],))
+        await advance(noon, metrics)
+        pending = await db.get_schedule_definition("prior")
+        assert ScheduleFire.from_active(pending) == fire and runner.fire_reconciliation_pending(pending)
+        assert attempts == [fire] * (2 if due else 1)
+        assert len(runs) == (2 if due else 1)
+        assert (await db.get_schedule_definition("minute"))["last_run_outcome"] == ("success" if due else None)
+        with closing(sqlite3.connect(path)) as reader:
+            kinds = {row[0] for row in reader.execute("SELECT kind FROM events")}
+            assert "recent" in kinds and ("expired" in kinds) != due
+        if due:
+            schedule_clock.current = noon + timedelta(seconds=5)
+            runner.start()
+            event = await asyncio.wait_for(events.get(), 3)
+            jobs.pause()
+            assert (event.job_id, event.code, event.scheduled_run_time) == (check, EVENT_JOB_EXECUTED, schedule_clock.current)
+            assert datetime.fromisoformat(runner.next_run_at(check)) == noon + timedelta(seconds=10)
+            completed = await db.get_schedule_definition("prior")
+            assert completed["active_fire_id"] is None and completed["last_completed_fire_id"] == fire.fire_id
+            assert completed["last_run_session_id"] == target and completed["last_run_outcome"] == "success"
+        quarter = noon + timedelta(minutes=15)
+        jobs.modify_job(wiki, next_run_time=quarter - timedelta(days=1))
+        await advance(quarter, wiki)
+        with vault.connect() as conn:
+            retained = dict(conn.execute("SELECT c.reason, r.after_available FROM changes c "
+                                         "JOIN change_retention r ON r.change_id=c.id"))
+        assert retained == {"expired": int(not due), "recent": 1}
+        assert attempts == [fire] * (3 if due else 1)
+        assert [run.request_id for run in runs if run.session_id == target] == [fire.request_id]
+        assert len(runs) == (3 if due else 1)
+        row = await db.get_schedule_definition("minute")
+        assert row["active_fire_id"] is None
+        assert row["last_run_outcome"] == ("success" if due else None)
+    finally:
+        registry.close()
+        await store.stop()
 
 
 @pytest.mark.parametrize("live", [False, True])
@@ -2584,6 +2963,9 @@ async def test_periodic_admission_interrupted_after_sql_leaves_no_target_or_inpu
     ("disable-account", "origin", False),
     ("disable-account", "temporary", False),
     ("disable-account", "temporary", True),
+    ("reconnect", "origin", True),
+    ("reconnect", "temporary", False),
+    ("invalid-agent", "temporary", True),
     ("change-backend", "temporary", False),
     ("change-backend", "origin", False),
 ])
@@ -2617,6 +2999,13 @@ async def test_schedule_writer_rechecks_account_and_temporary_backend(setup, mon
         await asyncio.wait_for(entered.wait(), 3)
         if change == "disable-account":
             assert await db.set_user_disabled(agent["user_id"], at=datetime.now(UTC).isoformat())
+        elif change == "reconnect":
+            await db.save_credential("waiting", "claude-code", "Waiting", "api_key", "unused", "now", user_id=agent["user_id"])
+            await db.update_credential("waiting", needs_reconnect=True)
+            await db.update_agent(agent["id"], credential_id="waiting")
+        elif change == "invalid-agent":
+            async with db.transaction() as tx:
+                await tx.execute("UPDATE agents SET mcp_servers='null' WHERE id=?", (agent["id"],))
         else:
             await db.update_agent(agent["id"], backend="codex")
         release.set()
@@ -2634,6 +3023,7 @@ async def test_schedule_writer_rechecks_account_and_temporary_backend(setup, mon
             assert await db.get_source_submission("schedule", delivery) is None
             assert await db.load_sessions(include_archived=True) == sessions_before
             assert row["last_completed_fire_id"] is None
+            assert runner.next_run_at("target") is not None
             assert not runs
     finally:
         release.set()
@@ -2661,6 +3051,7 @@ async def test_periodic_callback_cannot_admit_after_its_captured_definition_chan
         return await start_fire(fire, definition, *args, **kwargs)
 
     monkeypatch.setattr(manager, "start_schedule_fire", hold_captured_fire)
+    next_run = runner.next_run_at(schedule_id)
     firing = asyncio.create_task(dispatch_schedule(runner, schedule_id))
     try:
         fire, original = await asyncio.wait_for(captured.get(), 3)
@@ -2681,6 +3072,13 @@ async def test_periodic_callback_cannot_admit_after_its_captured_definition_chan
         assert await db.load_sessions(include_archived=True) == sessions
         assert await manager.source_receipt("schedule", fire.delivery_id) is None
         assert not runs
+        if control == "rebind":
+            assert runner.next_run_at(schedule_id) == next_run
+            await dispatch_schedule(runner, schedule_id)
+            successor_fire, _ = await asyncio.wait_for(captured.get(), 3)
+            assert successor_fire.delivery_id != fire.delivery_id
+            assert [run.session_id for run in runs] == [replacement.id]
+            assert (await db.get_schedule_definition(schedule_id))["last_completed_fire_id"] == successor_fire.fire_id
     finally:
         release.set()
         await asyncio.gather(firing, return_exceptions=True)

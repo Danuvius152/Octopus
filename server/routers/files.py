@@ -4,10 +4,8 @@ Serves checked file bytes from the original session's authorized sources.
 `/showme` uses this file boundary for explicit paths and asks the session's
 model to interpret descriptions using recent conversation context.
 
-Auth: bearer header OR `?token=`. The query-param path exists because
-the dialog renders images/PDFs via `<img src>` / `<iframe src>`, and
-those can't carry custom headers. Same auth value as the bearer one;
-no second weaker token to leak.
+The browser sends the account bearer in a header for all viewer reads.
+ViewerToken retains the existing query and cookie support for other clients.
 """
 
 from __future__ import annotations
@@ -411,6 +409,9 @@ async def _resolve_showme_description(
             case "auth_probe_unavailable":
                 failure.code = "auth_probe_unavailable"
                 failure.detail = "Couldn't verify the engine's sign-in status. Try again or open a file by path."
+            case "process_failed":
+                failure.detail = "Couldn't resolve the file reference."
+                return _showme_error(502, failure)
             case "exit_unconfirmed":
                 failure.detail = "Couldn't confirm that the text helper stopped. You can still choose a file."
                 return _showme_error(502, failure)

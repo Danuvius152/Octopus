@@ -48,20 +48,22 @@ def terminal(input_id, models=None, *, reply=None):
             "wrong-first": {"contextWindow": 1000000}, MODEL: {"contextWindow": 200000}}}
 
 
-async def test_claude_root_tool_pairs_keep_their_source_live_and_after_reload(claude_runtime, tmp_path):
+@pytest.mark.parametrize("damaged", [False, True])
+async def test_claude_root_tool_pairs_keep_their_source_live_and_after_reload(claude_runtime, tmp_path, damaged):
     manager, _, session, _, events = claude_runtime
     (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
     turn = await manager.start_message(session.id, "Inspect two files and run commands")
     source = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
     frame = assistant(source, "tools")
     names = ["Read", "Glob", "Grep", "Bash", "Bash"]
+    identifiers = ["id\ud800", "id\udfff", "id�", "3", "4"] if damaged else list(map(str, range(5)))
     frame["message"]["content"] = [
-        {"type": "tool_use", "id": str(i), "name": name, "input": {}} for i, name in enumerate(names)
+        {"type": "tool_use", "id": identifiers[i], "name": name, "input": {}} for i, name in enumerate(names)
     ]
     child = assistant(source, "child", parent_tool_use_id="spawn", agent_id="helper")
     child["message"]["content"] = [{"type": "tool_use", "id": "c", "name": "Read", "input": {}}]
     inject(tmp_path, frame, {"type": "user", "session_id": SID, "message": {"content": [
-        {"type": "tool_result", "tool_use_id": str(i), "content": "ok"} for i in reversed(range(len(names)))
+        {"type": "tool_result", "tool_use_id": identifier, "content": "ok"} for identifier in reversed(identifiers)
     ]}}, child, terminal(source))
     assert (await asyncio.wait_for(turn.wait(), 3)).outcome.status == "success"
     await wait_dispatch_idle(manager, session.id)
@@ -69,13 +71,56 @@ async def test_claude_root_tool_pairs_keep_their_source_live_and_after_reload(cl
     for rows in (events, [row.model_dump() for row in saved.messages]):
         tools = [row for row in rows if row["type"] in ("tool_use", "tool_result")]
         assert len(tools) == 11
+        assert len({row["tool_use_id"] for row in tools[:5]}) == 5
+        assert [row["tool_use_id"] for row in tools[2:5]] == identifiers[2:]
+        json.dumps(tools, ensure_ascii=False).encode()
         assert (tools[-1].get("runtime_metadata") or {}).get("record") is None
         for opening, result in zip(tools[:5], reversed(tools[5:10]), strict=True):
+            assert opening["tool_use_id"] == result["tool_use_id"]
             meta = opening["runtime_metadata"]
             assert meta["request_id"] == turn.request_id and meta["tool_call_id"]
             assert meta["record"]["source"]["kind"] == "claude"
             assert meta["record"]["source"]["session_id"] == SID
             assert result["runtime_metadata"] == meta and result["is_error"] is False
+
+
+@pytest.mark.parametrize("reused", [False, True])
+async def test_claude_handoff_and_rewind_count_native_ids_before_display(claude_runtime, tmp_path, reused):
+    from server.fork_helpers import classify_side_effects
+
+    manager, database, session, _, events = claude_runtime
+    (tmp_path / "claude-plan.json").write_text('{"hold": true}')
+    receipt = await manager.start_message(session.id, "Write three files")
+    source = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+    raw = "tool\ud800"
+    paths = [str(tmp_path / "first�.txt"), str(tmp_path / "second.txt"), str(tmp_path / "human\ud800.txt")]
+
+    def write(index, identifier):
+        frame = assistant(source, f"write-{index}")
+        frame["message"]["content"] = [{"type": "tool_use", "name": "Write", "id": identifier,
+                                        "input": {"file_path": paths[index], "path": str(tmp_path / "fallback")}}]
+        inject(tmp_path, frame, {"type": "user", "session_id": SID, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": identifier, "content": "ok"}]}})
+
+    write(0, raw)
+    async with asyncio.timeout(3):
+        while not any(row["type"] == "tool_result" for row in events):
+            await asyncio.sleep(.01)
+    public = next(row["tool_use_id"] for row in events if row["type"] == "tool_use")
+    public.encode()
+    write(1, raw if reused else public)
+    write(2, "damaged-path")
+    inject(tmp_path, terminal(source))
+    assert (await asyncio.wait_for(receipt.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    draft = await get_handoff_draft(manager, session.id, session.user_id, request_id=None, attempt_id=None)
+    evidence = draft.prompt.split("## Recorded file evidence")[1].split("## Unknown inputs")[0]
+    effects = await classify_side_effects(database, session.id, 0, backend="claude-code")
+    damaged = str(tmp_path / "human�.txt")
+    assert damaged in {entry["path"] for entry in effects["file_edits"]}
+    assert damaged not in evidence
+    assert [path for path in paths if path in evidence] == ([] if reused else paths[:2])
+    assert effects["agent_touched_paths"] == ([] if reused else paths[:2])
 
 
 @pytest.mark.parametrize("order", ["root-root", "child-root", "root-child", "closed-root"])
@@ -3772,3 +3817,69 @@ async def test_refined_new_model_sample_recovers_after_missing_usage(claude_runt
     state = (await get_session(manager, session.id, user_id=session.user_id)).context_state
     assert state.validity == "valid" and state.sample.actual_model == "actual-model-b"
     assert state.sample.used_tokens == 350 and state.sample.capacity_tokens == 400000
+
+
+async def test_claude_damaged_message_id_preserves_sources_and_terminal(claude_runtime, tmp_path):
+    manager, database, session, _, events = claude_runtime
+    receipt, current = await hold_next(manager, session, tmp_path, 1)
+    answer = assistant(current, "message\ud800")
+    answer["message"]["content"] = [{"type": "text", "text": "original answer"}]
+    inject(tmp_path, answer, terminal(current, reply="original answer"))
+    assert (await asyncio.wait_for(receipt.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    saved = await database.read_session_result(session.id, receipt.request_id)
+    assert saved.reply_text() == "original answer"
+    identifier = saved.outcome.final_answer.source.message_id
+    assert identifier and identifier.encode()
+    detail = await get_session(manager, session.id, user_id=session.user_id, view="browser")
+    row, = [m for m in detail.messages if m.content == "original answer"]
+    assert row.runtime_metadata.record.source.message_id == identifier
+    live = LiveReply(receipt.request_id, session_id=session.id, backend=session.backend)
+    for event in events:
+        live.observe(event)
+    assert live.text() == saved.reply_text()
+
+
+@pytest.mark.parametrize("match", [True, False])
+async def test_claude_compares_original_answer_before_display_replacement(claude_runtime, tmp_path, match):
+    manager, database, session, _, events = claude_runtime
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+    receipt = await manager.start_message(session.id, "Original answer")
+    source = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+    answer = assistant(source, "final")
+    raw = "原文🙂\ud800尾"
+    answer["message"]["content"] = [{"type": "text", "text": raw}]
+    inject(tmp_path, {"type": "assistant", "message": None}, {"type": "user", "message": {"content": None}},
+           {"type": "stream_event", "event": "bad"},
+           {"type": "stream_event", "event": {"type": "content_block_delta", "delta": ["bad"]}},
+           answer, terminal(source, reply=raw if match else "原文🙂\udfff尾"))
+    assert (await asyncio.wait_for(receipt.wait(), 3)).outcome.status == "success"
+    saved = await database.read_session_result(session.id, receipt.request_id)
+    assert (saved.outcome.final_answer is not None) is match
+    if match:
+        assert saved.reply_text() == "原文🙂�尾"
+    detail = await get_session(manager, session.id, user_id=session.user_id, view="browser")
+    assert any(row.content == "原文🙂�尾" for row in detail.messages)
+    assert any(row.get("content") == "原文🙂�尾" for row in events)
+
+
+async def test_claude_surrogates_in_nested_tool_fields_are_safe_for_browser_history(claude_runtime, tmp_path):
+    manager, database, session, _, events = claude_runtime
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+    receipt = await manager.start_message(session.id, "Inspect")
+    source = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+    frame = assistant(source, "tools")
+    frame["message"]["content"] = [{"type": "tool_use", "name": "Read", "id": "tool",
+                                   "input": {"path": ["原文\ud800尾"], chr(0xd800): 1, "�": 2, chr(0xdfff): 3}}]
+    inject(tmp_path, frame, {"type": "user", "session_id": SID, "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "tool", "content": "完成\ud800"}]}}, terminal(source))
+    assert (await asyncio.wait_for(receipt.wait(), 3)).outcome.status == "success"
+    history = await database.load_messages(session.id)
+    saved = await get_session(manager, session.id, user_id=session.user_id, view="browser")
+    for rows, key, text in [(history, "tool_input", "content"), (events, "input", "output"),
+                            ([message.model_dump() for message in saved.messages], "tool_input", "content")]:
+        opening, = [row for row in rows if row["type"] == "tool_use"]
+        assert opening[key]["path"] == ["原文�尾"]
+        assert opening[key]["�"] == 2
+        assert sorted(v for v in opening[key].values() if isinstance(v, int)) == [1, 2, 3]
+        assert any(row.get(text) == "完成�" for row in rows)

@@ -6,12 +6,14 @@ import json
 import os
 import signal
 import sqlite3
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
+from pathlib import Path
 
 import pytest
 
+from server.app_writers import WriterHandle
 from server.applications import ApplicationError, ApplicationManager
-from server.bg_tasks import BgTaskManager
+from server.bg_tasks import BgTaskError, BgTaskManager
 from server.conversation_handoff import unconfirmed_history_writers
 from server.database import Database
 from server.execution_identity import boot_identity
@@ -45,13 +47,8 @@ async def project(tmp_path, stable_test_master_key, initialize_without_message_p
         await db.close()
 
 
-@pytest.mark.parametrize("sid", ["child", "conversation"])
-async def test_background_writer_has_installation_handle(project, tmp_path, sid):
-    db, code, user = project
-    if sid == "conversation":
-        code = tmp_path / "app.data"
-        code.mkdir()
-        await db.save_session(sid, sid, str(code), NOW, origin="app", user_id=user, app_id="project")
+@asynccontextmanager
+async def background_manager(db):
     manager = BgTaskManager()
 
     async def deliver(record):
@@ -63,6 +60,19 @@ async def test_background_writer_has_installation_handle(project, tmp_path, sid)
     manager.bind(db=db, deliver_cb=deliver, broadcast_cb=broadcast)
     await manager.start()
     try:
+        yield manager
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.parametrize("sid", ["child", "conversation"])
+async def test_background_writer_has_installation_handle(project, tmp_path, sid):
+    db, code, user = project
+    if sid == "conversation":
+        code = tmp_path / "app.data"
+        code.mkdir()
+        await db.save_session(sid, sid, str(code), NOW, origin="app", user_id=user, app_id="project")
+    async with background_manager(db) as manager:
         task = await manager.start_task(session_id=sid, working_dir=str(code),
                                         command="echo $$ > pid && exec sleep 30")
         async with asyncio.timeout(3):
@@ -72,9 +82,218 @@ async def test_background_writer_has_installation_handle(project, tmp_path, sid)
         handle = json.loads(path.read_text())
         assert handle["app_id"] == "project" and handle["kind"] == "bg"
         assert handle["pgid"] == int((code / "pid").read_text())
-    finally:
-        await manager.shutdown()
     assert not path.exists()
+
+
+async def test_aborted_background_start_preserves_existing_handle(project, tmp_path, monkeypatch):
+    db, code, _ = project
+    link = os.link
+    originals = []
+
+    def collide(source, target, **kwargs):
+        if Path(target).parent.name == "bg":
+            Path(target).write_text("previous writer")
+            originals.append(Path(target).stat())
+        return link(source, target, **kwargs)
+
+    monkeypatch.setattr(os, "link", collide)
+    async with background_manager(db) as manager:
+        with pytest.raises(BgTaskError, match="failed to spawn"):
+            await manager.start_task(session_id="child", working_dir=str(code), command="touch ran")
+    assert not (code / "ran").exists()
+    [path] = (tmp_path / "test.db.runtime").rglob("bg/*")
+    assert os.path.samestat(originals[0], path.stat())
+    assert path.read_text() == "previous writer"
+    row = await db.get_bg_task(path.stem)
+    assert row["status"] == "failed" and row["stop_reason"] == "startup_failed"
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_cancelled_background_start_retires_only_its_returned_writer(project, tmp_path, monkeypatch, replaced):
+    db, code, _ = project
+    write = os.write
+    released = []
+
+    def cancel_at_release(fd, data):
+        count = write(fd, data)
+        if data == b"1":
+            [path] = (tmp_path / "test.db.runtime").rglob("bg/*.json")
+            released.append((path, json.loads(path.read_text())["pgid"]))
+            if replaced:
+                replacement = path.with_suffix(".new")
+                replacement.write_text("another writer")
+                replacement.replace(path)
+            starting.cancel()
+        return count
+
+    async with background_manager(db) as manager:
+        monkeypatch.setattr(os, "write", cancel_at_release)
+        starting = asyncio.create_task(manager.start_task(
+            session_id="child", working_dir=str(code), command="exec sleep 30",
+        ))
+        with pytest.raises(asyncio.CancelledError):
+            await starting
+    [(path, pid)] = released
+    assert not Path(f"/proc/{pid}").exists()
+    assert (await db.get_bg_task(path.stem))["status"] in {"failed", "interrupted"}
+    if replaced:
+        assert path.read_text() == "another writer"
+    else:
+        assert not path.exists()
+
+
+@pytest.mark.parametrize("reuse_pid", [False, True])
+async def test_second_launch_cannot_retire_the_first_process_handle(tmp_path, monkeypatch, reuse_pid):
+    handle = WriterHandle.backend(str(tmp_path), "project", "start", None)
+    proc = await handle.spawn("/bin/true") if reuse_pid else await handle.spawn("/bin/sleep", "30")
+    try:
+        if reuse_pid:
+            await proc.wait()
+            spawn = asyncio.create_subprocess_exec
+
+            async def reused_number(*args, **kwargs):
+                launcher = await spawn(*args, **kwargs)
+                launcher.pid = proc.pid
+                return launcher
+
+            monkeypatch.setattr(asyncio, "create_subprocess_exec", reused_number)
+        with pytest.raises(FileExistsError):
+            await handle.spawn("/bin/true")
+        assert json.loads(handle.path.read_text())["pgid"] == proc.pid
+        assert (proc.returncode is not None) == reuse_pid
+    finally:
+        if proc.returncode is None:
+            proc.terminate()
+            await proc.wait()
+        handle.retired()
+    assert not handle.path.exists()
+
+
+@pytest.mark.parametrize("collision", [False, True])
+async def test_failed_temporary_unlink_retries_after_launcher_exit(tmp_path, monkeypatch, collision):
+    handle = WriterHandle.backend(str(tmp_path), "project", "install", None)
+    handle.directory.mkdir()
+    if collision:
+        handle.path.write_text("previous writer")
+    unlink = os.unlink
+    attempts = []
+
+    def unavailable(name, *args, **kwargs):
+        path = Path(name)
+        if path.parent == handle.directory and path != handle.path:
+            pid = json.loads(path.read_text())["pgid"]
+            attempts.append(path)
+            if len(attempts) == 1:
+                raise PermissionError("temporary name busy")
+            assert not Path(f"/proc/{pid}").exists()
+        return unlink(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", unavailable)
+    with pytest.raises(PermissionError, match="temporary name busy"):
+        await handle.spawn("/bin/touch", str(tmp_path / "ran"))
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert not (tmp_path / "ran").exists()
+    assert list(handle.directory.iterdir()) == ([handle.path] if collision else [])
+    if collision:
+        assert handle.path.read_text() == "previous writer"
+
+
+async def test_missing_boot_identity_cannot_release_a_writer(tmp_path, monkeypatch):
+    handle = WriterHandle.backend(str(tmp_path), "project", "start", None)
+    effect = tmp_path / "ran"
+    read = Path.read_text
+
+    def unavailable(path, *args, **kwargs):
+        if path == Path("/proc/sys/kernel/random/boot_id"):
+            raise PermissionError("boot ID unavailable")
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", unavailable)
+    with pytest.raises(OSError, match="identity"):
+        proc = await handle.spawn("/bin/touch", str(effect))
+        await proc.wait()
+    assert not effect.exists() and not handle.path.exists()
+
+
+@pytest.mark.parametrize("kind", ["start", "bg"])
+async def test_writer_gate_failure_reaps_before_removing_published_handle(project, monkeypatch, kind):
+    from server.app_backends import BackendSupervisor
+
+    db, code, _ = project
+    link, write, unlink = os.link, os.write, Path.unlink
+    published = []
+
+    def publish(source, target, **kwargs):
+        if Path(target).parent.name in {"writers", "bg"}:
+            assert Path(source).parent == Path(target).parent and not Path(target).exists()
+            published.append((Path(target), json.loads(Path(source).read_text())))
+        return link(source, target, **kwargs)
+
+    def fail_gate(fd, data):
+        if data == b"1":
+            [(path, record)] = published
+            assert list(path.parent.iterdir()) == [path]
+            assert json.loads(path.read_text()) == record and record["kind"] == kind
+            raise BrokenPipeError("gate closed")
+        return write(fd, data)
+
+    def remove(path, **kwargs):
+        if published and path == published[0][0]:
+            assert not Path(f"/proc/{published[0][1]['pgid']}").exists()
+        return unlink(path, **kwargs)
+
+    monkeypatch.setattr(os, "link", publish)
+    monkeypatch.setattr(os, "write", fail_gate)
+    monkeypatch.setattr(Path, "unlink", remove)
+    if kind == "bg":
+        async with background_manager(db) as manager:
+            with pytest.raises(BgTaskError, match="gate closed"):
+                await manager.start_task(session_id="child", working_dir=str(code), command="touch ran")
+            assert (await db.get_bg_task(published[0][0].stem))["status"] == "failed"
+    else:
+        script = code / "start.sh"
+        script.write_text("#!/bin/sh\ntouch ran\n")
+        script.chmod(0o700)
+        supervisor = BackendSupervisor()
+        try:
+            state = await supervisor.ensure_running("project", str(code))
+            assert "gate closed" in state.error
+            assert not supervisor.drain_blockers()
+        finally:
+            await supervisor.shutdown()
+    assert not (code / "ran").exists() and not list(published[0][0].parent.iterdir())
+
+
+async def test_cancelling_failed_launch_joins_original_wait_before_cleanup(tmp_path, monkeypatch):
+    handle = WriterHandle.backend(str(tmp_path), "project", "install", None)
+    waiting, release = asyncio.Event(), asyncio.Event()
+    wait, write = asyncio.subprocess.Process.wait, os.write
+
+    def fail_gate(fd, data):
+        if data == b"1":
+            raise BrokenPipeError("gate closed")
+        return write(fd, data)
+
+    async def held_wait(proc):
+        waiting.set()
+        await release.wait()
+        return await wait(proc)
+
+    monkeypatch.setattr(os, "write", fail_gate)
+    monkeypatch.setattr(asyncio.subprocess.Process, "wait", held_wait)
+    launch = asyncio.create_task(handle.spawn("/bin/touch", str(tmp_path / "ran")))
+    try:
+        await asyncio.wait_for(waiting.wait(), 3)
+        pid = json.loads(handle.path.read_text())["pgid"]
+        launch.cancel()
+        await asyncio.sleep(0)
+        assert handle.path.exists() and not launch.done()
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await launch
+    assert not Path(f"/proc/{pid}").exists()
+    assert not handle.path.exists() and not (tmp_path / "ran").exists()
 
 
 async def test_known_live_group_is_distinct_from_missing_exit_evidence(monkeypatch):
@@ -195,6 +414,38 @@ async def test_only_last_group_exit_reopens_project_and_damaged_handle_needs_pro
     assert not list(directory.iterdir())
 
 
+async def test_damaged_handles_never_probe_an_unrelated_group(project, tmp_path, monkeypatch):
+    db, _, _ = project
+    apps, _ = await restart(db, "project")
+    apps.shutdown()
+    directory = tmp_path / "app.runtime" / "writers"
+    directory.mkdir(parents=True)
+    group = os.getpgrp()
+    record = dict(app_id="project", kind="start", boot_id=boot_identity(), start_time=1, pgid=group)
+    damaged = [
+        '{"pgid": ' + str(group),
+        json.dumps({"pgid": group}),
+        *(json.dumps({**record, **change}) for change in (
+            {"app_id": "other"}, {"kind": "bg"}, {"boot_id": "broken"}, {"start_time": True},
+            {"start_time": float("inf")}, {"pgid": 2**64}, {"scope": {"installation": "service"}},
+        )),
+    ]
+    for i, data in enumerate(damaged):
+        (directory / f"{i}.json").write_text(data)
+    signals = []
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: signals.append((pgid, sig)))
+    apps, _ = await restart(db)
+    try:
+        assert signals == []
+        assert db.blocked_app_writers == {"project"}
+        assert len(list(directory.iterdir())) == len(damaged)
+    finally:
+        apps.shutdown()
+    apps, _ = await restart(db, "project")
+    apps.shutdown()
+    assert signals == [] and not list(directory.iterdir())
+
+
 async def test_rebound_builder_cannot_lose_delegated_writer_evidence(project):
     db, code, user = project
     apps, _ = await restart(db, "project")
@@ -307,8 +558,11 @@ async def test_managed_proof_must_cover_actual_invocation_and_git_is_independent
         assert (directory / "different.json").exists()
         assert apps.presentation(await apps.get_application("project"))["writer_exit_unconfirmed"]
         apps.shutdown()
-    await db.save_session("rewind", "rewind", str(code), NOW, origin="fork", app_id="project", user_id=user)
-    await db.update_session_field("rewind", fork_status="reverting", fork_metadata="{}")
+    async with db.transaction() as tx:
+        await tx.execute("INSERT INTO sessions(id,name,working_dir,created_at,origin,app_id,user_id,"
+                         "forked_from_session_id,fork_after_seq,fork_status,app_role) "
+                         "VALUES('rewind','rewind',?,?,'fork','project',?,'parent',-1,'reverting','code')",
+                         (str(code), NOW, user))
     with pytest.raises(ValueError, match="Git"):
         await restart(db, "project")
 
@@ -549,9 +803,47 @@ async def test_unreadable_handle_directory_isolated_to_affected_app(project, tmp
     apps.shutdown()
 
 
+@pytest.mark.parametrize("case", ["original", "replacement", "name_only"])
+async def test_reboot_evidence_belongs_to_the_observed_handle(project, tmp_path, monkeypatch, case):
+    from server.db.portability import require_retired_application_writers
+
+    db, _, user = project
+    apps, _ = await restart(db, "project")
+    apps.shutdown()
+    directory = tmp_path / "app.runtime" / "writers"
+    directory.mkdir(parents=True)
+    path = directory / "writer.json"
+    path.write_text(json.dumps({"pgid": os.getpgrp()}))
+    signals = []
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: signals.append((pgid, sig)))
+    apps, _ = await restart(db)
+    apps.shutdown()
+    [marker] = (tmp_path / "test.db.runtime").rglob("blocked.json")
+    previous = json.loads(marker.read_text())
+    if case == "name_only":
+        previous = dict(app_id="project", unconfirmed=["backend:writer"])
+    previous["boot_id"] = "00000000-0000-0000-0000-000000000001"
+    marker.write_text(json.dumps(previous))
+    if case == "replacement":
+        replacement = directory / "new"
+        replacement.write_bytes(path.read_bytes())
+        replacement.replace(path)
+    with closing(sqlite3.connect(tmp_path / "test.db")) as source:
+        if case == "original":
+            require_retired_application_writers(source, user, db.installation_runtime)
+        else:
+            with pytest.raises(ValueError, match="project.*exit"):
+                require_retired_application_writers(source, user, db.installation_runtime)
+    assert path.exists() and json.loads(marker.read_text()) == previous
+    apps, _ = await restart(db)
+    apps.shutdown()
+    assert signals == []
+    assert path.exists() == ("project" in db.blocked_app_writers) == (case != "original")
+
+
 @pytest.mark.parametrize("manual", [True, False])
 async def test_failed_handle_cleanup_retries_without_renewing_consent(project, tmp_path, monkeypatch, manual):
-    from pathlib import Path
+    from server.db.portability import require_retired_application_writers
 
     db, _, user = project
     apps, _ = await restart(db, "project")
@@ -582,6 +874,42 @@ async def test_failed_handle_cleanup_retries_without_renewing_consent(project, t
             assert (await apps.update_application("other", user, name="usable"))["name"] == "usable"
         finally:
             apps.shutdown()
+    [receipt] = (tmp_path / "test.db.runtime").rglob("retired.json")
+    marker = receipt.with_name("blocked.json")
+    marker.write_text(json.dumps(dict(app_id="project", boot_id=boot_identity(), unconfirmed=[])))
+    before = receipt.read_bytes(), marker.read_bytes()
+    # A failure in the second directory must also prevent removal of an
+    # already scanned backend handle.
+    bg = receipt.parent / "bg"
+    bg.mkdir(exist_ok=True)
+    # chmod on the handle itself would change its ctime and invalidate the receipt.
+    inaccessible, operation = (handle, "read_text") if manual else (bg, "iterdir")
+    access = getattr(Path, operation)
+
+    def unavailable(path, *args, **kwargs):
+        if path == inaccessible:
+            raise PermissionError("temporarily inaccessible")
+        return access(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, operation, unavailable)
+        with closing(sqlite3.connect(tmp_path / "test.db")) as source:
+            with pytest.raises(ValueError, match="project.*exit"):
+                require_retired_application_writers(source, user, db.installation_runtime)
+        assert (receipt.read_bytes(), marker.read_bytes()) == before
+        apps, _ = await restart(db)
+        try:
+            assert db.blocked_app_writers == {"project"}
+            assert (await apps.update_application("other", user, name="available"))["name"] == "available"
+        finally:
+            apps.shutdown()
+        with pytest.raises(ValueError, match="inaccessible"):
+            await restart(db, "project")
+        assert (receipt.read_bytes(), marker.read_bytes()) == before
+        assert handle.exists()
+    with closing(sqlite3.connect(tmp_path / "test.db")) as source:
+        require_retired_application_writers(source, user, db.installation_runtime)
+    assert handle.exists() and (receipt.read_bytes(), marker.read_bytes()) == before
     apps, _ = await restart(db)
     try:
         assert not handle.exists()

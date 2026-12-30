@@ -16,11 +16,13 @@ import sys
 import pytest
 
 from server.database import Database
+from server.delegations import DelegationManager
 from server.harness import get_harness
 from server.session_manager import SessionManager
 from server.sessions.questions import QuestionClosedError
 from tests.accounts import create_account
 from tests.harness_profiles import process_profile
+from tests.session_runtime import fail_destination_owner
 
 
 @pytest.mark.asyncio
@@ -141,19 +143,67 @@ async def test_the_session_manager_drains_its_turns_when_the_db_closes(tmp_path,
 
 
 @pytest.mark.asyncio
+async def test_close_reports_session_and_delegation_timeouts_then_joins_original_notices(tmp_path, monkeypatch):
+    db = Database(str(tmp_path / "independent-notices.db"))
+    await db.initialize()
+    await create_account(db, extra_roots=[tmp_path])
+    manager = SessionManager()
+    await manager.initialize(db)
+    delegations = DelegationManager()
+    delegations.bind(manager, db)
+    session = await manager.create_session((await db.get_system_agent())["id"])
+    session_started, recording_started, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    delivered = []
+
+    async def hold_session(event):
+        if event.get("type") == "delivery_notice":
+            session_started.set()
+            await release.wait()
+            delivered.append("session")
+
+    async def hold_recording():
+        recording_started.set()
+        await release.wait()
+        delivered.append("delegation")
+
+    manager.on_broadcast("hold-close", hold_session)
+    scope = delegations._publications.create_scope("independent-work")
+    publishing = asyncio.create_task(delegations._publications.publish(scope, hold_recording))
+    try:
+        await asyncio.wait_for(recording_started.wait(), 2)
+        scope.release()
+        await publishing
+        await manager.retain_result_notice(session.id, "original", "Session notice")
+        await asyncio.wait_for(session_started.wait(), 2)
+        owner = await fail_destination_owner(manager, session, monkeypatch)
+        # Leave scheduling slack, but less than a second full wait for the
+        # same stalled publisher in the following session hooks.
+        with pytest.raises(RuntimeError, match="teardown remains unconfirmed") as blocked:
+            await asyncio.wait_for(db.close(timeout=.4), .7)
+        failures = blocked.value.__cause__
+        assert isinstance(failures, ExceptionGroup)
+        writer, recording = failures.exceptions
+        assert isinstance(writer, TimeoutError) and session.id in str(writer)
+        assert str(recording) == "Delegation commands remain unfinished"
+        assert await db.get_session_binding(session.id) is not None
+        assert not owner.cleanup.done() and delegations.drain_blockers() and not delivered
+        release.set()
+        await db.close()
+        assert sorted(delivered) == ["delegation", "session"]
+        assert db._closed and not delegations.drain_blockers()
+    finally:
+        release.set()
+        await publishing
+        await db.close()
+        delegations.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_shutdown_keeps_database_open_until_terminal_writer_finishes(tmp_path, monkeypatch):
-    # Bound both retirement waits while the test owns the blocked writer.
-    monkeypatch.setattr("server.sessions.ownership._BACKEND_RETIRE_TIMEOUT", .05)
     db = Database(str(tmp_path / "shutdown.db"))
     await db.initialize()
     await create_account(db, extra_roots=[tmp_path])
     manager = SessionManager()
-    drain_turns = manager.drain_turns
-
-    async def bounded_drain(timeout=0.03):
-        return await drain_turns(timeout=timeout)
-
-    monkeypatch.setattr(manager, "drain_turns", bounded_drain)
     await manager.initialize(db)
     agent = await db.get_system_agent()
     session = await manager.create_session(agent["id"], "Shutdown", str(tmp_path), backend="codex")
@@ -184,7 +234,7 @@ async def test_shutdown_keeps_database_open_until_terminal_writer_finishes(tmp_p
     try:
         await asyncio.wait_for(entered.wait(), 3)
         with pytest.raises(RuntimeError, match="teardown"):
-            await db.close()
+            await db.close(timeout=.05)
         assert not db._closed
         await db._ensure_connected()
         assert not waiting.done()
@@ -201,7 +251,7 @@ async def test_shutdown_keeps_database_open_until_terminal_writer_finishes(tmp_p
     finally:
         release.set()
         await asyncio.gather(waiting, *([late] if late is not None else []), return_exceptions=True)
-        await drain_turns()
+        await manager.drain_turns()
         await db.close()
 
 
@@ -228,16 +278,19 @@ async def test_failed_question_owner_closes_observers_before_database_retry(tmp_
     append = db.append_message
     failures = []
 
+    closure_error = OSError("first question closure could not be saved")
+
     async def fail_first_closure(*args, **kwargs):
         if kwargs.get("type") == "question_closed" and not failures:
             failures.append(kwargs.get("tool_use_id"))
-            raise OSError("first question closure could not be saved")
+            raise closure_error
         return await append(*args, **kwargs)
 
     monkeypatch.setattr(db, "append_message", fail_first_closure)
     try:
-        with pytest.raises(RuntimeError, match="teardown"):
+        with pytest.raises(RuntimeError, match="teardown") as blocked:
             await asyncio.wait_for(db.close(), 2)
+        assert blocked.value.__cause__ is closure_error
         assert failures == [first]
         assert not manager.has_pending_question(session.id, first)
         assert not manager.has_pending_question(session.id, second)
@@ -246,8 +299,8 @@ async def test_failed_question_owner_closes_observers_before_database_retry(tmp_
         for poll in polls:
             with pytest.raises(QuestionClosedError):
                 await asyncio.wait_for(poll, 1)
-        # Cleanup failure still retains the original connection and history;
-        # retry joins the original cleanup instead of resurrecting a writer.
+        # The failed shutdown write retains the connection and history.
+        # Retry joins the original cleanup without resurrecting a writer.
         assert await db.count_messages(session.id) >= 2
         await asyncio.wait_for(db.close(), 2)
         assert not manager.has_pending_question(session.id, second)

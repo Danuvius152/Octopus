@@ -466,11 +466,17 @@ async def test_snapshot_waits_for_inflight_sql_commit_and_does_not_claim_future_
     assert await db.count_messages(session.id) == 4
 
 
-async def test_config_uses_owner_approved_roots_for_rebinding_and_rejects_escapes(two_accounts, tmp_path):
+async def test_config_uses_owner_approved_roots_for_rebinding_and_rejects_escapes(two_accounts, tmp_path, monkeypatch, request):
     from server.agent_manager import AgentManager
+    from server.applications import ApplicationManager
+    from server.routers import applications
     from server.wiki.registry import registry
 
     ctx = two_accounts
+    manager = ApplicationManager()
+    manager.bind(test_tenant_isolation.session_manager, ctx["db"])
+    request.addfinalizer(manager.shutdown)
+    monkeypatch.setattr(applications, "_manager", manager)
     owner, other = ctx["archer"], ctx["vera"]
     root = tmp_path / "adopted-vault"
     root.mkdir()

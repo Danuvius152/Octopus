@@ -3,6 +3,7 @@
 import ast
 import importlib.util
 import json
+import os
 import stat
 import subprocess
 import sys
@@ -11,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from server.wiki.store import WikiStore
+from server.wiki.store import WikiStore, read_document_bytes
 from tests.wiki_cost_probe import work_counts
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/evaluate-wiki-search.py"
@@ -191,8 +192,29 @@ def test_private_evaluation_imports_metadata_before_indexing_and_counts_all_evid
     assert (state / "index.sqlite3").read_bytes() == source_bytes
 
 
-def test_evaluation_script_has_no_test_or_pytest_imports():
-    tree = ast.parse(SCRIPT.read_text(), filename=str(SCRIPT))
+def test_evaluation_counts_only_in_scope_reads_and_restores_hooks_on_error(evaluation, tmp_path):
+    root = tmp_path / "vault"
+    root.mkdir()
+    note = root / "note.md"
+    note.write_bytes(b"abc")
+    other = tmp_path / "outside.md"
+    other.write_bytes(b"outside")
+    original = Path.open, os.fdopen
+    reads = []
+    with pytest.raises(RuntimeError, match="stop"):
+        with evaluation.observe_file_reads(lambda p: p.is_relative_to(root), lambda p, n: reads.append((p, n))):
+            with note.open("rb") as stream:
+                assert stream.read(1) == b"a"
+            assert read_document_bytes(note) == b"abc"
+            assert read_document_bytes(other) == b"outside"
+            raise RuntimeError("stop")
+    assert (Path.open, os.fdopen) == original
+    assert reads == [(note, 1), (note, 3)]
+
+
+@pytest.mark.parametrize("script", [SCRIPT, SCRIPT.with_name("wiki_byte_reads.py")], ids=lambda p: p.name)
+def test_evaluation_script_has_no_test_or_pytest_imports(script):
+    tree = ast.parse(script.read_text(), filename=str(script))
     forbidden: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):

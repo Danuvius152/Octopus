@@ -448,12 +448,19 @@ the legacy working directory. The parent retains
 its prior state. A verified empty managed scope and a matching installation
 from a different invocation can prove that the original writer retired.
 
-After retirement is confirmed, recovery commits the result, first-turn note
-and `ready` together. If the file effects are still unknown, the result
-`unknown_post_crash` directs the user to inspect the worktree and stash.
-Recovery uses any already recorded result and verified stash identity.
-When the saved path points to a different worktree, recovery retains the
-candidate's history and proof without admitting it or fencing unrelated work.
+After proving retirement or reading a retained `retired` row, recovery uses
+the saved result and stash identity. Missing outcome evidence becomes
+`unknown_post_crash`, which directs the user to inspect the worktree and stash.
+The owner commits the result as hidden `pending`, verifies the original row
+and directory bindings, then publishes the first-turn note and `ready` in a
+conditional write. A busy retry keeps the same decision and checks the same
+row. Publication captures the current archive and credential bindings.
+
+A changed directory during admission causes a durable `refused` decision.
+A restart that finds `pending` can only refuse that publication. Both paths
+preserve the result and copied history, release the worktree fence and keep
+the fork hidden even if the old directory returns. A successful Git result
+alone cannot authorize the fork.
 Startup, archive restoration, anchor capture, first backend input and further
 rewinds check the saved directory until native input consumes the preparation
 metadata.

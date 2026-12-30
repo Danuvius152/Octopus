@@ -222,6 +222,19 @@ def metadata(db, job_id):
     return dict(row)
 
 
+def dispatch_identity(db, job_id) -> tuple[int, int]:
+    """Requeue advances the generation before claim advances the attempt."""
+    row = db.execute("SELECT attempt,dispatch_generation FROM wiki_job_state WHERE job_id=?", (job_id,)).fetchone()
+    if row is None:
+        raise unavailable()
+    return row[0], row[1]
+
+
+def require_dispatch(db, job_id, expected):
+    if dispatch_identity(db, job_id) != expected:
+        raise WikiError("The original maintenance dispatch changed during verification", 409)
+
+
 def next_dispatch(db, job_id):
     """An accepted explicit continuation transfers future result ownership."""
     if not db.in_transaction:

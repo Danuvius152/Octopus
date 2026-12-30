@@ -15,7 +15,7 @@ import logging
 import math
 import time
 from asyncio import CancelledError
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC
@@ -26,6 +26,7 @@ import httpx
 
 from ...connectors.errors import ConnectorTokenError, TokenFailureKind
 from ...connectors.grants import ROTATION_GUIDANCE, GrantDisposition
+from ...http_body import BodyTooLarge, decoded_chunks, read_body
 from ...mcp_identity import note_call_effect
 from .. import _host
 
@@ -37,6 +38,8 @@ MAX_RESULT_BYTES = 32 * 1024
 _HTTP_ERROR_CHARS = 300
 _HTTP_TIMEOUT = 10.0
 RESOURCE_CALL_BUDGET_SECONDS = 30.0
+MAX_REQUEST_BYTES = 4 * 1024 * 1024
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 FailureCode = Literal[
     "token", "auth", "configuration", "http", "budget", "retry_exhausted",
@@ -214,57 +217,109 @@ def retry_after(response: httpx.Response) -> float | None:
         return None
 
 
-def retry_delay(response: httpx.Response, attempt: int) -> float | None:
+async def retry_delay(response: httpx.Response, attempt: int) -> float | None:
     if response.status_code != 429 and response.status_code < 500:
         return None
     delay = retry_after(response)
     return max(float(2**attempt), delay) if delay is not None else float(2**attempt)
 
 
-async def _read_error_preview(response: httpx.Response, limit: int) -> httpx.Response:
+async def _error_preview(response: httpx.Response, limit: int) -> str:
     # Allow four bytes per UTF-8 character. Count only complete characters
     # so a split character does not end the preview.
     cap = min(limit, 4 * _HTTP_ERROR_CHARS)
     encoding = response.encoding or "utf-8"
     preview = bytearray()
     text = ""
-    async for chunk in response.aiter_bytes():
-        preview.extend(chunk[:cap - len(preview)])
-        try:
+    try:
+        async for chunk in decoded_chunks(response, cap):
+            preview.extend(chunk[:cap - len(preview)])
             text = preview.decode(encoding, errors="ignore")
-        except (LookupError, UnicodeError):
-            # An unusable diagnostic charset cannot change an HTTP rejection.
-            return httpx.Response(response.status_code)
-        if len(preview) == cap or len(text) >= _HTTP_ERROR_CHARS:
-            break
+            if len(preview) == cap or len(text) >= _HTTP_ERROR_CHARS:
+                break
+    except (LookupError, UnicodeError, httpx.HTTPError):
+        return ""
     # Some provider charsets can decode to isolated surrogates.
-    detail = text[:_HTTP_ERROR_CHARS].encode("utf-8", errors="replace")
-    return httpx.Response(response.status_code, content=detail)
+    return text[:_HTTP_ERROR_CHARS].encode("utf-8", errors="replace").decode()
 
 
 async def _read_bounded_response(
     response: httpx.Response, limit: int, *, include_error_detail: bool,
 ) -> httpx.Response:
-    identity = response.headers.get("Content-Encoding", "").strip().lower() in ("", "identity")
     if not response.is_success:
-        # Retry decisions already used the headers. A 401 needs only the grant
-        # callback, and an encoded error must not hide the original HTTP status.
-        if include_error_detail and response.is_client_error and response.status_code != 401 and identity:
-            return await _read_error_preview(response, limit)
+        if include_error_detail and response.is_client_error and response.status_code != 401:
+            return httpx.Response(response.status_code, text=await _error_preview(response, limit))
         return httpx.Response(response.status_code)
-    if not identity:
-        raise ResourceDecodeError("bounded resource response must use identity encoding")
+    try:
+        body = await read_body(response, limit)
+    except BodyTooLarge as exc:
+        raise ResourceBudgetError(f"resource response byte budget ({limit} bytes) exhausted") from exc
+    except httpx.DecodingError as exc:
+        raise ResourceDecodeError("Invalid resource response encoding") from exc
+    headers = [(key, value) for key, value in response.headers.raw if key.lower() == b"content-type"]
+    return httpx.Response(response.status_code, headers=headers, content=body)
+
+
+def request_too_large() -> ResourceBudgetError:
+    return ResourceBudgetError(f"resource request byte budget ({MAX_REQUEST_BYTES} bytes) exhausted. Request was not sent.")
+
+
+class RequestEncodingError(ValueError):
+    """A local field cannot be sent unchanged as UTF-8."""
+
+
+def request_utf8(text: str) -> bytes:
+    try:
+        return text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise RequestEncodingError("Invalid UTF-8 text in request. Request was not sent.") from None
+
+
+def _request_strings(value: Any) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, child in value.items():
+            yield from _request_strings(key)
+            yield from _request_strings(child)
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            yield from _request_strings(child)
+
+
+def prepare_json(value: Any) -> bytes | None:
+    """Reject local input before acquiring a grant or starting a resource sample."""
+    if value is None:
+        return None
+    # iterencode emits a whole escaped string at once, even inside a list.
+    # Preflight fields that could individually exceed the buffer (\u0000 is
+    # the widest escape). Keep the stdlib encoder for the exact wire format.
+    for text in _request_strings(value):
+        if len(text) * 6 + 2 <= MAX_REQUEST_BYTES:
+            continue
+        remaining = MAX_REQUEST_BYTES - 2
+        if len(text) > remaining:
+            raise request_too_large()
+        for start in range(0, len(text), 4096):
+            escaped = json.dumps(text[start:start + 4096], ensure_ascii=False)
+            remaining -= len(request_utf8(escaped)) - 2
+            if remaining < 0:
+                raise request_too_large()
+    encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     body = bytearray()
-    async for chunk in response.aiter_bytes():
-        if len(body) + len(chunk) > limit:
-            raise ResourceBudgetError(f"resource response byte budget ({limit} bytes) exhausted")
+    for part in encoder.iterencode(value):
+        remaining = MAX_REQUEST_BYTES - len(body)
+        if len(part) > remaining or len(chunk := request_utf8(part)) > remaining:
+            raise request_too_large()
         body.extend(chunk)
-    return httpx.Response(response.status_code, content=bytes(body))
+    return bytes(body)
 
 
 async def request_with_retry(
     method: str, url: str, *, retry_safe: bool, operation: str, check: str,
-    delay_for_response: Callable[[httpx.Response, int], float | None] = retry_delay,
+    delay_for_response: Callable[[httpx.Response, int], Awaitable[float | None]] = retry_delay,
+    deadline: float | None = None,
+    payload: bytes | None = None,
     max_response_bytes: int | None = None,
     include_error_detail: bool | None = None,
     **kwargs: Any,
@@ -274,38 +329,32 @@ async def request_with_retry(
     Host token/rejection callbacks retain their separate existing timeout. Use
     the host loop: closing a per-call asyncio.run would wait for DNS threads.
     """
-    deadline = time.monotonic() + RESOURCE_CALL_BUDGET_SECONDS
+    start = time.monotonic()
+    expires = start + RESOURCE_CALL_BUDGET_SECONDS
+    deadline = min(expires, deadline) if deadline is not None else expires
+    budget = max(0.0, deadline - start)
     if include_error_detail is None:
         include_error_detail = max_response_bytes is None
-    reason = f"resource call budget ({RESOURCE_CALL_BUDGET_SECONDS:g}s) exhausted"
+    reason = f"resource call budget ({budget:g}s) exhausted"
     code: FailureCode = "budget"
-    if max_response_bytes is not None:
-        headers = httpx.Headers(kwargs.get("headers"))
-        headers["Accept-Encoding"] = "identity"
-        kwargs["headers"] = headers
+    headers = httpx.Headers(kwargs.get("headers"))
+    if payload is not None:
+        kwargs["content"] = payload
+        headers["Content-Type"] = "application/json"
+    headers["Accept-Encoding"] = "identity" if max_response_bytes is not None else "gzip, deflate"
+    kwargs["headers"] = headers
+    limit = MAX_RESPONSE_BYTES if max_response_bytes is None else max_response_bytes
     try:
-        async with asyncio.timeout(RESOURCE_CALL_BUDGET_SECONDS):
+        async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
             async with httpx.AsyncClient(follow_redirects=False) as client:
                 for attempt in range(3):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
-                    if max_response_bytes is None:
-                        response = await client.request(method, url, timeout=remaining, **kwargs)
-                        delay = delay_for_response(response, attempt)
+                    async with client.stream(method, url, timeout=remaining, **kwargs) as response:
+                        delay = await delay_for_response(response, attempt)
                         if delay is None:
-                            # The retry policy may inspect a rate-limit body. Keep
-                            # only the status for callers that prohibit disclosure.
-                            if not include_error_detail and not 200 <= response.status_code < 300:
-                                return httpx.Response(response.status_code), None
-                            return response, None
-                    else:
-                        async with client.stream(method, url, timeout=remaining, **kwargs) as response:
-                            delay = delay_for_response(response, attempt)
-                            if delay is None:
-                                return await _read_bounded_response(
-                                    response, max_response_bytes, include_error_detail=include_error_detail,
-                                ), None
+                            return await _read_bounded_response(response, limit, include_error_detail=include_error_detail), None
                     limited = response.status_code in {403, 429}
                     reason = f"{'rate_limited' if limited else 'upstream_unavailable'}: HTTP {response.status_code}; retry delay at least {delay:g}s"
                     if not retry_safe:
@@ -324,7 +373,7 @@ async def request_with_retry(
                         reason += "; resource call budget exhausted during wait"
                         break
     except TimeoutError:
-        reason = f"resource call budget ({RESOURCE_CALL_BUDGET_SECONDS:g}s) exhausted"
+        reason = f"resource call budget ({budget:g}s) exhausted"
         code = "budget"
     except ResourceDecodeError as error:
         reason = str(error)

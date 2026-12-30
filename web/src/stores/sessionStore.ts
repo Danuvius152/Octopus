@@ -10,7 +10,7 @@ import type { QuestionDraft } from "../lib/questionDrafts";
 import type { AcpFormInfo } from "../lib/acpForms";
 import { normalizeMessage, type MessageInput } from "../lib/turnOutcome";
 import { readActiveAttempt, readDispatchState, type ActiveAttempt, type DispatchState } from "../lib/sessionDispatch";
-import { boundChildTerminal, nativeItemKey, subagentCacheKey, thinkingItemKey } from "../lib/nativeOutput";
+import { boundChildTerminal, isNativeChild, nativeItemKey, subagentCacheKey, thinkingItemKey } from "../lib/nativeOutput";
 import { readAttemptIdentity, sameAttempt, type AttemptIdentity } from "../lib/toolIdentity";
 import { readContextState, type ContextState } from "../lib/sessionContext";
 import { reconcileVersionedAnswers, validVersionedText } from "../lib/versionedAnswer";
@@ -321,6 +321,19 @@ function dropKey<T>(
   const next = { ...map };
   delete next[key];
   return next;
+}
+
+function filterStreamingItems(
+  streamingItems: Record<string, Record<string, StreamingItem>>,
+  sessionId: string,
+  keep: (key: string, item: StreamingItem) => boolean,
+): Record<string, Record<string, StreamingItem>> {
+  const current = streamingItems[sessionId];
+  if (!current) return streamingItems;
+  const entries = Object.entries(current);
+  const kept = entries.filter(([key, item]) => keep(key, item));
+  if (kept.length === entries.length) return streamingItems;
+  return { ...streamingItems, [sessionId]: Object.fromEntries(kept) };
 }
 
 /** The step trail with `description` appended, when it's actually new.
@@ -936,11 +949,11 @@ export function hasEmptyTranscript(
     !Object.keys(state.subagents[id] ?? {}).length;
 }
 
-/** Both browser transports represent these positions without a body.
- * A real row at the same sequence always has priority. */
+/** A live child position can anchor a card but still lacks its saved body. */
 export function isHiddenPosition(row: MessageInput | undefined): boolean {
   return row?.body_state === "inline" && (row.type === "thinking" || row.type === "tool_progress") &&
-    row.content == null && row.runtime_metadata == null && row.tool_input == null;
+    row.content == null && row.tool_input == null &&
+    (row.runtime_metadata == null || row.type === "thinking" && isNativeChild(row.runtime_metadata));
 }
 
 function previewHistoryEnd(messages: Message[], snapshotHigh = -1): number {
@@ -1026,8 +1039,17 @@ function insertMessage<T extends MessageInput>(rows: T[], message: T): void {
 
 const BROWSER_TOKEN_KEY = "octopus_token";
 
-export function readBrowserToken(): string {
-  return localStorage.getItem(BROWSER_TOKEN_KEY) ?? "";
+// A missing entry is empty. An unreadable entry cannot authorize a login change.
+function readBrowserValue(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key) ?? "";
+  } catch {
+    return null;
+  }
+}
+
+export function readBrowserToken(): string | null {
+  return readBrowserValue(BROWSER_TOKEN_KEY);
 }
 
 function writeApplicationCookie(token: string): void {
@@ -1118,7 +1140,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     } else set({ identity });
   },
 
-  token: readBrowserToken(),
+  token: readBrowserToken() ?? "",
   accountGeneration: 0,
   setToken: (token) => {
     void commitBrowserLogin(token).catch(() => console.error("Could not update browser login storage"));
@@ -1404,11 +1426,11 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         ...updateRoot(s, sessionId, closesRoot ? undefined : root, [msg]),
         ...(matchesCommit(s.rootTextPending[sessionId], msg) &&
           { rootTextPending: dropKey(s.rootTextPending, sessionId) }),
-        streamingItems: itemKey ? {
-          ...s.streamingItems, [sessionId]: dropKey(s.streamingItems[sessionId] || {}, itemKey),
-        } : msg.type === "result" && identity ? { ...s.streamingItems, [sessionId]: Object.fromEntries(
-          Object.entries(s.streamingItems[sessionId] || {}).filter(([, item]) => !sameAttempt(item.runtime_metadata, identity)))
-        } : s.streamingItems,
+        streamingItems: itemKey
+          ? filterStreamingItems(s.streamingItems, sessionId, (key) => key !== itemKey)
+          : msg.type === "result" && identity
+            ? filterStreamingItems(s.streamingItems, sessionId, (_key, item) => !sameAttempt(item.runtime_metadata, identity))
+            : s.streamingItems,
       };
     });
     // Capture receivers before publication, but deliver after the accepted text
@@ -1557,10 +1579,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         [sessionId]: page[0]?.seq ?? cur.oldestSeq[sessionId],
       },
       ...updateRoot(cur, sessionId, closed ? undefined : root, fresh),
-      streamingItems: { ...cur.streamingItems, [sessionId]: Object.fromEntries(
-        Object.entries(cur.streamingItems[sessionId] || {}).filter(([key, item]) =>
-          !hasTerminalFor(page, item.runtime_metadata) && !page.some((message) =>
-            message.role === "assistant" && savedStreamingItem(message) === key))) },
+      streamingItems: filterStreamingItems(cur.streamingItems, sessionId, (key, item) =>
+        !hasTerminalFor(page, item.runtime_metadata) && !page.some((message) =>
+          message.role === "assistant" && savedStreamingItem(message) === key)),
       hasMoreMessages: { ...cur.hasMoreMessages, [sessionId]: hasMore },
     }; });
     return result;
@@ -2026,17 +2047,25 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       : [updated, ...current].sort(newestRoundFirst) } };
   }),
 
-  showDelegations: localStorage.getItem("octopus_show_delegations") === "true",
+  showDelegations: readBrowserValue("octopus_show_delegations") === "true",
   setShowDelegations: (v) => {
-    if (v) localStorage.setItem("octopus_show_delegations", "true");
-    else localStorage.removeItem("octopus_show_delegations");
+    try {
+      if (v) localStorage.setItem("octopus_show_delegations", "true");
+      else localStorage.removeItem("octopus_show_delegations");
+    } catch {
+      // Ignore storage failures so in-memory preference still updates.
+    }
     set({ showDelegations: v });
   },
 
-  sidebarCollapsed: localStorage.getItem("octopus_sidebar_collapsed") === "true",
+  sidebarCollapsed: readBrowserValue("octopus_sidebar_collapsed") === "true",
   setSidebarCollapsed: (v) => {
-    if (v) localStorage.setItem("octopus_sidebar_collapsed", "true");
-    else localStorage.removeItem("octopus_sidebar_collapsed");
+    try {
+      if (v) localStorage.setItem("octopus_sidebar_collapsed", "true");
+      else localStorage.removeItem("octopus_sidebar_collapsed");
+    } catch {
+      // Ignore storage failures so in-memory preference still updates.
+    }
     set({ sidebarCollapsed: v });
   },
 
@@ -2046,7 +2075,17 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   setSidebarOpen: (v) => set({ sidebarOpen: v }),
 }));
 
-function applyBrowserToken(token: string): void {
+// When shared cleanup failed, focus or a delayed storage event may read
+// the very bearer that was rejected. Remember it only until login syncs.
+let rejectedToken: string | undefined;
+
+export function browserLoginCleanupFailed(): boolean {
+  return rejectedToken !== undefined;
+}
+
+function applyBrowserToken(token: string, rejected?: string): void {
+  rejectedToken = rejected;
+  window.removeEventListener("focus", syncBrowserLogin);
   const current = useSessionStore.getState();
   if (token === current.token) return;
   useSessionStore.setState({ ...useSessionStore.getInitialState(), token,
@@ -2064,6 +2103,7 @@ export async function commitBrowserLogin(token: string, canCommit?: () => boolea
     const current = useSessionStore.getState();
     if (current.accountGeneration !== expected.accountGeneration || current.token !== expected.token
         || canCommit?.() === false) return false;
+    if (shared === null || expectedShared === null) throw new Error("Browser sign-in storage unavailable");
     if (shared !== expectedShared) {
       // A new login may have committed while its storage event is still pending.
       applyBrowserToken(shared);
@@ -2082,17 +2122,51 @@ export async function commitBrowserLogin(token: string, canCommit?: () => boolea
   });
 }
 
-export function initializeBrowserLogin(): Promise<void> {
+/** A current 401 or 4001 ends this view even if browser storage is denied. */
+export async function invalidateBrowserLogin(canCommit?: () => boolean): Promise<void> {
+  const { token, accountGeneration } = useSessionStore.getState();
+  try {
+    await commitBrowserLogin("", canCommit);
+  } catch {
+    const current = useSessionStore.getState();
+    if (token && current.token === token && current.accountGeneration === accountGeneration && canCommit?.() !== false) {
+      suspendBrowserLogin(token);
+    }
+  }
+}
+
+export async function initializeBrowserLogin(): Promise<void> {
+  // A site storage denial can also block IndexedDB. Keep the sign-in form
+  // reachable without publishing an empty application cookie.
+  if (readBrowserToken() === null) return applyBrowserToken("");
   return withBrowserLoginWrite(() => {
     const token = readBrowserToken();
+    if (token === null) return applyBrowserToken("");
     writeApplicationCookie(token);
     applyBrowserToken(token);
   });
 }
 
+function suspendBrowserLogin(rejected = rejectedToken) {
+  // Another document may already have changed the application cookie.
+  // Retire only this view and retry the shared read when the tab returns.
+  applyBrowserToken("", rejected);
+  window.addEventListener("focus", syncBrowserLogin);
+}
+
+function syncBrowserLogin() {
+  const token = readBrowserToken();
+  if (token === null) return suspendBrowserLogin();
+  if (token !== rejectedToken) applyBrowserToken(token);
+}
+
 window.addEventListener("storage", (event) => {
-  if (event.storageArea === localStorage && (event.key === BROWSER_TOKEN_KEY || event.key === null)) {
-    // The event can describe an earlier login. Project the shared value now.
-    applyBrowserToken(readBrowserToken());
+  if (event.key !== BROWSER_TOKEN_KEY && event.key !== null) return;
+  try {
+    if (event.storageArea !== window.localStorage) return;
+  } catch {
+    return suspendBrowserLogin();
   }
+  // The event can describe an earlier login. Project the shared value now.
+  syncBrowserLogin();
 });

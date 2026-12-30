@@ -46,8 +46,8 @@ for (const { width, newImageFails } of [{ width: 1120, newImageFails: false }, {
     const authored = heldImage(newImageFails);
     const saved = heldImage(!newImageFails);
     let imageRequest = authored;
-    await page.route(`**/api/sessions/${session.id}/attachments/*?*`, async (route) => {
-      if (route.request().resourceType() !== "image") { await route.fallback(); return; }
+    await page.route(`**/api/sessions/${session.id}/attachments/*`, async (route) => {
+      if (route.request().method() !== "GET") { await route.fallback(); return; }
       const { fails, requested, release } = imageRequest;
       requested.resolve(route.request().url());
       await release.promise;
@@ -55,7 +55,7 @@ for (const { width, newImageFails } of [{ width: 1120, newImageFails: false }, {
       else await route.continue();
     });
     const scroller = page.locator(".chat-messages");
-    const preview = scroller.getByRole("link", { name: imageFile.name });
+    const preview = scroller.getByRole("button", { name: imageFile.name });
     const image = preview.getByRole("img", { name: imageFile.name });
     const jump = page.getByRole("button", { name: "Jump to latest" });
     const gap = () => scroller.evaluate((element) => element.scrollHeight - element.clientHeight - element.scrollTop);
@@ -89,7 +89,8 @@ for (const { width, newImageFails } of [{ width: 1120, newImageFails: false }, {
       expect(before.width).toBeGreaterThan(100);
       expect(Math.abs(before.height - before.width * 5 / 8)).toBeLessThanOrEqual(1);
       if (width === 360) expect(before.width).toBeLessThan(256);
-      expect(await image.evaluate((node: HTMLImageElement) => node.complete)).toBe(false);
+      await expect(image).not.toHaveAttribute("src");
+      expect(new URL(original).search).toBe("");
       release.resolve();
       await expect.poll(() => image.evaluate((node: HTMLImageElement) =>
         node.complete ? [node.naturalWidth, node.naturalHeight] : null)).toEqual(fails ? [0, 0] : [192, 192]);
@@ -101,8 +102,8 @@ for (const { width, newImageFails } of [{ width: 1120, newImageFails: false }, {
       if (!fails) {
         expect(await image.evaluate((node) => getComputedStyle(node).objectFit)).toBe("contain");
       }
-      await expect(preview).toHaveAttribute("href", original);
-      await expect(preview).toHaveAttribute("target", "_blank");
+      await expect(preview).not.toHaveAttribute("href");
+      if (!fails) await expect(image).toHaveAttribute("src", /^blob:/);
       return { before, after, fails, original };
     };
     try {
@@ -131,9 +132,18 @@ for (const { width, newImageFails } of [{ width: 1120, newImageFails: false }, {
       await expect.poll(gap).toBeLessThanOrEqual(2);
       await expect(jump).toHaveCount(0);
       const followingTop = await scrollTop();
-      const originalFile = await request.get(original);
+      const originalFile = await request.get(original, { headers });
       expect(originalFile.ok()).toBe(true);
       expect(await originalFile.body()).toEqual(imageFile.buffer);
+      if (!newImageFails) {
+        const popup = page.context().waitForEvent("page");
+        await preview.click();
+        const originalTab = await popup;
+        await expect(originalTab.locator("img")).toHaveJSProperty("naturalWidth", 192);
+        expect(await originalTab.evaluate(() => window.opener === null)).toBe(true);
+        await originalTab.close();
+        await page.bringToFront();
+      }
 
       await send(
         Array.from({ length: 30 }, (_, line) => `More history below the image (${line + 1})`).join("\n"),

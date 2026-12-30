@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import shlex
+import weakref
 
 import pytest
 
@@ -312,6 +314,40 @@ async def test_old_round_retirement_joins_its_bg_after_unrelated_history(
         handoff.set()
         commit.set()
         await asyncio.gather(creating, *waiting, return_exceptions=True)
+
+
+@pytest.mark.parametrize("first_delete", ["child", "parent"])
+async def test_round_releases_original_context_and_retires_with_its_sessions(work_runtime, monkeypatch, first_delete):
+    manager, delegations, parent, starts = work_runtime
+    monkeypatch.setattr("server.delegations.delegation_manager", delegations)
+    original = await delegations.start_delegation(parent_session_id=parent.id, agent_name="Worker", request="first")
+    await asyncio.wait_for(starts.get(), 3)
+    await wait_finished(manager, original)
+    await delegations.confirm_recording()
+    child, work = original.delegation_id, original.work_id
+    context = weakref.ref(original.owned_context)
+    caller = original.owned_context.return_binding.reference
+    latest = await delegations.follow_up_delegation(parent_session_id=parent.id, delegation_id=child, request="again")
+    await asyncio.wait_for(starts.get(), 3)
+    await wait_finished(manager, latest)
+    await delegations.confirm_recording()
+    gc.collect()
+    assert context() is None
+    assert delegations.is_descendant_work(work, None, caller)
+    assert delegations.get_delegation(child, work_id=work).request == "first"
+    original_ref, latest_ref = weakref.ref(original), weakref.ref(latest)
+    del original, latest
+    first, second = (child, parent.id) if first_delete == "child" else (parent.id, child)
+    assert await manager.delete_session(first)
+    if first_delete == "child":
+        assert delegations.get_delegation(child, work_id=work).state == "completed"
+    else:
+        assert delegations.list_delegations(parent.id) == []
+    assert await manager.delete_session(second)
+    await delegations.confirm_recording()
+    assert delegations.get_delegation(child) is None and delegations.get_delegation(child, work_id=work) is None
+    gc.collect()
+    assert original_ref() is None and latest_ref() is None
 
 
 async def test_list_window_does_not_change_exact_access_across_follow_ups(work_runtime, monkeypatch):

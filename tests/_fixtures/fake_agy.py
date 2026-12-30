@@ -131,6 +131,9 @@ def private_ask(entry, calls, prefix="ask"):
         request("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
                                "clientInfo": {"name": "agy-fixture", "version": "1"}}, 1)
         request("notifications/initialized", {})
+        if os.environ.get("GEMINI_API_KEY") == "agy-only":
+            keys = {pair.partition(b"=")[0] for pair in Path(f"/proc/{relay.pid}/environ").read_bytes().split(b"\0")}
+            trace(relay_isolated=keys.isdisjoint({b"GEMINI_API_KEY", b"GOOGLE_API_KEY", b"GOOGLE_APPLICATION_CREDENTIALS"}))
         definition, = request("tools/list", {}, 2)["tools"]
         assert definition["name"] == "user" and INPUT_FIELD in definition["inputSchema"]["required"]
         for rpc, (label, token) in enumerate(calls, start=3):
@@ -292,8 +295,12 @@ def rewind_file_tools():
             update("tool_call_update", toolCallId=identifier, status=finish, content=diffs)
 
     path = ROOT.resolve()
+    # Keep the file changes together in the handoff draft's 64-row window.
+    for kind in ("read", "search", "think"):
+        call(kind, kind, str(path / f"{kind}.txt"))
     (path / "strong.txt").write_text("after\n")
     call("strong", "edit", str(path / "strong.txt"))
+    call("damaged", "edit", f"{path}/human\ud800.txt")
     call("relative", "edit", "relative.txt")
     call("traversal", "edit", f"{path}/nested/../traversal.txt")
     call("nul", "edit", f"{path}/nul\0.txt")
@@ -312,8 +319,6 @@ def rewind_file_tools():
          _acp={"kind": "edit", "version": 1, "ambiguous_paths": False, "locations": [{"path": str(path / "shell.txt")}]})
     update("tool_call", toolCallId="mislabelled-shell", name="run_command", kind="edit", status="completed",
            locations=[{"path": str(path / "mislabelled-shell.txt")}])
-    for kind in ("read", "search", "think"):
-        call(kind, kind, str(path / f"{kind}.txt"))
     text("File operations complete")
 
 
@@ -1957,6 +1962,9 @@ def serve(*, offline_ui=False):
                 text("Second block. ")
                 (ROOT / "second-emitted").touch()
                 wait_for_file("finish-root", lambda: None)
+            elif prompt == "fixture escaped surrogate":
+                text("思考\ud800🙂", thought=True)
+                text("原文🙂\udfff尾")
             elif prompt == "fixture continuous thinking":
                 text("Planning first step. ", thought=True)
                 wait_for_file("release-thinking", lambda: None)
@@ -2045,6 +2053,21 @@ def serve(*, offline_ui=False):
                        rawOutput=False, content=[{"type": "content", "content": {"type": "text", "text": "first"}}])
                 update("tool_call_update", toolCallId="late-fields", name=None, rawInput=None, content=[])
                 text("Done")
+            elif prompt in {"fixture untyped path", "fixture untyped damaged path"}:
+                path = str(ROOT.resolve() / ("report\ud800.txt" if "damaged" in prompt else "report�.txt"))
+                update("tool_call", toolCallId="file", name="inspect", status="pending", rawInput={"path": path})
+                update("tool_call_update", toolCallId="file", status="completed")
+                text("Read the saved file")
+            elif prompt.startswith("fixture damaged file "):
+                path = str(ROOT.resolve() / "report\ud800.txt")
+                raw = {"Path": path, "path": path} if prompt.endswith("input") else {}
+                update("tool_call", toolCallId="file", name="inspect", kind="read", status="pending", rawInput=raw)
+                update("tool_call_update", toolCallId="file", status="completed")
+                if prompt.endswith("locations"):
+                    update("tool_call_update", toolCallId="file", locations=[{"path": path}])
+                if prompt.endswith("diff"):
+                    update("tool_call_update", toolCallId="file", content=[{"type": "diff", "path": path, "newText": "test"}])
+                text("Read the saved file")
             elif prompt in {"fixture late file evidence diff", "fixture late file evidence locations"}:
                 update("tool_call", toolCallId="file", name="inspect", kind="read", status="pending")
                 update("tool_call_update", toolCallId="file", status="completed")
@@ -2537,6 +2560,14 @@ def serve(*, offline_ui=False):
                 }
                 if scenario == "unrepresentable":
                     params["requestedSchema"]["properties"]["nested"] = {"type": "object", "properties": {}}
+                elif scenario == "invalid unicode":
+                    params["message"] = "Choose \ud800"
+                elif scenario in {"unicode limit", "unicode overflow"}:
+                    overhead = len(json.dumps(["", params["requestedSchema"]]).encode())
+                    count, tail = divmod(16384 - overhead, 4)
+                    params["message"] = "🐙" * count + "x" * tail
+                    if scenario == "unicode overflow":
+                        params["message"] += "x"
                 elif scenario in {"near bound", "oversized"}:
                     params["requestedSchema"]["properties"]["note"]["description"] = "x" * (
                         14000 if scenario == "near bound" else 24000)

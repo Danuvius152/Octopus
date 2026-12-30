@@ -41,13 +41,21 @@ from .harness.managed_process import (
     wait_for_retirement,
 )
 from .harness.spawn import augmented_path, which_with_fallback
-from .process_groups import wait_group_exit
+from .process_groups import (
+    PIPE_DRAIN_TIMEOUT,
+    child_environment,
+    confirm_group_and_drain,
+    observe_signal_failure,
+    signal_process_group,
+    wait_group_exit,
+)
 
 logger = logging.getLogger(__name__)
 
 _LOGIN_TTL_SECONDS = 20 * 60  # device codes expire in ~15 min; pad a little
 _SCRAPE_TIMEOUT_SECONDS = 30.0
 _REAP_TIMEOUT_SECONDS = 5.0
+_LOGIN_POLL_SECONDS = .1
 _STDOUT_CHUNK_BYTES = 8192
 _SCRAPE_BUFFER_LIMIT = 64 * 1024
 _MAX_INCOMPLETE_ANSI_CHARS = 64
@@ -142,25 +150,28 @@ def codex_home_for(credential_id: str) -> str:
     return os.path.join(codex_home_root(), credential_id)
 
 
-def _kill_process_group(proc: asyncio.subprocess.Process | None) -> None:
-    """SIGKILL the whole process group. `codex login` spawns helpers that hold
-    the stdout pipe open, so killing only the parent leaves our reader blocked
-    until the device code expires (~15 min). We spawn it as a group leader
-    (`start_new_session=True`) and kill the group so the pipe EOFs at once."""
+async def _retire_login_process(session: CodexLoginSession) -> None:
+    """A single reader owns merged output until the drive hands it back."""
+    proc = session._proc
     if proc is None:
         return
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
+    async def stop_group() -> None:
+        if not session._group_retired:
+            async with observe_signal_failure(proc.pid):
+                killed = signal_process_group(proc, signal.SIGKILL)
+            await wait_group_exit(proc.pid, timeout=_REAP_TIMEOUT_SECONDS, after_kill=killed)
+            session._group_retired = True
+
+    async def drain() -> None:
         try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
+            async with asyncio.timeout(PIPE_DRAIN_TIMEOUT):
+                if proc.stdout is not None:
+                    while await proc.stdout.read(_STDOUT_CHUNK_BYTES):
+                        pass
+        finally:
+            await asyncio.wait_for(proc.wait(), PIPE_DRAIN_TIMEOUT)
 
-
-def _kill_login_group(session: CodexLoginSession) -> None:
-    if not session._group_retired:
-        _kill_process_group(session._proc)
+    await confirm_group_and_drain(stop_group(), drain())
 
 
 async def _remove_owned_home(path: str | Path) -> None:
@@ -214,7 +225,7 @@ class CodexLoginManager:
         os.makedirs(codex_home_root(), exist_ok=True)
         login_home = tempfile.mkdtemp(prefix=f".{credential_id}-login-", dir=codex_home_root())
 
-        env = os.environ.copy()
+        env = child_environment(os.environ)
         select_home(env, login_home)
         # codex is a `#!/usr/bin/env node` script; make sure the child finds
         # node even when the service PATH omits the nvm bin (else exit 127).
@@ -242,7 +253,7 @@ class CodexLoginManager:
             try:
                 try:
                     session._proc = await asyncio.create_subprocess_exec(
-                        *argv, cwd=login_home, env=env,
+                        *argv, cwd=login_home, env=dict(env),
                         stdin=asyncio.subprocess.DEVNULL,
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.STDOUT,
@@ -253,9 +264,8 @@ class CodexLoginManager:
                     return
                 finally:
                     spawned.set()
-                if session.state != CodexLoginState.pending:
-                    _kill_login_group(session)
-                await self._drive(session, credentials)
+                if session.state == CodexLoginState.pending:
+                    await self._drive(session, credentials)
             except asyncio.CancelledError:
                 if session.state == CodexLoginState.pending:
                     session.state = CodexLoginState.cancelled
@@ -305,7 +315,11 @@ class CodexLoginManager:
                     "Codex didn't return a device code in time — check the "
                     "server's network access to auth.openai.com.",
                 )
-                await self._reap(session)
+                # The drive owns cleanup and records its failure. Join it here
+                # without caching that failure in a second task: shutdown can
+                # subsequently retry cleanup and get a newer exit receipt.
+                if session._task is not None:
+                    await asyncio.wait({session._task}, timeout=_REAP_TIMEOUT_SECONDS)
 
     async def _drive(self, session: CodexLoginSession, credentials: CodexCredentials | None) -> None:
         """Read codex's output: scrape url+code, then await exit and classify."""
@@ -314,9 +328,21 @@ class CodexLoginManager:
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         ansi_tail = ""
         buf = ""
+        loop = asyncio.get_running_loop()
+        tail_deadline = None
         try:
-            while True:
-                chunk = await proc.stdout.read(_STDOUT_CHUNK_BYTES)
+            while session.state == CodexLoginState.pending:
+                # A fast exit may precede the first read. Give buffered output
+                # one poll interval to reach EOF even if a helper keeps writing.
+                if proc.returncode is not None and tail_deadline is None:
+                    tail_deadline = loop.time() + _LOGIN_POLL_SECONDS
+                if tail_deadline is not None and loop.time() >= tail_deadline:
+                    break
+                try:
+                    async with asyncio.timeout_at(tail_deadline or loop.time() + _LOGIN_POLL_SECONDS):
+                        chunk = await proc.stdout.read(_STDOUT_CHUNK_BYTES)
+                except TimeoutError:
+                    continue
                 if not chunk:
                     if not session._scraped.is_set():
                         tail = _ANSI_RE.sub("", ansi_tail + decoder.decode(b"", final=True))
@@ -343,7 +369,13 @@ class CodexLoginManager:
         except Exception:
             logger.debug("Codex login %s: stdout read error", session.id, exc_info=True)
 
-        rc = await proc.wait()
+        # EOF can also precede leader exit. Keep observing cancellation
+        # without registering a new Process.wait waiter on every tick.
+        while proc.returncode is None and session.state == CodexLoginState.pending:
+            await asyncio.sleep(_LOGIN_POLL_SECONDS)
+        if session.state != CodexLoginState.pending:
+            return
+        rc = await asyncio.wait_for(proc.wait(), _REAP_TIMEOUT_SECONDS)
         if session.state != CodexLoginState.pending:
             return
         login_home = session._login_home or session.codex_home
@@ -351,9 +383,7 @@ class CodexLoginManager:
         auth_ok = os.path.isfile(auth_path)
         if rc == 0 and auth_ok:
             # Retire possible descendants before validating their final bytes.
-            _kill_login_group(session)
-            await wait_group_exit(proc.pid, timeout=_REAP_TIMEOUT_SECONDS, after_kill=True)
-            session._group_retired = True
+            await _retire_login_process(session)
             if session.state != CodexLoginState.pending:
                 return
             try:
@@ -369,6 +399,7 @@ class CodexLoginManager:
             if credentials is None:
                 raise RuntimeError("Codex credential database is not bound")
             session.phase = CodexLoginPhase.publishing
+            self._seal_quota_reads(session.credential_id)
             session._committer = asyncio.create_task(self._publish(session, credentials), name=f"codex-login-{session.id}-commit")
             await complete_cleanup(self._join_commit(session))
             logger.info("Codex login %s: success", session.id)
@@ -397,14 +428,11 @@ class CodexLoginManager:
 
     async def _cleanup(self, session: CodexLoginSession) -> None:
         """Only confirmed group exit and staging removal release the target."""
-        proc = session._proc
-        if proc is not None and not session._group_retired:
-            _kill_login_group(session)
-            await proc.wait()
-            await wait_group_exit(proc.pid, timeout=_REAP_TIMEOUT_SECONDS, after_kill=True)
-            session._group_retired = True
-        if session._login_home is not None:
-            await _remove_owned_home(session._login_home)
+        try:
+            await _retire_login_process(session)
+        finally:
+            if session._login_home is not None:
+                await _remove_owned_home(session._login_home)
         session.phase = CodexLoginPhase.retired
         self._release_target(session)
 
@@ -448,10 +476,11 @@ class CodexLoginManager:
         misbehaving child can never wedge a request."""
         if session._task is None:
             return
+        retry = session._task.done()
         done, _ = await asyncio.wait({session._task}, timeout=_REAP_TIMEOUT_SECONDS)
-        if not done or (session._proc is not None and session._proc.returncode is None):
+        if not done:
             raise RuntimeError(f"Codex login {session.id} shutdown did not confirm process exit")
-        if session.phase == CodexLoginPhase.cleanup:
+        if retry and session.phase == CodexLoginPhase.cleanup:
             # An explicit retirement request may finish a prior local cleanup
             # failure. The original failed task and diagnostic remain recorded.
             cleanup = self._start_cleanup(session)
@@ -461,6 +490,8 @@ class CodexLoginManager:
             cleanup.result()
         elif not session._task.cancelled() and session.phase != CodexLoginPhase.retired:
             session._task.result()
+        if session._proc is not None and session._proc.returncode is None:
+            raise RuntimeError(f"Codex login {session.id} shutdown did not confirm process exit")
         if session.phase != CodexLoginPhase.retired:
             raise RuntimeError(f"Codex login {session.id} cleanup remains unconfirmed")
 
@@ -470,7 +501,6 @@ class CodexLoginManager:
         session.state = CodexLoginState.error
         session.message = message
         session._scraped.set()
-        _kill_login_group(session)
         logger.info("Codex login %s: error — %s", session.id, message)
 
     async def cancel(self, login_id: str) -> None:
@@ -480,7 +510,6 @@ class CodexLoginManager:
         if session.phase == CodexLoginPhase.authorizing and session.state == CodexLoginState.pending:
             session.state = CodexLoginState.cancelled
             session.message = "cancelled by user"
-            _kill_login_group(session)
         await self._reap(session)
         logger.info("Codex login %s: cancelled", login_id)
 
@@ -499,6 +528,12 @@ class CodexLoginManager:
     def reads_blocked(self, credential_id: str) -> bool:
         target = self._targets.get(credential_id)
         return credential_id in self._deletions or (target is not None and target.phase == CodexLoginPhase.publishing)
+
+    def _seal_quota_reads(self, credential_id: str) -> None:
+        # A complete publish/rollback can fit inside one outstanding file read.
+        if self._credentials is not None:
+            for signal in self._credentials.db.quota_readers(credential_id):
+                signal.set()
 
     def require_catalog_login(self, credential_id: str) -> tuple[str, ...] | tuple[int, int, int]:
         """Old login files without an owner can only be compared as file revisions."""
@@ -519,8 +554,13 @@ class CodexLoginManager:
         raise HarnessOneshotError("unauthorized", "The selected Codex sign-in is unavailable.")
 
     def track_catalog_read(self, credential_id: str, retired: asyncio.Future[None]) -> None:
-        """The CLI can still write its cache after a reader disconnects."""
         self.require_catalog_login(credential_id)
+        self.track_native_reader(credential_id, retired)
+
+    def track_native_reader(self, credential_id: str, retired: asyncio.Future[None]) -> None:
+        """Reserve retirement before spawn authorization. A CLI may write after disconnect."""
+        if self.reads_blocked(credential_id):
+            raise ValueError("Subscription unavailable")
         reads = self._catalog_reads.setdefault(credential_id, set())
         reads.add(retired)
 
@@ -548,6 +588,7 @@ class CodexLoginManager:
             return await await_owned_task(self._deletion_task(existing))
         deletion = _CredentialDeletion(credential_id, user_id, self.target_for(credential_id, user_id), remove)
         self._deletions[credential_id] = deletion
+        self._seal_quota_reads(credential_id)
         return await await_owned_task(self._deletion_task(deletion))
 
     def _deletion_task(self, deletion: _CredentialDeletion) -> asyncio.Task[dict[str, Any] | None]:
@@ -607,13 +648,12 @@ class CodexLoginManager:
         return ()
 
     def begin_shutdown(self) -> None:
-        """Close admission and signal captured login owners without yielding."""
+        """Close admission and request retirement from each original login task."""
         self._shutting_down = True
         for session in list(self._sessions.values()):
             if session.phase == CodexLoginPhase.authorizing and session.state == CodexLoginState.pending:
                 session.state = CodexLoginState.cancelled
                 session.message = "server shutdown"
-                _kill_login_group(session)
             if session._watchdog is not None and not session._watchdog.done() and not session._watchdog.cancelling():
                 session._watchdog.cancel()
 

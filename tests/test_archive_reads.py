@@ -1,11 +1,13 @@
 """Archive reads retain all owned history with bounded SQLite round trips."""
 
+import json
 import re
 
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from server.agent_manager import AgentManager
 from server.database import Database
 from server.deps import get_session_manager
 from server.routers.files import router as files_router
@@ -40,6 +42,35 @@ def history_queries(statements):
     # projection are separate from reading archive rows and their messages.
     return [sql for sql in statements if "FROM auth_tokens" not in sql and "FROM agents a" not in sql
             and re.search(r"\b(?:FROM|JOIN)\s+(?:sessions|messages)\b", sql, re.I)]
+
+
+@pytest.mark.parametrize("publication", ["pending", "refused"])
+async def test_agent_archive_keeps_unpublished_fork_files_hidden(archives, tmp_path, publication):
+    database, manager, client, owner, _ = archives
+    (tmp_path / "note.md").write_text("Original file", encoding="utf-8")
+    agent = await AgentManager(database).create_agent(name="Archive", user_id=owner, backend="codex")
+    parent = await manager.create_session(agent["id"], "Parent", str(tmp_path))
+    await database.create_fork_session(
+        fork_id="hidden", name="Hidden", working_dir=parent.working_dir, created_at=parent.created_at,
+        parent_id=parent.id, backend=parent.backend, agent_id=parent.agent_id, credential_id=None,
+        resume_id=None, fork_after_seq=-1, user_id=owner,
+    )
+    async with database.transaction() as tx:
+        await tx.execute("UPDATE sessions SET fork_status=?,fork_revert_record=? WHERE id='hidden'",
+                         (publication, json.dumps({"status": "completed"})))
+    await manager.archive_agent(agent["id"], user_id=owner)
+    [row] = await database.load_sessions(include_archived=True, session_id="hidden")
+    assert row["archived"]
+    assert await database.get_session_binding("hidden") is None
+    for suffix in ("files", "files/meta"):
+        params = {"path": "note.md"}
+        visible = await client.get(f"/api/sessions/{parent.id}/{suffix}", params=params)
+        assert visible.status_code == 200, visible.text
+        hidden = await client.get(f"/api/sessions/hidden/{suffix}", params=params)
+        assert hidden.status_code == 404
+        assert hidden.json()["detail"] == "Session not found"
+    with pytest.raises(ValueError, match="no longer available"):
+        await database.get_archived_credential_id("hidden", owner)
 
 
 @pytest.mark.parametrize("operation", ["meta", "bytes"])

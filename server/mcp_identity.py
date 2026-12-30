@@ -44,6 +44,7 @@ if TYPE_CHECKING:
 _current: ContextVar[McpScope | None] = ContextVar("octopus_mcp_scope", default=None)
 _tool: ContextVar[tuple[str, str] | None] = ContextVar("octopus_mcp_tool", default=None)
 _closed_works: set[str] = set()
+_work_close_waiters: dict[str, set[asyncio.Event]] = {}
 _run_leases: dict[str, _RunLease] = {}
 
 
@@ -353,8 +354,28 @@ def work_is_open(work_id: str | None) -> bool:
     return work_id is None or work_id not in _closed_works
 
 
+@contextmanager
+def watch_work_closure(work_id: str | None, wake: asyncio.Event) -> Iterator[None]:
+    """Subscribe only for the lifetime of a wait on an open work."""
+    if work_id is None or not work_is_open(work_id):
+        if work_id is not None:
+            wake.set()
+        yield
+        return
+    waiting = _work_close_waiters.setdefault(work_id, set())
+    waiting.add(wake)
+    try:
+        yield
+    finally:
+        waiting.discard(wake)
+        if not waiting:
+            _work_close_waiters.pop(work_id, None)
+
+
 def close_work(work_id: str) -> None:
     _closed_works.add(work_id)
+    for wake in _work_close_waiters.get(work_id, ()):
+        wake.set()
     for lease_id, lease in list(_run_leases.items()):
         if lease.work_id == work_id:
             revoke_run(lease_id)

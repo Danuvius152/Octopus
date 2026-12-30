@@ -58,6 +58,13 @@ beforeEach(() => {
       if (url.endsWith("/operations")) {
         return Response.json({ operation_id: "op", reserved: false });
       }
+      if (url.endsWith("/build")) {
+        return Response.json({
+          id: rawId, name: "App", description: "", app_dir: "/apps/example", entrypoint: "index.html",
+          status: "building", writer_exit_unconfirmed: false, latest_build: { state: "building" },
+          archived: false, pinned: true, created_at: "2026-12-21T00:00:00Z", updated_at: "2026-12-21T00:00:00Z",
+        });
+      }
       return Response.json({ id: rawId, updated_at: "2026-12-21T00:00:00Z" });
     }),
   );

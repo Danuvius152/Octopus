@@ -634,14 +634,18 @@ async def test_wiki_config_with_an_unresolvable_host_antigravity_home(service, t
         assert response.json() == initial.json()
 
 
-@pytest.mark.parametrize("abort", [False, True])
-async def test_managed_cli_confirms_only_the_serving_startup(service, tmp_path, monkeypatch, capsys, abort):
+@pytest.mark.parametrize("outcome", ["ready", "abort", "wrong_peers", "command_timeout", "budget", "late_ack"])
+async def test_managed_cli_confirms_only_the_serving_startup(service, tmp_path, monkeypatch, capsys, outcome):
+    import socket
+    import struct
     import subprocess
     import sys
+    import threading
 
-    from server import cli
+    from server import cli, service_installation
     from server.applications import ApplicationManager
 
+    abort = outcome == "abort"
     db = Database(settings.db_path)
     await db.initialize()
     user, _ = await create_account(db, extra_roots=[tmp_path])
@@ -652,21 +656,66 @@ async def test_managed_cli_confirms_only_the_serving_startup(service, tmp_path, 
                               created_at="now", updated_at="now", status="ready")
     await db.close()
     unit = "octopus-confirm-test.service"
-    configure_service(settings, unit=unit, manager="user")
+    profile = configure_service(settings, unit=unit, manager="user")
     monkeypatch.setattr("server.service_installation._verify_service", lambda profile: None)
     monkeypatch.setattr(sys, "argv", ["octopus", "serve", "--confirm-app-writers-exited", "legacy"])
     loop = asyncio.get_running_loop()
     starting = asyncio.Event()
     run = subprocess.run
+    wrong = []
+    now = 100.0
+    connected = threading.Event()
+    commands = []
+    address = service_installation._confirmation_address(profile)
+    connect = socket.socket.connect
+    received = []
+
+    def connect_before_start_returns(peer, destination):
+        result = connect(peer, destination)
+        if destination == address and threading.current_thread() is threading.main_thread():
+            received.append(peer.gettimeout())
+            connected.set()
+        return result
+
+    monkeypatch.setattr(socket.socket, "connect", connect_before_start_returns)
+    monkeypatch.setattr(service_installation, "monotonic", lambda: now, raising=False)
+    if outcome == "wrong_peers":
+        credentials = iter([(os.getpid(), os.geteuid() + 1), (os.getpid() + 1, os.geteuid())])
+        getsockopt = socket.socket.getsockopt
+
+        def peer_info(sock, level, option, *args):
+            if option == socket.SO_PEERCRED and (peer := next(credentials, None)):
+                return struct.pack("iII", *peer, os.getegid())
+            return getsockopt(sock, level, option, *args)
+
+        monkeypatch.setattr(socket.socket, "getsockopt", peer_info)
 
     def systemctl(command, **kwargs):
+        nonlocal now
         if command[:2] != ["systemctl", "--user"]:
             return run(command, **kwargs)
         assert command[-1] == unit
         if "show" in command:
+            if "--property=MainPID" in command:
+                return subprocess.CompletedProcess(command, 0, stdout=f"MainPID={os.getpid()}\n")
             return subprocess.CompletedProcess(command, 0, stdout="MainPID=0\nActiveState=inactive\nJob=\n")
         assert "start" in command
+        commands.append(command)
+        if outcome == "wrong_peers":
+            for _ in range(2):
+                peer = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                peer.settimeout(2)
+                peer.connect(service_installation._confirmation_address(profile))
+                wrong.append(peer)
+        if outcome == "command_timeout":
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        if outcome == "budget":
+            now += kwargs["timeout"]
+            return subprocess.CompletedProcess(command, 0)
         loop.call_soon_threadsafe(starting.set)
+        if outcome == "ready":
+            assert connected.wait(3)
+            now += 15
         return subprocess.CompletedProcess(command, 0)
 
     def serve():
@@ -682,9 +731,26 @@ async def test_managed_cli_confirms_only_the_serving_startup(service, tmp_path, 
             raise RuntimeError("BG recovery unavailable")
 
         monkeypatch.setattr(main.bg_task_manager, "start", fail_before_bg_recovery)
+    if outcome == "late_ack":
+        finish = InstallationOwner.finish_confirmation
+
+        def delayed(owner, *, ready):
+            nonlocal now
+            if ready:
+                now += 91
+            finish(owner, ready=ready)
+
+        monkeypatch.setattr(InstallationOwner, "finish_confirmation", delayed)
     task = asyncio.create_task(asyncio.to_thread(serve))
     task.add_done_callback(lambda _: starting.set())
     await asyncio.wait_for(starting.wait(), 5)
+    if outcome in {"command_timeout", "budget"}:
+        assert await asyncio.wait_for(task, 2) == 78
+        assert "unknown" in capsys.readouterr().err
+        return
+    for peer in wrong:
+        with peer:
+            assert await asyncio.to_thread(peer.recv, 128) == b""
     if task.done():
         assert task.result() == 0, capsys.readouterr().err
     if abort:
@@ -692,13 +758,19 @@ async def test_managed_cli_confirms_only_the_serving_startup(service, tmp_path, 
             async with main.app.router.lifespan_context(main.app):
                 pytest.fail("unrecovered service became ready")
         assert await asyncio.wait_for(task, 5) == 78
-        assert "Confirmed application" not in capsys.readouterr().out
+        result = capsys.readouterr()
+        assert "Confirmed application" not in result.out and "unknown" in result.err
         return
     async with main.app.router.lifespan_context(main.app):
-        assert await asyncio.wait_for(task, 5) == 0
+        assert await asyncio.wait_for(task, 5) == (78 if outcome == "late_ack" else 0)
+        assert len(commands) == 1 and received == [90]
         row = await main.application_manager.get_application("legacy")
         assert not main.application_manager.presentation(row)["writer_exit_unconfirmed"]
-        assert "legacy" in capsys.readouterr().out
+        result = capsys.readouterr()
+        if outcome == "late_ack":
+            assert "unknown" in result.err and "Confirmed application" not in result.out
+        else:
+            assert "legacy" in result.out
 
     # A later invocation on this same boot must not inherit CLI consent.
     (tmp_path / "service.db.runtime" / "coverage.json").unlink()

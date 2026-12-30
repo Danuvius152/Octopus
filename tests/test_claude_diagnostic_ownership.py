@@ -26,8 +26,7 @@ from tests.websocket_client import connection, frame, receipt_frame
 
 
 def mcp_token(sent):
-    argv = sent["argv"]
-    servers = json.loads(argv[argv.index("--mcp-config") + 1])["mcpServers"]
+    servers = sent["mcpServers"]
     header = next(iter(servers.values()))["headers"]["Authorization"]
     assert header.startswith("Bearer ")
     return header.removeprefix("Bearer ")
@@ -155,7 +154,7 @@ async def test_unlabelled_legacy_result_keeps_the_bound_history(claude_runtime, 
 @pytest.mark.parametrize(("payload", "expected"), [
     ({"errors": ["\x00 ", {}, 9, None], "result": " Invalid region\x07 "}, "Invalid region"),
     ({"errors": "wrong shape", "result": "No capacity"}, "No capacity"),
-    ({"errors": ["broken\ud800"], "result": "Valid cause"}, "Valid cause"),
+    ({"errors": ["broken\ud800"], "result": "Valid cause"}, "broken�"),
     ({"errors": [None, "  "], "result": {"message": "wrong shape"}}, "The backend reported a failed terminal result."),
 ])
 async def test_current_failure_fallback(claude_runtime, tmp_path, payload, expected):

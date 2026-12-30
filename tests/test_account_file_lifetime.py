@@ -47,7 +47,9 @@ async def test_native_fork_original_file_pointers_survive_parent_deletion(manage
         created_at=parent.created_at, parent_id=parent.id, backend="codex", user_id=parent.user_id,
         agent_id=parent.agent_id, credential_id=None, resume_id="native-child", fork_after_seq=0,
     )
-    await manager.db.update_session_field("nativechild001", fork_status="ready", archived=True)
+    async with manager.db.transaction() as tx:
+        await tx.execute("UPDATE sessions SET fork_status='ready' WHERE id=?", ("nativechild001",))
+    await manager.db.update_session_field("nativechild001", archived=True)
     copied = list((home / "sessions").glob("**/*native-child.jsonl"))
     assert len(copied) == 1
     before = copied[0].read_bytes()

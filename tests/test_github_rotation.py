@@ -181,7 +181,7 @@ async def loopback(monkeypatch):
         monkeypatch.setenv(key, "127.0.0.1,localhost")
     api = await start_callback_api(routes.router, mcp=False)
     base = f"http://127.0.0.1:{api.port}"
-    monkeypatch.setenv("OCTOPUS_API_BASE", base)
+    monkeypatch.setattr(settings, "port", api.port)
     handle = httpx.AsyncHTTPTransport.handle_async_request
     pending = set()
 
@@ -264,7 +264,8 @@ async def test_lost_rotation_survives_next_tool_restart_and_account_move(loopbac
     assert HOST_MARKER not in target.model_dump_json()
     assert HOST_MARKER not in Path(target.master_key_file).read_text()
     assert HOST_MARKER not in Path(target.db_path + ".import.env").read_text()
-    for name, value in target.model_dump().items():
+    # The account moves, but its scoped tools still call the same test server.
+    for name, value in target.model_dump(exclude={"port"}).items():
         monkeypatch.setattr(settings, name, value)
     gh.path = Path(target.db_path)
     await gh.open()

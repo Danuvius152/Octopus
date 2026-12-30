@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import functools
 import hashlib
 import json
@@ -21,7 +22,7 @@ from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
-from ..monitor.files import is_metrics_file
+from ..monitor.files import check_public_file, is_metrics_file
 from ..service_health import ServiceHealth
 from . import (
     catalog,
@@ -83,33 +84,43 @@ def require_document_bytes(raw: bytes, path: str) -> bytes:
     return raw
 
 
-def wiki_file_stat(fd: int) -> os.stat_result:
-    """Protect old instance files before reading content, including dir_fd opens."""
-    info = os.fstat(fd)
-    if is_metrics_file(Path(os.readlink(f"/proc/self/fd/{fd}")), info):
-        raise WikiError("Document unavailable", 404)
-    return info
+@contextlib.contextmanager
+def open_wiki_file(path: Path | str, *, dir_fd: int | None = None):
+    """Verify the opened object against the original path before consuming bytes."""
+    expected = Path(path).absolute() if dir_fd is None else Path(os.readlink(f"/proc/self/fd/{dir_fd}")) / path
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise WikiError("Document unavailable", 404) from error
+        raise
+    try:
+        info = check_public_file(expected, descriptor)
+    except FileNotFoundError as error:
+        os.close(descriptor)
+        raise WikiError("Document unavailable", 404) from error
+    except BaseException:
+        os.close(descriptor)
+        raise
+    with os.fdopen(descriptor, "rb") as handle:
+        yield handle, info
 
 
 def read_document_bytes(path: Path, *, label: str | None = None) -> bytes:
     """One original handle, bounded even after a zero-size stat or growth."""
-    with path.open("rb") as handle:
-        if wiki_file_stat(handle.fileno()).st_size > MAX_DOCUMENT_BYTES:
+    with open_wiki_file(path) as (handle, info):
+        if info.st_size > MAX_DOCUMENT_BYTES:
             raise DocumentTooLarge(label or path.name)
         return require_document_bytes(handle.read(MAX_DOCUMENT_BYTES + 1), label or path.name)
 
 
 def read_regular_document(path: Path | str, *, label: str, dir_fd: int | None = None) -> tuple[bytes, os.stat_result]:
     """Observe a bounded regular file through one nonblocking handle."""
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
-    with os.fdopen(descriptor, "rb") as handle:
-        before = wiki_file_stat(descriptor)
-        if not stat.S_ISREG(before.st_mode):
-            raise WikiError("The target is not a regular file", 409)
+    with open_wiki_file(path, dir_fd=dir_fd) as (handle, before):
         if before.st_size > MAX_DOCUMENT_BYTES:
             raise DocumentTooLarge(label)
         raw = require_document_bytes(handle.read(MAX_DOCUMENT_BYTES + 1), label)
-        after = os.fstat(descriptor)
+        after = os.fstat(handle.fileno())
         if observation_stamp(before) != observation_stamp(after):
             raise WikiError("The target changed while reading", 409)
         return raw, after
@@ -119,9 +130,9 @@ def observation_stamp(observed: os.stat_result) -> tuple[int, int, int, int, int
     return observed.st_dev, observed.st_ino, observed.st_size, observed.st_mtime_ns, observed.st_ctime_ns
 
 
-def file_revision(path: Path) -> str:
+def file_revision(path: Path, *, dir_fd: int | None = None) -> str:
     """Integrity evidence may hash an oversized original without parsing it."""
-    with path.open("rb") as handle:
+    with open_wiki_file(path, dir_fd=dir_fd) as (handle, _):
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
@@ -306,6 +317,7 @@ class WikiStore:
         self._lifecycle = threading.Condition()
         self._local = threading.local()
         self._users = 0
+        self._borrow_generation = 0
         self._retired = False
         self._admission_closed = False
         self._events_released = True
@@ -421,6 +433,7 @@ class WikiStore:
             if self._recovery is None and getattr(getattr(getattr(self, "events", None), "journal", None), "recovery", None) is not None:
                 raise WikiError("Filesystem recovery owns this observer; ordinary access stays closed", 503)
             self._users += 1
+            self._borrow_generation += 1
             lease = StoreBorrow(self)
         try:
             yield lease
@@ -453,7 +466,7 @@ class WikiStore:
         try:
             if self._users or self._retired and not self._events_released:
                 raise WikiError("Wiki Store still owns operations or observer cleanup", 409)
-            yield
+            yield self._borrow_generation
         finally:
             self._lifecycle.release()
 
@@ -590,7 +603,8 @@ class WikiStore:
             if getattr(self._local, "shutdown_access", False) and protocols.external_pending(self.state):
                 # Writers have retired. Persist the final kernel observations
                 # for recovery without indexing or acknowledging them.
-                self.events.queued.merge(self.events.drain())
+                with self.events._lock:
+                    self.events.queued.merge(self.events.drain())
                 return
             recovered: set[str] = set()
             restore_pending = False
@@ -604,7 +618,7 @@ class WikiStore:
             self._synchronizing.active = True
             try:
                 events = self.pending_changes(removed_paths=removed_paths)
-                changed = events.paths
+                changed = set(events.paths)
                 changed.update(recovered)
                 source_plans = source_plans or {}
                 changed.update(source_plans)
@@ -724,24 +738,17 @@ class WikiStore:
 
     def pending_changes(self, *, removed_paths=frozenset()):
         """Keep observed lifecycles until the index transaction commits."""
-        self.events.reconcile_applied()
-        queued = self.events.drain()
-        if queued.pending_moves:
-            with self.connect() as db:
-                active = {row[0] for row in db.execute("SELECT path FROM document_identities WHERE path IS NOT NULL AND file_key<>''")}
-            self.events.settle_inactive(active, removed_paths)
+        with self.events._lock:
             queued = self.events.drain()
-        self.events.queued.merge(queued)
-        if queued.pending_moves:
-            raise WikiError("A filesystem move awaits its matching notification", 503)
-        return self.events.queued
+            if queued.pending_moves:
+                with self.connect() as db:
+                    active = {row[0] for row in db.execute("SELECT path FROM document_identities WHERE path IS NOT NULL AND file_key<>''")}
+                self.events.settle_inactive(active, removed_paths)
+                queued = self.events.drain()
+            return self.events.take_batch(queued)
 
     def acknowledge_changes(self):
-        from .events import FileChanges
-
-        if self.events.journal is not None:
-            self.events.journal.acknowledge(self.events.queued.receipts)
-        self.events.queued = FileChanges()
+        self.events.acknowledge_batch()
 
     @staticmethod
     def event_affects(event, path):

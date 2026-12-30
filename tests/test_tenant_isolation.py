@@ -558,6 +558,15 @@ async def test_one_account_cannot_run_the_box_out_of_memory(two_accounts, monkey
         assert session_manager.running_turns_for(vera["user"]["id"]) == 1
         assert session_manager.running_turns_for(archer["user"]["id"]) == 1
         assert starts.empty()
+        monkeypatch.setattr(cfg, "max_concurrent_turns_per_user", 0)
+        unrestricted = await session_manager.start_message(second.id, "no limit")
+        try:
+            assert (await asyncio.wait_for(starts.get(), 2)).session_id == second.id
+            assert session_manager.running_turns_for(archer["user"]["id"]) == 2
+        finally:
+            await session_manager.interrupt(second.id)
+            await asyncio.wait_for(unrestricted.wait(), 2)
+            await session_manager.await_session_execution(second.id, timeout=2)
     finally:
         await session_manager.interrupt(archer["session"].id)
         assert (await asyncio.wait_for(archer_request.wait(), 2)).outcome.status == "interrupted"

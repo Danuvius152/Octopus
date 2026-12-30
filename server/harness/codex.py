@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from ..codex_identity import select_home
+from ..process_groups import child_environment
 from . import spawn
 from .assembly import McpMountConflict
 from .events import HarnessCredential
@@ -80,7 +81,7 @@ def _toml_basic_string(value: str) -> str:
         .replace("\r", "\\r")
         .replace("\t", "\\t")
     )
-    out = "".join(c if (ord(c) >= 0x20 or c in "") else f"\\u{ord(c):04x}" for c in out)
+    out = "".join(c if (ord(c) >= 0x20 and ord(c) != 0x7F) else f"\\u{ord(c):04x}" for c in out)
     return f'"{out}"'
 
 
@@ -215,7 +216,7 @@ async def discover_models(
     result = read_model_settings(credential)
     if not result.catalog_error or authorize is None:
         return result
-    env = os.environ.copy()
+    env = child_environment(os.environ, backend="codex")
     _apply_home_dir(env, credential)
     try:
         entries = await probe([ordinary_binary(), "app-server"], {"env": env}, _native_catalog,
@@ -317,21 +318,21 @@ def _mcp_result_text(result: Any) -> str:
 
 def build_oneshot_argv(ctx: OneShotContext) -> tuple[list[str], dict[str, Any]]:
     """A model-only worker, owned and retired by the common one-shot engine."""
-    env = os.environ.copy()
+    env = child_environment(os.environ, backend="codex")
     _apply_home_dir(env, ctx.credential)
     binary = spawn.which_with_fallback("codex")
     if binary is None:
         raise FileNotFoundError("codex")
     env["PATH"] = spawn.augmented_path(env.get("PATH"), os.path.dirname(binary))
-    home = env.get("CODEX_HOME") or str(Path.home() / ".codex")
+    env["CODEX_HOME"] = env.get("CODEX_HOME") or str(Path.home() / ".codex")
     argv = [sys.executable, "-I", str(Path(__file__).with_name("codex_text.py")),
-            "--home", home, "--codex", binary, "--tier", ctx.service_tier or "default"]
+            "--tier", ctx.service_tier or "default"]
     if ctx.model:
         argv += ["--model", ctx.model]
     if ctx.reasoning_effort:
         argv += ["--effort", ctx.reasoning_effort]
     argv += ["--", ctx.prompt]
-    return argv, {"cwd": ctx.working_dir or os.getcwd(), "env": env}
+    return argv, {"cwd": ctx.working_dir or os.getcwd(), "env": env, "control_argv": [binary, "app-server"]}
 
 
 def parse_oneshot_stdout(stdout: str) -> str:

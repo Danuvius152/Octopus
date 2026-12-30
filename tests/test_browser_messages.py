@@ -19,7 +19,9 @@ CONTROL_SAMPLES = Path(__file__).parents[1] / "web/src/lib/browserProjectionRepl
 
 
 @pytest.mark.parametrize(("backend", "subject"), [
-    ("codex", "root"), ("claude-code", "root"), ("antigravity-cli", "root"),
+    ("codex", "root"), ("codex", "child"), ("codex", "idle"), ("codex", "incomplete"), ("codex", "rejected"),
+    ("codex", "large-item"), ("codex", "large-thread"), ("codex", "large-body"),
+    ("claude-code", "root"), ("antigravity-cli", "root"),
     ("antigravity-cli", "child"), ("claude-code", "rejected"),
 ])
 async def test_hidden_records_prove_only_the_saved_position_on_socket_and_http(
@@ -35,6 +37,8 @@ async def test_hidden_records_prove_only_the_saved_position_on_socket_and_http(
     await db.update_session_field(session.id, backend=backend)
     progress = backend == "antigravity-cli"
     reject = subject == "rejected"
+    child_identity = {"request_id": "r", "attempt_id": "a", "native": {
+        "thread_id": "child", "turn_id": "step", "root_thread_id": "root", "root_turn_id": "turn"}}
     kind, role = ("tool_progress", "tool") if progress else ("thinking", "assistant")
     if reject:
         async with db.transaction(write=True) as tx:
@@ -58,8 +62,21 @@ async def test_hidden_records_prove_only_the_saved_position_on_socket_and_http(
                     observation_source=source, observation_work=work,
                     tool_input={"_acp": {"kind": "read", "observed_paths": ["private-path"]}})
             elif backend == "codex":
-                yield item_events("item/completed", {"item": {"id": "reason", "type": "reasoning",
-                    "summary": ["private-summary"], "content": ["private-body"]}}).events[0]
+                item_id = "i" * (80 * 1024) if subject == "large-item" else "reason"
+                body = "private-body" * (8000 if subject == "large-body" else 1)
+                reasoning = item_events("item/completed", {"item": {"id": item_id, "type": "reasoning",
+                    "summary": ["private-summary"], "content": [body]}}).events[0]
+                if subject != "root":
+                    reasoning.runtime_metadata = {**child_identity, "native": {
+                        **child_identity["native"], "item_id": item_id}}
+                if subject == "large-thread":
+                    reasoning.runtime_metadata["native"]["thread_id"] = "t" * (300 * 1024)
+                if subject == "incomplete":
+                    reasoning.runtime_metadata["native"]["turn_id"] = ""
+                if subject == "idle":
+                    await self._notify_idle_event(reasoning)
+                else:
+                    yield reasoning
             else:
                 yield HarnessEvent(type="thinking_delta", content="private-draft")
                 yield HarnessEvent(type="thinking", content="private-body")
@@ -88,6 +105,51 @@ async def test_hidden_records_prove_only_the_saved_position_on_socket_and_http(
     raw, = [row for row in response.json()["messages"] if row["type"] == kind]
     assert "private-" in json.dumps(raw)
     seq = raw["seq"]
+    if subject == "incomplete":
+        assert not any(e.get("seq") == seq for e in events)
+        return
+    if subject in {"large-item", "large-thread"}:
+        event, = [e for e in events if e.get("seq") == seq]
+        history = (await client.get(f"{base}?view=browser")).json()["messages"]
+        notice, = [row for row in history if row["seq"] == seq]
+        assert notice["type"] == "notice" and notice["identity_unavailable"]
+        assert event["type"] == "browser_unavailable" and event["identity_unavailable"]
+        assert event["detail_ref"] == notice["detail_ref"] == f"{base}/messages/{seq}"
+        assert "runtime_metadata" not in event and "private-" not in json.dumps(notice)
+        full = (await client.get(event["detail_ref"] + "?view=browser")).json()
+        assert full == raw
+        # Both oversized identities have the same public fallback. Normalize
+        # the original IDs only after verifying the entire saved response.
+        full["created_at"] = "2026-12-30T00:00:00Z"
+        full["runtime_metadata"]["native"].update(thread_id="child", item_id="reason")
+        full["tool_input"]["native_item"]["id"] = "reason"
+        stable_ref = f"/api/sessions/s/messages/{seq}"
+        _check_position_sample(request, "child_thinking_unavailable", {
+            "event": {**event, "session_id": "s", "detail_ref": stable_ref},
+            "message": {**notice, "detail_ref": stable_ref}, "full": full,
+        })
+        return
+    if backend == "codex" and subject in {"child", "idle", "large-body"}:
+        proof, = [e for e in events if e.get("seq") == seq]
+        assert proof == {"type": "hidden_record", "session_id": session.id, "seq": seq,
+                         "record_type": "thinking", "role": "assistant", "runtime_metadata": child_identity}
+        history = (await client.get(f"{base}?view=browser")).json()["messages"]
+        saved, = [row for row in history if row["seq"] == seq]
+        assert saved["runtime_metadata"]["native"]["thread_id"] == "child"
+        page = await client.get(f"{base}/native-details/{seq}?view=browser")
+        assert page.status_code == 200, page.text
+        native = page.json()
+        child, = native["messages"]
+        assert child == saved and child["seq"] == seq and "private-body" in child["content"]
+        if subject == "large-body":
+            assert child["body_state"] == "preview" and len(child["content"]) < len(raw["content"])
+            return
+        child["created_at"] = "2026-12-30T00:00:00Z"
+        child["detail_ref"] = child["detail_ref"].replace(session.id, "s")
+        _check_position_sample(request, "child_thinking", {
+            "event": {**proof, "session_id": "s"}, "native": native,
+        })
+        return
     assert [e for e in events if e.get("seq") == seq] == [
         {"type": "hidden_record", "session_id": session.id, "seq": seq, "record_type": kind, "role": role}]
     for url in (f"{base}?view=browser", f"{base}/messages?before_seq={seq + 1}&view=browser"):
@@ -99,7 +161,10 @@ async def test_hidden_records_prove_only_the_saved_position_on_socket_and_http(
     if subject == "child":
         assert raw["runtime_metadata"]["record"]["work"]["card_id"] == "helper"
         return
-    sample = {"event": {**event, "session_id": "s"}, "message": row}
+    _check_position_sample(request, kind, {"event": {**event, "session_id": "s"}, "message": row})
+
+
+def _check_position_sample(request, kind, sample):
     samples = json.loads(CONTROL_SAMPLES.read_text())
     if request.config.getoption("--update-ws-fixtures"):
         samples[kind] = sample

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import codecs
 import logging
 import math
 import re
@@ -31,15 +32,19 @@ if str(_REPO_ROOT) not in sys.path:
 from mcp.server.fastmcp import FastMCP  # noqa: E402
 
 from server.connectors.github import GITHUB_REFRESH_SECONDS  # noqa: E402
+from server.http_body import decoded_chunks  # noqa: E402
 from server.mcp_servers._host import path_segment  # noqa: E402
 from server.mcp_servers.connectors._shared import (  # noqa: E402
     ConnectorContext,
     ConnectorTokenError,
+    RequestEncodingError,
+    ResourceBudgetError,
     ResourceDecodeError,
     array_data,
     decode_response,
     logical_resource,
     object_data,
+    prepare_json,
     request_failure,
     request_with_retry,
     response_failure,
@@ -69,17 +74,38 @@ _GH_HEADERS = {
 }
 
 
-def _github_retry_delay(response: httpx.Response, attempt: int) -> float | None:
+async def _rate_limit_message(response: httpx.Response) -> bool:
+    """A positive hint suffices, but absence requires a complete 403 body."""
+    limit = 64 * 1024
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    hint = "rate limit"
+    tail = ""
+    remaining = limit
+    try:
+        async for chunk in decoded_chunks(response, limit):
+            text = tail + decoder.decode(chunk[:remaining]).lower()
+            if hint in text:
+                return True
+            remaining -= len(chunk)
+            if remaining < 0:
+                break
+            tail = text[-(len(hint) - 1):]
+        else:
+            decoder.decode(b"", final=True)
+            return False
+    except (UnicodeDecodeError, httpx.HTTPError):
+        pass
+    raise ResourceDecodeError("GitHub HTTP 403: could not determine whether the request was rate limited")
+
+
+async def _github_retry_delay(response: httpx.Response, attempt: int) -> float | None:
     """GitHub primary/secondary limits can use 403 as well as 429."""
-    limited = response.status_code == 429 or (
-        response.status_code == 403 and (
-            "Retry-After" in response.headers
-            or response.headers.get("X-RateLimit-Remaining") == "0"
-            or "rate limit" in response.text.lower()
-        )
-    )
-    if not limited:
-        return retry_delay(response, attempt)
+    if response.status_code not in (403, 429):
+        return await retry_delay(response, attempt)
+    if (response.status_code == 403 and "Retry-After" not in response.headers
+            and response.headers.get("X-RateLimit-Remaining") != "0"):
+        if not await _rate_limit_message(response):
+            return None
     delay = retry_after(response)
     if response.headers.get("X-RateLimit-Remaining") == "0":
         try:
@@ -121,6 +147,10 @@ async def _gh(
     """
     if not path.startswith("/"):
         raise ValueError("GitHub API path must start with '/'")
+    try:
+        payload = prepare_json(kw.pop("json", None))
+    except (RequestEncodingError, ResourceBudgetError) as exc:
+        return {}, f"Error: {exc}"
     with logical_resource(ctx) as result:
         try:
             info = await asyncio.to_thread(ctx.token_info)
@@ -131,7 +161,7 @@ async def _gh(
         url = f"{_API}{path}"
         operation = operation or f"{method} {url}"
         r, failure = await request_with_retry(
-            method, url, retry_safe=retry_safe, operation=operation,
+            method, url, retry_safe=retry_safe, operation=operation, payload=payload,
             check=check, delay_for_response=_github_retry_delay, include_error_detail=False, headers=headers, **kw,
         )
         if failure:
@@ -373,7 +403,7 @@ async def create_issue(repo: str, title: str, body: str = "") -> str:
     data, err = await _gh(
         "POST", f"/repos/{encoded_repo}/issues", json={"title": title, "body": body},
         decode=lambda value: _issue_receipt(value, repo),
-        operation=f"create_issue repo={repo!r} title={title!r}",
+        operation=f"create_issue repo={repo!r} title={title[:1024]!r}",
         check=f"Check issues in https://github.com/{repo}/issues for the original title and body.",
     )
     if err:
@@ -393,7 +423,7 @@ async def comment(repo: str, number: int, body: str) -> str:
     data, err = await _gh(
         "POST", f"/repos/{encoded_repo}/issues/{issue_number}/comments", json={"body": body},
         decode=lambda value: {"created": True, "url": _receipt_url(object_data(value), repo, issue_number, comment=True)},
-        operation=f"comment repo={repo!r} number={issue_number} body={body!r}",
+        operation=f"comment repo={repo!r} number={issue_number} body={body[:1024]!r}",
         check=f"Check comments on https://github.com/{repo}/issues/{issue_number} for the original text.",
     )
     if err:

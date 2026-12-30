@@ -128,8 +128,8 @@ def redact_tool_update(
     elif other := existing - incoming:
         if current != digest:
             return safe, None
-        # Distinct keys can collapse during masking. Even when the original
-        # objects agree, a different order can leave a different value type.
+        # Colliding masked names get distinct labels. Different source order
+        # can still change which value type belongs to each display label.
         retained = prior[other.pop()]
         if not _same_input(safe[source], retained):
             return safe, None

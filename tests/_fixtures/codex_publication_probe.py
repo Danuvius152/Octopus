@@ -56,6 +56,21 @@ async def main():
             raise OSError("Original COMMIT acknowledgment unavailable")
 
         db.conn.commit = uncertain_commit
+    elif failure == "publication-stat":
+        replace = os.replace
+        stat = Path.stat
+
+        def replace_then_lose_identity(source, destination):
+            replace(source, destination)
+            if destination == home / "auth.json":
+                def unavailable(path, *args, **kwargs):
+                    if path == destination:
+                        raise OSError("Cannot identify the published file")
+                    return stat(path, *args, **kwargs)
+
+                Path.stat = unavailable
+
+        os.replace = replace_then_lose_identity
     else:
         execute = db.conn.execute
 

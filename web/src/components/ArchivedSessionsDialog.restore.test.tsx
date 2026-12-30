@@ -340,6 +340,40 @@ it.each(["same scope", "new connection", "new service"] as const)(
   },
 );
 
+it("confirms a lost capacity refusal on the original identity without repeating the restore", async () => {
+  render(<Page />); await click("A");
+  const { result, identity } = writes[0];
+  await act(async () => result.reject(new Error("Lost refusal")));
+  states.set(identity.operation_id, { ...identity, state: "sealed", status_code: 429, message: "Limit reached" });
+  fireEvent.click(row("A").getByRole("button", { name: "Confirm restoration" }));
+  await waitFor(() => expect(row("A").getByRole("alert")).toHaveTextContent("Restoration ended (HTTP 429). Limit reached"));
+  expect(queries.map(q => q.identity)).toEqual([identity]);
+  expect(sessions.restorations.pendingIds()).not.toContain("A");
+  expect(row("A").getByRole("button", { name: "Unarchive" })).toBeEnabled();
+  expect(writes).toHaveLength(1);
+  expect(seals).toHaveLength(0);
+});
+
+it("confirms deletion after a lost refusal without another restoration write", async () => {
+  render(<Page />); await click("A");
+  await act(async () => writes[0].result.reject(new Error("Lost refusal")));
+  const savedKey = `octopus.session-restore.v1:${JSON.stringify([user, "A"])}`;
+  rows = rows.filter(item => item.id !== "A");
+  query = async () => new Response(null, { status: 404 });
+  presence = vi.fn(() => new Response(null, { status: 503 }));
+  fireEvent.click(row("A").getByRole("button", { name: "Confirm restoration" }));
+  await waitFor(() => expect(presence).toHaveBeenCalledWith("A"));
+  await waitFor(() => expect(sessions.restorations.store.getState().entries.A?.phase).toBe("unknown"));
+  expect(JSON.parse(sessionStorage.getItem(savedKey)!)).toEqual(writes[0].identity);
+  presence = vi.fn(() => Response.json({ archived: null, deletion_pending: false }));
+  await act(async () => { await sessions.restorations.confirm("A"); });
+  expect(presence).toHaveBeenCalledWith("A");
+  expect(sessions.restorations.pendingIds()).not.toContain("A");
+  expect(sessionStorage.getItem(savedKey)).toBeNull();
+  expect(writes).toHaveLength(1);
+  expect(seals).toHaveLength(0);
+});
+
 it.each([404, 503, "network"] as const)("keeps unknown restoration occupied when confirmation fails: %s", async failure => {
   render(<Page />); await click("A");
   query = async () => { if (failure === "network") throw new Error("Network unavailable"); return Response.json({}, { status: failure }); };

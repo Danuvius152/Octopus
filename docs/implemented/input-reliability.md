@@ -324,6 +324,11 @@ current-account adoption and retirement rules belong to
 Owner 串行修改活动状态；慢准备、spawn、stdin、reader 和退休由受管 I/O task
 携带原 request/attempt/work/backend 身份回报，Owner 不等待另一 Owner。
 
+新消息接纳先按原客户端标识查回执。需要读取 Wiki 注册或校验选择时，Owner 保留
+这条正在处理的消息，继续处理 Stop、CloseWork 等控制。后来的普通输入按原顺序等待，
+队列容量仍按等待中的命令计算。查询结束后，原 Owner 重新核对回执、会话、引擎、
+账户和工作状态，再决定是否接纳。Owner 异常退出时，原资源清理任务负责等待查询退出。
+
 自动恢复沿用原请求。每次尝试先按[恢复顺序](harness-transient-retry.md#recovery-evidence-in-the-original-owner)
 核对原生归属、拒绝和记录缺口，再决定能否继续。恢复通知不结束原请求。
 中断后人工另发的纠偏有独立请求身份，旧尝试的迟到回调不能接管新输入。
@@ -427,6 +432,11 @@ Owner 的交接成员，不是持久执行状态或资源退出证明。App 投�
 均保留会话，不能继续删行或移除归属。fork/archive reservation 的冲突及释放仍沿
 原 Manager 接管。已确认资源退出后，应用历史退休与后代附件物化先于数据库删除；
 发布订阅者可以发起删除，原 publisher 继续由外部排空，不形成自身等待。
+
+Agent 归档先预检全部目标，再在各自生命周期保护下复核写者、应用历史退役、
+定时与派发状态。尚未生效的拒绝先恢复计划再开放准入。部分生效后保留原预约，
+按已完成的效果续办。归档仍保留退出核验需要的失败证据。永久删除后等原任务与
+清理全部结束，才释放该会话的失败 Owner。
 
 公开永久删除默认以验权时捕获的 live 对象为准。`DELETE /api/sessions/{id}`
 带 `archived_only=true` 时要求账户凭据，Manager 在同一会话生命周期锁下核对
@@ -812,8 +822,9 @@ current active slot until settlement and share the [one-shot overlap boundary](s
 没有回执才检查原归属与当前资格。准备前的检查不授予跨 `await` 的许可；准备
 期间不持 mailbox、生命周期锁或事务，也不预留执行资源。准备完成后先再查原
 receipt，覆盖另一调用已经接纳的情况，再处理来源跳过或重验资格、恢复原会话。
-恢复可能等待原生命周期操作；等待结束后再次校验资格，最后由原 Owner 和输入
-事务裁定。归档期间的合法返回等待归档结束，不能提前把瞬态 closed 当成永久拒绝。
+普通委派问题、委派终态及 BG 结果使用 `wait_for_lifecycle=False`。Agent 或父会话
+生命周期锁忙时立即交还来源，归档冲突可重试。每次尝试及交给 Owner 前复核原票、
+资格和剩余时间。允许等待的调用在锁可用后重验，最终由原 Owner 和输入事务裁定。
 session 的 reservation、fork 和 closed 由原生命周期锁内及实际 Owner 判断。
 
 唤醒与输入提交仍是两个提交点；本次没有新输入不证明此前没有合法唤醒，接纳
@@ -840,6 +851,15 @@ Owner 保证，不新增每 delivery 的锁、队列或注册表。普通重复�
 unknown 的准备函数只返回跳过，后来的拒绝不能覆盖原原因。只有无 unknown 前史
 的明确容量或 busy 拒绝可按来源策略重试。用户可持续看到“返回未确认”；停止观察保留原材料与业务结果，不更换
 delivery、不重新执行来源；接管未确认也不等于 `RequestCompletion` 的执行结果未知。
+
+普通自动返回从第一次明确的容量、配额、生命周期冲突或写前忙拒收起，用单调时钟
+累计 300 秒。其间同票等待当前输入或交接结算会暂停计时，按 Owner 实际结算时刻
+恢复余额。派发信号只触发重查。换票、删除封口、撤权、关停或问题结束会唤醒等待者，
+终止不再适用的投递。无人值守的问题转发仍只有一次机会。
+
+到期停止新提交。已经交给 Owner 的输入继续确认，接纳后的派发暂停、浏览器离线和
+等待模型处理都不消耗拒收预算。必要的诊断落库和资源退休继续进行。来源保留原结果
+与停止原因，重启不重放自动返回。
 
 ### 来源接入与验证
 
@@ -972,6 +992,10 @@ success. Failed or unconfirmed commands remain visible; their **Dismiss** only
 hides that frontend prompt. Question answers remain in the conversation history.
 
 ## Antigravity history recovery
+
+During execution, a busy history read on healthy storage defers the refresh.
+The original execution coalesces pending reads, accounts for late evidence
+after a terminal and discards snapshots superseded by cancellation or a new run.
 
 Cold resume reads the bound native history and its original input evidence in
 one snapshot after the preceding local writer retires. The ACP adapter checks

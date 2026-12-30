@@ -291,6 +291,14 @@ def test_title_alias_and_registered_identity_queries_never_open_source_files(mak
     monkeypatch.setattr(os, "walk", walk)
     monkeypatch.setattr(Path, "stat", stat)
     monkeypatch.setattr(Path, "open", opened)
+    open_fd = os.open
+
+    def opened_fd(path, *args, **kwargs):
+        if Path(path).is_relative_to(store.root):
+            accesses.append(("open", str(path)))
+        return open_fd(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", opened_fd)
     for intent in INTENTS:
         for view in VIEWS:
             for query in ["Realtime", "Live rendering", "alpha.md", source["id"], SOURCE_UID.upper()]:

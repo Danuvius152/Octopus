@@ -1,19 +1,18 @@
 """A single pass over the account's observations in a committed metrics snapshot."""
 from __future__ import annotations
 
-import sqlite3
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from datetime import datetime, time, timedelta
-from typing import Literal
+from typing import Literal, NamedTuple
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel
 
 from ..models import BackendKind, MeasurementStatus
-from ..monitor.store import MetricsSnapshot, UsageObservation
-from . import COLLECTION_ISSUES, count
+from ..monitor.store import MetricsSnapshot
+from . import COLLECTION_ISSUES, ObservationUnit, cache_conflict, count
 
 type Window = Literal["today", "24h", "7d", "30d"]
 type Group = Literal["backend", "model", "agent"]
@@ -21,12 +20,39 @@ type Unit = Literal["response", "result", "model_item", "prompt"]
 type LabelStatus = Literal["named", "unknown", "deleted"]
 type UsagePart = Literal["input", "output", "read", "write", "reasoning"]
 BACKENDS = (BackendKind.codex, BackendKind.claude_code, BackendKind.antigravity_cli)
-_COLUMNS = ", ".join(field.name for field in fields(UsageObservation))
+
+
+class _SummaryInput(NamedTuple):
+    agent_id: str | None
+    backend: str
+    completed_at: float
+    unit: ObservationUnit
+    scope: str | None
+    model: str | None
+    input_tokens: int | None
+    output_tokens: int | None
+    total_tokens: int | None
+    cache_read_tokens: int | None
+    cache_write_tokens: int | None
+    reasoning_tokens: int | None
+    response_ms: float | None
+    first_output_ms: float | None
+    turn_ms: float | None
+    service_tier: str | None
+    pricing_status: str
+    cost_nanousd: int | None
+    unpriced_reason: str | None
+
+
+_COLUMNS = ", ".join(_SummaryInput._fields)
 _PRICING_REASONS = {
     "missing_model": "Model not recorded",
     "unknown_model": "Model absent from the local price catalog at collection time",
     "unsupported_tier": "Service tier absent from the local price catalog at collection time",
     "missing_counts": "Missing token breakdown",
+    "invalid_counts": "Invalid token counts",
+    "invalid_writes": "Invalid cache write count. Cannot determine whether counts conflict.",
+    "conflicting_counts": "Conflicting token counts",
     "missing_write_split": "Cache write durations not recorded",
     "unsupported_writes": "No applicable cache write price",
     "unknown_context_band": "Per-request input size unknown",
@@ -171,7 +197,7 @@ class _Aggregate:
         self.turn_ms: float | None = None
         self.first_output_ms: float | None = None
 
-    def add(self, row: UsageObservation, backend: BackendKind) -> None:
+    def add(self, row: _SummaryInput, backend: BackendKind) -> None:
         if row.unit == "gap":
             if row.scope is not None and row.scope in COLLECTION_ISSUES:
                 self.issues.add(row.scope)
@@ -194,19 +220,25 @@ class _Aggregate:
         inputs, output = count(row.input_tokens), count(row.output_tokens)
         total = inputs + output if inputs is not None and output is not None else count(row.total_tokens)
         read = count(row.cache_read_tokens)
+        write = count(row.cache_write_tokens)
+        cache_issue = None
+        if cache_conflict(inputs, read, write):
+            cache_issue = "conflicting_counts"
+        elif row.unpriced_reason == "invalid_writes":
+            # Older collectors discarded both malformed and excessive write counts.
+            cache_issue = "invalid_writes"
+        if cache_issue:
+            read = write = None
         if read is not None and inputs is not None:
-            if read <= inputs:
-                self.sums["cache_inputs"] += inputs
-                self.sums["hits"] += read
-                coverage.cached += 1
-            else:
-                read = None
+            self.sums["cache_inputs"] += inputs
+            self.sums["hits"] += read
+            coverage.cached += 1
         if total is not None:
             coverage.totals += 1
             self.sums["total"] += total
         parts: dict[UsagePart, int | None] = {
             "input": inputs, "output": output, "read": read,
-            "write": count(row.cache_write_tokens), "reasoning": count(row.reasoning_tokens),
+            "write": write, "reasoning": count(row.reasoning_tokens),
         }
         for key, value in parts.items():
             if value is not None:
@@ -221,6 +253,10 @@ class _Aggregate:
             coverage.priced += 1
             if row.pricing_status == "standard_estimate":
                 self.sums["standard"] += cost
+            if not cache_issue:
+                return
+        if cache_issue:
+            self.unpriced.add(_PRICING_REASONS[cache_issue])
         elif row.unpriced_reason == "unsupported_tier" and unit == "model_item" and row.service_tier is None:
             # Claude also records this reason before pricing when the main loop cannot be matched to a model.
             self.unpriced.add("Could not determine which model used the service tier")
@@ -281,9 +317,8 @@ async def summarize(
         f"SELECT {_COLUMNS} FROM usage_observations WHERE user_id=? AND completed_at>=? AND completed_at<? "
         "ORDER BY completed_at, source_identity", (user_id, start, end),
     ) as cursor:
-        cursor.row_factory = sqlite3.Row
         async for record in cursor:
-            row = UsageObservation(**dict(record))
+            row = _SummaryInput(*record)
             backend = BackendKind(row.backend)
             overview[backend].add(row, backend)
             if focus and backend != focus:

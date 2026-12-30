@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
+import signal
+import stat
 import sys
 import tempfile
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path
+from time import monotonic
 
 from .fs_sync import sync_directory
+
+_PULL_SECONDS = 120
 
 
 def get_project_dir(cwd: str | None = None) -> Path:
@@ -107,10 +114,64 @@ def build_import_payload(
     }
 
 
+def _session_token(args: argparse.Namespace) -> str:
+    try:
+        token = args.token
+        if args.token_file is not None:
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with open(args.token_file, "rb", opener=lambda path, _: os.open(path, flags)) as source:
+                info = os.fstat(source.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                    raise ValueError
+                raw = source.read(8193)
+                if len(raw) > 8192:
+                    raise ValueError
+                token = raw.decode("ascii").removesuffix("\n").removesuffix("\r")
+        if not token or not token.isascii() or not token.isprintable() or " " in token:
+            raise ValueError
+        return token
+    except (OSError, ValueError):
+        print("Error: Provide --token or a private, owner-only --token-file containing one token.", file=sys.stderr)
+        raise SystemExit(1) from None
+
+
+def _remaining(deadline: float) -> float:
+    seconds = deadline - monotonic()
+    if seconds <= 0:
+        raise TimeoutError("Session transfer timed out")
+    return seconds
+
+
+def _read_response(request: urllib.request.Request, deadline: float) -> bytes:
+    # A socket timeout applies per operation. A slowly trickling response
+    # can keep read() alive indefinitely. Only the CLI main thread owns SIGALRM.
+    def expired(*_args: object) -> None:
+        raise TimeoutError("Session transfer timed out")
+
+    arm = threading.current_thread() is threading.main_thread() and signal.getsignal(signal.SIGALRM) == signal.SIG_DFL
+    if arm:
+        signal.signal(signal.SIGALRM, expired)
+    try:
+        if arm:
+            signal.setitimer(signal.ITIMER_REAL, _remaining(deadline))
+        with urllib.request.urlopen(request, timeout=min(30, _remaining(deadline))) as response:
+            data = response.read()
+        _remaining(deadline)
+        return data
+    except urllib.error.HTTPError as error:
+        # An error body may also stall or echo credentials.
+        error.close()
+        raise
+    finally:
+        if arm:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, signal.SIG_DFL)
+
+
 def do_handoff(args: argparse.Namespace) -> None:
     """Execute the handoff subcommand."""
     server = args.server.rstrip("/")
-    token = args.token
+    token = _session_token(args)
 
     # Determine project dir
     project_dir = Path(args.project_dir) if args.project_dir else get_project_dir()
@@ -144,7 +205,11 @@ def do_handoff(args: argparse.Namespace) -> None:
         jsonl_path = sessions[idx]["path"]
 
     # Build payload
-    payload = build_import_payload(jsonl_path, name=args.name)
+    try:
+        payload = build_import_payload(jsonl_path, name=args.name)
+    except (OSError, ValueError) as error:
+        print(f"Error: Could not read the local session: {error}", file=sys.stderr)
+        raise SystemExit(1) from None
     msg_count = len(payload["messages"])
     print(f"Importing session with {msg_count} messages...")
 
@@ -154,31 +219,28 @@ def do_handoff(args: argparse.Namespace) -> None:
     req = urllib.request.Request(
         url,
         data=data,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {token}",
-        },
+        headers={"Content-Type": "application/json"},
         method="POST",
     )
+    req.add_unredirected_header("Authorization", f"Bearer {token}")
 
     try:
-        with urllib.request.urlopen(req) as resp:
-            result = json.loads(resp.read().decode("utf-8"))
-            print(f"Session imported: {result['id']}")
-            print(f"  Name: {result['name']}")
-            print(f"  Messages: {result['message_count']}")
-            print(f"  URL: {server}/sessions/{result['id']}")
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
-        print(f"Error: HTTP {e.code} — {body}", file=sys.stderr)
-        sys.exit(1)
-    except urllib.error.URLError:
-        print(f"Error: Could not connect to {server}", file=sys.stderr)
-        print("  Is the Octopus server running? Start it with:", file=sys.stderr)
-        print("    octopus serve", file=sys.stderr)
-        print("  Or with Cloudflare Tunnel:", file=sys.stderr)
-        print("    octopus serve --tunnel", file=sys.stderr)
-        sys.exit(1)
+        result = json.loads(_read_response(req, monotonic() + 30).decode("utf-8"))
+        if (not isinstance(result, dict) or not isinstance(result.get("id"), str) or not result["id"]
+                or not isinstance(result.get("name"), str) or type(result.get("message_count")) is not int
+                or result["message_count"] < 0):
+            raise ValueError("Invalid import receipt")
+    except urllib.error.HTTPError as error:
+        print(f"Error: HTTP {error.code}", file=sys.stderr)
+        raise SystemExit(1) from None
+    except (OSError, http.client.HTTPException, ValueError, RecursionError) as error:
+        reason = "Request timed out" if isinstance(error, TimeoutError) else "No valid receipt"
+        print(f"Error: {reason}. Import outcome is unknown. Check the server before retrying.", file=sys.stderr)
+        raise SystemExit(1) from None
+    print(f"Session imported: {result['id']}")
+    print(f"  Name: {result['name']}")
+    print(f"  Messages: {result['message_count']}")
+    print(f"  URL: {server}/sessions/{result['id']}")
 
 
 def do_pull(args: argparse.Namespace) -> None:
@@ -187,20 +249,26 @@ def do_pull(args: argparse.Namespace) -> None:
     from .models import MessageContent, MessageExportPage
 
     server = args.server.rstrip("/")
-    token = args.token
+    token = _session_token(args)
     session_id = args.session_id
 
     url = f"{server}/api/sessions/{urllib.parse.quote(session_id, safe='')}/message-export"
     temporary: Path | None = None
     replaced = False
+    deadline = monotonic() + _PULL_SECONDS
 
     def fetch(query: dict[str, str | int] | None = None) -> MessageExportPage:
         request = urllib.request.Request(
             url + ("?" + urllib.parse.urlencode(query) if query else ""),
-            headers={"Authorization": f"Bearer {token}"}, method="GET",
+            method="GET",
         )
-        with urllib.request.urlopen(request, timeout=30) as response:
-            return MessageExportPage.model_validate(json.loads(response.read()))
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
+        body = _read_response(request, deadline)
+        try:
+            return MessageExportPage.model_validate(json.loads(body))
+        except (ValueError, TypeError, RecursionError):
+            # Validation diagnostics can include credentials or message bodies.
+            raise ValueError("Invalid message export response") from None
 
     try:
         first = fetch()
@@ -267,12 +335,12 @@ def do_pull(args: argparse.Namespace) -> None:
                 raise ValueError("Transcript codec did not consume the complete export")
             stream.flush()
             os.fsync(stream.fileno())
+        _remaining(deadline)
         os.replace(temporary, out_path)
         replaced = True
         sync_directory(project_dir)
     except Exception as error:
-        detail = (f"HTTP {error.code} — {error.read().decode('utf-8', errors='replace')}"
-                  if isinstance(error, urllib.error.HTTPError) else str(error))
+        detail = f"HTTP {error.code}" if isinstance(error, urllib.error.HTTPError) else str(error)
         if replaced:
             detail = f"Export replaced the target, but directory synchronization is unconfirmed; the new file may already be active. {detail}"
         print(f"Error: {detail}", file=sys.stderr)
@@ -300,6 +368,7 @@ def do_serve(args: argparse.Namespace) -> None:
         os.environ["OCTOPUS_ENABLE_TUNNEL"] = str(args.tunnel).lower()
 
     from .config import settings
+    from .db.schema import UnsupportedMainStorage
     from .service_installation import (
         InstallationError,
         read_service_profile,
@@ -323,7 +392,7 @@ def do_serve(args: argparse.Namespace) -> None:
                 subprocess.run(command, check=True)
             print(f"Using {profile.unit}; readiness: http://127.0.0.1:{profile.port}/ready")
             return
-    except (InstallationError, OSError, subprocess.SubprocessError) as error:
+    except (InstallationError, UnsupportedMainStorage, OSError, subprocess.SubprocessError) as error:
         print(str(error), file=sys.stderr)
         raise SystemExit(78) from error
 
@@ -340,9 +409,22 @@ def do_serve(args: argparse.Namespace) -> None:
     run()
 
 
+class _CLIParser(argparse.ArgumentParser):
+    def parse_args(self, args: Iterable[str] | None = None, namespace=None):
+        argv = list(sys.argv[1:] if args is None else args)
+        if argv[:1] == ["monitor"]:
+            # argparse may mistake a window such as -.5d for a short option.
+            # Only -h is a monitor short option. Leave long options intact.
+            for i in range(len(argv) - 2, 0, -1):
+                value = argv[i + 1]
+                if argv[i] == "--since" and value.startswith("-") and not value.startswith("--") and value != "-h":
+                    argv[i:i + 2] = ["--since=" + value]
+        return super().parse_args(argv, namespace)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the CLI argument parser."""
-    parser = argparse.ArgumentParser(
+    parser = _CLIParser(
         prog="octopus",
         description="Octopus — remote Claude Code controller",
     )
@@ -400,11 +482,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Octopus server URL (default: http://localhost:8000)",
     )
     handoff_parser.add_argument(
-        "--token",
-        default="changeme",
-        help="Auth token for the Octopus server",
-    )
-    handoff_parser.add_argument(
         "--name",
         help="Name for the imported session",
     )
@@ -422,11 +499,10 @@ def build_parser() -> argparse.ArgumentParser:
         default="http://localhost:8000",
         help="Octopus server URL (default: http://localhost:8000)",
     )
-    pull_parser.add_argument(
-        "--token",
-        default="changeme",
-        help="Auth token for the Octopus server",
-    )
+    for transfer in (handoff_parser, pull_parser):
+        auth = transfer.add_mutually_exclusive_group()
+        auth.add_argument("--token-file", type=Path, help="Private file containing the Octopus auth token (mode 600)")
+        auth.add_argument("--token", help="Explicit auth token (visible in process arguments)")
     pull_parser.add_argument(
         "--project-dir",
         help="Path to Claude Code project directory (default: auto-detect from working_dir)",
@@ -471,40 +547,46 @@ def do_monitor(args) -> None:
     import sqlite3
 
     from .config import settings
+    from .db.schema import UnsupportedMainStorage
     from .monitor import query, read_snapshot
     from .monitor.files import installed_metrics_path
 
     async def run() -> int:
         try:
             metrics_path = installed_metrics_path(settings)
-        except (OSError, ValueError, sqlite3.Error) as error:
+        except (OSError, ValueError, UnsupportedMainStorage, sqlite3.Error) as error:
             print(f"Metrics unavailable: {error}")
             return 1
         if not metrics_path.exists():
             print(f"No metrics file yet at {settings.metrics_db_path}.")
             print("It is created when the server starts; give it a few minutes of traffic.")
             return 1
-        async with read_snapshot(metrics_path, settings.metrics_retention_days) as snapshot:
-            conn = snapshot.conn
-            if args.report == "overview":
-                data = await query.overview(conn, args.since)
-                print(f"Octopus — last {data['window']}\n")
-                _table("event samples", data["counts"])
-                _table("connectors — logical resource requests", data["connectors"])
-                _table("turns", data["turns"])
-                _table("Codex effective output TPS (including reasoning)", data["codex"])
-                _table("top error event samples", data["errors"])
-                _table("resources", data["resources"])
+        try:
+            async with read_snapshot(metrics_path, settings.metrics_retention_days) as snapshot:
+                conn = snapshot.conn
+                if args.report == "overview":
+                    data = await query.overview(conn, args.since)
+                    print(f"Octopus — last {data['window']}\n")
+                    _table("event samples", data["counts"])
+                    _table("connectors — logical resource requests", data["connectors"])
+                    _table("turns", data["turns"])
+                    _table("Codex effective output TPS (including reasoning)", data["codex"])
+                    _table("top error event samples", data["errors"])
+                    _table("resources", data["resources"])
+                    return 0
+                fn = query.REPORTS.get(args.report)
+                if fn is None:
+                    print(f"Unknown report {args.report!r}.")
+                    print("Available: overview, " + ", ".join(sorted(query.REPORTS)))
+                    return 2
+                window, _ = query.report_window(args.since)
+                rows = await fn(conn, window)
+                print(f"{args.report} — last {window}\n")
+                _table("connectors — logical resource requests" if args.report == "connectors" else args.report, rows)
                 return 0
-            fn = query.REPORTS.get(args.report)
-            if fn is None:
-                print(f"Unknown report {args.report!r}.")
-                print("Available: overview, " + ", ".join(sorted(query.REPORTS)))
-                return 2
-            rows = await fn(conn, args.since)
-            print(f"{args.report} — last {args.since}\n")
-            _table("connectors — logical resource requests" if args.report == "connectors" else args.report, rows)
-            return 0
+        except (OSError, ValueError, sqlite3.Error) as error:
+            print(f"Metrics unavailable: {error}")
+            return 1
 
     raise SystemExit(asyncio.run(run()))
 

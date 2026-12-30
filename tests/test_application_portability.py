@@ -188,8 +188,11 @@ async def test_export_rechecks_git_before_preserving_deletion_progress(tmp_path,
     db = Database(config.db_path)
     await db.initialize()
     try:
-        await db.save_session("rewind", "rewind", str(code), "time", origin="fork", app_id="demo", user_id=user)
-        await db.update_session_field("rewind", fork_status="reverting", fork_metadata="{}")
+        async with db.transaction() as tx:
+            await tx.execute("INSERT INTO sessions(id,name,working_dir,created_at,origin,app_id,user_id,"
+                             "forked_from_session_id,fork_after_seq,fork_status,app_role) "
+                             "VALUES('rewind','rewind',?,?,'fork','demo',?,'parent',-1,'reverting','code')",
+                             (str(code), "time", user))
         await db.update_application("demo", status="building")
     finally:
         await db.close()
@@ -200,7 +203,8 @@ async def test_export_rechecks_git_before_preserving_deletion_progress(tmp_path,
     with pytest.raises(ValueError, match="Git retirement"):
         export_account(config, user, archive, home=code.parent)
     with closing(sqlite3.connect(config.db_path)) as source, source:
-        source.execute("UPDATE sessions SET fork_metadata=? WHERE id='rewind'", (json.dumps({"revert_git_retired": True}),))
+        source.execute("UPDATE sessions SET fork_status='retired',fork_revert_record=? WHERE id='rewind'",
+                       (json.dumps({"status": "unknown_post_crash"}),))
     with pytest.raises(ValueError, match="build must settle"):
         export_account(config, user, archive, home=code.parent)
     deletion = {"phase": "retiring", "keep_files": True, "error": "cleanup interrupted"}
@@ -350,6 +354,84 @@ async def test_import_rechecks_late_vault_claim_before_publishing_writer_coverag
         assert not (target / name).exists()
 
 
+@pytest.mark.parametrize("replacement", ["symlink", "directory", "rollback"])
+async def test_import_preserves_replaced_publication_root(tmp_path, portable_app, monkeypatch, replacement):
+    from server import directory_cleanup, portability
+
+    config, user, code = portable_app
+    archive = tmp_path / "copy.zip"
+    export_account(config, user, archive, home=code.parent)
+    target = tmp_path / "target"
+    project = target / "project"
+    moved = tmp_path / "moved"
+    other = tmp_path / "existing"
+    other.mkdir()
+    (other / "index.html").write_bytes(b"unrelated")
+
+    def substitute():
+        project.rename(moved)
+        if replacement == "symlink":
+            project.symlink_to(other)
+        else:
+            other.rename(project)
+
+    mkdir = Path.mkdir
+    move = directory_cleanup.move_unoccupied
+
+    def intercept_mkdir(path, *args, **kwargs):
+        mkdir(path, *args, **kwargs)
+        if path.resolve() == project:
+            substitute()
+
+    def intercept_move(src_fd, src, dst_fd, dst):
+        if replacement == "rollback" and Path(os.readlink(f"/proc/self/fd/{src_fd}")) / src == project:
+            substitute()
+        move(src_fd, src, dst_fd, dst)
+        if replacement != "rollback" and Path(os.readlink(f"/proc/self/fd/{dst_fd}")) / dst == project:
+            substitute()
+
+    link = os.link
+
+    def interrupt(source, destination, **kwargs):
+        if destination.resolve() == target / "main.db.import.env":
+            raise OSError("interrupt publication")
+        link(source, destination, **kwargs)
+
+    if replacement == "rollback":
+        monkeypatch.setattr(os, "link", interrupt)
+    monkeypatch.setattr(Path, "mkdir", intercept_mkdir)
+    monkeypatch.setattr(portability, "move_unoccupied", intercept_move, raising=False)
+    with pytest.raises((ValueError, OSError)):
+        import_account(archive, home=target)
+    assert moved.is_dir()
+    assert (project / "index.html").read_bytes() == b"unrelated"
+    assert (moved / "index.html").read_text() == "hello"
+    assert (target / "main.db.importing").is_file()
+
+
+async def test_import_rejects_deleted_and_recreated_publication_root(tmp_path, portable_app, monkeypatch):
+    config, user, code = portable_app
+    archive = tmp_path / "copy.zip"
+    export_account(config, user, archive, home=code.parent)
+    target = tmp_path / "target"
+    project = target / "project"
+    link = os.link
+
+    def replace_before_last_link(source, destination, **kwargs):
+        if destination.resolve() == target / "main.db.import.env":
+            (project / "index.html").unlink()
+            project.rmdir()
+            project.mkdir()
+            (project / "index.html").write_bytes(b"unrelated")
+        return link(source, destination, **kwargs)
+
+    monkeypatch.setattr(os, "link", replace_before_last_link)
+    with pytest.raises(ValueError, match="object lost during import"):
+        import_account(archive, home=target)
+    assert (project / "index.html").read_bytes() == b"unrelated"
+    assert (target / "main.db.importing").is_file()
+
+
 async def test_import_rolls_back_new_writer_coverage_with_the_database(tmp_path, portable_app, monkeypatch):
     config, user, code = portable_app
     archive = tmp_path / "copy.zip"
@@ -361,7 +443,7 @@ async def test_import_rolls_back_new_writer_coverage_with_the_database(tmp_path,
     state.mkdir()
 
     def interrupt_publish(source, destination, **kwargs):
-        if destination == target / "main.db.import.env":
+        if destination.resolve() == target / "main.db.import.env":
             marker = json.loads((target / "main.db.importing").read_bytes())
             assert "main.db.runtime" in marker["roots"]
             assert json.loads((target / "main.db.runtime/coverage.json").read_bytes()) == {"handles": True}
@@ -470,7 +552,8 @@ async def test_export_aborts_on_incomplete_staging_inventory(tmp_path, portable_
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="Needs ordinary POSIX directory permissions")
-async def test_import_can_roll_back_after_restricting_nested_directories(tmp_path, portable_app, monkeypatch):
+@pytest.mark.parametrize("nested_mode", [0o555, 0o155])
+async def test_import_can_roll_back_after_restricting_nested_directories(tmp_path, portable_app, monkeypatch, nested_mode):
     config, user, code = portable_app
     (code / "assets").mkdir()
     (code / "assets/page").write_bytes(b"content")
@@ -482,6 +565,12 @@ async def test_import_can_roll_back_after_restricting_nested_directories(tmp_pat
     finally:
         for directory in (code, code / "assets"):
             directory.chmod(0o700)
+    if nested_mode == 0o155:
+        with zipfile.ZipFile(archive) as package:
+            members = {name: package.read(name) for name in package.namelist()}
+        manifest = json.loads(members["manifest.json"])
+        manifest["entries"]["project/assets"]["mode"] = nested_mode
+        _write_modified_archive(archive, manifest, members)
     target = tmp_path / "target"
     project = target / "project"
     sync = os.fsync
@@ -502,6 +591,144 @@ async def test_import_can_roll_back_after_restricting_nested_directories(tmp_pat
         for directory in (project, project / "assets"):
             if directory.is_dir():
                 directory.chmod(0o700)
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+async def test_import_many_search_only_directories_under_fd_limit(tmp_path, portable_app, monkeypatch, rollback):
+    config, user, code = portable_app
+    archive = tmp_path / "many.zip"
+    for i in range(1024):
+        (code / str(i)).mkdir()
+    (code / "1023/page").write_bytes(b"content")
+    lstat = Path.lstat
+
+    def foreign_directory(path):
+        info = lstat(path)
+        if path.parent == code and path.name.isdecimal():
+            return os.stat_result((0o040155, *info[1:4], os.geteuid() + 1, *info[5:]))
+        return info
+
+    with monkeypatch.context() as source:
+        source.setattr(Path, "lstat", foreign_directory)
+        export_account(config, user, archive, home=code.parent)
+    target = tmp_path / "target"
+    program = """
+import os
+import resource
+import sys
+from pathlib import Path
+from server.portability import import_account
+
+archive, target = map(Path, sys.argv[1:3])
+resource.setrlimit(resource.RLIMIT_NOFILE, (64, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+if sys.argv[3] == "rollback":
+    link = os.link
+    def interrupt(source, destination, **kwargs):
+        if destination.resolve() == target / "main.db.import.env":
+            assert (target / "project/1023").stat().st_mode & 0o777 == 0o155
+            raise OSError("interrupted after publication")
+        return link(source, destination, **kwargs)
+    os.link = interrupt
+    try:
+        import_account(archive, home=target)
+    except OSError as error:
+        if str(error) != "interrupted after publication":
+            raise
+    else:
+        raise AssertionError("Expected publication failure")
+else:
+    import_account(archive, home=target)
+"""
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", program, archive, target, "rollback" if rollback else "publish"],
+            capture_output=True, text=True, timeout=25,
+        )
+        assert result.returncode == 0, result.stderr
+        assert not (target / "main.db.importing").exists()
+        assert not list(tmp_path.glob(".octopus-import-*"))
+        if rollback:
+            assert not (target / "project").exists() and not (target / "main.db").exists()
+        else:
+            assert all((target / "project" / str(i)).stat().st_mode & 0o777 == 0o155 for i in range(1024))
+            assert (target / "project/1023/page").read_bytes() == b"content"
+    finally:
+        for directory in (target / "project").glob("[0-9]*"):
+            directory.chmod(0o700)
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+async def test_import_many_independent_roots_under_fd_limit(tmp_path, portable_app, rollback):
+    config, user, code = portable_app
+    archive = tmp_path / "many-roots.zip"
+    db = Database(config.db_path)
+    await db.initialize()
+    target = tmp_path / "target"
+    paths = [Path(f"group-{i}/code") for i in range(72)]
+    try:
+        for index, relative in enumerate(paths):
+            app = code.parent / relative
+            app.mkdir(parents=True)
+            (app / "index.html").write_text(str(index))
+            alias = code.parent / f"alias-{index}"
+            alias.symlink_to(relative, target_is_directory=True)
+            await db.save_application(app_id=f"app-{index}", name=f"Demo {index}", app_dir=str(alias), status="ready",
+                                      created_at="time", updated_at="time", user_id=user)
+    finally:
+        await db.close()
+    export_account(config, user, archive, home=code.parent)
+    with zipfile.ZipFile(archive) as package:
+        roots = set(json.loads(package.read("manifest.json"))["roots"])
+        assert {str(p) for p in paths} <= roots
+        assert {f"alias-{i}" for i in range(len(paths))} <= roots
+    for relative in paths[::2]:
+        parent = (target / relative).parent
+        parent.mkdir(parents=True)
+        (parent / "keep").write_bytes(b"unrelated")
+    program = """
+import os
+import resource
+import sys
+from pathlib import Path
+from server.portability import import_account
+
+archive, target = map(Path, sys.argv[1:3])
+resource.setrlimit(resource.RLIMIT_NOFILE, (64, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+link = os.link
+def last_link(source, destination, **kwargs):
+    if destination.resolve() == target / "main.db.import.env":
+        assert len(list(target.glob("group-*/code/index.html"))) == 72
+        assert len(list(target.glob("alias-*"))) == 72
+        if sys.argv[3] == "rollback":
+            raise OSError("interrupt last link")
+    return link(source, destination, **kwargs)
+os.link = last_link
+try:
+    import_account(archive, home=target)
+except OSError as error:
+    if sys.argv[3] != "rollback" or str(error) != "interrupt last link":
+        raise
+else:
+    assert sys.argv[3] == "publish"
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", program, archive, target, "rollback" if rollback else "publish"],
+        capture_output=True, text=True, timeout=25,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not (target / "main.db.importing").exists()
+    assert not list(target.glob(".octopus-import-*"))
+    assert (target / "main.db").exists() != rollback
+    for index, relative in enumerate(paths):
+        alias = target / f"alias-{index}"
+        if index % 2 == 0:
+            assert (target / relative.parent / "keep").read_bytes() == b"unrelated"
+        if rollback:
+            assert not alias.is_symlink()
+            assert not (target / relative).exists()
+        else:
+            assert alias.is_symlink() and alias.samefile(target / relative)
+            assert (target / relative / "index.html").read_text() == str(index)
 
 
 async def test_import_rejects_a_nontraversable_staged_entry(tmp_path, portable_app):
@@ -1166,7 +1393,184 @@ async def account_package(tmp_path, monkeypatch):
     return archive, Path(config.db_path).relative_to(home), owner["id"], agent["id"]
 
 
-def test_account_import_publishes_new_context_and_reconnect_state(tmp_path, account_package):
+def test_import_reserves_database_journal_and_metadata_before_inflating_files(tmp_path, account_package, monkeypatch):
+    archive, db_relative, _, _ = account_package
+    with zipfile.ZipFile(archive) as package:
+        entries = json.loads(package.read("manifest.json"))["entries"]
+    payload = sum(entry.get("size", 0) for entry in entries.values())
+    available = payload + entries[db_relative.as_posix()]["size"]
+    disk = shutil.disk_usage(tmp_path)
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: disk._replace(free=available))
+    original = zipfile.ZipFile.open
+
+    def only_manifest(package, member, *args, **kwargs):
+        assert getattr(member, "filename", member) == "manifest.json"
+        return original(package, member, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", only_manifest)
+    with pytest.raises(OSError, match="disk space"):
+        import_account(archive, home=tmp_path / "target")
+    assert not (tmp_path / "target").exists()
+
+
+@pytest.mark.parametrize("member", ["manifest.json", "files/main.db"])
+def test_import_rejects_hidden_inflated_tail(tmp_path, account_package, member):
+    import zlib
+
+    archive, _, _, _ = account_package
+    damaged = tmp_path / "tail.zip"
+    with zipfile.ZipFile(archive) as source, zipfile.ZipFile(damaged, "w", zipfile.ZIP_DEFLATED) as target:
+        for name in source.namelist():
+            data = source.read(name)
+            if name != member:
+                target.writestr(name, data)
+                continue
+            # A matching prefix CRC lets a size-truncating reader accept the
+            # whole package without noticing the extra decompressed bytes.
+            target.writestr(name, data + bytes(2 << 20))
+            target.getinfo(name).file_size = len(data)
+            target.getinfo(name).CRC = zlib.crc32(data)
+    with pytest.raises((ValueError, zipfile.BadZipFile)):
+        import_account(damaged, home=tmp_path / "target")
+    assert not (tmp_path / "target").exists()
+    assert not list(tmp_path.glob(".octopus-import-*"))
+
+
+def test_import_rejects_missing_deflate_end_even_with_valid_bytes_and_crc(tmp_path, account_package):
+    archive, _, _, _ = account_package
+    damaged = tmp_path / "truncated.zip"
+    with zipfile.ZipFile(archive) as source, zipfile.ZipFile(damaged, "w", zipfile.ZIP_DEFLATED) as target:
+        for name in source.namelist():
+            data = source.read(name)
+            if name == "manifest.json":
+                # Clear BFINAL on a single uncompressed DEFLATE block.
+                target.writestr(name, data, compresslevel=0)
+                info = target.getinfo(name)
+                assert info.compress_size == len(data) + 5
+                position = target.fp.tell()
+                target.fp.seek(position - info.compress_size)
+                target.fp.write(b"\0")
+                target.fp.seek(position)
+            else:
+                target.writestr(name, data)
+    with zipfile.ZipFile(damaged) as package:
+        assert json.loads(package.read("manifest.json"))["format"] == 1
+    with pytest.raises(ValueError, match="incomplete"):
+        import_account(damaged, home=tmp_path / "target")
+    assert not (tmp_path / "target").exists()
+
+
+@pytest.mark.parametrize("limit", ["_DIRECTORY_BYTES", "_MEMBER_COUNT"])
+def test_import_rejects_oversized_zip_index_before_opening_members(tmp_path, account_package, monkeypatch, limit):
+    from server import portability
+
+    archive, _, _, _ = account_package
+    monkeypatch.setattr(portability, limit, 1, raising=False)
+    monkeypatch.setattr(zipfile.ZipFile, "open", lambda *a, **k: pytest.fail("read member of oversized ZIP"))
+    with pytest.raises(ValueError, match="directory"):
+        import_account(archive, home=tmp_path / "target")
+
+
+def test_import_streams_large_current_database_once(tmp_path, account_package, monkeypatch):
+    import tracemalloc
+
+    archive, db_relative, owner, _ = account_package
+    db_name = db_relative.as_posix()
+    member = "files/" + db_name
+    with zipfile.ZipFile(archive) as source:
+        members = {name: source.read(name) for name in source.namelist()}
+    manifest = json.loads(members["manifest.json"])
+    large_db = tmp_path / "large.db"
+    large_db.write_bytes(members[member])
+    with closing(sqlite3.connect(large_db)) as db, db:
+        db.executemany("""INSERT INTO agents(id,user_id,name,system_prompt,created_at,updated_at)
+            VALUES(?,?,?,?,'time','time')""",
+            ((f"{i:012x}", owner, f"retained-{i}", "x" * 65536) for i in range(256)))
+    data = large_db.read_bytes()
+    assert len(data) > 12 << 20
+    manifest["entries"][db_name].update(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+    members[member] = data
+    large = tmp_path / "large.zip"
+    _write_modified_archive(large, manifest, members)
+    read = zipfile.ZipExtFile.read
+    total = 0
+
+    def bounded(stream, n=-1):
+        nonlocal total
+        assert 0 < n <= 256 * 1024
+        chunk = read(stream, n)
+        if stream.name == member:
+            total += len(chunk)
+        return chunk
+
+    monkeypatch.setattr(zipfile.ZipExtFile, "read", bounded)
+    tracemalloc.start()
+    try:
+        restored = import_account(large, home=tmp_path / "target")
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 12 << 20, peak
+    assert total == len(data)
+    with closing(sqlite3.connect(restored.db_path)) as db:
+        assert db.execute("SELECT id FROM users").fetchall() == [(owner,)]
+        assert db.execute("SELECT count(*) FROM agents WHERE length(system_prompt)=65536").fetchone() == (256,)
+
+
+def test_import_refuses_a_different_publication_mount_before_staging(tmp_path, account_package, monkeypatch):
+    from server import portability
+    from server.directory_cleanup import mount_id
+
+    archive, _, _, _ = account_package
+    target = tmp_path / "target"
+    mounted = target / "users"
+    mounted.mkdir(parents=True)
+
+    def separate_mount(fd):
+        return "separate" if os.path.samestat(os.fstat(fd), mounted.stat()) else mount_id(fd)
+
+    monkeypatch.setattr(portability, "mount_id", separate_mount, raising=False)
+    with pytest.raises(ValueError, match="mount"):
+        import_account(archive, home=target)
+    assert list(target.iterdir()) == [mounted] and not list(mounted.iterdir())
+
+
+def test_import_limits_manifest_before_parsing(tmp_path, account_package, monkeypatch):
+    from server import portability
+
+    archive, _, _, _ = account_package
+    with zipfile.ZipFile(archive) as package:
+        size = package.getinfo("manifest.json").file_size
+    monkeypatch.setattr(portability, "_MANIFEST_LIMIT", size - 1)
+    with pytest.raises(ValueError, match="manifest.json"):
+        import_account(archive, home=tmp_path / "target")
+    assert not (tmp_path / "target").exists()
+    monkeypatch.setattr(portability, "_MANIFEST_LIMIT", size)
+    restored = import_account(archive, home=tmp_path / "target")
+    assert Path(restored.db_path).is_file()
+
+
+def test_import_requires_exclusive_ownership_before_publication(tmp_path, account_package):
+    archive, db_relative, _, _ = account_package
+    target = tmp_path / "target"
+    config, _ = installation_settings(target)
+    owner = InstallationOwner(config)
+    owner.acquire_offline()
+    try:
+        with pytest.raises(InstallationError, match="already owned"):
+            import_account(archive, home=target)
+        assert not (target / db_relative).exists()
+        assert not (target / "users").exists()
+        assert not list(target.glob(".octopus-import-*"))
+    finally:
+        owner.close()
+    restored = import_account(archive, home=target)
+    assert Path(restored.db_path) == target / db_relative
+
+
+async def test_account_import_publishes_new_context_and_reconnect_state(tmp_path, account_package, monkeypatch):
+    from server.users import UserManager
+
     archive, _, _, agent = account_package
     restored = import_account(archive, home=tmp_path / "restored")
     with closing(sqlite3.connect(restored.db_path)) as database:
@@ -1175,19 +1579,30 @@ def test_account_import_publishes_new_context_and_reconnect_state(tmp_path, acco
             FROM backend_credentials WHERE id='source-oauth'""").fetchall() == [("needs_reconnect", 1, None, None)]
         assert database.execute("SELECT 1 FROM message_runtime_relations LIMIT 1").fetchone() is None
         assert database.execute("SELECT 1 FROM message_relation_command_events LIMIT 1").fetchone() is None
+    for name, value in restored.model_dump().items():
+        monkeypatch.setattr(settings, name, value)
+    copied = Database(restored.db_path)
+    await copied.initialize()
+    try:
+        user, token = await UserManager(copied).login("test-owner", "owned-test-password")
+        assert token and not (Path(restored.users_root) / user["id"] / "codex").exists()
+    finally:
+        await copied.close()
 
 
+@pytest.mark.parametrize("existing", [True, False])
 async def test_process_interruption_after_first_import_root_fences_startup_until_inventory_cleanup(
-    tmp_path, monkeypatch, account_package,
+    tmp_path, monkeypatch, account_package, existing,
 ):
     from server import main
     from server.service_installation import InstallationError
 
     archive, db_relative, _, _ = account_package
     target = tmp_path / "interrupted"
-    target.mkdir()
     unrelated = target / "keep.txt"
-    unrelated.write_text("target-owned")
+    if existing:
+        target.mkdir()
+        unrelated.write_text("target-owned")
     db_path = target / db_relative
     marker = db_path.with_suffix(".db.importing")
     program = """
@@ -1201,7 +1616,7 @@ link = os.link
 
 def crash_after_link(source, destination, **kwargs):
     link(source, destination, **kwargs)
-    if destination == first_root:
+    if destination.resolve() == first_root:
         os._exit(73)
 
 os.link = crash_after_link
@@ -1234,12 +1649,244 @@ import_account(archive, home=target)
     assert marker.read_bytes() == inventory
     assert not (target / "master.key").exists()
     db_path.unlink()
-    staged, = target.glob(".octopus-import-*")
+    staged = Path(cleanup["staging"])
+    assert staged.parent == (target if existing else tmp_path)
+    assert staged.name.startswith(".octopus-import-")
     shutil.rmtree(staged)
     marker.unlink()
     restored = import_account(archive, home=target)
     assert Path(restored.db_path).is_file() and Path(restored.master_key_file).is_file()
-    assert unrelated.read_text() == "target-owned"
+    if existing:
+        assert unrelated.read_text() == "target-owned"
+
+
+@pytest.mark.parametrize(("mode", "delayed"), [(0o700, False), (0o755, False), (0o700, True)])
+def test_import_refuses_empty_replacement_before_first_open(tmp_path, monkeypatch, account_package, mode, delayed):
+    from server import portability
+
+    archive, _, _, _ = account_package
+    target = tmp_path / "target"
+    target.mkdir()
+    replacement = tmp_path / "replacement"
+    replacement.mkdir()
+    replacement.chmod(mode)
+    identity = replacement.stat()
+    original = tmp_path / "original"
+    mkdir = portability.tempfile.mkdtemp
+    rename = os.rename
+    read = os.read
+    pending = None
+
+    def serialize_parent(source, destination, **kwargs):
+        nonlocal pending
+        result = rename(source, destination, **kwargs)
+        if source == destination == pending and kwargs.get("src_dir_fd") == kwargs.get("dst_dir_fd"):
+            assert os.path.samestat(os.fstat(kwargs["src_dir_fd"]), target.stat())
+            pending = None
+        return result
+
+    def delayed_notifications(fd, size):
+        events = read(fd, size)
+        if pending and os.readlink(f"/proc/self/fd/{fd}") == "anon_inode:inotify":
+            # Until a writer takes the same parent lock, only CREATE is visible.
+            return events[:16 + int.from_bytes(events[12:16], sys.byteorder)]
+        return events
+
+    def substitute(*args, **kwargs):
+        nonlocal pending
+        directory = mkdir(*args, **kwargs)
+        Path(directory).rename(original)
+        replacement.rename(directory)
+        if delayed:
+            pending = Path(directory).name
+        return directory
+
+    monkeypatch.setattr(os, "rename", serialize_parent)
+    monkeypatch.setattr(os, "read", delayed_notifications)
+    monkeypatch.setattr(portability.tempfile, "mkdtemp", substitute)
+    monkeypatch.setattr(portability, "_stage_files", lambda *a: pytest.fail("Inflated into a replacement"))
+    with pytest.raises(ValueError, match="staging directory"):
+        import_account(archive, home=target)
+    current, = target.iterdir()
+    assert os.path.samestat(current.stat(), identity)
+    assert current.stat().st_mode & 0o777 == mode
+    assert not list(current.iterdir()) and not list(original.iterdir())
+
+
+@pytest.mark.parametrize("evidence", ["missing", "overflow", "unrelated"])
+def test_import_requires_creation_evidence_for_the_selected_name(tmp_path, account_package, monkeypatch, evidence):
+    import struct
+
+    from server import portability
+
+    archive, db_relative, _, _ = account_package
+    target = tmp_path / "target"
+    target.mkdir()
+    mkdir = portability.tempfile.mkdtemp
+    read = os.read
+    other = target / "unrelated"
+
+    def concurrent_creation(*args, **kwargs):
+        directory = mkdir(*args, **kwargs)
+        other.mkdir()
+        return directory
+
+    def read_events(fd, size):
+        events = read(fd, size)
+        if os.readlink(f"/proc/self/fd/{fd}") == "anon_inode:inotify":
+            if evidence == "missing":
+                raise BlockingIOError
+            if evidence == "overflow":
+                return events + struct.pack("iIII", -1, 0x4000, 0, 0)
+        return events
+
+    monkeypatch.setattr(portability.tempfile, "mkdtemp", concurrent_creation)
+    monkeypatch.setattr(os, "read", read_events)
+    if evidence == "unrelated":
+        import_account(archive, home=target)
+        assert (target / db_relative).is_file()
+        assert not list(target.glob(".octopus-import-*"))
+    else:
+        with pytest.raises(ValueError, match="Unverified account staging directory"):
+            import_account(archive, home=target)
+        retained, = target.glob(".octopus-import-*")
+        assert not list(retained.iterdir()) and not (target / db_relative).exists()
+    assert other.is_dir()
+
+
+def test_import_stages_only_in_the_pinned_directory(tmp_path, monkeypatch, account_package):
+    from server import portability
+
+    archive, _, _, _ = account_package
+    target = tmp_path / "target"
+    moved = tmp_path / "original"
+    stage_files = portability._stage_files
+    replacement = None
+
+    def redirect_before_inflation(package, entries, staging, budget):
+        nonlocal replacement
+        replacement = staging.resolve()
+        replacement.rename(moved)
+        replacement.mkdir()
+        (replacement / "keep").write_bytes(b"unrelated")
+        return stage_files(package, entries, staging, budget)
+
+    monkeypatch.setattr(portability, "_stage_files", redirect_before_inflation)
+    with pytest.raises(ValueError, match="staging directory changed"):
+        import_account(archive, home=target)
+    assert replacement is not None
+    assert list(replacement.iterdir()) == [replacement / "keep"]
+    assert (replacement / "keep").read_bytes() == b"unrelated"
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("phase", ["commit", "rollback", "during_cleanup"])
+def test_import_never_cleans_a_replacement_staging_directory(tmp_path, monkeypatch, account_package, phase):
+    from server import portability
+
+    archive, db_relative, _, _ = account_package
+    target = tmp_path / "target"
+    target.mkdir()
+    marker = target / (str(db_relative) + ".importing")
+    moved = tmp_path / "original"
+    existing = tmp_path / "unrelated"
+    existing.mkdir()
+    (existing / "keep").write_bytes(b"unrelated")
+    identity = existing.stat()
+    link = os.link
+    sync = portability._sync_directory
+    address = None
+    rolling_back = False
+
+    def substitute():
+        nonlocal address
+        address = Path(json.loads(marker.read_text())["staging"])
+        address.rename(moved)
+        existing.rename(address)
+
+    def finish(source, destination, **kwargs):
+        nonlocal rolling_back
+        if destination.resolve() != target / (str(db_relative) + ".import.env"):
+            return link(source, destination, **kwargs)
+        if phase == "rollback":
+            rolling_back = True
+            raise OSError("interrupted at final link")
+        link(source, destination, **kwargs)
+        if phase == "commit":
+            substitute()
+
+    def last_rollback_sync(path):
+        sync(path)
+        if rolling_back and address is None and not (target / db_relative).exists():
+            substitute()
+
+    monkeypatch.setattr(os, "link", finish)
+    monkeypatch.setattr(portability, "_sync_directory", last_rollback_sync)
+    if phase == "during_cleanup":
+        empty = portability.empty_directory
+
+        def switch_during_cleanup(fd, mount, **kwargs):
+            substitute()
+            empty(fd, mount, **kwargs)
+
+        monkeypatch.setattr(portability, "empty_directory", switch_during_cleanup)
+    with pytest.raises(ValueError, match="staging directory changed"):
+        import_account(archive, home=target)
+    assert address is not None and address.exists()
+    assert os.path.samestat(address.stat(), identity)
+    assert (address / "keep").read_bytes() == b"unrelated"
+    assert list(address.iterdir()) == [address / "keep"]
+    inventory = json.loads(marker.read_text())
+    assert Path(inventory["staging"]) == address
+    assert inventory["staging_identity"] == [moved.stat().st_dev, moved.stat().st_ino]
+    assert (target / db_relative).exists() == (phase != "rollback")
+    with pytest.raises(InstallationError, match="Incomplete account import"):
+        InstallationOwner(settings.model_copy(update={"db_path": str(target / db_relative)})).acquire_offline()
+
+
+@pytest.mark.parametrize("name", ["main.db", "master.key", "main.db.import.env", "project"])
+async def test_import_rejects_inode_reuse_after_staging_cleanup(tmp_path, monkeypatch, portable_app, name):
+    from server import portability
+
+    config, user, code = portable_app
+    actual = code.rename(code.with_name("actual"))
+    code.symlink_to(actual, target_is_directory=True)
+    archive = tmp_path / "copy.zip"
+    export_account(config, user, archive, home=code.parent)
+    target = tmp_path / "target"
+    root = target / name
+    marker = target / "main.db.importing"
+    remove = portability._ImportStaging.remove
+    same = os.path.samestat
+
+    def replace_after_cleanup(staging):
+        remove(staging)
+        assert marker.is_file()
+        before = root.lstat()
+        assert before.st_nlink == 1
+        root.unlink()
+        if name == "project":
+            root.symlink_to("unrelated")
+        else:
+            root.write_bytes(b"unrelated")
+        after = root.lstat()
+        # Filesystems need not recycle the inode immediately. Simulate only
+        # that comparison if the real unlink and recreate assigned a new one.
+        if not same(before, after):
+            def reused(left, right):
+                return same(left, right) or (same(left, after) and same(right, before))
+
+            monkeypatch.setattr(os.path, "samestat", reused)
+
+    monkeypatch.setattr(portability._ImportStaging, "remove", replace_after_cleanup)
+    with pytest.raises(ValueError, match="lost during import"):
+        import_account(archive, home=target)
+    assert marker.is_file()
+    if name == "project":
+        assert root.readlink() == Path("unrelated")
+    else:
+        assert root.read_bytes() == b"unrelated"
+    assert (target / "actual/index.html").read_text() == "hello"
 
 
 def test_failed_guard_removal_retains_complete_account_import(tmp_path, monkeypatch, account_package):
@@ -1252,7 +1899,7 @@ def test_failed_guard_removal_retains_complete_account_import(tmp_path, monkeypa
     unlink = Path.unlink
 
     def refuse_guard_removal(path, *args, **kwargs):
-        if path == marker:
+        if path.resolve() == marker:
             raise OSError("guard removal interrupted")
         return unlink(path, *args, **kwargs)
 
@@ -1272,6 +1919,44 @@ def test_failed_guard_removal_retains_complete_account_import(tmp_path, monkeypa
     assert verify_storage(effective)["passed"]
 
 
+@pytest.mark.parametrize("timing", ["before_lock", "after_link"])
+def test_import_never_follows_a_replaced_physical_home(account_package, tmp_path, monkeypatch, timing):
+    archive, db_relative, _, _ = account_package
+    target = tmp_path / "original"
+    moved = tmp_path / "moved"
+    target.mkdir()
+
+    def replace_home():
+        target.rename(moved)
+        target.mkdir()
+        (target / db_relative).write_bytes(b"unrelated")
+
+    if timing == "before_lock":
+        acquire = InstallationOwner.acquire_offline
+
+        def replace_before_lock(owner):
+            replace_home()
+            acquire(owner)
+
+        monkeypatch.setattr(InstallationOwner, "acquire_offline", replace_before_lock)
+    else:
+        link = os.link
+
+        def replace_after_link(source, destination, **kwargs):
+            link(source, destination, **kwargs)
+            if destination.resolve() == target / db_relative:
+                replace_home()
+
+        monkeypatch.setattr(os, "link", replace_after_link)
+    with pytest.raises((OSError, InstallationError, ValueError)):
+        import_account(archive, home=target)
+    assert list(target.iterdir()) == [target / db_relative]
+    assert (target / db_relative).read_bytes() == b"unrelated"
+    assert not (moved / db_relative).exists()
+    assert not (moved / (str(db_relative) + ".importing")).exists()
+    assert not list(moved.glob(".octopus-import-*"))
+
+
 @pytest.mark.parametrize(("damage", "diagnostic"), [
     ("old-format", "current storage format"),
     ("retired-server", "mcp_servers"),
@@ -1285,9 +1970,10 @@ def test_failed_guard_removal_retains_complete_account_import(tmp_path, monkeypa
     ("agent-context-revision", "Agent context settings revision"),
     ("oauth-connected-state", "OAuth credential state"),
     ("execution-history", "sessions"),
+    ("large-history", "excluded messages"),
     ("missing-installation", "relationships"),
 ])
-async def test_account_import_rejects_database_outside_archive_contract(tmp_path, account_package, damage, diagnostic):
+async def test_account_import_rejects_database_outside_archive_contract(tmp_path, account_package, damage, diagnostic, monkeypatch):
     archive, db_relative, owner, agent = account_package
     with zipfile.ZipFile(archive) as package:
         members = {name: package.read(name) for name in package.namelist()}
@@ -1324,9 +2010,16 @@ async def test_account_import_rejects_database_outside_archive_contract(tmp_path
             database.execute("""INSERT INTO backend_credentials
                 (user_id,id,backend,label,auth_type,created_at,token_expires_at)
                 VALUES(?,'oauth','codex','OAuth','oauth','time','later')""", (owner,))
-        elif damage == "execution-history":
+        elif damage in ("execution-history", "large-history"):
             database.execute("""INSERT INTO sessions(user_id,id,name,working_dir,created_at)
                 VALUES(?,'extra','Excluded chat','/unused','time')""", (owner,))
+            if damage == "large-history":
+                from server import storage_verification
+
+                database.executemany("""INSERT INTO messages(session_id,seq,role,type,content)
+                    VALUES('extra',?,'assistant','text',?)""", ((i, "x" * 4096) for i in range(4096)))
+                monkeypatch.setattr(storage_verification, "_verify_acp_group_terminals",
+                                    lambda db: pytest.fail("Inspected excluded history before rejecting it"))
         else:
             database.execute("INSERT INTO agent_connectors VALUES(?,'missing-installation')", (agent,))
         database.commit()

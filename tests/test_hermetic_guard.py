@@ -126,8 +126,9 @@ async def test_codex_text_worker(tmp_path, monkeypatch, _hermetic_execution_boun
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     if registered:
         _hermetic_execution_boundary.allow_fake_executable(executable)
-    # The fixture exits before providing auth or model settings.
-    with pytest.raises(HarnessOneshotError if registered else AssertionError):
+    # Both spawn refusal and an early exit are sanitized at the one-shot
+    # boundary. The guard still reports an unregistered launch at teardown.
+    with pytest.raises(HarnessOneshotError):
         await get_harness("codex").run_oneshot(OneShotContext(prompt="fixture", working_dir=str(tmp_path)))
     if registered:
         assert marker.read_text() == "app-server"

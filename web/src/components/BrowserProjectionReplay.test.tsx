@@ -15,6 +15,41 @@ const samples = wireSamples as Record<string, { event: unknown; prefix?: unknown
 beforeEach(() => useSessionStore.setState(useSessionStore.getInitialState(), true));
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
+it.each(["ws", "http"])("opens a thinking-only child from its %s position without a status row", async surface => {
+  const { event, native } = fixtures.child_thinking;
+  useSessionStore.setState({ token: "original-account" });
+  const fetcher = vi.fn(async () => Response.json(native));
+  vi.stubGlobal("fetch", fetcher);
+  applyTranscript("s", { messages: surface === "http" ? native.messages : [], next_message_seq: surface === "http" ? 2 : 1 });
+  handleWsMessage(event);
+  const cards = nativeChatMessages(useSessionStore.getState().messages.s);
+  expect(cards).toHaveLength(1);
+  const view = render(<MessageBubble sessionId="s" message={cards[0]} />);
+  expect(view.container).not.toHaveTextContent("private-");
+  fireEvent.click(view.getByRole("button", { expanded: false }));
+  expect(fetcher).not.toHaveBeenCalled();
+  fireEvent.click(view.getByRole("button", { name: "View saved log" }));
+  expect(await view.findByText(/private-body/)).toBeVisible();
+  expect(fetcher).toHaveBeenCalledExactlyOnceWith("/api/sessions/s/native-details/1?view=browser", expect.anything());
+});
+
+it.each(["ws", "http"])("opens the saved thought from its %s notice when the child identity cannot fit", async surface => {
+  const { event, message, full } = fixtures.child_thinking_unavailable;
+  useSessionStore.setState({ token: "original-account" });
+  const fetcher = vi.fn(async () => Response.json(full));
+  vi.stubGlobal("fetch", fetcher);
+  if (surface === "http") applyTranscript("s", { messages: [message], next_message_seq: 2 });
+  else handleWsMessage(event);
+  const rows = nativeChatMessages(useSessionStore.getState().messages.s);
+  expect(rows.map(row => row.type)).toEqual(["notice"]);
+  const view = render(<MessageBubble sessionId="s" message={rows[0]} />);
+  expect(view.container).not.toHaveTextContent("private-");
+  expect(fetcher).not.toHaveBeenCalled();
+  fireEvent.click(view.getByRole("button", { name: "View full message" }));
+  expect(await view.findByText(/private-body/)).toBeVisible();
+  expect(fetcher).toHaveBeenCalledExactlyOnceWith("/api/sessions/s/messages/1?view=browser", expect.anything());
+});
+
 function renderEdit(subject: keyof typeof edits, page: { messages: unknown[] }) {
   if (subject === "child") return render(<NativeSubagentDetails sessionId="s" anchorSeq={0} />);
   expect(applyTranscript("s", { ...page, next_message_seq: 5 })).toBe(true);

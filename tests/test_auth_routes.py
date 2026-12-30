@@ -419,6 +419,179 @@ async def test_a_wrong_password_is_401_and_eventually_429(client):
     assert right.status_code == 429
 
 
+def test_server_preserves_transport_peer_for_login(monkeypatch):
+    from server import main
+
+    observed = {}
+    monkeypatch.setattr(main.uvicorn, "run", lambda app, **options: observed.update(options))
+    main.run()
+    assert observed.get("proxy_headers") is False
+
+
+async def test_login_only_uses_forwarded_sources_through_configured_proxies(client, monkeypatch):
+    from server.config import Settings, settings
+
+    c, users, _ = client
+
+    async def reject(username, password):
+        raise UserError("Wrong username or password", status_code=401)
+
+    monkeypatch.setattr(users, "authenticate", reject)
+    monkeypatch.delenv("OCTOPUS_TRUSTED_PROXIES", raising=False)
+    assert not Settings(_env_file=None).trusted_proxies
+    monkeypatch.setenv("OCTOPUS_TRUSTED_PROXIES", '["127.0.0.1", "10.0.0.0/24"]')
+
+    async def login(*hops, connection=c):
+        result = await connection.post("/api/auth/login", headers=[("X-Forwarded-For", hop) for hop in hops],
+                                       json={"username": "archer", "password": "wrong"})
+        return result.status_code
+
+    for _ in range(8):
+        assert await login() == 401
+    assert await login("192.0.2.1") == 429
+    monkeypatch.setattr(settings, "trusted_proxies", Settings(_env_file=None).trusted_proxies)
+    assert await login("192.0.2.1, broken") == 429
+    assert await login("192.0.2.1, fe80::1%zone") == 429
+    assert await login("10.0.0.1") == 429
+    for i in range(8):
+        assert await login(f"192.0.2.{i}, 2001:db8::1", "10.0.0.2") == 401
+    assert await login("2001:0db8::1") == 429
+    assert await login("192.0.2.1") == 401
+    # An untrusted peer cannot select the exhausted account/source pair.
+    transport = ASGITransport(app=app, client=("192.0.2.2", 123))
+    async with AsyncClient(transport=transport, base_url="http://test") as direct:
+        assert await login("2001:db8::1", connection=direct) == 401
+
+
+async def test_source_budget_counts_distinct_accounts_and_reservations(client, monkeypatch):
+    c, users, _ = client
+    now = 1000.0
+    monkeypatch.setattr(auth_router, "time", SimpleNamespace(monotonic=lambda: now))
+    entered, release = asyncio.Event(), asyncio.Event()
+    owner = await users.create_user(username="shared", password="password1")
+
+    async def authenticate(username, password):
+        if password == "correct":
+            return owner
+        if password == "waiting":
+            entered.set()
+            await release.wait()
+        raise UserError("Wrong username or password", status_code=401)
+
+    async def login(username, password="wrong"):
+        return await c.post("/api/auth/login", json={"username": username, "password": password})
+
+    monkeypatch.setattr(users, "authenticate", authenticate)
+    for i in range(63):
+        assert (await login(f"user{i}")).status_code == 401
+    assert (await login("shared", "correct")).status_code == 200
+    pending = asyncio.create_task(login("pending", "waiting"))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert (await login("other")).status_code == 429
+    finally:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+    assert (await login("other")).status_code == 401
+    assert (await login("shared", "correct")).status_code == 429
+    now += 300
+    assert (await login("shared", "correct")).status_code == 200
+
+
+async def test_source_capacity_preserves_failures_and_reservations_until_expiry(client, monkeypatch):
+    _, users, _ = client
+    monkeypatch.setattr(auth_router, "_MAX_SOURCES", 2)
+    now = 1000.0
+    monkeypatch.setattr(auth_router, "time", SimpleNamespace(monotonic=lambda: now))
+    entered = asyncio.Queue()
+    release = asyncio.Event()
+
+    async def authenticate(username, password):
+        if password == "waiting":
+            entered.put_nowait(username)
+            await release.wait()
+        raise UserError("Wrong username or password", status_code=401)
+
+    async def login(address, password="wrong"):
+        transport = ASGITransport(app=app, client=(address, 123))
+        async with AsyncClient(transport=transport, base_url="http://test") as connection:
+            result = await connection.post("/api/auth/login", json={"username": "archer", "password": password})
+            return result.status_code
+
+    monkeypatch.setattr(users, "authenticate", authenticate)
+    first, second, third = "192.0.2.1", "192.0.2.2", "192.0.2.3"
+    for _ in range(7):
+        assert await login(first) == 401
+    pending = [asyncio.create_task(login(address, "waiting")) for address in (first, second)]
+    try:
+        for _ in pending:
+            await asyncio.wait_for(entered.get(), 2)
+        assert await login(third) == 429
+        pending[1].cancel()
+        await asyncio.gather(pending[1], return_exceptions=True)
+        now += 10
+        for _ in range(8):
+            assert await login(second) == 401
+        assert await login(third) == 429
+        assert await login(second) == 429
+        assert await login(first) == 429
+        now += 299
+        assert await login(third) == 429
+        now += 1
+        assert await login(third) == 401
+        assert set(auth_router._login_throttle._attempts) == {first, third}
+    finally:
+        release.set()
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
+async def test_password_check_holds_login_capacity_across_expiry(client, monkeypatch):
+    c, users, _ = client
+    user = await users.create_user(username="archer", password="password1")
+    token = await users.issue_token(user["id"])
+    monkeypatch.setattr(auth_router, "_MAX_SOURCES", 1)
+    monkeypatch.setattr(auth_router, "_MAX_FAILURES", 2)
+    monkeypatch.setattr(auth_router, "_MAX_SOURCE_FAILURES", 3)
+    now = 1000.0
+    monkeypatch.setattr(auth_router, "time", SimpleNamespace(monotonic=lambda: now))
+    entered = asyncio.Event()
+    authenticate = users.authenticate
+
+    async def check(username, password):
+        if password == "hold":
+            entered.set()
+            await asyncio.Event().wait()
+        return await authenticate(username, password)
+
+    async def login(password, *, connection=c, username="archer"):
+        response = await connection.post("/api/auth/login", json={"username": username, "password": password})
+        return response.status_code
+
+    monkeypatch.setattr(users, "authenticate", check)
+    assert await login("wrong") == 401
+    pending = asyncio.create_task(c.post(
+        "/api/auth/password", headers=_bearer(token),
+        json={"current_password": "hold", "new_password": "password2"},
+    ))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert await login("password1") == 429
+        now += 300
+        transport = ASGITransport(app=app, client=("192.0.2.7", 123))
+        async with AsyncClient(transport=transport, base_url="http://test") as other:
+            assert await login("password1", connection=other) == 429
+        assert await login("wrong") == 401
+        assert await login("password1") == 429
+    finally:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+    assert await login("password1") == 200
+    assert await login("wrong") == 401
+    assert await login("wrong") == 401
+    # Successful login cleared the account failures but did not reset the source.
+    assert await login("wrong", username="another") == 429
+
+
 async def test_login_budget_counts_in_flight_attempts_per_username_and_address(client, monkeypatch):
     c, users, _db = client
     entered: asyncio.Queue[None] = asyncio.Queue()
@@ -542,7 +715,7 @@ async def test_login_budget_expires_on_schedule_and_reclaims_idle_keys(client, m
             now = 1_300.0
             assert (await sign_in("other")).status_code == 401
             # Reclamation concerns the cache's lifetime, which HTTP status alone cannot show.
-            assert "idle@127.0.0.1" not in auth_router._login_throttle._attempts
+            assert all(name != "idle" for _, name in auth_router._login_throttle._attempts["127.0.0.1"].failures)
             for _ in range(7):
                 assert (await sign_in("archer")).status_code == 401
             assert (await sign_in("archer")).status_code == 429
@@ -856,14 +1029,38 @@ async def test_credential_changes_refuse_bad_selected_credentials_without_fallba
 # ---------------------------------------------------------------------------
 
 
+async def test_invites_accept_unlimited_lifetime_and_reject_unrepresentable_inputs(client):
+    from server.config import settings
+
+    c, _, db = client
+    setup = await c.post("/api/auth/setup", headers=_bearer(settings.auth_token),
+                         json={"username": "archer", "password": "password1"})
+    headers = _bearer(setup.json()["token"])
+    for ttl, uses in [(None, 1), (0, 2**63 - 1), (1, 2)]:
+        response = await c.post("/api/auth/invites", headers=headers, json={"ttl_days": ttl, "max_uses": uses})
+        assert response.status_code == 200
+        assert (response.json()["expires_at"] is None) == (ttl != 1)
+        assert response.json()["max_uses"] == uses
+    original = await db.list_invites()
+    for values in ({"ttl_days": -1}, {"ttl_days": 10**8}, {"ttl_days": 10**30}, {"ttl_days": False},
+                   {"max_uses": 0}, {"max_uses": 2**63}, {"max_uses": True}, {"max_uses": 1.5}):
+        response = await c.post("/api/auth/invites", headers=headers, json=values)
+        assert response.status_code in (400, 422), values
+    assert await db.list_invites() == original
+
+
 @pytest.mark.asyncio
-async def test_registration_needs_an_invite_and_signs_you_in(client):
+async def test_registration_needs_an_invite_and_signs_you_in(client, monkeypatch):
     from server.config import settings
 
     c, users, _db = client
+    # Setup and invitation redemption do not spend the password-check budget.
+    monkeypatch.setattr(auth_router, "_MAX_SOURCES", 0)
+    credentials = {"username": "archer", "password": "password1"}
+    assert (await c.post("/api/auth/login", json=credentials)).status_code == 429
     setup = await c.post(
         "/api/auth/setup", headers=_bearer(settings.auth_token),
-        json={"username": "archer", "password": "password1"},
+        json=credentials,
     )
     assert setup.status_code == 200 and setup.json()["is_admin"] is True
     admin_token = setup.json()["token"]
@@ -1313,6 +1510,9 @@ async def test_change_password_throttles_repeated_wrong_current_password(client)
         json={"current_password": "password1", "new_password": "a-new-password"},
     )
     assert blocked.status_code == 429
+    # A different spelling at the login endpoint still spends the same budget.
+    login = await c.post("/api/auth/login", json={"username": "Archer", "password": "password1"})
+    assert login.status_code == 429
 
 
 @pytest.mark.asyncio
@@ -1335,6 +1535,59 @@ async def test_percent_encoded_app_cookie_authenticates_account_routes(client, m
 
 
 @pytest.mark.asyncio
+async def test_account_id_dependency_alone_requires_the_account_header(client):
+    """A new route needs only its ID annotation to enforce both requirements."""
+    from fastapi import FastAPI
+
+    _, users, _ = client
+    owner = await users.create_user(username="owner", password="password1")
+    bearer = await users.issue_token(owner["id"])
+    api = FastAPI()
+
+    @api.get("/owner")
+    async def owner_id(user_id: deps.HeaderAccountId):
+        return user_id
+
+    async with AsyncClient(transport=ASGITransport(app=api), base_url="http://test") as http:
+        assert (await http.get("/owner", params={"token": bearer})).status_code == 401
+        result = await http.get("/owner", headers=_bearer(bearer))
+        assert result.status_code == 200 and result.json() == owner["id"]
+
+
+@pytest.mark.asyncio
+async def test_account_identity_requires_an_account_in_the_authorization_header(client):
+    c, users, db = client
+    user = await users.create_user(username="archer", password="password1")
+    token = await users.issue_token(user["id"])
+    other = await users.create_user(username="other", password="password2")
+    alternate = await users.issue_token(other["id"])
+    digest = token_digest(alternate)
+    stale = "2000-01-01T00:00:00+00:00"
+    for source in ("cookie", "query"):
+        for header in ({}, {"Authorization": ""}, {"Authorization": "Basic abc"}):
+            await db.touch_token(digest, at=stale)
+            options = _credential(source, alternate)
+            options.setdefault("headers", {}).update(header)
+            result = await c.get("/api/auth/identity", **options)
+            assert result.status_code == 401
+            assert result.json() == {"detail": "Not authenticated"}
+            assert result.headers["WWW-Authenticate"] == "Bearer"
+            # Account resolution still records activity before the stricter gate.
+            assert (await db.get_token_user(digest))["last_seen_at"] != stale
+
+    params = {"token": alternate}
+    cookie = {"Cookie": f"octopus_app_token={alternate}"}
+    await db.touch_token(digest, at=stale)
+    for bad in ("", "invalid", mint("identity-check", user_id=user["id"])):
+        result = await c.get("/api/auth/identity", params=params, headers=cookie | _bearer(bad))
+        assert result.status_code == 401 and result.json() == {"detail": "Invalid token"}
+        assert "WWW-Authenticate" not in result.headers
+    result = await c.get("/api/auth/identity", params=params, headers=cookie | _bearer(token))
+    assert result.status_code == 200 and result.json()["user_id"] == user["id"]
+    assert (await db.get_token_user(digest))["last_seen_at"] == stale
+
+
+@pytest.mark.asyncio
 async def test_account_route_with_verify_token_queries_auth_tokens_once(client):
     c, users, db = client
     user = await users.create_user(username="single-lookup", password="password1")
@@ -1352,6 +1605,58 @@ async def test_account_route_with_verify_token_queries_auth_tokens_once(client):
 
 
 @pytest.mark.asyncio
+async def test_header_guard_runs_once_and_passes_the_original_bearer(client, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from server import auth, mcp_identity
+    from server.routers import backends, questions
+
+    c, users, db = client
+    user = await users.create_user(username="caller", password="password1")
+    agent = await db.get_system_agent(user["id"])
+    session = await session_manager.create_session(agent["id"])
+    token = await users.issue_token(user["id"])
+    other = await users.issue_token(user["id"])
+    allowed = AsyncMock(wraps=auth._allowed)
+    monkeypatch.setattr(auth, "_allowed", allowed)
+
+    def observe_token(presented):
+        assert presented == token
+        raise HTTPException(409, "reached consumer")
+
+    async def observe(*args, **kwargs):
+        observe_token(kwargs.get("bearer", kwargs.get("account_bearer")))
+
+    async def observe_principal(presented):
+        observe_token(presented)
+
+    manager = agents_router._get_manager()
+    monkeypatch.setattr(manager, "create_agent", observe)
+    monkeypatch.setattr(manager, "update_agent", observe)
+    monkeypatch.setattr(session_manager, "create_session", observe)
+    monkeypatch.setattr(session_manager, "update_session_configuration", observe)
+    monkeypatch.setattr(backends, "model_settings_for", observe)
+    monkeypatch.setattr(questions, "resolve_principal", observe_principal)
+    monkeypatch.setattr(mcp_identity, "verify", observe_token)
+    base = f"/api/sessions/{session.id}"
+    for method, path, body in (
+        ("POST", "/api/agents", {"name": "New"}),
+        ("PATCH", f"/api/agents/{agent['id']}", {"name": "Updated"}),
+        ("POST", f"/api/agents/{agent['id']}/sessions", {}),
+        ("POST", "/api/sessions", {"agent_id": agent["id"]}),
+        ("PATCH", "/api/sessions/example", {"name": "Updated"}),
+        ("GET", "/api/backends/codex/models", None),
+        ("POST", f"{base}/questions/example/answer", {"answers": [{"text": "yes"}]}),
+        ("DELETE", f"{base}/questions/example", None),
+        ("GET", f"{base}/wiki-jobs", None),
+    ):
+        allowed.reset_mock()
+        result = await c.request(method, path, headers=_bearer(token), params={"token": other}, json=body)
+        assert result.status_code == 409 and result.json() == {"detail": "reached consumer"}, path
+        allowed.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_request_token_cache_keeps_overridden_user_manager_isolated(client):
     from server import deps
     from server.main import app
@@ -1365,12 +1670,16 @@ async def test_request_token_cache_keeps_overridden_user_manager_isolated(client
         async def resolve_token(self, token: str, *, touch: bool = True):
             return None
 
-    app.dependency_overrides[deps.get_user_manager] = lambda: RejectingUserManager(db)
+    rejecting = RejectingUserManager(db)
     try:
-        res = await c.get("/api/auth/identity", headers=_bearer(token))
+        for override, bound in ((lambda: rejecting, users), (lambda: users, rejecting)):
+            app.dependency_overrides[deps.get_user_manager] = override
+            deps.set_user_manager(bound)
+            res = await c.get("/api/auth/identity", headers=_bearer(token))
+            assert res.status_code == 401
     finally:
+        deps.set_user_manager(users)
         app.dependency_overrides.pop(deps.get_user_manager, None)
-    assert res.status_code == 401
 
 
 @pytest.mark.parametrize("auth_header", [

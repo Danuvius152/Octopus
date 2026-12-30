@@ -12,6 +12,7 @@ type Phase = "checking" | "writing" | "confirming" | "unknown" | "ready" | "fail
 interface Observer { account: number; token: string; owner: string }
 interface Record { owner: string; sessionId: string; identity: Identity | null; active: Observer | null }
 interface Result { session: SessionInfo | null; message?: string }
+class MissingRestoration extends Error {}
 const prefix = "octopus.session-restore.v1:";
 const uncertain = "Restoration is unconfirmed. Confirm its state before restoring again.";
 const key = (owner: string, id: string) => prefix + JSON.stringify([owner, id]);
@@ -107,6 +108,7 @@ export class SessionRestorations {
           ...(body ? { method: "POST", body: JSON.stringify(body) } : {}), signal: controller.signal, cache: "no-store",
         });
         const data: unknown = await response.json().catch(() => null);
+        if (response.status === 404) throw new MissingRestoration("Could not confirm restoration (HTTP 404).");
         if (!response.ok && !(response.status === 409 && status(data) && data.state === "sealed")) throw new Error(`Could not confirm restoration (HTTP ${response.status}).`);
         if (!status(data)) throw new Error("Invalid restoration status. Confirm its current state.");
         return data;
@@ -228,6 +230,12 @@ export class SessionRestorations {
       return await this.settle(record, observer, proof);
     } catch (error) {
       if (!this.current(record, observer)) return { session: null };
+      if (record.identity && error instanceof MissingRestoration) {
+        // A refused operation may have no stored receipt. Only a fresh
+        // presence check can retire the identity if the target disappeared.
+        await this.list.refreshAfterRestoration(id, true);
+        if (!this.current(record, observer)) return { session: null };
+      }
       this.phase(id, record.identity ? "unknown" : "failed"); record.active = null;
       return { session: null, message: errorMessage(error, uncertain) };
     }

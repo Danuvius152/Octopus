@@ -108,9 +108,9 @@ class PendingLogin:
     login_id: str
     connector: ConnectorBase
     redirect_uri: str
-    authorize_url: str
-    state: str = ""  # raw CSRF state (the random half of the composite)
-    verifier: str | None = None
+    authorize_url: str = field(repr=False)
+    state: str = field(default="", repr=False)
+    verifier: str | None = field(default=None, repr=False)
     requested_label: str | None = None
     # Who asked (multi-tenancy.md §5). The provider's redirect carries no bearer
     # of ours, so the account is remembered here, by the authenticated `start`

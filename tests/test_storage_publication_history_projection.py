@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from server.db.schema import CURRENT_VERSION
+from server.db.sessions import MessageExportError
 from server.runtime_record_reads import (
     RuntimeRecordError,
 )
@@ -20,6 +21,14 @@ from tests.storage_publication_support import (
 )
 from tests.storage_publication_support import installation as installation
 from tests.storage_publication_support import versioned_runtime as versioned_runtime
+
+
+async def _publish_copy(database, session_id, owner, seq):
+    # The history transaction has committed, but public details still require
+    # publication. Use the identical sequence on both sides of that boundary.
+    with pytest.raises(MessageExportError, match="not_found"):
+        await database.read_message_detail(session_id, owner, seq)
+    await database.finish_rewind_fork(session_id, require_current_directory=lambda: None)
 
 
 @pytest.mark.parametrize("versioned", [False, True])
@@ -58,6 +67,7 @@ async def test_fork_transaction_copies_original_runtime_records(versioned_runtim
                                   content={"mode": "snapshot", "name": "Conflicting opening"})
         with pytest.raises(RuntimeRecordError):
             await database.read_message_detail("original", owner, 3)
+        await _publish_copy(database, "fork", owner, 3)
         assert (await database.read_message_detail("fork", owner, 3)).type == "tool_patch"
         assert (await database.read_session_result("fork", "fork-proof")).outcome.status == "interrupted"
 
@@ -90,6 +100,7 @@ async def test_fork_commits_frozen_relations_with_its_messages(versioned_runtime
         stored.execute("DROP TRIGGER reject_test_fork_relation")
 
     await database.create_fork_session(**arguments)
+    await _publish_copy(database, "frozen-fork", owner, 3)
     assert (await database.read_message_detail("frozen-fork", owner, 3)).type == "tool_patch"
     with closing(sqlite3.connect(installation.db_path)) as stored:
         assert stored.execute(
@@ -210,6 +221,7 @@ async def test_fork_copies_large_wide_tool_patches_within_the_storage_deadline(
         assert await tx.fetch_all(
             "SELECT seq,available_seq FROM message_relation_command_events WHERE session_id='wide-fork' ORDER BY seq",
         ) == [(seq, max(seq, 4)) for seq in range(3, 4 + updates)]
+    await _publish_copy(database, "wide-fork", owner, 3 + updates)
     assert (await database.read_message_detail("wide-fork", owner, 3 + updates)).content.raw_output == body
 
 

@@ -17,6 +17,7 @@ from server.deps import AuthenticatedAccount, get_session_manager
 from server.routers.sessions import router
 from server.session_manager import SessionManager
 from server.users import UserManager
+from tests.accounts import create_account
 
 
 async def test_presence_sees_a_restored_session_omitted_by_both_list_reads(restoration, monkeypatch):
@@ -466,6 +467,56 @@ async def _seal_later_identities(client, path, generation):
         response = await client.post(path + "/restoration/seal", json=identity)
         assert response.status_code == 200
         assert response.json()["state"] == "sealed"
+
+
+async def test_restore_capacity_preserves_proof_and_other_accounts(restoration, monkeypatch):
+    from server.sessions import lifecycle
+
+    client, manager, _users, _user, sid = restoration
+    monkeypatch.setattr(lifecycle, "_RESTORES_PER_ACCOUNT", 1)
+    monkeypatch.setattr(lifecycle, "_RESTORES_PER_GENERATION", 3)
+    path = f"/api/sessions/{sid}"
+    generation = (await client.get(path + "/restoration")).json()["service_generation"]
+    first = {"operation_id": "original", "service_generation": generation}
+    delayed = {**first, "operation_id": "delayed"}
+    async with _during_target_read(manager, monkeypatch, client.post(path + "/unarchive", json=delayed)) as pending:
+        sealed = await client.post(path + "/restoration/seal", json=first)
+        assert sealed.json()["state"] == "sealed"
+    refused = pending.result()
+    assert refused.status_code == 409 and refused.json()["state"] == "sealed"
+    assert refused.json()["status_code"] == 429
+    assert (await client.get(path + "/restoration", params=delayed)).json() == refused.json()
+    assert (await client.post(path + "/restoration/seal", json=delayed)).json() == refused.json()
+    assert (await client.post(path + "/unarchive", json=first)).json() == sealed.json()
+    assert (await client.get(path)).json()["archived"] is True
+
+    for i in range(3):
+        other, bearer = await create_account(manager.db, username=f"capacity-{i}")
+        headers = {"Authorization": "Bearer " + bearer}
+        agent = await manager.db.get_system_agent(other["id"])
+        target = await manager.create_session(agent["id"], "Other target")
+        await manager.archive_session(target.id, replace=False)
+        url = f"/api/sessions/{target.id}/unarchive"
+        assert (await client.post(url, json=first, headers=headers)).status_code == 404
+        identity = delayed if i == 0 else {**first, "operation_id": f"other-{i}"}
+        result = await client.post(url, json=identity, headers=headers)
+        assert result.json()["state"] == ("finished" if i < 2 else "sealed")
+        assert (manager.get_session(target.id) is not None) == (i < 2)
+        if i == 0:
+            # A lost its refusal, then B registered the same ID on B's own target.
+            confirmation = f"/api/sessions/{target.id}/restoration"
+            assert (await client.get(path + "/restoration", params=delayed)).json() == refused.json()
+            assert (await client.post(path + "/restoration/seal", json=delayed)).json() == refused.json()
+            assert (await client.get(confirmation, params=delayed, headers=headers)).json() == result.json()
+            assert (await client.get(confirmation, params=delayed)).status_code == 404
+            assert (await client.get(path + "/restoration", params=delayed, headers=headers)).status_code == 404
+    assert (await client.post(path + "/unarchive", json=delayed)).json() == refused.json()
+    assert (await client.get(path)).json()["archived"] is True
+    await manager.initialize(manager.db, previous_writers_retired=True)
+    assert (await client.get(path + "/restoration", params=delayed)).json()["state"] == "generation_retired"
+    current = (await client.get(path + "/restoration")).json()["service_generation"]
+    fresh = await client.post(path + "/unarchive", json={**delayed, "service_generation": current})
+    assert fresh.json()["state"] == "finished"
 
 
 async def test_earliest_seal_still_refuses_restore_after_1025_seals(restoration):

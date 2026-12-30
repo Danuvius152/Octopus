@@ -43,6 +43,22 @@ describe("SignIn", () => {
     stubFetch({ accountsExist: false });
   });
 
+  it("does not create an account without a readable shared login", async () => {
+    const calls = stubFetch({ accountsExist: false });
+    const read = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new Error("denied"); });
+    try {
+      render(<SignIn onSignedIn={vi.fn()} />);
+      fireEvent.change(await screen.findByLabelText("Setup token"), { target: { value: "proof" } });
+      fireEvent.change(screen.getByLabelText("Username"), { target: { value: "owner" } });
+      fireEvent.change(screen.getByLabelText("Password"), { target: { value: "password1" } });
+      fireEvent.click(screen.getByRole("button", { name: "Set up Octopus" }));
+      expect(screen.getByRole("alert")).toHaveTextContent("Enable site storage");
+      expect(calls).toEqual([]);
+    } finally {
+      read.mockRestore();
+    }
+  });
+
   it("offers ordinary login after account setup commits and browser storage rejects the sign-in", async () => {
     const calls = stubFetch({ accountsExist: false });
     const signedIn = vi.fn().mockRejectedValueOnce(new DOMException("Storage unavailable", "UnknownError"));

@@ -6,9 +6,9 @@ import re
 from datetime import UTC, datetime, timedelta
 
 from . import job_items, maintenance_selections
-from .history import atomic, history_text, sync_directory
+from .history import _history_bytes, atomic, history_text, sync_directory
 from .storage import file_effect
-from .store import WikiError
+from .store import WikiError, open_wiki_file
 
 POLICY = {
     "history_days": 30,
@@ -40,12 +40,12 @@ def retire(history, identifier, reason):
         tombstone = history.state / "retired-snapshots" / file.name
         if tombstone.is_file():
             with file_effect(history.store.health):
-                with tombstone.open("rb") as handle:
+                with open_wiki_file(tombstone) as (handle, _):
                     os.fsync(handle.fileno())
                 sync_directory(tombstone.parent)
                 sync_directory(history.state)
             file.unlink(missing_ok=True)
-            return json.loads(tombstone.read_text())
+            return json.loads(_history_bytes(tombstone))
         if not file.is_file():
             raise WikiError("Snapshot not found", 404)
         with history.store.connect() as db:
@@ -60,7 +60,7 @@ def retire(history, identifier, reason):
                         raise WikiError(
                             "An active task still protects this snapshot", 409
                         )
-        manifest = json.loads(file.read_text())
+        manifest = json.loads(_history_bytes(file))
         receipt = {
             "id": identifier,
             "created_at": manifest["created_at"],
@@ -136,7 +136,7 @@ def collect(history, now=None):
                     manifest_file.unlink()
                     continue
                 protected_hashes.update(
-                    json.loads(manifest_file.read_text())["files"].values()
+                    json.loads(_history_bytes(manifest_file))["files"].values()
                 )
             current = {
                 row["id"]: row["revision"]

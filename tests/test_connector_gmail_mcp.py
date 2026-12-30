@@ -11,22 +11,12 @@ import json
 import httpx
 import pytest
 
+from server.mcp_servers.connectors import _shared
 from server.mcp_servers.connectors import gmail as gm
 from tests.connector_runtime import clock as clock
 from tests.connector_runtime import metrics as metrics
+from tests.connector_runtime import patch_resource
 from tests.connector_runtime import provider_transport as provider_transport
-
-
-class FakeResp:
-    def __init__(self, status=200, json_body=None, headers=None):
-        self.status_code = status
-        self._json = json_body
-        self.text = ""
-        self.headers = headers or {}
-        self.content = b"x" if json_body is not None else b""
-
-    def json(self):
-        return self._json
 
 
 class TrackedBody(httpx.AsyncByteStream):
@@ -49,12 +39,6 @@ def authed(monkeypatch):
     monkeypatch.setattr(gm.ctx, "token_info", lambda: {"access_token": "tok", "grant_stamp": "stamp"})
 
 
-def _patch(monkeypatch, handler):
-    async def send(self, method, url, **kwargs):
-        return handler(method, url, **kwargs)
-    monkeypatch.setattr(httpx.AsyncClient, "request", send)
-
-
 def _b64url(s: bytes) -> str:
     return base64.urlsafe_b64encode(s).decode().rstrip("=")
 
@@ -73,10 +57,11 @@ def _full_message(payload, *, message_id="m1"):
 async def test_search_lists_and_projects(monkeypatch, authed):
     def handler(method, url, **kw):
         if url.endswith("/users/me/messages"):
-            return FakeResp(json_body={"messages": [{"id": "m1"}]})
+            return httpx.Response(200, json={"messages": [{"id": "m1"}]})
         if "/users/me/messages/m1" in url:
-            return FakeResp(
-                json_body={
+            return httpx.Response(
+                200,
+                json={
                     "id": "m1",
                     "threadId": "t1",
                     "snippet": "hi there",
@@ -88,9 +73,9 @@ async def test_search_lists_and_projects(monkeypatch, authed):
                     },
                 }
             )
-        return FakeResp(status=404)
+        return httpx.Response(404)
 
-    _patch(monkeypatch, handler)
+    patch_resource(monkeypatch, handler)
     out = await gm.search(query="is:unread", limit=5)
     assert "alice@x.com" in out
     assert "Hello" in out
@@ -101,16 +86,100 @@ async def test_search_lists_and_projects(monkeypatch, authed):
 async def test_search_reports_metadata_failures_instead_of_false_empty(monkeypatch, authed, failed):
     def handler(method, url, **kwargs):
         if url.endswith("/users/me/messages"):
-            return FakeResp(json_body={"messages": [{"id": "m1"}, {"id": "m2"}]})
+            return httpx.Response(200, json={"messages": [{"id": "m1"}, {"id": "m2"}]})
         message_id = url.rsplit("/", 1)[-1]
         if message_id in failed:
-            return FakeResp(status=503, headers={"Retry-After": "60"})
-        return FakeResp(json_body={"id": message_id})
-    _patch(monkeypatch, handler)
+            return httpx.Response(503, headers={"Retry-After": "60"})
+        return httpx.Response(200, json={"id": message_id})
+    patch_resource(monkeypatch, handler)
     result = json.loads(await gm.search("query"))
     assert result["complete"] is False
     assert [entry["id"] for entry in result["failures"]] == failed
     assert len(result["messages"]) == 2 - len(failed)
+
+
+async def test_search_budget_limits_last_retry_and_preserves_matches(provider_transport, clock, monkeypatch):
+    monkeypatch.setattr(gm, "time", clock)
+    calls = []
+
+    def resource(request):
+        calls.append((request.url.path.rsplit("/", 1)[1], request.extensions["timeout"]["read"]))
+        if len(calls) == 1:
+            clock.now += 25
+            return httpx.Response(200, json={"messages": [{"id": "first"}, {"id": "last"}]})
+        if len(calls) == 2:
+            clock.now += 23
+            return httpx.Response(200, json={"id": "first"})
+        return httpx.Response(429, headers={"Retry-After": "3"})
+
+    provider_transport(resource)
+    result = json.loads(await gm.search("recent"))
+    assert calls == [("messages", 30), ("first", 25), ("last", 2)]
+    assert not clock.waits
+    assert result["complete"] is False and result["messages"][0]["id"] == "first"
+    assert result["failures"][0]["id"] == "last" and "budget" in result["failures"][0]["error"]
+
+
+@pytest.mark.parametrize("large", [False, True])
+async def test_search_timeout_during_final_body_closes_it_and_returns_partial_page(provider_transport, monkeypatch, large):
+    loop = asyncio.get_running_loop()
+    now, elapsed = loop.time, 0.0
+    monkeypatch.setattr(loop, "time", lambda: now() + elapsed)
+
+    class SlowBody(TrackedBody):
+        async def __aiter__(self):
+            nonlocal elapsed
+            elapsed += 26
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            yield b'{"id":"late"}'
+
+    slow = SlowBody()
+
+    def resource(request):
+        nonlocal elapsed
+        if request.url.path.endswith("/messages"):
+            elapsed += 25
+            return httpx.Response(200, json={"messages": [{"id": "one"}, {"id": "late"}]})
+        if request.url.path.endswith("/one"):
+            return httpx.Response(200, json={"id": "one", "snippet": "長" * (20000 if large else 10)})
+        return httpx.Response(200, stream=slow)
+
+    provider_transport(resource)
+    output = await gm.search("recent")
+    assert len(output.encode()) <= 32 * 1024
+    result = json.loads(output)
+    assert slow.closed and result["complete"] is False
+    assert result["matched_in_page"] == 2 and result["messages"][0]["id"] == "one"
+    assert result["failures"][0]["id"] == "late"
+    assert "budget" in result["failures"][0]["error"]
+    if large:
+        assert result["truncated"] is True
+
+
+async def test_search_caller_cancel_during_detail_still_propagates(provider_transport):
+    started = asyncio.Event()
+
+    class Pending(TrackedBody):
+        async def __aiter__(self):
+            started.set()
+            await asyncio.Event().wait()
+            yield b""
+
+    pending = Pending()
+
+    def resource(request):
+        if request.url.path.endswith("/messages"):
+            return httpx.Response(200, json={"messages": [{"id": "pending"}]})
+        return httpx.Response(200, stream=pending)
+
+    provider_transport(resource)
+    task = asyncio.create_task(gm.search("recent"))
+    await asyncio.wait_for(started.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert pending.closed
 
 
 async def _assert_single_failure(metrics, code):
@@ -180,10 +249,10 @@ async def test_get_preserves_rejection_with_invalid_unicode_at_preview_boundary(
 
 @pytest.mark.parametrize(("status", "headers", "reason", "code", "reads"), [
     (401, {}, "reconnect", "auth", 0),
-    (403, {"Content-Encoding": "gzip"}, "HTTP 403", "http", 0),
+    (403, {"Content-Encoding": "gzip"}, "HTTP 403", "http", 1),
     (403, {"Content-Type": "text/plain; charset=zlib"}, "HTTP 403", "http", 1),
     (429, {"Retry-After": "60"}, "required wait 60s", "budget", 0),
-    (200, {"Content-Encoding": "gzip"}, "must use identity encoding", "resource_decode", 0),
+    (200, {"Content-Encoding": "gzip"}, "Invalid resource response encoding", "resource_decode", 1),
     (200, {}, "Invalid Gmail JSON", "json_decode", 1),
 ])
 async def test_get_classifies_full_response_failures(provider_transport, metrics, status, headers, reason, code, reads):
@@ -813,7 +882,7 @@ async def test_get_checks_external_request_budget_before_fetching(provider_trans
 
 @pytest.mark.parametrize(("status", "headers", "reason", "reads"), [
     (200, {}, "resource response byte budget", 2),
-    (200, {"Content-Encoding": "gzip"}, "must use identity encoding", 0),
+    (200, {"Content-Encoding": "gzip"}, "Invalid resource response encoding", 1),
     (401, {}, "reconnect", 0),
     (403, {}, "HTTP 403", 0),
     (429, {"Retry-After": "60"}, "required wait 60s exceeds remaining", 0),
@@ -934,14 +1003,29 @@ async def test_get_preserves_output_truncation_for_unicode_body(provider_transpo
 
 
 async def test_list_labels(monkeypatch, authed):
-    _patch(
+    patch_resource(
         monkeypatch,
-        lambda m, u, **k: FakeResp(
-            json_body={"labels": [{"id": "INBOX", "name": "INBOX"}]}
+        lambda m, u, **k: httpx.Response(
+            200,
+            json={"labels": [{"id": "INBOX", "name": "INBOX"}]}
         ),
     )
     out = await gm.list_labels()
     assert "INBOX" in out
+
+
+async def test_draft_fits_exact_encoded_request_and_rejects_one_byte_less(provider_transport, monkeypatch, metrics):
+    sent = []
+    provider_transport(lambda req: sent.append(req.content) or httpx.Response(200, json={"id": "draft"}))
+    draft = {"to": "a@example.org", "body": "一行\r\n" * 80}
+    assert "draft_id" in await gm.create_draft(**draft)
+    monkeypatch.setattr(_shared, "MAX_REQUEST_BYTES", len(sent[0]) - 1)
+    assert "request byte budget" in await gm.create_draft(**draft)
+    monkeypatch.setattr(_shared, "MAX_REQUEST_BYTES", len(sent[0]))
+    assert "draft_id" in await gm.create_draft(**draft)
+    assert len(sent) == 2 and sent[0] == sent[1]
+    await metrics.drain()
+    assert await (await metrics.conn.execute("SELECT COUNT(*) FROM events")).fetchone() == (2,)
 
 
 async def test_create_draft_builds_raw(monkeypatch, authed):
@@ -951,7 +1035,7 @@ async def test_create_draft_builds_raw(monkeypatch, authed):
         cap["method"], cap["url"], cap["json"] = method, url, kw.get("json")
         return httpx.Response(200, json={"id": "d1"})
 
-    _patch(monkeypatch, handler)
+    patch_resource(monkeypatch, handler)
     out = await gm.create_draft(to="bob@x.com", subject="Hi", body="Hello Bob")
     assert cap["method"] == "POST" and cap["url"].endswith("/users/me/drafts")
     raw = cap["json"]["message"]["raw"]
@@ -967,11 +1051,25 @@ async def test_send_draft(monkeypatch, authed):
         cap["url"], cap["json"] = url, kw.get("json")
         return httpx.Response(200, json={"id": "sent-1"})
 
-    _patch(monkeypatch, handler)
+    patch_resource(monkeypatch, handler)
     out = await gm.send_draft(draft_id="d1")
     assert cap["url"].endswith("/users/me/drafts/send")
     assert cap["json"] == {"id": "d1"}
     assert '"sent": true' in out
+
+
+@pytest.mark.parametrize("tool", ["label", "unlabel", "create_draft"])
+async def test_large_write_receipts_keep_identifier_and_truncation_marker(provider_transport, tool):
+    labels = ["STARRED"] if tool == "label" else []
+    labels += ["标签" * 10000]
+    provider_transport(lambda request: httpx.Response(200, json={"id": "original-id", "labelIds": labels}))
+    if tool == "create_draft":
+        output = await gm.create_draft(to="reader@example.com", subject="大标题" * 5000, body="hello")
+        assert '"draft_id": "original-id"' in output
+    else:
+        output = await getattr(gm, tool)("original-id", ["STARRED"])
+        assert '"id": "original-id"' in output
+    assert json.loads(output)["truncated"] is True and len(output.encode()) <= 32 * 1024
 
 
 async def test_label_modifies(monkeypatch, authed):
@@ -981,7 +1079,7 @@ async def test_label_modifies(monkeypatch, authed):
         cap["json"] = kw.get("json")
         return httpx.Response(200, json={"id": "m1", "labelIds": ["INBOX", "STARRED"]})
 
-    _patch(monkeypatch, handler)
+    patch_resource(monkeypatch, handler)
     out = await gm.label(message_id="m1", label_ids=["STARRED"])
     assert cap["json"] == {"addLabelIds": ["STARRED"]}
     assert "STARRED" in out
@@ -1004,9 +1102,9 @@ async def test_gmail_tools_reject_unsafe_message_ids_without_http(monkeypatch, a
 
     def handler(method, url, **kw):
         called.append((method, url))
-        return FakeResp(json_body={})
+        return httpx.Response(200, json={})
 
-    _patch(monkeypatch, handler)
+    patch_resource(monkeypatch, handler)
     assert (await gm.get(message_id)).startswith("Error: invalid Gmail message ID")
     assert (await gm.label(message_id, ["STARRED"])).startswith("Error: invalid Gmail message ID")
     assert (await gm.unlabel(message_id, ["STARRED"])).startswith("Error: invalid Gmail message ID")
@@ -1024,11 +1122,11 @@ async def test_gmail_search_records_invalid_message_id_failure_and_skips_fetch(m
 
     def handler(method, url, **kw):
         if url.endswith("/users/me/messages"):
-            return FakeResp(json_body={"messages": [{"id": "../drafts"}, {"id": "m+1"}]})
+            return httpx.Response(200, json={"messages": [{"id": "../drafts"}, {"id": "m+1"}]})
         fetched.append(url)
-        return FakeResp(json_body={"id": "m+1", "threadId": "t1", "snippet": "ok", "payload": {"headers": []}})
+        return httpx.Response(200, json={"id": "m+1", "threadId": "t1", "snippet": "ok", "payload": {"headers": []}})
 
-    _patch(monkeypatch, handler)
+    patch_resource(monkeypatch, handler)
     result = json.loads(await gm.search(query="is:unread"))
     assert result["complete"] is False
     assert result["failures"] == [{"id": "../drafts", "error": "Error: invalid Gmail message ID."}]
@@ -1038,7 +1136,7 @@ async def test_gmail_search_records_invalid_message_id_failure_and_skips_fetch(m
 
 async def test_gmail_api_rejects_absolute_url_path(monkeypatch, authed):
     called = []
-    _patch(monkeypatch, lambda m, u, **kw: called.append(u) or FakeResp(json_body={}))
+    patch_resource(monkeypatch, lambda m, u, **kw: called.append(u) or httpx.Response(200, json={}))
     with pytest.raises(ValueError, match="start with '/'"):
         await gm._api("GET", "https://evil.example/steal", retry_safe=True, decode=lambda v: v)
     assert called == []

@@ -4,10 +4,9 @@ env) and a system-prompt blurb in BOTH backends' build_args."""
 
 from __future__ import annotations
 
-import json
-
 from server.connectors.base import ConnectorBase, ConnectorInstallation
 from server.harness import RunConfig, get_harness
+from tests.harness_profiles import claude_config
 
 
 class _FakeProvider:
@@ -48,9 +47,9 @@ def test_claude_merges_connector_mcp_entry():
     run = get_harness("claude-code").create_run(
         RunConfig(session_id="s1", connectors=[(conn, inst)])
     )
-    argv, _ = run.build_argv("hi", "/tmp", None)
+    argv, options = run.build_argv("hi", "/tmp", None)
 
-    cfg = json.loads(_arg_after(argv, "--mcp-config"))["mcpServers"]
+    cfg = claude_config(argv, options)["mcpServers"]
     key = conn.mcp_key(inst)  # dummy_abcdef
     assert key in cfg
 
@@ -91,8 +90,8 @@ def test_claude_appends_connector_blurb():
 
 def test_claude_no_connectors_unchanged():
     run = get_harness("claude-code").create_run(RunConfig(session_id="s1"))
-    argv, _ = run.build_argv("hi", "/tmp", None)
-    cfg = json.loads(_arg_after(argv, "--mcp-config"))["mcpServers"]
+    argv, options = run.build_argv("hi", "/tmp", None)
+    cfg = claude_config(argv, options)["mcpServers"]
     assert set(cfg) == {"bg", "ask", "ask_agent", "schedule"}
     assert "== Connectors ==" not in _arg_after(argv, "--append-system-prompt")
 

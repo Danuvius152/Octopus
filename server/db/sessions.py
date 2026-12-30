@@ -44,7 +44,6 @@ from ..runtime_record_reads import (
     FACT_COLUMNS,
     AcpExitOpeningMissing,
     AcpGroupEvidence,
-    AcpGroupObservations,
     AcpGroupScope,
     RuntimeFact,
     RuntimeHistory,
@@ -80,7 +79,6 @@ from ..runtime_record_reads import (
     inspect_runtime_relation,
     inspect_runtime_terminal,
     is_versioned_runtime_fields,
-    matches_acp_group_links,
     previous_acp_delegation_query,
     proved_acp_invocation_cards,
     read_acp_input_group,
@@ -96,6 +94,7 @@ from ..runtime_record_reads import (
     validate_acp_input_group_opening,
     validate_acp_resume_exit_terminal,
     validate_native_response_terminal,
+    validate_runtime_transcript,
 )
 from ..runtime_records import (
     AcpInputGroup,
@@ -140,7 +139,9 @@ from .applications import (
     application_deletion_blocks_session,
     require_application_writable,
     retain_application_session_owner,
+    retain_delegated_roles,
     writer_application,
+    writer_role,
 )
 from .base import ConfigurationGuard, DatabaseBase
 from .bg_tasks import read_resume_bg_starts
@@ -161,6 +162,14 @@ from .delegation_evidence import (
     preserve_deleted_delegation_admissions,
     preserve_superseded_delegation_conflicts,
     read_delegation_admissions,
+)
+from .forks import (
+    REVERT_MATCH,
+    REWIND_MATCH,
+    RevertAdmission,
+    RevertState,
+    RewindBinding,
+    published_session,
 )
 from .schedules import ScheduleFireDeletionPending
 from .transaction import OptionalReadBudgetExceeded, Transaction
@@ -328,7 +337,7 @@ def prepare_imported_message_rows(
             if message.type == "question_request" and question_id is not None and message.tool_input is not None:
                 questions[question_id] = message.tool_input
             rows[seq] = message.model_dump()
-        _validate_runtime_transcript(rows.values(), typed_backend)
+        validate_runtime_transcript(rows.values(), typed_backend)
         validate_imported_legacy_answers(rows, typed_backend)
     elif any(has_versioned_record(message.type, message.content, message.runtime_metadata.model_dump()
                                   if message.runtime_metadata is not None else None)
@@ -408,7 +417,7 @@ _SESSION_COLUMNS = (
     "id name working_dir created_at claude_session_id credential_id archived agent_id origin backend "
     "parent_session_id delegation_request forked_from_session_id fork_after_seq fork_needs_replay fork_metadata "
     "fork_revert_record fork_status app_id model user_id reasoning_effort service_tier context_state defaults_source "
-    "configuration_version"
+    "configuration_version rewind_device rewind_inode app_device app_inode app_role"
 ).split()
 
 _SESSION_PROJECTION = ",".join(f"s.{column}" for column in _SESSION_COLUMNS) + (
@@ -422,11 +431,7 @@ _HAS_ADMITTED_INPUT = (
     "EXISTS(SELECT 1 FROM client_submissions WHERE session_id=s.id AND (payload IS NOT NULL OR reason_code IS NOT ?))"
 )
 _HAS_INPUTS = f"(EXISTS(SELECT 1 FROM messages WHERE session_id=s.id) OR {_HAS_ADMITTED_INPUT})"
-_UNRETIRED_REVERT = (
-    "origin='fork' AND fork_status='reverting' AND "
-    "COALESCE(CASE WHEN json_valid(fork_metadata) "
-    "THEN json_extract(fork_metadata, '$.revert_git_retired') END, 0) != 1"
-)
+_UNRETIRED_REVERT = "origin='fork' AND fork_status IN ('reverting','pending')"
 HAS_REVERTING_FORK = f"SELECT 1 FROM sessions WHERE {_UNRETIRED_REVERT} AND id IN (SELECT value FROM json_each(?)) LIMIT 1"
 
 
@@ -436,8 +441,24 @@ async def require_empty_builder(tx: Transaction, session_id: str) -> None:
         raise BuildRefused("Another input has already taken over this application")
 
 
+def live_fork_metadata(saved: str | None) -> str | None:
+    """The full-copy delivery marker belongs to crash recovery, never a live writer."""
+    if not saved or "copy_delivery_pending" not in saved:
+        return saved
+    try:
+        metadata = json.loads(saved)
+    except json.JSONDecodeError:
+        return saved
+    if not isinstance(metadata, dict) or metadata.get("copy_delivery_pending") is not True:
+        return saved
+    del metadata["copy_delivery_pending"]
+    return json.dumps(metadata)
+
+
 def _decode_session(row: Any) -> dict[str, Any]:
     result = dict(zip((*_SESSION_COLUMNS, "ticket_batch_request_id"), row, strict=True))
+    result["rewind_binding"] = RewindBinding.read(result["rewind_device"], result["rewind_inode"],
+                                                   result["app_device"], result["app_inode"])
     result["archived"] = bool(result["archived"])
     result["fork_needs_replay"] = bool(result["fork_needs_replay"])
     result["origin"] = result["origin"] or "user"
@@ -490,49 +511,6 @@ def _decode_message(row: Any, *, retain_import_provenance: bool = False) -> dict
         "git_ignored_baseline": row[15],
         "terminal_request_id": row[16],
     }
-
-
-def _validate_runtime_transcript(messages: Iterable[dict[str, Any]], backend: str) -> None:
-    history = RuntimeHistory()
-    observations = AcpGroupObservations()
-    group_terminals: list[VersionedTerminal] = []
-    for row in messages:
-        if row["type"] == "result":
-            read_acp_input_group(row, backend)
-        if row["role"] == "user" and row["type"] == "text":
-            validate_acp_history_observation(row["tool_input"], backend)
-            if (link := acp_steer_link(row["seq"], row["tool_input"])) is not None:
-                observations.add_link(link)
-        if (has_versioned_record(row["type"], row["content"], row.get("runtime_metadata"))
-                or claims_acp_group_record(row["type"], row.get("terminal_request_id"), row["tool_input"])):
-            if row["type"] == "result":
-                terminal = inspect_runtime_terminal(row, backend)
-                if terminal.invalid_reference:
-                    raise RuntimeRecordError()
-                validate_acp_resume_exit_terminal(row, backend, parsed=terminal)
-                if terminal.needs_acp_input_check:
-                    group_terminals.append(terminal)
-                observations.add_source(terminal.fact.seq, terminal.fact.metadata, terminal=True)
-                history.add(terminal.fact)
-            else:
-                fact = inspect_runtime_fact(row, backend)
-                observations.add_source(fact.seq, fact.metadata)
-                history.add(fact)
-            continue
-        validate_acp_resume_exit_terminal(row, backend)
-        if row["type"] == "result":
-            validate_native_response_terminal(row, backend)
-    history.check(history.facts.values())
-    for terminal in group_terminals:
-        links = observations.opening_links(terminal)
-        if terminal.acp_steer_writes is None and not terminal.requires_acp_opening:
-            if links:
-                raise RuntimeRecordError("invalid_acp_group_member")
-            continue
-        if not observations.matches_source(terminal) or not observations.matches_links(terminal.fact, links):
-            raise RuntimeRecordError("invalid_acp_group_opening_source")
-        if not matches_acp_group_links(terminal, links):
-            raise RuntimeRecordError("invalid_acp_group_member")
 
 
 async def _read_resume_command_audits(
@@ -1065,7 +1043,11 @@ async def _read_history_rows(
 ) -> list[dict[str, Any]]:
     await require_message_relations(tx)
     try:
-        messages = [_decode_message(row, retain_import_provenance=True) for row in rows]
+        # Callers hand over their ordered list. Release each encoded body as
+        # it is decoded, without splitting the subsequent snapshot-wide audit.
+        for index, row in enumerate(rows):
+            rows[index] = _decode_message(row, retain_import_provenance=True)
+        messages: list[dict[str, Any]] = rows
     except (ValueError, TypeError, RecursionError):
         raise RuntimeRecordError() from None
     versioned = []
@@ -1335,7 +1317,7 @@ class ForkMessageSnapshot:
                     yield {"seq": row[0], "role": row[1], "type": row[2],
                            "tool_input": decode_acp_group_user_input(row[5]), "content": None}
 
-        _validate_runtime_transcript(relevant_rows(), backend)
+        validate_runtime_transcript(relevant_rows(), backend)
 
 
 async def has_duplicate_message_sequences(tx: Transaction, session_id: str) -> bool:
@@ -1473,7 +1455,7 @@ async def insert_session(tx: Transaction, record: dict[str, Any]) -> None:
     await require_agent_not_deleting(tx, record.get("agent_id"))
     columns = ("id", "name", "working_dir", "created_at", "claude_session_id", "credential_id",
                "agent_id", "origin", "backend", "parent_session_id", "delegation_request", "app_id", "user_id",
-               "defaults_source", "model", "reasoning_effort", "service_tier", "fork_metadata")
+               "defaults_source", "model", "reasoning_effort", "service_tier", "fork_metadata", "app_role")
     await tx.execute(
         f"INSERT INTO sessions ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
         tuple(record.get(column, "agent") if column == "defaults_source" else record.get(column) for column in columns),
@@ -1530,7 +1512,7 @@ class ApplicationEntryCheck:
         )
 
 
-async def _delete_session_row(tx: Transaction, session_id: str) -> bool:
+async def _delete_session_row(tx: Transaction, session_id: str, *, initializing_fork: bool = False) -> bool:
     if await tx.fetch_one("SELECT 1 FROM schedules WHERE active_session_id=? LIMIT 1", (session_id,)):
         raise ScheduleFireDeletionPending("A schedule is still reconciling an original fire in this session")
     history = await tx.fetch_one(
@@ -1538,21 +1520,25 @@ async def _delete_session_row(tx: Transaction, session_id: str) -> bool:
         (session_id, session_id),
     )
     await preserve_deleted_delegation_admissions(tx, session_id)
-    # ON DELETE SET NULL severs the only ownership edge of a delegated
-    # child. Preserve it in this transaction, including work admitted
-    # since the parent's retirement check. Grandchildren keep their edge.
     if owner := await writer_application(tx, session_id):
-        await tx.execute(
-            "UPDATE sessions SET app_id=? WHERE parent_session_id=? AND origin='delegation' "
-            "AND app_id IS NULL AND user_id IS (SELECT user_id FROM applications WHERE id=?)",
-            (owner[0], session_id, owner[0]),
-        )
-    deleted = await tx.execute(
-        "DELETE FROM sessions WHERE id=? AND fork_status IS NOT 'reverting'", (session_id,),
-    )
+        await retain_delegated_roles(tx, session_id, owner[0])
+    allowed = "origin='fork' AND fork_status='initializing'" if initializing_fork else published_session()
+    deleted = await tx.execute(f"DELETE FROM sessions WHERE id=? AND {allowed}", (session_id,))
     if not deleted.rowcount and await tx.fetch_one("SELECT 1 FROM sessions WHERE id=?", (session_id,)):
-        raise ValueError("Cannot delete a fork awaiting Git execution retirement")
+        raise ValueError("Session publication state does not permit this deletion")
     return history is not None and deleted.rowcount > 0
+
+
+async def _change_revert(
+    tx: Transaction, original: RevertState, assignment: str, values: tuple[Any, ...],
+) -> tuple[int, str | None, int]:
+    row = await tx.fetch_one(
+        f"UPDATE sessions SET {assignment} WHERE {REVERT_MATCH} RETURNING archived,credential_id,configuration_version",
+        (*values, *original.parameters()),
+    )
+    if row is None:
+        raise RuntimeError(f"Fork {original.id} lost its original {original.fork_status} binding")
+    return row[0], row[1], row[2]
 
 
 class SessionsMixin(DatabaseBase):
@@ -1587,7 +1573,9 @@ class SessionsMixin(DatabaseBase):
     ) -> MessageContent:
         """Authorize and resolve the original sequence within one read snapshot."""
         async with self.transaction(write=False) as tx:
-            if await tx.fetch_one("SELECT id FROM sessions WHERE id=? AND user_id IS ?", (session_id, user_id)) is None:
+            if await tx.fetch_one(
+                f"SELECT id FROM sessions WHERE id=? AND user_id IS ? AND {published_session()}", (session_id, user_id),
+            ) is None:
                 raise MessageExportError("not_found")
             cursor = await tx.execute(
                 f"SELECT {_MESSAGE_COLUMNS} FROM messages WHERE session_id=? AND seq=? LIMIT 2", (session_id, seq),
@@ -1693,7 +1681,7 @@ class SessionsMixin(DatabaseBase):
         async with self.transaction(write=False) as tx:
             cursor = await tx.execute(
                 "SELECT id, agent_id, user_id, archived FROM sessions WHERE id = ? "
-                "AND fork_status IS NOT 'reverting'",
+                f"AND {published_session()}",
                 (session_id,),
             )
             row = await cursor.fetchone()
@@ -1834,6 +1822,7 @@ class SessionsMixin(DatabaseBase):
         verify_configuration: ConfigurationGuard | None = None,
         fork_metadata: str | None = None,
         handoff_source: ConversationHandoffSource | None = None,
+        archive_source: str | None = None,
     ) -> None:
         async with self.configuration_write(verify_configuration) as tx:
             if handoff_source is not None:
@@ -1844,11 +1833,21 @@ class SessionsMixin(DatabaseBase):
                 app = await tx.fetch_one("SELECT deletion FROM applications WHERE id=? AND user_id IS ?", (app_id, user_id))
                 if app is not None and app[0] is not None:
                     raise ApplicationDeleting("Application deletion is unfinished")
+            role = None
+            if archive_source is not None and origin in {"fork", "delegation"} and app_id is not None:
+                source = await tx.fetch_one(
+                    "SELECT 1 FROM sessions WHERE id=? AND user_id IS ? AND archived=1 AND origin=? "
+                    "AND working_dir=? AND " + published_session(),
+                    (archive_source, user_id, origin, working_dir),
+                )
+                if not source:
+                    raise ValueError("Archived application writer changed")
+                role = await writer_role(tx, archive_source, app_id)
             await insert_session(tx, dict(
                 id=session_id, name=name, working_dir=working_dir, created_at=created_at,
                 claude_session_id=claude_session_id, credential_id=credential_id, agent_id=agent_id,
                 origin=origin, backend=backend, parent_session_id=parent_session_id,
-                delegation_request=delegation_request, app_id=app_id, user_id=user_id,
+                delegation_request=delegation_request, app_id=app_id, user_id=user_id, app_role=role,
                 defaults_source=defaults_source, model=model,
                 reasoning_effort=reasoning_effort, service_tier=service_tier, fork_metadata=fork_metadata,
             ))
@@ -1880,10 +1879,10 @@ class SessionsMixin(DatabaseBase):
         async with self.transaction(write=False) as tx:
             await check_delegation_deletion(tx, session_id)
 
-    async def delete_session(self, session_id: str) -> bool:
-        """Delete the session and report whether a schedule link changed."""
+    async def delete_session(self, session_id: str, *, initializing_fork: bool = False) -> bool:
+        """Only fork cleanup can retire a still-initializing row."""
         async with self.transaction(write=True) as tx:
-            linked_schedule_history = await _delete_session_row(tx, session_id)
+            linked_schedule_history = await _delete_session_row(tx, session_id, initializing_fork=initializing_fork)
         for hook in tuple(self._session_delete_hooks):
             hook(session_id)
         return linked_schedule_history
@@ -1967,10 +1966,11 @@ class SessionsMixin(DatabaseBase):
             return []
 
     async def session_input_history(self, session_id: str, request_id: str, *,
-                                    check_replay: bool = True) -> tuple[str | None, bool, str | None]:
+                                    check_replay: bool = True) -> tuple[str | None, bool, str | None, RewindBinding | None]:
         """Read continuation and replay together before constructing another input."""
         async with self.transaction(write=False) as tx:
-            row = await tx.fetch_one("SELECT claude_session_id,fork_needs_replay,fork_metadata FROM sessions WHERE id=?",
+            row = await tx.fetch_one("SELECT claude_session_id,fork_needs_replay,fork_metadata,rewind_device,"
+                                     f"rewind_inode,app_device,app_inode FROM sessions WHERE id=? AND {published_session()}",
                                      (session_id,))
             if row is None:
                 raise ValueError("The input session no longer exists")
@@ -1984,7 +1984,7 @@ class SessionsMixin(DatabaseBase):
                 if uncertain:
                     raise ValueError(f"History replay installation is unknown for original input {uncertain[0]}; "
                                      "inspect that input and existing effects before continuing. Replay will not be sent again automatically.")
-            return row[0], bool(row[1]), row[2]
+            return row[0], bool(row[1]), live_fork_metadata(row[2]), RewindBinding.read(*row[3:])
 
     async def create_fork_session(
         self,
@@ -2007,6 +2007,9 @@ class SessionsMixin(DatabaseBase):
         fork_metadata: str | None = None,
         message_snapshot: ForkMessageSnapshot | None = None,
         inherit_application: bool = True,
+        rewind_identity: tuple[int, int] | None = None,
+        expected_app_id: str | None = None,
+        app_role: str | None = None,
     ) -> str | None:
         """The DB-only half of the fork saga (session-rewind.md §5.1 step
         5): INSERT the fork `sessions` row (origin='fork',
@@ -2033,7 +2036,13 @@ class SessionsMixin(DatabaseBase):
             # Admission and ownership share the deletion phase's commit order.
             # A full copy reads the original files but owns independent resources.
             await require_application_writable(tx, parent_id)
-            app_id = await retain_application_session_owner(tx, parent_id) if inherit_application else None
+            # A deleted App can leave historical ownership on the parent. Only
+            # a currently registered writer can pass ownership to a new fork.
+            owner = await writer_application(tx, parent_id) if inherit_application else None
+            app_id = await retain_application_session_owner(tx, parent_id) if owner else None
+            role = await writer_role(tx, parent_id, app_id) if app_id else None
+            if app_id != expected_app_id or role != app_role:
+                raise ValueError("Application binding changed during fork preparation")
             parent = await tx.fetch_one("SELECT user_id FROM sessions WHERE id=?", (parent_id,))
             if parent is None or parent[0] != user_id:
                 raise ValueError("Session history ownership cannot cross accounts")
@@ -2049,14 +2058,14 @@ class SessionsMixin(DatabaseBase):
                 "(id, name, working_dir, created_at, claude_session_id, "
                 " credential_id, agent_id, origin, backend, model, user_id, "
                 " forked_from_session_id, fork_after_seq, fork_needs_replay, "
-                " fork_status, fork_metadata, reasoning_effort, service_tier, app_id, defaults_source) "
+                " fork_status, fork_metadata, reasoning_effort, service_tier, app_id, defaults_source, rewind_device, rewind_inode, app_role) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, 'fork', ?, ?, ?, ?, ?, 0, "
-                " 'initializing', ?, ?, ?, ?, ?)",
+                " 'initializing', ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     fork_id, name, working_dir, created_at, resume_id,
                     credential_id, agent_id, backend, model, user_id, parent_id,
                     fork_after_seq, fork_metadata, reasoning_effort,
-                    service_tier, app_id, defaults_source,
+                    service_tier, app_id, defaults_source, *(rewind_identity or (None, None)), role,
                 ),
             )
             async with install_new_session_relations(tx, fork_id, fork_claims=message_snapshot.relations):
@@ -2070,18 +2079,29 @@ class SessionsMixin(DatabaseBase):
                 )
         return app_id
 
-    async def fork_ancestor_links(self, session_id: str) -> dict[str, str]:
-        """Keep dangling parent IDs. UNION stops cycles even in damaged chains."""
+    async def fork_ancestors(self, session_id: str) -> list[tuple[str, str | None]]:
+        """Nearest ancestors and their owners in one snapshot, including dangling IDs."""
         async with self.transaction(write=False) as tx:
-            return dict(await tx.fetch_all("""
-                WITH RECURSIVE ancestors(id, parent) AS (
-                    SELECT id, forked_from_session_id FROM sessions WHERE id=?
+            rows = await tx.fetch_all("""
+                WITH RECURSIVE ancestors(id, parent, owner) AS (
+                    SELECT id, forked_from_session_id, user_id FROM sessions WHERE id=?
                     UNION
-                    SELECT s.id, s.forked_from_session_id FROM ancestors a JOIN sessions s ON s.id=a.parent
+                    SELECT s.id, s.forked_from_session_id, s.user_id FROM ancestors a JOIN sessions s ON s.id=a.parent
                     WHERE a.parent!=''
                 )
-                SELECT id, parent FROM ancestors WHERE parent IS NOT NULL
-            """, (session_id,)))
+                SELECT id, parent, owner FROM ancestors
+            """, (session_id,))
+        links = {sid: (parent, owner) for sid, parent, owner in rows}
+        ancestors = []
+        seen: set[str] = set()
+        while session_id in links and session_id not in seen:
+            seen.add(session_id)
+            parent = links[session_id][0]
+            if not parent:
+                break
+            ancestors.append((parent, links.get(parent, (None, None))[1]))
+            session_id = parent
+        return ancestors
 
     async def fork_descendant_links(self, session_id: str) -> list[tuple[str, str]]:
         """Only the reachable edges, including archived and conflicting owners."""
@@ -2127,7 +2147,8 @@ class SessionsMixin(DatabaseBase):
         """Read the session and its application admission from one snapshot."""
         async with self.transaction(write=False) as tx:
             row = await tx.fetch_one(
-                f"SELECT {_SESSION_PROJECTION} FROM sessions s WHERE id=? AND (? IS NULL OR user_id=?)",
+                f"SELECT {_SESSION_PROJECTION} FROM sessions s WHERE id=? AND (? IS NULL OR user_id=?) "
+                f"AND {published_session()}",
                 (session_id, user_id, user_id),
             )
             if row is None:
@@ -2150,7 +2171,7 @@ class SessionsMixin(DatabaseBase):
         if unavailable_rewinds:
             archive = f"({archive} OR (s.fork_status='ready' AND s.id IN (SELECT value FROM json_each(?))))"
             params.append(json.dumps(unavailable_rewinds))
-        clauses = [archive, "s.fork_status IS NOT 'reverting'"]
+        clauses = [archive, published_session()]
         if user_id is not None:
             clauses.append("s.user_id = ?")
             params.append(user_id)
@@ -2171,7 +2192,8 @@ class SessionsMixin(DatabaseBase):
         """Read the exact owned archive's binding after any preceding deletion."""
         async with self.transaction(write=False) as tx:
             row = await tx.fetch_one(
-                "SELECT credential_id FROM sessions WHERE id = ? AND user_id IS ? AND archived = 1",
+                "SELECT credential_id FROM sessions WHERE id = ? AND user_id IS ? AND archived = 1 "
+                f"AND {published_session()}",
                 (session_id, user_id),
             )
             if row is None:
@@ -2182,7 +2204,8 @@ class SessionsMixin(DatabaseBase):
         """File reads need only the exact owned archive's directory binding."""
         async with self.transaction(write=False) as tx:
             row = await tx.fetch_one(
-                "SELECT working_dir FROM sessions WHERE id = ? AND user_id IS ? AND archived = 1",
+                "SELECT working_dir FROM sessions WHERE id = ? AND user_id IS ? AND archived = 1 "
+                f"AND {published_session()}",
                 (session_id, user_id),
             )
         return row[0] if row is not None else None
@@ -2336,28 +2359,30 @@ class SessionsMixin(DatabaseBase):
                 "attachments", "git_head", "git_status_clean", "created_at",
                 "runtime_metadata", "terminal_request_id", "git_ignored_baseline",
             )
-            # No extra request registry: the input's existing sequence owns the
-            # context. Split into two exact lookups so seq hits
-            # messages_unique_sequence directly instead of forcing a full table
-            # scan across sessions via OR CASE WHEN.
+            # Only an exact sequence can be an idempotent retry. Even then,
+            # another input in this session must not claim the same identity.
             cols = ", ".join(columns)
-            seq_rows = list(await tx.fetch_all(
+            row = await tx.fetch_one(
                 f"SELECT {cols} FROM messages WHERE session_id = ? AND seq = ?",
                 (message["session_id"], message["seq"]),
-            ))
-            req_rows = list(await tx.fetch_all(
-                f"SELECT {cols} FROM messages WHERE session_id = ? AND seq != ? "
+            )
+            # Unescaped JSON strings contain the literal ID. Keep the full
+            # comparison for escapes and imported non-string identities:
+            # json_extract can render arrays and objects as compact text.
+            simple_id = isinstance(request_id, str) and request_id.isascii() and not request_id.startswith(("[", "{"))
+            duplicate = await tx.fetch_one(
+                "SELECT 1 FROM messages WHERE session_id = ? AND seq != ? "
                 "AND role = 'user' AND type = 'text' AND tool_input IS NOT NULL "
-                "AND json_valid(tool_input) "
-                "AND json_extract(tool_input, '$.request_context.request_id') = ?",
-                (message["session_id"], message["seq"], request_id),
-            ))
-            rows = [*seq_rows, *req_rows]
-            if len(rows) > 1:
+                "AND (? OR instr(tool_input, ?) OR instr(tool_input, char(92)) OR typeof(tool_input) != 'text') "
+                "AND CASE WHEN json_valid(tool_input) THEN json_extract(tool_input, '$.request_context.request_id') = ? END "
+                "LIMIT 1",
+                (message["session_id"], message["seq"], not simple_id, request_id, request_id),
+            )
+            if duplicate is not None:
                 raise ValueError("request record conflict")
             message = dict(message)
             if not message.get("created_at"):
-                message["created_at"] = rows[0][14] if rows else datetime.now(UTC).isoformat()
+                message["created_at"] = row[14] if row is not None else datetime.now(UTC).isoformat()
 
             json_columns = {"content", "tool_input", "attachments", "runtime_metadata"}
 
@@ -2381,8 +2406,8 @@ class SessionsMixin(DatabaseBase):
                     for column, value, wanted in zip(columns, row, expected, strict=True)
                 )
 
-            if rows:
-                if not matches(rows[0]):
+            if row is not None:
+                if not matches(row):
                     raise ValueError("request record conflict")
             else:
                 if context.get("source") == "handoff":
@@ -2839,7 +2864,8 @@ class SessionsMixin(DatabaseBase):
             raise MessageExportError("snapshot_required")
         async with self.transaction(write=False) as tx:
             binding = await tx.fetch_one(
-                "SELECT backend, claude_session_id, working_dir FROM sessions WHERE id=? AND user_id IS ?",
+                "SELECT backend, claude_session_id, working_dir FROM sessions WHERE id=? AND user_id IS ? "
+                f"AND {published_session()}",
                 (session_id, user_id),
             )
             if binding is None:
@@ -2891,9 +2917,10 @@ class SessionsMixin(DatabaseBase):
             cursor = await tx.execute(
                 "SELECT id, forked_from_session_id, working_dir, backend, "
                 "claude_session_id, fork_status, fork_revert_record, credential_id, "
-                "agent_id, fork_metadata, user_id, fork_after_seq, defaults_source "
+                "agent_id, fork_metadata, user_id, fork_after_seq, defaults_source, app_id, app_role, rewind_device, "
+                "rewind_inode, app_device, app_inode, revert_root, revert_installation, revert_invocation "
                 "FROM sessions WHERE origin = 'fork' AND fork_status IN "
-                "('initializing', 'reverting')"
+                "('initializing','reverting','retired','pending','refused')"
             )
             rows = await cursor.fetchall()
             return [
@@ -2911,6 +2938,10 @@ class SessionsMixin(DatabaseBase):
                     "user_id": r[10],
                     "fork_after_seq": r[11],
                     "defaults_source": r[12],
+                    "app_id": r[13], "app_role": r[14],
+                    "rewind_device": r[15], "rewind_inode": r[16],
+                    "app_device": r[17], "app_inode": r[18],
+                    "revert_root": r[19], "revert_installation": r[20], "revert_invocation": r[21],
                 }
                 for r in rows
             ]
@@ -2919,10 +2950,7 @@ class SessionsMixin(DatabaseBase):
         """Retained worktree boundaries, including older candidates without a saved root."""
         async with self.transaction(write=False) as tx:
             rows = await tx.fetch_all(
-                "SELECT working_dir, CASE WHEN json_valid(fork_metadata) "
-                "THEN json_extract(fork_metadata, '$.revert_worktree') END, "
-                "CASE WHEN json_valid(fork_metadata) THEN json_extract(fork_metadata, '$.rewind_worktree_id[0]') END, "
-                "CASE WHEN json_valid(fork_metadata) THEN json_extract(fork_metadata, '$.rewind_worktree_id[1]') END "
+                "SELECT working_dir,revert_root,rewind_device,rewind_inode "
                 f"FROM sessions WHERE {_UNRETIRED_REVERT}",
             )
         return [
@@ -2989,6 +3017,7 @@ class SessionsMixin(DatabaseBase):
     async def update_session_field(
         self, session_id: str, *, require_current_directory: Callable[[], None] | None = None,
         configuration_precondition: tuple[str, int] | None = None,
+        before_update: Callable[[], None] | None = None,
         verify_configuration: ConfigurationGuard | None = None, **fields: Any,
     ) -> int | None:
         async with self.configuration_write(verify_configuration) as tx:
@@ -3013,8 +3042,7 @@ class SessionsMixin(DatabaseBase):
                 "fork_after_seq",
                 "fork_needs_replay",
                 "fork_metadata",
-                "fork_revert_record",
-                "fork_status",
+
             }
             # Columns that must be writable to NULL. `fork_metadata` clears after
             # the fork's first result; `claude_session_id` must be clearable when
@@ -3040,6 +3068,8 @@ class SessionsMixin(DatabaseBase):
             if require_current_directory is not None:
                 require_current_directory()
             version = None
+            if before_update is not None:
+                before_update()
             if configuration_precondition is None:
                 await tx.execute(f"UPDATE sessions SET {', '.join(assignments)} WHERE id = ?", values)
             else:
@@ -3056,18 +3086,17 @@ class SessionsMixin(DatabaseBase):
         return version
 
     async def begin_bound_archive_restore(
-        self, session_id: str, metadata: str, marker: str, *, was_archived: bool = True,
+        self, session_id: str, metadata: str, marker: str, *, binding: RewindBinding, was_archived: bool = True,
         require_current_directory: Callable[[], None],
     ) -> bool:
-        async with self.transaction(write=True) as tx:
+        async with self.transaction(before_commit=require_current_directory) as tx:
             await require_application_writable(tx, session_id)
             require_current_directory()
             row = await tx.fetch_one(
                 "UPDATE sessions SET archived=0, fork_metadata=json_set(fork_metadata, '$.rewind_restore_pending', ?) "
-                "WHERE id=? AND archived=? AND fork_metadata=? RETURNING id",
-                (marker, session_id, int(was_archived), metadata),
+                f"WHERE id=? AND archived=? AND fork_status='ready' AND fork_metadata=? AND {REWIND_MATCH} RETURNING id",
+                (marker, session_id, int(was_archived), metadata, *binding.parameters()),
             )
-            require_current_directory()
             return row is not None
 
     async def settle_bound_archive_restore(
@@ -3075,7 +3104,7 @@ class SessionsMixin(DatabaseBase):
         require_current_directory: Callable[[], None] | None = None,
     ) -> str | None:
         """Settle just the original restore while preserving intervening metadata changes."""
-        async with self.transaction(write=True) as tx:
+        async with self.transaction(before_commit=require_current_directory) as tx:
             if not archived:
                 await require_application_writable(tx, session_id)
             if require_current_directory is not None:
@@ -3086,42 +3115,94 @@ class SessionsMixin(DatabaseBase):
                 "THEN json_extract(fork_metadata, '$.rewind_restore_pending') END = ? RETURNING fork_metadata",
                 (int(archived), session_id, marker),
             )
-            if require_current_directory is not None:
-                require_current_directory()
             return row[0] if row else None
 
-    async def rearchive_confirmed_bound_restore(self, session_id: str, confirmed_metadata: str) -> bool:
+    async def rearchive_confirmed_bound_restore(
+        self, session_id: str, confirmed_metadata: str, binding: RewindBinding | None,
+    ) -> bool:
         """Compensate a commit acknowledged before the live session was installed."""
         async with self.transaction(write=True) as tx:
             cursor = await tx.execute(
-                "UPDATE sessions SET archived=1 WHERE id=? AND archived=0 AND fork_metadata=?",
-                (session_id, confirmed_metadata),
+                "UPDATE sessions SET archived=1 WHERE id=? AND archived=0 AND fork_status='ready' "
+                f"AND fork_metadata=? AND {REWIND_MATCH}",
+                (session_id, confirmed_metadata, *(binding.parameters() if binding else (None,) * 4)),
             )
             return cursor.rowcount == 1
 
-    async def finish_fork_revert(
-        self, session_id: str, record: str, metadata: str, *, require_current_directory: Callable[[], None],
-    ) -> tuple[bool, bool, str | None, int] | None:
-        """Commit the result and capture admission and the credential binding."""
-        async with self.transaction(write=True) as tx:
+    async def begin_fork_revert(
+        self, original: RevertState, *, root: str, installation: str | None, invocation: str | None,
+        app_identity: tuple[int, int] | None, require_current_directory: Callable[[], None],
+    ) -> RevertState:
+        if original.fork_status != "initializing":
+            raise ValueError("Revert must start on the original initializing fork")
+        device, inode = app_identity or (None, None)
+        async with self.transaction(before_commit=require_current_directory) as tx:
             require_current_directory()
-            row = await tx.fetch_one(
-                "UPDATE sessions SET fork_revert_record=?, fork_metadata=?, fork_status='ready' "
-                "WHERE id=? AND origin='fork' AND fork_status='reverting' "
-                "RETURNING archived, credential_id, configuration_version",
-                (record, metadata, session_id),
+            await _change_revert(
+                tx, original, "fork_status='reverting', revert_root=?, revert_installation=?, revert_invocation=?, "
+                "app_device=?, app_inode=?", (root, installation, invocation, device, inode),
             )
-            if row is None:
-                return None
-            application_deleting = await application_deletion_blocks_session(tx, session_id)
+        return replace(original, fork_status="reverting", revert_root=root, revert_installation=installation,
+                       revert_invocation=invocation, app_device=device, app_inode=inode)
+
+    async def observe_fork_revert(self, original: RevertState, observation: str) -> RevertState:
+        if original.fork_status != "reverting" or original.fork_revert_record is not None:
+            raise ValueError("A partial observation requires an unobserved writer")
+        async with self.transaction() as tx:
+            await _change_revert(tx, original, "fork_revert_record=?", (observation,))
+        return replace(original, fork_revert_record=observation)
+
+    async def finish_fork_revert(
+        self, original: RevertState, record: str, *, require_current_directory: Callable[[], None],
+    ) -> RevertState:
+        """Persist the Git result and its compensation material before admission."""
+        if original.fork_status not in {"reverting", "retired"}:
+            raise ValueError("Fork has no outstanding revert")
+        async with self.transaction(before_commit=require_current_directory) as tx:
             require_current_directory()
-            return bool(row[0]), application_deleting, row[1], row[2]
+            await _change_revert(tx, original, "fork_revert_record=?, fork_status='pending', "
+                                 "revert_installation=NULL, revert_invocation=NULL", (record,))
+        return replace(original, fork_status="pending", fork_revert_record=record,
+                       revert_installation=None, revert_invocation=None)
+
+    async def admit_fork_revert(
+        self, pending: RevertState, require_current_directory: Callable[[], None],
+    ) -> RevertAdmission:
+        if pending.fork_status != "pending":
+            raise ValueError("Fork has no pending result")
+        require_current_directory()
+        async with self.transaction(write=False, before_commit=require_current_directory) as tx:
+            if not await tx.fetch_one(f"SELECT 1 FROM sessions WHERE {REVERT_MATCH}", pending.parameters()):
+                raise RuntimeError(f"Fork {pending.id} lost its pending revert")
+        require_current_directory()
+        return RevertAdmission(pending)
+
+    async def publish_fork_revert(
+        self, admission: RevertAdmission, metadata: str,
+    ) -> tuple[bool, bool, str | None, int]:
+        """Record the original decision. Capture mutable bindings at publication, including on retry."""
+        pending = admission.pending
+        if pending.fork_status != "pending":
+            raise ValueError("Fork has no pending result")
+        async with self.transaction() as tx:
+            row = await _change_revert(tx, pending, "fork_metadata=?, fork_status='ready', revert_root=NULL", (metadata,))
+            application_deleting = await application_deletion_blocks_session(tx, pending.id)
+        return bool(row[0]), application_deleting, row[1], row[2]
+
+    async def retain_fork_revert(self, original: RevertState, record: str) -> None:
+        """Refuse only this uninstalled result. Never replace a pending decision's evidence."""
+        if (original.fork_status not in {"reverting", "retired", "pending"}
+                or original.fork_status == "pending" and original.fork_revert_record != record):
+            raise ValueError("Fork has no matching revert to refuse")
+        async with self.transaction() as tx:
+            await _change_revert(tx, original, "fork_revert_record=?, fork_status='refused', "
+                                 "revert_installation=NULL, revert_invocation=NULL", (record,))
 
     async def finish_rewind_fork(
         self, session_id: str, *, require_current_directory: Callable[[], None],
     ) -> tuple[str | None, int]:
         """Promote a rewind without file revert and capture its credential binding."""
-        async with self.transaction() as tx:
+        async with self.transaction(before_commit=require_current_directory) as tx:
             require_current_directory()
             row = await tx.fetch_one(
                 "UPDATE sessions SET fork_status='ready' "
@@ -3130,7 +3211,6 @@ class SessionsMixin(DatabaseBase):
             )
             if row is None:
                 raise RuntimeError("Rewind lost its initializing row")
-            require_current_directory()
             return row[0], row[1]
 
     async def finish_full_copy_fork(
@@ -3153,18 +3233,27 @@ class SessionsMixin(DatabaseBase):
             assert row is not None
             return row[0], row[1]
 
-    async def acknowledge_full_copy_delivery(self, session_id: str) -> str | None:
+    async def retract_full_copy(self, session_id: str, metadata: str | None) -> None:
+        """Restore cleanup responsibility only for the just-promoted, undelivered copy."""
+        async with self.transaction() as tx:
+            changed = await tx.execute(
+                "UPDATE sessions SET fork_status='initializing' WHERE id=? AND origin='fork' AND fork_status='ready' "
+                "AND fork_metadata=? AND json_type(fork_metadata,'$.copy_delivery_pending')='true'",
+                (session_id, metadata),
+            )
+            if changed.rowcount != 1:
+                raise RuntimeError("Full-copy fork lost its pending delivery")
+
+    async def acknowledge_full_copy_delivery(self, session_id: str) -> None:
         """Retire the publication check without replacing input-owned metadata."""
         async with self.transaction() as tx:
-            row = await tx.fetch_one(
+            await tx.execute(
                 """UPDATE sessions SET fork_metadata=json_remove(fork_metadata, '$.copy_delivery_pending')
                    WHERE id=? AND origin='fork' AND fork_status='ready'
                      AND CASE WHEN json_valid(fork_metadata)
-                              THEN json_extract(fork_metadata, '$.copy_delivery_pending') END = 1
-                   RETURNING fork_metadata""",
+                              THEN json_extract(fork_metadata, '$.copy_delivery_pending') END = 1""",
                 (session_id,),
             )
-            return row[0] if row else None
 
     async def full_copy_has_admitted_input(self, session_id: str) -> bool:
         """A fork copies transcript rows; only this session's own inputs prove admission."""

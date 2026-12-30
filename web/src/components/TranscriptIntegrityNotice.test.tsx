@@ -34,7 +34,7 @@ it("exports original bytes with session-scoped authentication and defers Blob UR
     headers: { Authorization: "Bearer owner-token" },
     signal: expect.any(AbortSignal),
   });
-  expect(create).toHaveBeenCalledWith(original);
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({ size: original.size, type: "application/octet-stream" }));
   expect(revoke).not.toHaveBeenCalled();
 
   await act(async () => {

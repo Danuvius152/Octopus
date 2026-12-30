@@ -108,6 +108,23 @@ async def test_invalid_preview_validates_the_saved_history(preview_runtime, seq,
         assert response.json()["detail"] == {"code": "invalid_runtime_record"}
 
 
+async def test_rewind_keeps_sqlite_upper_boundary_and_refuses_boolean_or_fractional_targets(preview_runtime):
+    db, parent, client, url = preview_runtime
+    maximum = 2**63 - 1
+    await db.append_message(parent.id, maximum, "user", "text", "Last possible message")
+    response = await client.get(url, params={"rewind_to_msg_seq": maximum})
+    assert response.status_code == 200, response.text
+    assert response.json()["prefilled_prompt"] == "Last possible message"
+    before = await db.load_sessions(include_archived=True)
+    for value in (False, True, 1.5):
+        response = await client.post(url.removesuffix("-preview"), json={"rewind_to_msg_seq": value})
+        assert response.status_code == 422
+    for value in (-1, 2**63):
+        response = await client.post(url.removesuffix("-preview"), json={"rewind_to_msg_seq": value})
+        assert response.status_code == 400 and response.json()["detail"]["reason"] == "invalid_rewind_seq"
+    assert await db.load_sessions(include_archived=True) == before
+
+
 async def test_rewind_reads_one_target_before_classifying_the_history(preview_runtime):
     db, parent, client, url = preview_runtime
     for index in range(32):

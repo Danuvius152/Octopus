@@ -12,6 +12,7 @@ from .store import WikiError
 
 async def control(user_id, job_id, action, options, *, effects, manager=None):
     """Authorize and control the original job; dispatch and retirement stay owned."""
+    from ..aio import complete_cleanup
     from . import job_events
     from .job_returns import dispatch_gate
     from .jobs import WikiJobs, _io, worker
@@ -26,13 +27,17 @@ async def control(user_id, job_id, action, options, *, effects, manager=None):
             jobs.require_job_caller(job_id, task, caller.scope)
             return task
 
-    with jobs.store.borrow():
+    async def execute():
         task = await _io(authorize)
         requester = job_events.requester_for(user_id, task, caller.app_id)
         if action == "cancel":
             result = await jobs.cancel(job_id, worker.manager, task=task, mcp_scope=caller.scope, effects=effects, **options)
         elif action == "verify":
-            result = await effects.run(lambda: jobs.verify(job_id, worker.manager, task=task, mcp_scope=caller.scope, **options))
+            # App effects and archive requests have their own shielded tasks.
+            # Keep the Store borrowed until those tasks return to verification.
+            result = await complete_cleanup(effects.run(
+                lambda: jobs.verify(job_id, worker.manager, task=task, mcp_scope=caller.scope, **options),
+            ))
         elif action in {"retry", "readmit"}:
             async def dispatch():
                 async with dispatch_gate(manager, user_id):
@@ -44,6 +49,26 @@ async def control(user_id, job_id, action, options, *, effects, manager=None):
             result = await effects.run(dispatch)
         else:
             raise ValueError("Unknown Wiki job control")
+        return result, task
+
+    async def owned():
+        borrow = jobs.store.borrow()
+        entered = False
+
+        def acquire():
+            nonlocal entered
+            borrow.__enter__()
+            entered = True
+
+        try:
+            await _io(acquire)
+            return await execute()
+        finally:
+            # Returning the last lease may close a retired filesystem observer.
+            if entered:
+                await _io(borrow.__exit__, None, None, None)
+
+    result, task = await registry.dispatch(owned)
     return ({key: result[key] for key in ("id", "status", "state_version", "attempt", "settlement_phase", "progress")}
             if task is not None else result)
 

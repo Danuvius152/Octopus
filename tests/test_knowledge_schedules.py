@@ -509,6 +509,8 @@ async def test_runtime_lists_only_its_agent_while_account_manages_both(plan_runt
     own = (await api.post(own_url, json=body)).json()["id"]
     sibling = (await api.post(other_url, json=body)).json()["id"]
     _, headers = await live_caller(manager, parent, starts)
+    # This live schedule capability can list its own plans, not the account's agents.
+    assert (await api.get("/api/agents", headers=headers)).status_code == 401
     for url in ("/api/schedules", own_url, other_url):
         assert (await api.get(url, headers=headers)).status_code == 401
     rows = await api.get(f"/api/sessions/{parent.id}/schedules", headers=headers)

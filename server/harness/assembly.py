@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..process_groups import stdio_mcp_command
 from ..tool_policy import permits_operation
 from .events import HarnessCredential
 from .profile import (
@@ -32,6 +33,7 @@ def assemble_turn(
     profile: RuntimeProfile, config: RunConfig, prompt: str, working_dir: str,
     resume_id: str | None = None, credential: HarnessCredential | None = None, *,
     run_lease_id: str | None = None, work_id: str | None = None,
+    wiki_route: tuple[str, frozenset[str]] | None = None,
     transport_only: bool = False,
     mcp_restricted: bool = False,
     protect_bearer: Callable[[str], None] | None = None,
@@ -70,7 +72,7 @@ def assemble_turn(
         [connector.system_prompt_blurb(installation, key, tool, confirmation)
          for key, (connector, installation) in selected.connectors.items()],
         memory_dir=config.memory_dir, inject_memory=profile.injects_memory_prompt,
-        wiki_mode=config.wiki_mode, wiki_capability=True, wiki_task_id=config.wiki_task_id,
+        wiki_mode=config.wiki_mode, wiki_capability=True, wiki_task_id=config.wiki_task_id, wiki_route=wiki_route,
         wiki_permitted=lambda verb: tool("wiki", verb) is not None,
     )
     turn_instructions = "\n\n".join(filter(None, (config.turn_instructions, config.fork_note)))
@@ -110,12 +112,11 @@ def available_builtins() -> frozenset[str]:
 
 
 def build_callback_env(session_id: str | None) -> dict[str, str]:
-    """The env our bg/ask MCP servers use to call back into FastAPI."""
+    """Stdio connection metadata only. Session grants belong to HTTP entries."""
     from ..config import settings as _settings  # local import: avoid cycle at load
 
     env: dict[str, str] = {
         "OCTOPUS_API_BASE": f"http://127.0.0.1:{_settings.port}",
-        "OCTOPUS_AUTH_TOKEN": _settings.auth_token,
         "PYTHONPATH": _REPO_ROOT,
     }
     if session_id:
@@ -179,6 +180,8 @@ def select_mcp_servers(
         ]
         for key, (connector, installation) in selected.items():
             entries.append(McpServerEntry(key=key, **connector.mcp_entry(installation, callback_env)))
+        for entry in entries:
+            entry.command, entry.args = stdio_mcp_command(entry.command, entry.args)
     return McpSelection(entries, selected)
 
 
@@ -316,6 +319,7 @@ def compose_system_prompt(
     wiki_capability: bool = False,
     wiki_task_id: str | None = None,
     wiki_permitted: Callable[[str], bool] | None = None,
+    wiki_route: tuple[str, frozenset[str]] | None = None,
 ) -> str:
     """Compose persona, tool and connector instructions, plus applicable context.
 
@@ -333,5 +337,5 @@ def compose_system_prompt(
         sections.append("Local Wiki is not configured or is unavailable for this account; no Wiki tools are available in this turn.")
     if wiki_mode in {"auto", "read", "maintain"}:
         from ..wiki.workflow import instructions
-        sections.append(instructions(wiki_mode, wiki_task_id, permitted=wiki_permitted))
+        sections.append(instructions(wiki_mode, wiki_task_id, permitted=wiki_permitted, prepared=wiki_route))
     return "\n\n".join(filter(None, sections))

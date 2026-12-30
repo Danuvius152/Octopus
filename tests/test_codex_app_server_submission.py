@@ -13,6 +13,64 @@ from tests.native_app_server import native_runtime as native_runtime
 from tests.session_runtime import wait_dispatch_idle
 
 
+@pytest.mark.parametrize("method", ["initialize", "initialized", "config/read", "turn/start"])
+async def test_native_drain_deadline_never_writes_again(native_runtime, tmp_path, monkeypatch, method):
+    from tests.native_app_server import PEER, wire_frames
+
+    manager, _, session, mode, starts, _ = native_runtime
+    mode[0] = "control_delayed_ack"
+    spawn = asyncio.create_subprocess_exec
+    blocked = asyncio.Event()
+
+    async def capture_transport(*args, **kwargs):
+        process = await spawn(*args, **kwargs)
+        if str(PEER) in args:
+            write = process.stdin.write
+
+            def observe(data):
+                write(data)
+                if json.loads(data).get("method") == method:
+                    monkeypatch.setattr(process.stdin, "drain", asyncio.Event().wait)
+                    blocked.set()
+
+            monkeypatch.setattr(process.stdin, "write", observe)
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture_transport)
+    await submit_client_message(manager, session.id, "One input", [], "drain", wiki_mode=None)
+    await asyncio.wait_for(blocked.wait(), 3)
+    await asyncio.wait_for(wait_dispatch_idle(manager, session.id), 5)
+    saved = await submission_status(manager, session.id, "drain")
+    assert [entry["state"] for entry in saved["execution"]["native_inputs"]] == [
+        "unknown" if method == "turn/start" else "not_sent"]
+    assert len(starts) == 1 and wire_frames(tmp_path)[-1]["method"] == method
+
+
+async def test_native_input_expiring_before_write_is_recoverable(native_runtime, tmp_path, monkeypatch):
+    manager, database, session, *_ = native_runtime
+    record = database.record_native_input
+    locked = asyncio.Event()
+
+    async def block_business_write(session_id, request_id, evidence, **kwargs):
+        await record(session_id, request_id, evidence, **kwargs)
+        if evidence.state == "unknown":
+            await session._run.backend._write_lock.acquire()
+            locked.set()
+
+    monkeypatch.setattr(database, "record_native_input", block_business_write)
+    await submit_client_message(manager, session.id, "Before lock", [], "before-lock", wiki_mode=None)
+    await asyncio.wait_for(locked.wait(), 3)
+    run = session._run.backend
+    try:
+        await asyncio.wait_for(wait_dispatch_idle(manager, session.id), 5)
+    finally:
+        run._write_lock.release()
+    saved = await submission_status(manager, session.id, "before-lock")
+    assert saved["execution"]["recoverable_input"]
+    assert saved["execution"]["native_inputs"][0]["state"] in {"rejected", "not_sent"}
+    assert not (tmp_path / "native-business.jsonl").exists()
+
+
 @pytest.mark.parametrize("kind", ["start", "steer"])
 @pytest.mark.parametrize("missing", ["id", "content", "bad_content", "image_detail_array", "image_detail_unknown",
                                      "localImage_detail_array", "localImage_detail_unknown"])

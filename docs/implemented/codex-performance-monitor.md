@@ -53,7 +53,9 @@ text, arguments and tool outputs.
 
 Only `token_usage_record` with a response identity supplies ordinary native response usage. Accounting uses the verified rollout records even when `rawResponse/completed` events are available, so cold resume does not depend on those events. `thread/tokenUsage/updated` separately retains selected counters from the provider's cumulative `total`, including history replay. It excludes `last` and the model context window. Snapshots are never summed into response usage or used to infer model-request counts. The [text worker](codex-backend.md#single-call-text-contract) runs outside ordinary App Server turns.
 
-The latest input or tool-result boundary starts a response window. The last generated reasoning, answer or tool-call item ends it. A late usage timestamp never extends a response across tool execution. Response IDs are deduplicated. Usage preceding generated items is retained until a boundary can close it. Invalid or zero-length windows and oversized records leave timing unavailable. Known usage with missing timing differs from an unavailable usage source.
+The latest input or tool-result boundary starts a response window. The last generated reasoning, answer or tool-call item ends it. A late usage timestamp never extends a response across tool execution. Response IDs are deduplicated. Usage preceding generated items is retained until a boundary can close it. Invalid or zero-length windows and oversized records leave timing unavailable.
+A malformed timestamp clears the pending clock boundary while preserving
+valid usage. A subsequent valid input can start a new timing window. Known usage with missing timing differs from an unavailable usage source.
 
 Scope includes the accepted root and actual accepted `(child thread, turn)` work rounds, including later followups on the same child. A known parent/thread alone cannot accept a foreign-root child turn. Up to 128 original native thread observers share the attempt's finite lifetime. Child model/settings remain unknown without native evidence; root settings are not copied onto them. Failed/cancelled attempts and the root's finite shutdown tail retain completed response observations already received; no partial-turn token count is divided by full attempt time.
 
@@ -125,6 +127,9 @@ buckets sum tokens and priced amounts. Mixed-backend rows keep separate speeds.
 The latest valid response uses completion time and stable source order for ties.
 Cache read share divides summed read tokens by summed total input over the same
 paired records. A missing or zero denominator leaves the ratio unknown.
+Conflicting cache counts exclude the affected read, write, lifetime and
+both share components. Keep total usage and the originally recorded price.
+A historical conflict marker alone cannot reconstruct missing counts.
 
 Price each eligible observation once using the recorded model, actual tier,
 context band and applicable cache creation lifetimes. A requested Codex tier
@@ -157,6 +162,10 @@ price estimates for missing tier evidence are already included in the sum.
 The collapsed row identifies the estimate and the expanded row gives its amount.
 
 ### Operator diagnostics
+
+For reports with a free-form window, an invalid, nonpositive or overflowing
+duration falls back to 24 hours. HTTP and CLI report the effective window.
+Fixed health choices and the configured retention bound remain independent.
 
 `GET /api/monitor/codex` groups only by recorded model. It exposes weighted TPS, latest valid completed response TPS/time, observed and timed sample counts, timing coverage, output/reasoning usage and average **turn** TTFT. Unknown values remain null. The same window governs both weighted and latest values. The reports support 1h, 24h, 7d and 30d windows.
 
@@ -196,6 +205,10 @@ Only observed values contribute. Expand a row to inspect token components,
 coverage by unit, latest whole-turn and first-output timing, pricing gaps
 and the portion estimated at standard rates. A dash means no valid reading.
 
+Each report uses a fresh account and window snapshot. Query projections omit
+unused collection fields. Health percentiles share one ordered partition
+with its full count. No report result survives into a later poll.
+
 Subscription cards use a separate process-local snapshot. A host pool can
 include consumption by other accounts and clients. Explicit Codex subscriptions
 are private to their current owner. API keys have no subscription reading.
@@ -234,8 +247,12 @@ models without granting access to another login.
 - Successful reads age from complete receipt. Mark readings stale after five
   minutes or a transient failure while authority and identity remain verified.
   Remove each window at reset without assuming a refill. Lost authority,
-  changed login or uncertain identity invalidates old numbers immediately.
-  A late result cannot restore them. Restart clears snapshots and cooldowns.
+  or a conflicting login clears readings and retry hints. A temporary identity
+  read failure hides the values until the same subscription is verified.
+  Login file inspection and process preparation run off the event loop.
+  Closing admission prevents new probes and new joins. Existing probes keep
+  their slots until actual process retirement. Restart clears snapshots and
+  cooldowns.
 
 ### Monitor health
 

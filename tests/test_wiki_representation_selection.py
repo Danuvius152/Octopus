@@ -657,6 +657,14 @@ def test_hot_representation_queries_do_not_walk_stat_or_read_vault_files(store, 
     monkeypatch.setattr(os, "walk", walk)
     monkeypatch.setattr(Path, "stat", stat)
     monkeypatch.setattr(Path, "open", opened)
+    open_fd = os.open
+
+    def opened_fd(path, *args, **kwargs):
+        if Path(path).is_relative_to(store.root):
+            accesses.append(("open", str(path)))
+        return open_fd(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", opened_fd)
     for intent in INTENTS:
         for view in ["compact", "full"]:
             result = store.search("realtime", intent=intent, view=view, limit=1)

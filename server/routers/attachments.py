@@ -19,7 +19,6 @@ import logging
 
 from fastapi import (
     APIRouter,
-    Depends,
     HTTPException,
     Request,
     status,
@@ -37,8 +36,7 @@ from ..attachments import (
     AttachmentError,
     get_path,
 )
-from ..auth import verify_token
-from ..deps import AccountId, SessionMgr, ViewerUser
+from ..deps import HeaderAccountId, SessionMgr, ViewerUser
 from ..models import AttachmentMetadata
 from ..sessions import SessionManager
 from ..sessions.base import Session
@@ -130,8 +128,7 @@ async def upload_attachment(
     session_manager: SessionMgr,
     session_id: str,
     request: Request,
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ) -> AttachmentMetadata:
     session = _require_session(session_manager, session_id, user_id)
     owner_id = session.user_id
@@ -185,9 +182,11 @@ async def download_attachment(
     attachment_id: str,
     user_id: ViewerUser = None,
 ) -> FileResponse:
-    """`ViewerUser` rather than `verify_token`, because an `<img src>` cannot
-    carry an Authorization header — it admits the request from the header, the
-    query or the cookie, and says whose sessions it may read."""
+    """ViewerUser resolves the account for session ownership checks.
+
+    The browser sends a bearer header. Other clients retain query and
+    cookie support.
+    """
     if not await session_manager.session_belongs_to(session_id, user_id):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Attachment not found")
 

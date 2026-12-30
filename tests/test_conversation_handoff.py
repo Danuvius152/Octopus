@@ -418,6 +418,7 @@ async def test_draft_links_paired_file_evidence_and_does_not_repeat_the_current_
         assert response.status_code == 200, response.text
         verified = response.json()["prompt"].split("## Recorded file evidence", 1)[1].split("## Unknown inputs", 1)[0]
         assert str(work / "strong.txt") in verified
+        assert str(work / "human�.txt") not in verified
         assert f"/api/sessions/{original}/messages/" in verified
         for unproved in ["failed.txt", "cancelled.txt", "pending.txt", "conflict.txt", "reused.txt", "traversal.txt", "relative.txt"]:
             assert unproved not in verified

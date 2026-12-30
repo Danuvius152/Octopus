@@ -295,7 +295,25 @@ function ChatRows(props: ListProps) {
 
 const EMPTY_QUESTIONS: PendingQuestion[] = [];
 
-interface ChatFooterContext {
+function transcriptFormPrompts(rows: Message[], previous?: Map<string, string>) {
+  const prompts = new Map<string, string>();
+  for (const message of rows) {
+    const form = message.tool_input?.form;
+    if (message.type === "question_request" && message.tool_use_id && isAcpForm(form))
+      prompts.set(message.tool_use_id, form.message);
+  }
+  return previous && shallow(previous, prompts) ? previous : prompts;
+}
+
+function newExpansion() {
+  return { reuse: new TranscriptDetails(), members: new Set<string>(), details: new Set<string>() };
+}
+
+interface ChatListContext {
+  hasOlder: boolean;
+  loadingOlder: boolean;
+  loadOlder: () => void;
+  olderButton: React.RefCallback<HTMLButtonElement>;
   sessionId: string | null;
   agentName?: string;
   agentAvatar?: string | null;
@@ -303,9 +321,21 @@ interface ChatFooterContext {
   onLayout: () => void;
 }
 
+function ChatHeader({ context }: { context?: ChatListContext }) {
+  if (!context?.hasOlder) return null;
+  const { loadingOlder, loadOlder, olderButton } = context;
+  return <div className="chat-older-notice px-4 py-3 text-center text-xs text-muted-foreground">
+    <button type="button" ref={olderButton} aria-disabled={loadingOlder}
+      className="btn-load-older rounded-md px-2 py-1 hover:bg-accent hover:text-foreground"
+      onClick={loadingOlder ? undefined : loadOlder}>
+      {loadingOlder ? "Loading earlier messages…" : "Load earlier messages"}
+    </button>
+  </div>;
+}
+
 // The live Footer owns its delta subscription. Virtuoso and the saved rows
 // keep their inputs while an existing preview gains text.
-function ChatFooter({ context }: { context?: ChatFooterContext }) {
+function ChatFooter({ context }: { context?: ChatListContext }) {
   const sid = context?.sessionId;
   const text = useSessionStore((state) => sid ? state.streamingText[sid]?.content ?? "" : "");
   const items = useSessionStore(useShallow((state) => nativeRootPreviews(sid ? state.streamingItems[sid] : undefined)));
@@ -358,6 +388,24 @@ function chatMessageKey(message: TranscriptRow): string {
   let key = localMessageKeys.get(message);
   if (!key) { key = `local-message:${++localMessageSerial}`; localMessageKeys.set(message, key); }
   return key;
+}
+
+function ChatMessageRow({ message, member, onCommit, children }: {
+  message: TranscriptRow;
+  member: boolean;
+  onCommit: (row: HTMLDivElement, message: TranscriptRow) => void;
+  children: React.ReactNode;
+}) {
+  // Virtuoso can render the same range repeatedly while measuring an append.
+  // A new element or a replacement message still needs its own measurement.
+  const bind = useCallback((row: HTMLDivElement | null) => {
+    if (row) onCommit(row, message);
+  }, [message, onCommit]);
+  return <div className="msg-row group/msg relative" data-message-key={chatMessageKey(message)}
+    data-step-member={member || undefined} ref={bind}>
+    {children}
+    <MessageTime iso={message.created_at} />
+  </div>;
 }
 
 interface ChatViewportView {
@@ -545,15 +593,15 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
   });
   const [mounts, setMounts] = useState(() => {
     const rows = groupAssistantActivity(projectedRows);
-    return { input: projectedRows, view: viewportView, rows, grouped: groupOrdinarySteps(rows, messages) };
+    return { input: projectedRows, view: viewportView, rows, grouped: groupOrdinarySteps(rows, messages),
+      formPrompts: transcriptFormPrompts(rows) };
   });
   const grouped = mounts.grouped;
-  const identity = useSessionStore(s => s.identity?.user_id);
-  const service = useSessionStore(s => s.dispatchGeneration);
-  const opening = useMemo(() => ({ activeSessionId, identity, service, window: viewportView.window, account: viewportView.account }),
-    [activeSessionId, identity, service, viewportView.window, viewportView.account]);
-  const [expansion, setExpansion] = useState(() => ({ opening, reuse: new TranscriptDetails(), members: new Set<string>(), details: new Set<string>() }));
-  const [active, setActive] = useState<ReturnType<typeof activeSteps>>([]);
+  // ChatView keys this transcript by session. Within it, the detail cache
+  // identifies one opening, even across a batched departure and return.
+  const [expansion, setExpansion] = useState(newExpansion);
+  const opening = expansion.reuse;
+  const [capture, setCapture] = useState<{ opening: TranscriptDetails; steps: ReturnType<typeof activeSteps> }>();
   const expandedGroups = useMemo(() => {
     const ids = new Set<string>();
     for (const { group } of grouped.rows) {
@@ -561,13 +609,18 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     }
     return ids;
   }, [grouped, expansion.members]);
-  if (expansion.opening !== opening) setExpansion({ opening, reuse: new TranscriptDetails(), members: new Set(), details: new Set() });
   if (mounts.input !== projectedRows || mounts.view !== viewportView) {
     const previous = mounts.view === viewportView ? mounts.rows : EMPTY_MESSAGES;
     const rows = groupAssistantActivity(retainNativeHelperMounts(projectedRows, previous), previous);
     const next = groupOrdinarySteps(rows, messages, mounts.view === viewportView ? grouped : undefined);
-    setMounts({ input: projectedRows, view: viewportView, rows, grouped: next });
-    if (expansion.opening === opening && (active.length || expansion.details.size)) {
+    // Only tool steps can be folded. Form prompts belong to the saved rows
+    // and don't change when a reader expands a group.
+    setMounts({ input: projectedRows, view: viewportView, rows, grouped: next,
+      formPrompts: transcriptFormPrompts(rows, mounts.formPrompts) });
+    // Hydration can change the service and then publish rows before React
+    // commits. Focus in the old DOM only identifies steps in that opening.
+    const active = capture?.opening === opening ? capture.steps : [];
+    if (active.length || expansion.details.size) {
       // Carry readers from the previous visible list, including members of
       // automatically opened groups. A manual collapse hides retained details.
       const protect = new Set<string>();
@@ -596,23 +649,23 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
         members: new Set([...expansion.members, ...protect]), details });
     }
   }
-  if (active.length) setActive([]);
+  if (capture) setCapture(undefined);
   const chatMessages = useMemo(() => flattenTranscriptRows(grouped, expandedGroups), [grouped, expandedGroups]);
   const reading = useSessionStore(s => s.mainView === "chat" && s.activeSessionId === activeSessionId);
   const reader = useMemo(() => ({
     active: reading,
-    reuse: expansion.reuse,
+    reuse: opening,
     details: expansion.details,
     toggle(key: string, open: boolean) {
       setExpansion(previous => {
-        if (previous.opening !== opening) return previous;
+        if (previous.reuse !== opening) return previous;
         const details = new Set(previous.details);
         if (open) details.add(key);
         else details.delete(key);
         return { ...previous, details };
       });
     },
-  }), [opening, expansion.details, expansion.reuse, reading]);
+  }), [opening, expansion.details, reading]);
   const currentView = useRef<ChatViewportView | null>(null);
   const committed = useRef({ messages, subagentSnapshots, activeRequestId, pendingQuestions, grouped, expansion });
   // The opening owns reading intent; a window/node replacement only hands off
@@ -1895,10 +1948,9 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     const viewport = scroller.current;
     // Even a batched departure and return retires the old reader keys.
     if (state.connected !== before.connected) expansion.reuse.disconnect();
-    if (!sameOpening || windowChanged || state.identity?.user_id !== before.identity?.user_id || state.token !== before.token ||
-        state.dispatchGeneration !== before.dispatchGeneration) {
-      setExpansion(previous => ({ ...previous, reuse: new TranscriptDetails(), members: new Set(), details: new Set() }));
-      setActive([]);
+    if (!sameOpening || windowChanged || state.identity?.user_id !== before.identity?.user_id ||
+        state.token !== before.token || state.dispatchGeneration !== before.dispatchGeneration) {
+      setExpansion(newExpansion());
     } else if (sid && expansion.reuse.hasReferences && (state.messages[sid] !== before.messages[sid] ||
         state.subagents[sid] !== before.subagents[sid] ||
         state.dispatchStates[sid]?.active_request_id !== before.dispatchStates[sid]?.active_request_id)) {
@@ -1913,8 +1965,8 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     if (sameOpening && wasChat === (state.mainView === "chat") && !windowChanged) {
       const messagesChanged = sid && state.messages[sid] !== before.messages[sid];
       if (messagesChanged && viewport && view && currentViewportView(view)) {
-        const active = activeSteps(viewport);
-        if (active.length) setActive(active);
+        const steps = activeSteps(viewport);
+        if (steps.length) setCapture({ opening: expansion.reuse, steps });
       }
       // The old DOM can still certify movement during publication, including
       // for cards that subscribe directly to the store.
@@ -2089,8 +2141,9 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
         setOlderStalled(true);
         return;
       }
+      // Even an empty last page removes the header above the reading anchor.
       if (result.state === "failed" || result.state === "in_flight" ||
-          result.state === "merged" && result.added === 0 && !result.replaced) {
+          result.state === "merged" && !result.added && !result.replaced && useSessionStore.getState().hasMoreMessages[sid]) {
         retirePosition(mergedPosition);
         setOlderStalled(true);
       }
@@ -2106,7 +2159,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     // Older rows shift the existing tail. Animating that displacement would
     // mount intervening history just to get back to the same output.
     const added = messages.length - previous.messages.length;
-    if (previous.expansion.opening === expansion.opening && added > 0 && previous.messages.length &&
+    if (previous.expansion.reuse === expansion.reuse && added > 0 && previous.messages.length &&
         messages[added] === previous.messages[0] && messages.at(-1) === previous.messages.at(-1)) {
       followMeasuredOutput(true);
     }
@@ -2177,15 +2230,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     }
   }, [atTop, pagingReady, hasOlder, loadingOlder, olderStalled, loadOlder]);
 
-  const formPrompts = useMemo(() => {
-    const prompts = new Map<string, string>();
-    for (const message of chatMessages) {
-      const form = message.tool_input?.form;
-      if (message.type === "question_request" && message.tool_use_id && isAcpForm(form))
-        prompts.set(message.tool_use_id, form.message);
-    }
-    return prompts;
-  }, [chatMessages]);
+  const { formPrompts } = mounts;
 
   // The body per message shape. Wrapped by `renderMessage` below, which is
   // where the hover-revealed timestamp is attached — one place, so every shape
@@ -2211,7 +2256,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
             }
           }
           setExpansion(previous => {
-            if (previous.opening !== opening) return previous;
+            if (previous.reuse !== opening) return previous;
             const members = new Set(previous.members);
             for (const member of group.members) {
               if (open) members.delete(stepKey(member));
@@ -2305,6 +2350,21 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     ]
   );
 
+  const commitRow = useCallback((row: HTMLDivElement, msg: TranscriptRow) => {
+    renderedMessages.set(row, msg);
+    alignCommittedReadingRow(row);
+    // An equal-height replacement can commit after the projection effect
+    // without triggering a resize.
+    const settlement = msg.tool_output_message?.seq;
+    if (settlement !== undefined && pausedOutput.current?.saved.has(settlement) ||
+        msg.seq !== undefined && pausedOutput.current?.saved.has(msg.seq)) measurePausedOutput();
+    // A queued initial frame already measures the tail, unless the revealed
+    // tail needs an immediate correction before paint.
+    const operation = position.current;
+    if (msg === projectedMessages.current.at(-1) && operation?.kind === "initial" &&
+        (operation.frame === null || initialPresentation.current.phase === "ready")) positionMeasuredOutput();
+  }, [alignCommittedReadingRow, measurePausedOutput, positionMeasuredOutput]);
+
   const renderMessage = useCallback(
     (index: number, msg: Message) => {
       const body = msg.type === "question_request" && !pendingQuestions.some((question) => matchesPendingQuestion(msg, question))
@@ -2313,62 +2373,28 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
           : <SavedMessageRecord message={full} label="Full saved question record" />}</MessageDetails>
         : renderMessageBody(index, msg);
       if (body === null) return body;
-      return (
-        <div className="msg-row group/msg relative" data-message-key={chatMessageKey(msg)}
-          data-step-member={msg.seq !== undefined && grouped.positions.has(msg.seq) || undefined} ref={(row) => {
-          if (!row) return;
-          renderedMessages.set(row, msg);
-          alignCommittedReadingRow(row);
-          // The virtual list can commit an equal-height replacement after
-          // the projection effect, without triggering a resize.
-          const settlement = msg.tool_output_message?.seq;
-          if (settlement !== undefined && pausedOutput.current?.saved.has(settlement) ||
-              msg.seq !== undefined && pausedOutput.current?.saved.has(msg.seq)) measurePausedOutput();
-          // A queued initial frame measures the newly committed tail. Avoid
-          // forcing layout again here unless the revealed tail needs an
-          // immediate correction before paint.
-          const operation = position.current;
-          if (msg === projectedMessages.current.at(-1) && operation?.kind === "initial" &&
-              (operation.frame === null || initialPresentation.current.phase === "ready")) positionMeasuredOutput();
-        }}>
-          {body}
-          <MessageTime iso={msg.created_at} />
-        </div>
-      );
+      return <ChatMessageRow message={msg} member={msg.seq !== undefined && grouped.positions.has(msg.seq)}
+        onCommit={commitRow}>{body}</ChatMessageRow>;
     },
-    [renderMessageBody, pendingQuestions, activeSessionId, alignCommittedReadingRow, positionMeasuredOutput, measurePausedOutput, grouped]
+    [renderMessageBody, pendingQuestions, activeSessionId, commitRow, grouped]
   );
 
-  // While a turn runs: the text the model is producing right now, or the
-  // loading dots when it hasn't produced any yet (it's thinking, or running a
-  // tool). Rendered through MessageBubble so a partial answer looks exactly
-  // like the finished one and doesn't jump when it's replaced — it carries no
-  // `seq`, so the fork affordance stays off it.
-  // What the top of a windowed transcript says. Silent when the whole thing is
-  // loaded, so an ordinary short conversation looks exactly as it did.
-  const olderHeader = useCallback(() => {
-    if (!hasOlder) return null;
-    return (
-      <div className="chat-older-notice px-4 py-3 text-center text-xs text-muted-foreground">
-        {loadingOlder ? (
-          <span className="chat-older-loading">Loading earlier messages…</span>
-        ) : (
-          <button
-            type="button"
-            className="btn-load-older rounded-md px-2 py-1 hover:bg-accent hover:text-foreground"
-            onClick={loadOlder}
-          >
-            Load earlier messages
-          </button>
-        )}
-      </div>
-    );
-  }, [hasOlder, loadingOlder, loadOlder]);
+  // The store can remove the last page button before the read promise settles.
+  // Check focus on detach so a reader who moved on keeps their new target.
+  const olderButton = useCallback((button: HTMLButtonElement | null) => {
+    if (!button) return;
+    return () => {
+      const view = currentView.current;
+      if (button === document.activeElement && view && currentViewportView(view) &&
+          !useSessionStore.getState().hasMoreMessages[activeSessionId]) scroller.current?.focus({ preventScroll: true });
+    };
+  }, [activeSessionId, currentViewportView]);
 
-  const footerContext = useMemo<ChatFooterContext>(() => ({
+  const listContext = useMemo<ChatListContext>(() => ({
+    hasOlder, loadingOlder, loadOlder, olderButton,
     sessionId: activeSessionId, running: isRunning, agentName: activeAgent?.name,
     agentAvatar: activeAgent?.avatar, onLayout: measuredOutput,
-  }), [activeSessionId, isRunning, activeAgent?.name, activeAgent?.avatar, measuredOutput]);
+  }), [hasOlder, loadingOlder, loadOlder, olderButton, activeSessionId, isRunning, activeAgent?.name, activeAgent?.avatar, measuredOutput]);
 
   const showReadingNotice = readingBoundary || presentation.showTimeoutNotice;
   const showJumpToLatest = showReadingNotice || (scrolledIntoHistory || outputOutside) && transcriptBaseline && !transcriptDamaged;
@@ -2605,8 +2631,8 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
         followOutput={false}
         increaseViewportBy={{ top: 400 + transferOverscan, bottom: 400 }}
         minOverscanItemCount={{ top: 0, bottom: pageOverscan }}
-        components={{ Header: olderHeader, List: ChatRows, Footer: ChatFooter }}
-        context={footerContext}
+        components={{ Header: ChatHeader, List: ChatRows, Footer: ChatFooter }}
+        context={listContext}
       />
       </RestoreTranscriptPosition.Provider>
       </TranscriptOutputLayout.Provider>

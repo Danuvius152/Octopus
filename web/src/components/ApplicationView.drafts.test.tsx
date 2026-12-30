@@ -74,6 +74,36 @@ it.each(["current", "reconnected"])("bounds headers and body together and checks
   expect(posts[0][1].signal.aborted).toBe(true);
 });
 
+it.each([
+  ["null body", null, false],
+  ["invalid JSON", undefined, false],
+  ["malformed diagnostic", { ...app("a"), latest_build: { state: "failed", error: {} } }, false],
+  ["wrong App", app("b"), false],
+  ["wrong App after reconnect", app("b"), false],
+  ["incomplete row", { id: "a", archived: false }, false],
+  ["missing build state", { ...app("a"), latest_build: {} }, false],
+  ["malformed status", { ...app("a"), status: "accepted" }, false],
+  ["newer edit", { id: "a", archived: false }, true],
+] as const)("preserves the draft after a 200 with %s without replay", async (scenario, receipt, edited) => {
+  const build = deferred<Response>();
+  const refresh = deferred<Response>();
+  const key = 'octopus.text-draft.v1:["draft-account","application","a"]';
+  transport.mockImplementation((url: unknown) => String(url).endsWith("/a/build") ? build.promise : refresh.promise);
+  render(<ApplicationView onToggleSidebar={() => {}} />);
+  open(); edit("submitted A"); send();
+  if (edited) edit("edited A");
+  if (scenario === "wrong App after reconnect") {
+    act(() => useSessionStore.setState({ dispatchGeneration: "replacement-service" }));
+  }
+  await act(async () => build.resolve(json(receipt)));
+  expect(useSessionStore.getState().applications).toEqual(rows);
+  expect(screen.getByText(/Outcome unknown.*original build session/)).toBeVisible();
+  expect(box().value).toBe(edited ? "edited A" : "submitted A");
+  expect(sessionStorage.getItem(key)).toBe(box().value);
+  await act(async () => refresh.resolve(json(rows)));
+  expect(transport.mock.calls.filter(([url]) => String(url).endsWith("/a/build"))).toHaveLength(1);
+});
+
 it("keeps an explicitly refused change with the server reason", async () => {
   transport.mockImplementation((url: unknown) => Promise.resolve(String(url).endsWith("/a/build")
     ? json({ detail: "Original agent archived" }, 409) : json(rows)));
@@ -113,7 +143,7 @@ it("restores only after the stable account is confirmed, without submitting", ()
   expect(transport).not.toHaveBeenCalled();
 });
 
-it("removes the submitted version from refresh recovery immediately and keeps a newer A draft on acknowledgment", async () => {
+it.each(["newer A", "submitted A"])("keeps a newer edit of %s on acknowledgment", async (newText) => {
   const build = deferred<Response>();
   transport.mockImplementation((url: unknown) => String(url).endsWith("/a/build") ? build.promise : Promise.resolve(json(rows)));
   render(<ApplicationView onToggleSidebar={() => {}} />);
@@ -124,10 +154,28 @@ it("removes the submitted version from refresh recovery immediately and keeps a 
   expect(box().value).toBe("submitted A");
   expect(sessionStorage.getItem(key)).toBeNull();
   edit("newer A");
+  if (newText === "submitted A") edit(newText);
   await act(async () => build.resolve(json(app("a"))));
-  expect(box().value).toBe("newer A");
-  expect(sessionStorage.getItem(key)).toBe("newer A");
+  expect(box().value).toBe(newText);
+  expect(sessionStorage.getItem(key)).toBe(newText);
   expect(screen.getByLabelText("Send the change request")).not.toBeDisabled();
+});
+
+it.each(["valid", "wrong App"])("keeps restored text across identity refresh and a %s receipt", async (receipt) => {
+  const key = 'octopus.text-draft.v1:["draft-account","application","a"]';
+  sessionStorage.setItem(key, "first saved draft");
+  const build = deferred<Response>();
+  transport.mockImplementation((url: unknown) => String(url).endsWith("/a/build") ? build.promise : Promise.resolve(json(rows)));
+  render(<ApplicationView onToggleSidebar={() => {}} />);
+  open(); send();
+  expect(sessionStorage.getItem(key)).toBeNull();
+  const identity = useSessionStore.getState().identity;
+  act(() => useSessionStore.getState().setIdentity(null));
+  if (receipt === "valid") sessionStorage.setItem(key, "another saved draft");
+  act(() => useSessionStore.getState().setIdentity(identity));
+  await act(async () => build.resolve(json(app(receipt === "valid" ? "a" : "b"))));
+  expect(box().value).toBe(receipt === "valid" ? "another saved draft" : "first saved draft");
+  expect(sessionStorage.getItem(key)).toBe(box().value);
 });
 
 it("clears a confirmed deletion despite a competing list change and retires the old submission record", async () => {
@@ -163,6 +211,7 @@ it.each(["switch", "reopen"])("does not close a new A dialog after %s, while cle
   expect(screen.getByLabelText("Send the change request")).toBeDisabled();
   await act(async () => build.resolve(json(app("a"))));
   expect(box().value).toBe("");
+  expect(sessionStorage.getItem('octopus.text-draft.v1:["draft-account","application","a"]')).toBeNull();
   expect(screen.getByRole("dialog")).toBeVisible();
 });
 

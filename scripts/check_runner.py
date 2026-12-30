@@ -1925,23 +1925,35 @@ def prune_default_runs(output: Path, held: list[str], control: Path | None, rows
         if run in protected or not run.name.startswith("run-") or run.is_symlink():
             continue
         marker = run / "completed.json"
-        if not marker.is_file():
-            continue
-        finished = json.loads(marker.read_text())
-        if (finished["output"] != str(run) or not finished["ledgers"]
-                or not set(finished["ledgers"]).issubset(held)):
-            continue
-        if finished["control"]:
-            if finished["control"] == str(control):
+        try:
+            if not marker.is_file():
                 continue
-            from .targeted_check import retirement
+            finished = json.loads(marker.read_text())
+            if not isinstance(finished, dict) or finished.get("output") != str(run):
+                continue
+            ledgers = finished.get("ledgers")
+            if (not isinstance(ledgers, list) or not ledgers
+                    or not all(isinstance(name, str) and name in held for name in ledgers)):
+                continue
+            owner = finished["control"]
+            if owner is not None:
+                if not isinstance(owner, str) or not owner or owner == str(control):
+                    continue
+                from .targeted_check import retirement
 
-            proof = retirement(Path(finished["control"]))
-            if not proof or proof["runner_pid"] is None:
-                continue
-        eligible.append((marker.stat().st_mtime_ns, run))
+                proof = retirement(Path(owner))
+                if not proof or proof["runner_pid"] is None:
+                    continue
+            eligible.append((marker.stat().st_mtime_ns, run))
+        except (OSError, ValueError, KeyError, RecursionError):
+            continue
     for _, run in sorted(eligible)[:-3]:
-        shutil.rmtree(run)
+        if run == output:  # Older runs can have future timestamps after clock rollback.
+            continue
+        try:
+            shutil.rmtree(run)
+        except OSError as error:
+            print(f"Could not remove default evidence {run}: {error}", file=sys.stderr)
 
 
 def validate_evidence_directory(root: Path, output: Path) -> None:

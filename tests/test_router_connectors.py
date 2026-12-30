@@ -100,6 +100,37 @@ async def _start(client, kind="fakekind", **body):
     )
 
 
+@pytest.mark.parametrize(("body", "diagnostic"), [
+    ({"error": "bad_verification_code", "error_description": "private-response"}, "Authorization code invalid or expired"),
+    ({"access_token": "private-response", "expires_in": 60}, "Incomplete token response"),
+])
+async def test_github_callback_preserves_safe_failure_category(client, monkeypatch, caplog, body, diagnostic):
+    import httpx
+
+    from server.connectors.github import GitHubConnector
+
+    register(GitHubConnector())
+    await _configure(client, "github")
+    login_id = (await _start(client, "github")).json()["login_id"]
+    pending = connectors_mod._login_mgr.get(login_id)
+
+    def provider(request):
+        assert request.url == "https://github.com/login/oauth/access_token"
+        return httpx.Response(200, json=body)
+
+    actual = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: actual(**kw, transport=httpx.MockTransport(provider)))
+    page = await client.get("/api/connectors/oauth/callback", params={
+        "code": "private-code", "state": f"{login_id}:{pending.state}",
+    })
+    status = await client.get(f"/api/connectors/oauth/status/{login_id}")
+    cancel = await client.post("/api/connectors/oauth/cancel", json={"login_id": login_id})
+    assert status.json() == cancel.json() and status.json()["status"] == "error"
+    assert diagnostic in status.json()["message"] and diagnostic in caplog.text
+    for secret in ("private-response", "private-code", pending.state):
+        assert secret not in page.text + status.text + cancel.text + caplog.text + repr(pending)
+
+
 @pytest.mark.parametrize("reconnect", [False, True])
 async def test_github_rename_keeps_original_installation_and_agent_authorization(client, monkeypatch, reconnect):
     import httpx
@@ -187,6 +218,143 @@ async def _create_custom(client, kind="linear", *, expected_status=201, **overri
     })
     assert response.status_code == expected_status, response.text
     return response
+
+
+@pytest.fixture
+async def custom_grant(client, monkeypatch):
+    from urllib.parse import parse_qs
+
+    import httpx
+
+    await _create_custom(client, client_secret="private-client")
+    requests = []
+    responses = [httpx.Response(201, json={
+        "access_token": "old-access", "refresh_token": "old-refresh", "scope": "read", "expires_in": "60",
+    })]
+
+    def provider(request):
+        assert request.method == "POST" and request.url == "https://provider.test/token"
+        requests.append(parse_qs(request.content.decode()))
+        response = responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: AsyncClient(**kw, transport=httpx.MockTransport(provider)))
+    login_id = (await _start(client, "linear")).json()["login_id"]
+    login = connectors_mod._login_mgr.get(login_id)
+    page = await client.get("/api/connectors/oauth/callback", params={
+        "code": "first", "state": f"{login_id}:{login.state}",
+    })
+    assert "Connected" in page.text
+    status = (await client.get(f"/api/connectors/oauth/status/{login_id}")).json()
+    assert status["status"] == "success" and len(requests) == 1
+    return status["installation_id"], responses, requests
+
+
+@pytest.mark.parametrize("http_status,body,diagnostic", [
+    (200, {"access_token": "private-access", "refresh_token": None}, "Incomplete token response"),
+    (200, {"error": "private-error", "error_description": "private-description"}, "unknown"),
+    (400, {"error": "invalid_grant"}, "permission"),
+    (503, {"error": "invalid_grant"}, "temporary"),
+])
+async def test_custom_reconnect_preserves_grant_on_invalid_exchange(
+    client, custom_grant, caplog, http_status, body, diagnostic,
+):
+    import httpx
+
+    iid, responses, requests = custom_grant
+    db = connectors_mod._require_manager().db
+    before = await db.get_connector_installation(iid), await db.get_connector_secret(iid)
+    responses.append(httpx.Response(http_status, json=body))
+    login_id = (await _start(client, "linear", installation_id=iid)).json()["login_id"]
+    login = connectors_mod._login_mgr.get(login_id)
+    params = {"code": "private-code", "state": f"{login_id}:{login.state}"}
+    page = await client.get("/api/connectors/oauth/callback", params=params)
+    replay = await client.get("/api/connectors/oauth/callback", params=params)
+    status = await client.get(f"/api/connectors/oauth/status/{login_id}")
+    assert "Connection failed" in page.text
+    assert status.json()["status"] == "error" and status.json()["installation_id"] is None
+    assert diagnostic in status.json()["message"] and diagnostic in caplog.text
+    assert len(requests) == 2 and requests[-1]["code"] == ["private-code"]
+    assert before == (await db.get_connector_installation(iid), await db.get_connector_secret(iid))
+    output = page.text + replay.text + status.text + caplog.text + repr(login)
+    assert "private-" not in output and login.state not in output
+
+
+@pytest.mark.parametrize("status,body,http_status,kind,code", [
+    (200, {"access_token": "private-access", "expires_in": "private-duration"}, 502, "unknown", "invalid_response"),
+    (200, {"error": "private-error", "error_description": "private-description"}, 502, "unknown", "refresh_failed"),
+    (400, {"error": "invalid_grant", "access_token": "private-access"}, 502, "unknown", "invalid_response"),
+    (401, {"error": "invalid_grant", "refresh_token": "private-refresh"}, 502, "unknown", "invalid_response"),
+    pytest.param(400, b'{"error":"invalid_grant","extra":NaN}', 502, "unknown", "refresh_failed", id="malformed-number"),
+    pytest.param(400, b'{"error":"invalid_grant","extra":"\xed\xa0\x80"}', 502, "unknown", "refresh_failed", id="malformed-utf8"),
+    pytest.param(429, b'{"error":"invalid_grant","extra":Infinity}', 503, "temporary", "refresh_failed", id="malformed-429"),
+    pytest.param(503, b'{"error":"invalid_grant","extra":"\xed\xa0\x80"}', 503, "temporary", "refresh_failed", id="malformed-503"),
+    (400, {"error": "invalid_grant"}, 409, "reconnect", "invalid_grant"),
+    (401, {"error": "invalid_grant"}, 409, "reconnect", "invalid_grant"),
+    (400, {"error": "invalid_client"}, 400, "configuration", "invalid_client"),
+    (403, {"error": "access_denied"}, 403, "permission", "access_denied"),
+    (429, None, 503, "temporary", "refresh_failed"),
+    (503, {"error": "invalid_grant"}, 503, "temporary", "invalid_grant"),
+    (None, None, 503, "temporary", "transport"),
+])
+async def test_custom_refresh_failure_reaches_tool_once(
+    client, custom_grant, monkeypatch, caplog, status, body, http_status, kind, code,
+):
+    import httpx
+
+    from server.mcp_servers.connectors import custom
+
+    iid, responses, requests = custom_grant
+    manager = connectors_mod._require_manager()
+    agent = await manager.db.get_system_agent()
+    await manager.set_agent_connector(agent["id"], iid, True, agent["user_id"])
+    before = await manager.db.get_connector_installation(iid)
+    encrypted = await manager.db.get_connector_secret(iid)
+    if status is None:
+        responses.append(httpx.RemoteProtocolError("illegal header line: private-provider"))
+    elif isinstance(body, bytes):
+        responses.append(httpx.Response(status, content=body))
+    else:
+        responses.append(httpx.Response(status, json=body) if body else httpx.Response(status, text="private-page"))
+    loop = asyncio.get_running_loop()
+    callbacks = []
+
+    def callback(url, **kwargs):
+        response = asyncio.run_coroutine_threadsafe(client.get(url, **kwargs), loop).result(3)
+        callbacks.append(response)
+        return response
+
+    monkeypatch.setattr(httpx, "get", callback)
+    async with connector_run(manager.db, agent) as entries:
+        with connector_entry(entries[0]):
+            result = await custom.request("GET", "/items")
+    response, = callbacks
+    assert response.status_code == http_status
+    detail = response.json()["detail"]
+    assert (detail["kind"], detail["code"]) == (kind, code)
+    assert kind in result and "private-" not in result + response.text + caplog.text
+    assert len(requests) == 2 and requests[-1]["refresh_token"] == ["old-refresh"]
+    assert await manager.db.get_connector_secret(iid) == encrypted
+    after = await manager.db.get_connector_installation(iid)
+    if kind == "reconnect":
+        assert after["needs_reconnect"] and after["last_refresh_error_code"] == "invalid_grant"
+    else:
+        assert after == before
+
+
+async def test_custom_refresh_preserves_then_rotates_grant(custom_grant):
+    import httpx
+
+    iid, responses, requests = custom_grant
+    manager = connectors_mod._require_manager()
+    owner = (await manager.db.get_system_agent())["user_id"]
+    for token, update in (("a", {}), ("b", {"refresh_token": "new-refresh", "scope": "write"}), ("c", {})):
+        responses.append(httpx.Response(200, json={"access_token": token, "expires_in": "60", **update}))
+        assert (await manager.get_access_token(iid, owner))["access_token"] == token
+    assert [r["refresh_token"][0] for r in requests[1:]] == ["old-refresh", "old-refresh", "new-refresh"]
+    assert (await manager.db.get_connector_installation(iid))["scopes"] == ["write"]
 
 
 @pytest.mark.parametrize(("public_base", "request_base", "forwarded", "expected_base"), [
@@ -484,7 +652,7 @@ async def _new_agent(client, name="Researcher"):
     return r.json()["id"]
 
 
-async def test_oauth_callback_displays_external_errors_as_text(client):
+async def test_oauth_callback_redacts_external_errors_and_pending_secrets(client):
     class Page(HTMLParser):
         def __init__(self):
             super().__init__(convert_charrefs=True)
@@ -501,8 +669,9 @@ async def test_oauth_callback_displays_external_errors_as_text(client):
     await _configure(client)
     started = await _start(client)
     login_id = started.json()["login_id"]
-    state = connectors_mod._login_mgr.get(login_id).state
-    payload = '</p><script>window.leaked=localStorage.octopus_token</script><img src=x onerror="alert(1)">'
+    login = connectors_mod._login_mgr.get(login_id)
+    state = login.state
+    payload = f'</p><script>alert(1)</script>{state} private-token private-code'
     response = await client.get("/api/connectors/oauth/callback", params={
         "state": f"{login_id}:{state}", "error": payload,
     }, headers={"Authorization": ""})
@@ -510,15 +679,20 @@ async def test_oauth_callback_displays_external_errors_as_text(client):
     page = Page()
     page.feed(response.text)
     assert page.scripts == 1  # only the fixed window.close script
-    assert payload in "".join(page.text)
-    assert payload not in response.text
-    assert connectors_mod._login_mgr.get(login_id).message == payload
+    status = (await client.get(f"/api/connectors/oauth/status/{login_id}")).json()
+    assert status["status"] == "error"
+    assert "authorization was not completed" in status["message"]
+    assert status["message"] in "".join(page.text)
+    for secret in (state, login.verifier, "private-token", "private-code"):
+        assert secret not in response.text + repr(status) + repr(login)
     # Invalid state must still be refused before accepting provider errors.
     rejected = await client.get("/api/connectors/oauth/callback", params={"state": "invalid", "error": payload})
     assert payload not in rejected.text
 
 
 async def test_custom_http_mcp_uses_each_owned_installations_definition_concurrently(client, monkeypatch):
+    import json
+
     import httpx
     from mcp import ClientSession
     from mcp.client.streamable_http import streamable_http_client
@@ -567,21 +741,35 @@ async def test_custom_http_mcp_uses_each_owned_installations_definition_concurre
     )
     monkeypatch.setattr(settings, "port", api.port)
 
-    async def call(entry):
+    async def call(entry, *, check_encoding=False):
         http_client = httpx.AsyncClient(
             headers={"Authorization": f"Bearer {entry.credential}"}, timeout=10,
         )
         async with streamable_http_client(
             f"http://127.0.0.1:{api.port}/mcp/custom/mcp", http_client=http_client,
-        ) as (read, write, _):
+        ) as (read, write, session_id):
             async with ClientSession(read, write) as session:
-                await session.initialize()
+                initialized = await session.initialize()
                 result = await session.call_tool("request", {"method": "GET", "path": "/items"})
+                if check_encoding:
+                    # The SDK client cannot emit a lone surrogate. Send its JSON
+                    # escape on the same initialized HTTP transport.
+                    response = await http_client.post(entry.url, headers={
+                        "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                        "mcp-session-id": session_id(), "mcp-protocol-version": initialized.protocolVersion,
+                    }, content=json.dumps({
+                        "jsonrpc": "2.0", "id": 42, "method": "tools/call",
+                        "params": {"name": "request", "arguments": {
+                            "method": "POST", "path": "/items", "body": {"key": "\ud800"},
+                        }},
+                    }))
+                    assert response.status_code == 200
+                    assert "Invalid UTF-8" in response.text and "not sent" in response.text
                 return result.content[0].text
 
     try:
         async with connector_run(manager.db, agent) as entries:
-            outputs = await asyncio.gather(*(call(entry) for entry in entries))
+            outputs = await asyncio.gather(*(call(entry, check_encoding=i == 0) for i, entry in enumerate(entries)))
         assert all('"ok": true' in output for output in outputs)
         assert sorted(destinations) == sorted(expected)
         # Standalone diagnostics cannot read a token or contact its provider
@@ -1466,3 +1654,44 @@ async def test_agent_enable_unknown_installation(client):
         headers=client.headers,
     )
     assert t.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_kind", ["http", "unexpected", "domain", "external"])
+async def test_oauth_callback_sanitizes_internal_errors(client, monkeypatch, caplog, failure_kind):
+    import logging
+
+    import httpx
+
+    from server.connectors.errors import ConnectorError
+
+    await _configure(client)
+
+    async def fail_exchange(provider, **kwargs):
+        if failure_kind == "http":
+            req = httpx.Request("POST", "https://provider.example/token?client_secret=super-secret")
+            resp = httpx.Response(502, request=req)
+            raise httpx.HTTPStatusError("bad gateway", request=req, response=resp)
+        if failure_kind == "domain":
+            raise ConnectorError("Account is unavailable")
+        if failure_kind == "external":
+            raise ConnectorError(f"{kwargs['state']} {kwargs['code']} super-secret")
+        raise RuntimeError("sqlite path=/secret/db.sqlite")
+
+    monkeypatch.setattr(FakeProvider, "exchange_code", fail_exchange)
+    login_id = (await _start(client)).json()["login_id"]
+    login = connectors_mod._login_mgr.get(login_id)
+    with caplog.at_level(logging.WARNING, logger=connectors_mod.__name__):
+        page = await client.get("/api/connectors/oauth/callback", params={"code": "paste-private", "state": f"{login_id}:{login.state}"})
+    status = await client.get(f"/api/connectors/oauth/status/{login_id}")
+    cancel = await client.post("/api/connectors/oauth/cancel", json={"login_id": login_id})
+    assert status.json() == cancel.json() and status.json()["status"] == "error"
+    for secret in ("super-secret", "paste-private", login.state):
+        assert secret not in page.text + status.text + caplog.text + repr(login)
+    assert "/secret/db.sqlite" not in caplog.text and "/secret/db.sqlite" not in (login.message or "")
+    if failure_kind == "http":
+        assert login.message == "Provider returned HTTP 502"
+    elif failure_kind == "domain":
+        assert login.message == "Account is unavailable"
+    else:
+        assert login.message == "Could not complete sign-in."

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import uuid
@@ -10,10 +11,17 @@ from contextlib import closing
 from pathlib import Path
 
 from ..storage_verification import _reader, verify_wiki
-from . import app_trash, grants, job_events, protocols
+from . import (
+    app_trash,
+    grants,
+    history_restore,
+    job_events,
+    origins,
+    protocols,
+)
 from . import store as document_storage
 from .event_inbox import read_state
-from .store import WikiError, WikiStore, file_revision, stat_revision
+from .store import WikiError, WikiStore, file_revision, observation_stamp, stat_revision
 
 
 def _within(root: Path, name: str) -> Path:
@@ -23,8 +31,29 @@ def _within(root: Path, name: str) -> Path:
     return path
 
 
-def _stable(db: sqlite3.Connection, registration: dict, root: Path, state: Path, *, source: bool = False,
-            application_data: dict[str, Path] | None = None) -> None:
+def _verified_revision(path: Path, metrics: set[Path] | None, staging: Path | None) -> str:
+    try:
+        if staging is None:
+            return file_revision(path)
+        # Verify the physical spelling relative to the private directory,
+        # preserving the no-symlink checks on all names below it.
+        # The importer supplies a pinned /proc/self/fd directory alias.
+        fd = os.open(staging, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            return file_revision(path.relative_to(staging), dir_fd=fd)
+        finally:
+            os.close(fd)
+    except WikiError as error:
+        # Verification precedes the account copier's link checks. Diagnose
+        # using the source installation, without opening the redirect.
+        if metrics and path.resolve() in metrics:
+            raise ValueError("Account link targets instance metrics") from error
+        raise ValueError("Wiki file cannot be verified for account transfer") from error
+
+
+def _stable(db: sqlite3.Connection, registration: dict, root: Path, state: Path, *, staging: Path | None = None,
+            application_data: dict[str, Path] | None = None, metrics: set[Path] | None = None) -> None:
+    source = staging is None
     # Job payloads (including optional command_note) are verified on both sides
     # and copied verbatim. No task text is a local path to rebind.
     verify_wiki(db, registration)
@@ -43,7 +72,7 @@ def _stable(db: sqlite3.Connection, registration: dict, root: Path, state: Path,
                 or application_data is not None and application_data.get(app_id) != data):
             raise ValueError("Wiki trash is outside the registered application's data")
         try:
-            item = app_trash.snapshot(data / "trash" / root.parent.name, binding["trash_id"])
+            item = app_trash.snapshot(data / "trash" / root.parent.name, binding["trash_id"], staging=staging)
             app_trash.check_binding(binding, item)
         except (WikiError, KeyError, TypeError, ValueError) as error:
             raise ValueError("Wiki trash binding cannot be verified against application data") from error
@@ -67,7 +96,7 @@ def _stable(db: sqlite3.Connection, registration: dict, root: Path, state: Path,
                 continue
             current = stat_revision(path.stat())
         else:
-            current = file_revision(path)
+            current = _verified_revision(path, metrics, staging)
         if current != row[1]:
             raise ValueError("Wiki content requires source reconciliation before exporting")
     if source:
@@ -82,16 +111,52 @@ def _stable(db: sqlite3.Connection, registration: dict, root: Path, state: Path,
                 if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
                     raise ValueError("Wiki history contains an invalid blob identity")
                 blob = state / "blobs" / digest
-                if not blob.is_file() or file_revision(blob) != digest:
+                if not blob.is_file() or _verified_revision(blob, metrics, staging) != digest:
                     raise ValueError("Wiki history contains a missing or corrupted retained blob")
 
 
-def inspect_wiki(state: Path, *, application_data: dict[str, Path] | None = None) -> dict:
+def inspect_wiki(state: Path, *, application_data: dict[str, Path] | None = None, metrics: set[Path] | None = None) -> dict:
     """Read-only source admission; no recovery or key/ledger creation."""
     registration = protocols.read_registration(state)
     with _reader(state / "index.sqlite3") as db:
-        _stable(db, registration, Path(registration["root"]), state, source=True, application_data=application_data)
+        _stable(db, registration, Path(registration["root"]), state, application_data=application_data,
+                metrics=metrics)
     return registration
+
+
+def transfer_creation_identities(db: sqlite3.Connection, root: Path, *, exporting: bool) -> None:
+    """Carry the applied creation evidence needed for binding and dispatch.
+
+    Both writes are private. Export verifies the live source against its last
+    trusted observation in the backup. Import sees only the verified copy and
+    replaces that observation with the local one before publication.
+    """
+    candidates = db.execute("""SELECT p.change_id,p.document_id,p.path,p.output_revision,p.job_id,p.id
+        FROM wiki_path_reservations p
+        JOIN document_identities i ON i.id=p.document_id AND i.path=p.path
+        JOIN documents d ON d.id=i.id AND d.path=p.path AND d.revision=p.output_revision
+        WHERE p.state IN ('prepared','blocked') OR (p.state='bound' AND p.purpose='framework_material')""")
+    for change_id, doc_id, path, digest, job_id, reservation in candidates:
+        receipt = db.execute(history_restore.CREATION_RECEIPTS + """
+            AND c.id=? AND c.status='applied' AND r.doc_id=? AND r.path=? AND r.output_revision=?
+            AND r.job_id=? AND json_extract(r.details,'$.creation_reservation_id')=?""",
+            (change_id, doc_id, path, digest, job_id, reservation)).fetchone()
+        if receipt is None or (original := history_restore.decode_creation(receipt)) is None:
+            continue
+        state, identity = origins.current(db, doc_id)
+        local = list(observation_stamp(_within(root, path).stat(follow_symlinks=False)))
+        previous = history_restore.creation_stamp(receipt, original, identity)
+        if exporting:
+            # A same-byte replacement must not regain trust on a later transfer.
+            if previous != local:
+                if identity is not None:
+                    origins.put(db, doc_id, state)
+                continue
+        elif identity is None or previous is None:
+            continue
+        observation = {"change_id": change_id, "receipt_id": receipt["receipt_id"], "revision": digest,
+                       "original": original, "local": local}
+        origins.put(db, doc_id, state, local_creation=observation)
 
 
 def rebind_wiki(staging: Path, home: Path, source_home: Path, registration: dict, target_state: Path,
@@ -113,7 +178,7 @@ def rebind_wiki(staging: Path, home: Path, source_home: Path, registration: dict
     if marker.is_symlink() or (marker.exists() and marker.read_text().strip() != str(source_home / target_state.relative_to(home))):
         raise ValueError("Wiki vault belongs to another authoritative state")
     with _reader(state / "index.sqlite3") as db:
-        _stable(db, registration, root, state, application_data=application_data)
+        _stable(db, registration, root, state, staging=staging, application_data=application_data)
     restored = registration | {"root": str(home / root_relative), "registration_generation": uuid.uuid4().hex}
     with closing(sqlite3.connect(state / "index.sqlite3")) as db, db:
         db.row_factory = sqlite3.Row
@@ -135,6 +200,7 @@ def rebind_wiki(staging: Path, home: Path, source_home: Path, registration: dict
             db.executemany("UPDATE wiki_path_reservations SET path_key=? WHERE id=?", rebound)
             db.execute(grants.TRIGGERS["wiki_reservation_transition"])
         db.execute("UPDATE filesystem_state SET root=? WHERE singleton=1", (restored["root"],))
+        transfer_creation_identities(db, root, exporting=False)
         for identifier, path in db.execute("SELECT id,path FROM document_identities WHERE path IS NOT NULL").fetchall():
             target = _within(root, path)
             if target.is_file():

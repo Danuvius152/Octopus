@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass
+from functools import partial
 from math import isfinite
 
 from .. import monitor
 from ..config import settings
-from ..db.base import DatabaseBusy
+from ..db.base import DatabaseAdmissionExpired, DatabaseBusy
 from ..diagnostics import exception_diagnostic
 from ..fork_git import git_executions_pending
 from ..service_health import ServiceHealth
@@ -206,6 +207,33 @@ class OwnershipMixin(SessionManagerBase):
         owner = self._session_owners.get(id(session))
         if owner is not None:
             owner.seal()
+            # A failed writer keeps its execution for diagnosis. Removing
+            # the live session releases its slot without another _finish.
+            if owner.runtime.busy:
+                owner.manager._wake_turn_waiters(session)
+
+    def _forget_deleted_owners(self, session_id: str) -> None:
+        """Permanent deletion ends the need for archived writer and return proofs."""
+        def release(owner: SessionOwner) -> None:
+            key = id(owner.session)
+            if self._session_owners.get(key) is owner and owner.failed and not owner.drain_blockers():
+                del self._session_owners[key]
+
+        def after_handoff(owner: SessionOwner, _task: asyncio.Task[None]) -> None:
+            # A subscriber may have initiated this deletion. Never join it here.
+            if owner.cleanup is not None and not owner.cleanup.done():
+                owner.cleanup.add_done_callback(lambda _: release(owner))
+            else:
+                release(owner)
+
+        for owner in tuple(self._session_owners.values()):
+            if owner.session.id != session_id:
+                continue
+            if owner.cleanup is None:
+                # Registered after _owner_ended, including a failure while sealing.
+                owner.task.add_done_callback(partial(after_handoff, owner))
+            else:
+                after_handoff(owner, owner.task)
 
     async def _join_session_owner_commands(self, session: Session, *, timeout: float | None = _BACKEND_RETIRE_TIMEOUT) -> None:
         owner = self._session_owners.get(id(session))
@@ -231,7 +259,7 @@ class OwnershipMixin(SessionManagerBase):
             return None
         # Include the original task's callback handoff. No successor writer
         # or publisher join is needed to confirm these original resources.
-        await asyncio.gather(owner.task, return_exceptions=True)
+        await owner.wait_failure_handoff()
         if owner.resource_cleanup is None:
             raise RuntimeError("Original Session resource cleanup has not been registered")
         return owner.resource_cleanup
@@ -300,7 +328,7 @@ class OwnershipMixin(SessionManagerBase):
         try:
             try:
                 await owner.runtime.confirm_ended_terminal(ended_inputs)
-            except DatabaseBusy:
+            except (DatabaseBusy, DatabaseAdmissionExpired):
                 recover_terminal = True
             finally:
                 await asyncio.shield(owner.resource_cleanup)
@@ -309,7 +337,7 @@ class OwnershipMixin(SessionManagerBase):
                 if recover_terminal:
                     await owner.runtime.confirm_ended_terminal(ended_inputs, lock_timeout=5.0)
                 settled = await owner.runtime.settle_ended_inputs(ended_inputs, requeued)
-            except DatabaseBusy:
+            except (DatabaseBusy, DatabaseAdmissionExpired):
                 owner.runtime.finish_terminal_observation(ended_inputs)
                 settled = False
                 logger.warning("Original input settlement remains unconfirmed after lock contention session=%s", session.id)
@@ -317,8 +345,8 @@ class OwnershipMixin(SessionManagerBase):
                 try:
                     reconciled = await owner.runtime.reconcile_ended_queue(ended_inputs, requeued)
                     break
-                except DatabaseBusy:
-                    # A timed-out lock acquisition ran no SQL. Keep the same
+                except (DatabaseBusy, DatabaseAdmissionExpired):
+                    # Neither refusal ran domain SQL. Keep the same
                     # takeover responsible for both the read and its revision.
                     logger.warning("Original queue is awaiting storage session=%s", session.id)
                     await asyncio.sleep(.1)
@@ -333,27 +361,31 @@ class OwnershipMixin(SessionManagerBase):
         assert owner.state_cleanup is not None
         try:
             await asyncio.shield(owner.state_cleanup)
-            operation = owner.runtime._auto_archive_operation
-            if operation is not None:
-                await asyncio.shield(operation)
+            archive = owner.runtime._auto_archive_operation
+            if archive is not None:
+                try:
+                    await asyncio.shield(archive.operation)
+                except Exception as error:
+                    # The caller and original owner retain the refusal. It
+                    # carries no outstanding write for shutdown to confirm.
+                    if error is not archive.refusal or owner.task.cancelled() or owner.task.exception() is not error:
+                        raise
         finally:
             await owner.publisher.close()
 
-    async def close_session_owners(self) -> None:
+    async def close_session_owners(self, deadline: float | None = None) -> None:
         """Join original publishers after other producers have drained."""
         if any(owner.publisher.in_callback() for owner in self._session_owners.values()):
             raise RuntimeError("Owner publication drain must run outside its subscribers")
-        async with asyncio.timeout(_BACKEND_RETIRE_TIMEOUT):
+        if deadline is None:
+            deadline = asyncio.get_running_loop().time() + _BACKEND_RETIRE_TIMEOUT
+        async with asyncio.timeout_at(deadline):
             await self.join_mcp_question_calls()
             while True:
                 owners = tuple(self._session_owners.values())
                 for owner in owners:
                     if owner.failed:
-                        # Join the original task's callback handoff too: its
-                        # cleanup is registered by Manager, not by the owner.
-                        await asyncio.gather(owner.task, return_exceptions=True)
-                        if owner.cleanup is not None:
-                            await asyncio.shield(owner.cleanup)
+                        await owner.join_failed_cleanup()
                 if (tuple(self._session_owners.values()) != owners
                         or any(owner.failed and (owner.cleanup is None or not owner.cleanup.done())
                                for owner in owners)):

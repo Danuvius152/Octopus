@@ -124,6 +124,18 @@ function Table({ headings, children }: { headings: string[]; children: ReactNode
   </div>;
 }
 
+function connectorRows(rows: NonNullable<Health["connectors"]>) {
+  // Anonymous rows have no durable ID. Only identical readings need a tie-breaker.
+  const seen = new Map<string, number>();
+  return rows.map(row => {
+    if (row.installation !== null) return { row, key: "id:" + row.installation };
+    const reading = [row.last_seen, row.n, row.ok_n, row.success_pct, row.avg_ms, row.max_ms, row.legacy_failure_samples].join("/");
+    const index = seen.get(reading) ?? 0;
+    seen.set(reading, index + 1);
+    return { row, key: `unknown:${reading}:${index}` };
+  });
+}
+
 function Requests({ data }: { data: Health }) {
   if (data.status === "unavailable") return <p>Request history temporarily unavailable.</p>;
   const coverage = data.status === "partial" && <p className="text-xs text-gray-600">Coverage starts {time(data.available_from)}</p>;
@@ -260,7 +272,7 @@ function Dashboard({ onToggleSidebar, token, generation, period, setPeriod }: Pr
             {toggle("connectors", "Connector requests")}
             {open.includes("connectors") && (data.connectors?.length ?
               <Table headings={["Connector", "Requests", "Success rate", "Average", "Peak", "Last request", "Legacy failure samples"]}>
-                {data.connectors.map(row => <tr key={row.installation}>
+                {connectorRows(data.connectors).map(({ row, key }) => <tr key={key}>
                   <td>{row.installation ?? "Unknown"}</td><td>{row.n}</td><td>{pct(row.success_pct)}</td>
                   <td>{duration(row.avg_ms)}</td><td>{duration(row.max_ms)}</td><td>{time(row.last_seen)}</td><td>{row.legacy_failure_samples}</td>
                 </tr>)}

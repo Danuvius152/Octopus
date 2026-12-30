@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import uuid
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,21 @@ from tests.accounts import create_account
 
 def run_git(cwd: Path | str, *args: str) -> None:
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
+
+
+async def shared_writer(manager, row):
+    """Install a ready code rewind while keeping the original builder available to the test."""
+    parent = manager.get_session(row["session_id"])
+    sid = uuid.uuid4().hex[:12]
+    db = manager.db
+    await db.create_fork_session(
+        fork_id=sid, name="Shared writer", working_dir=parent.working_dir, created_at=parent.created_at,
+        parent_id=parent.id, backend=parent.backend, agent_id=parent.agent_id, user_id=parent.user_id,
+        credential_id=parent.credential_id, resume_id=None, fork_after_seq=-1, expected_app_id=row["id"], app_role="code",
+    )
+    await db.finish_rewind_fork(sid, require_current_directory=lambda: None)
+    await db.update_session_field(sid, archived=True)
+    return await manager.unarchive_session(sid, parent.user_id)
 
 
 @pytest.fixture

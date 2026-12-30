@@ -9,6 +9,7 @@ from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 
 from ..knowledge import RequestRef
+from .forks import published_session
 from .transaction import OptionalReadBudgetExceeded, Transaction
 
 _FIELD = "delegation_admissions"
@@ -363,7 +364,8 @@ async def read_delegation_admissions(
 async def _deletion_admissions(tx: Transaction, child: str) -> tuple[str, list[LiveDelegationAdmission]] | None:
     relation = await tx.fetch_one(
         "SELECT parent.id,parent.user_id FROM sessions child JOIN sessions parent ON parent.id=child.parent_session_id "
-        "WHERE child.id=? AND child.origin='delegation' AND child.fork_status IS NOT 'reverting' "
+        f"WHERE child.id=? AND child.origin='delegation' AND {published_session('child')} "
+        f"AND {published_session('parent')} "
         "AND child.user_id IS parent.user_id AND parent.backend='antigravity-cli'", (child,),
     )
     if relation is None:

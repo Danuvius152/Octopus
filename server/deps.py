@@ -29,6 +29,7 @@ from fastapi import Depends, HTTPException, Query, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from .application_resources import ApplicationDataRecord
+from .auth import verify_token
 from .credential_use import CredentialUse
 from .mcp_identity import McpScope, scope_is_authorized
 from .mcp_identity import verify as verify_mcp_scope
@@ -237,11 +238,17 @@ async def current_user_without_query_token(request: Request, manager: UserMgr, c
 CurrentUserNoQuery = Annotated[dict, Depends(current_user_without_query_token)]
 
 
-async def account_id(user: CurrentUser) -> str:
+async def header_account_id(user: CurrentUser, _: Annotated[str, Depends(verify_token)]) -> str:
+    """Resolve the account first, then require a valid Authorization header.
+
+    CurrentUser alone permits a query or cookie. The header guard alone also
+    accepts runtime scopes. Routes forwarding the bearer reuse this guard
+    through FastAPI's dependency cache.
+    """
     return user["id"]
 
 
-AccountId = Annotated[str | None, Depends(account_id)]
+HeaderAccountId = Annotated[str | None, Depends(header_account_id)]
 
 
 async def scope_user_id(

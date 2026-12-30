@@ -60,6 +60,9 @@ def test_account_transfer_keeps_metrics_local_and_refuses_aliases(installation, 
     with closing(sqlite3.connect(installation.db_path)) as db:
         user, = db.execute("SELECT id FROM users").fetchone()
     account = Path(installation.users_root) / user
+    legacy = account / "codex"
+    legacy.mkdir()
+    (legacy / "state").write_text("local only")
     (account / "keep.txt").write_text("ordinary")
     archive = tmp_path / "account.zip"
     metrics = Path(installation.metrics_db_path)
@@ -82,6 +85,8 @@ def test_account_transfer_keeps_metrics_local_and_refuses_aliases(installation, 
     export_account(installation, user, archive, home=home)
     restored = import_account(archive, home=tmp_path / "target")
     assert (Path(restored.users_root) / user / "keep.txt").read_text() == "ordinary"
+    assert not (Path(restored.users_root) / user / "codex").exists()
+    assert (legacy / "state").read_text() == "local only"
     assert not list((tmp_path / "target").rglob(metrics.name + "*"))
     assert metrics.read_bytes() == b"instance only"
 

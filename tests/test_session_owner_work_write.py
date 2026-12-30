@@ -54,6 +54,7 @@ async def test_claude_stdin_backpressure_publishes_output_before_the_original_st
     def argv(context):
         rendered, kwargs = native.build_turn_argv(context)
         assert rendered[rendered.index("--input-format") + 1] == "stream-json"
+        kwargs.pop("private_settings")  # This peer replaces all native command arguments.
         return [sys.executable, "-u", str(model), str(emit), str(read), str(finish), str(received)], kwargs
 
     # Retain Claude's real JSONL driver, parser and retirement contract.

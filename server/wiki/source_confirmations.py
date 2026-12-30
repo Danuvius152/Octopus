@@ -62,7 +62,7 @@ def _bound(db, doc_id, check):
 
 def validate(db, store, document, confirmation, versions):
     """Last check inside the receipt transaction, while History still owns the vault."""
-    from .store import WikiError, read_document_bytes, revision
+    from .store import WikiError
 
     head = db.execute("SELECT observation_id,pending_plan FROM source_binding_head WHERE source_doc=?",
                       (document["id"],)).fetchone()
@@ -77,6 +77,13 @@ def validate(db, store, document, confirmation, versions):
         # Advance the registered reader requirement atomically with the first
         # extraction-bound receipt. An old reader would silently ignore it.
         protocols.advance_registration(db, protocols.EXTRACTION_RECEIPTS)
+    validate_versions(db, store, versions)
+
+
+def validate_versions(db, store, versions):
+    """Confirm both the indexed identity and the live bytes at receipt commit."""
+    from .store import WikiError, read_regular_document, revision
+
     for identifier, version in versions.items():
         row = db.execute("""SELECT d.id,d.path,d.revision,d.quality,d.metadata,i.file_key FROM documents d
             JOIN document_identities i ON i.id=d.id AND i.path=d.path WHERE d.id=?""", (identifier,)).fetchone()
@@ -86,8 +93,8 @@ def validate(db, store, document, confirmation, versions):
             raise WikiError("Document text changed during confirmation", 409)
         try:
             path = store.path(row["path"])
-            raw = read_document_bytes(path)
-            current_key = store.file_key(path.stat())
+            raw, opened = read_regular_document(path, label=row["path"])
+            current_key = store.file_key(opened)
         except OSError as exc:
             raise WikiError("Document unavailable during confirmation", 409) from exc
         if current_key != row["file_key"] or revision(raw) != row["revision"]:

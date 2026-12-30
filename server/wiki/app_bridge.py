@@ -14,6 +14,7 @@ from starlette.datastructures import QueryParams
 
 from ..aio import complete_cleanup
 from ..app_proxy import own_response
+from ..http_body import read_body
 from . import app_trash, protocols, storage
 from .history import WikiHistory, atomic, history_text
 from .registry import registry
@@ -27,11 +28,18 @@ _stopping = False
 _ALL = object()
 _blocked_owners: set[str | None] = set()
 logger = logging.getLogger(__name__)
+MAX_RECEIPT_BYTES = 4 * 1024 * 1024
+
+
+def active_blockers() -> tuple[str, ...]:
+    if _pending or _preparations or _active:
+        return ("preparation, file effect or unconfirmed journal cleanup",)
+    return ()
 
 
 def drain_blockers() -> tuple[str, ...]:
-    if _pending or _preparations or _active:
-        return ("preparation, file effect or unconfirmed journal cleanup",)
+    if busy := active_blockers():
+        return busy
     if any(protocols.external_pending(state) for _owner, state in registry.states(include_blocked=True)):
         return ("unconfirmed external-change journal",)
     return ()
@@ -127,13 +135,15 @@ class AppMutation:
                 await self._publish_phase("rejected")
             elif response.is_success and (self.reason != "delete" or response.status_code != 200):
                 await self.confirm_dispatch()
-            await response.aread()
+            content = await read_body(response, MAX_RECEIPT_BYTES)
             await use.release_cleanup(close_response)
-            # aread decodes; validators for the compressed representation no
-            # longer describe these bytes. Ordinary proxy streams remain raw.
-            if response.headers.pop("content-encoding", None):
+            # Validators describe the original compressed representation.
+            headers = httpx.Headers(response.headers)
+            headers.pop("content-length", None)
+            if headers.pop("content-encoding", None):
                 for header in ("etag", "content-md5", "digest", "content-digest", "repr-digest"):
-                    response.headers.pop(header, None)
+                    headers.pop(header, None)
+            response = httpx.Response(response.status_code, headers=headers, content=content)
             endpoint = request.url.path.removeprefix("/api/")
             receipt = None
             if response.status_code == 202 or endpoint == "delete" and response.is_success:
@@ -174,7 +184,7 @@ class AppMutation:
                     with self.history.under_existing_lock(self.handle, self.lease):
                         self._update_intent(phase=phase)
 
-                await complete_cleanup(asyncio.to_thread(publish))
+                await registry.run_locked(publish)
 
     def _update_intent(self, **fields):
         self._require_journal()
@@ -196,14 +206,22 @@ class AppMutation:
     async def _finish_owned(self):
         if self.handle.closed:
             return
+
+        def retire():
+            try:
+                self._finish()
+            finally:
+                try:
+                    self.handle.close()
+                finally:
+                    if self.borrow is not None:
+                        self.borrow.__exit__(None, None, None)
+
         try:
-            await complete_cleanup(asyncio.to_thread(self._finish))
+            await registry.run_locked(retire)
         finally:
-            fcntl.flock(self.handle, fcntl.LOCK_UN)
-            self.handle.close()
-            if self.borrow is not None:
-                self.borrow.__exit__(None, None, None)
-            _active.discard(self)
+            if self.handle.closed:
+                _active.discard(self)
 
     async def abort(self, use):
         await use.abort()
@@ -220,9 +238,9 @@ class AppMutation:
         content = body.get("content")
         if isinstance(relative, str) and isinstance(content, str):
             require_document_bytes(content.encode(), relative)
-            path = self.history.store.path(relative)
 
             def record_conflict():
+                path = self.history.store.path(relative)
                 with self.history.under_existing_lock(self.handle, self.lease):
                     if self.before is not None:
                         self._require_journal()
@@ -243,7 +261,7 @@ class AppMutation:
                         "conflict",
                     )
 
-            await complete_cleanup(asyncio.to_thread(record_conflict))
+            await registry.run_locked(record_conflict)
 
     def _finish(self):
         with self.history.under_existing_lock(self.handle, self.lease):
@@ -284,7 +302,7 @@ class AppMutation:
                 else:
                     raise app_trash.conflict("terminal reply lacks an exact item or original document")
 
-        await complete_cleanup(asyncio.to_thread(remember))
+        await registry.run_locked(remember)
 
     def follow_job(self, client, base, job_id, use):
         async def wait():
@@ -296,9 +314,8 @@ class AppMutation:
                         response = await use.send(client, poll)
                         close_response = own_response(use, response)
                         try:
-                            await response.aread()
                             response.raise_for_status()
-                            payload = response.json()
+                            payload = json.loads(await read_body(response, MAX_RECEIPT_BYTES))
                         finally:
                             await use.release_cleanup(close_response)
                         if payload.get("id", job_id) != job_id:
@@ -379,42 +396,67 @@ async def _join_preparation(task):
     return await task
 
 
-async def _begin(app_row, method, endpoint, query, body=b""):
-    if method in {"GET", "HEAD", "OPTIONS"} or endpoint not in {
-        "save",
-        "upload",
-        "rename",
-        "delete",
-        "restore",
-        "git",
-    }:
-        return None
+def _bound_vault(app_row, query):
     user_id = app_row.get("user_id")
     state = registry.state(user_id)
     if not (state / "config.json").is_file():
+        if protocols.external_pending(state):
+            raise WikiError("Unconfirmed external change without a verifiable Wiki registration", 409)
         return None
     config = registry.config(user_id)
     if config.get("app_id") != app_row["id"]:
         return None
-    if _stopping or user_id in _blocked_owners:
-        raise WikiError("Wiki application writes are stopped during service transition", 503)
     # Sapphire's parse_qs drops blanks and selects the first remaining vault.
     # Missing/all-blank vaults are rejected downstream, without a default vault.
     vault = next((value for value in QueryParams(query).getlist("vault") if value), None)
     if vault is None:
         return None
-    # Sapphire can contain other vaults; this bridge covers only the registered root.
-    expected = Path(app_row["app_dir"] + ".data") / "vaults" / vault / "repo"
-    if expected.resolve() != Path(config["root"]).resolve():
+    if vault in {".", ".."} or any(char in vault for char in "/\\\0"):
+        raise WikiError("Invalid application vault name")
+    root = Path(config["root"])
+    try:
+        data = Path(app_row["app_dir"] + ".data").resolve()
+        expected = data / "vaults" / vault / "repo"
+        if expected.resolve() != expected:
+            raise WikiError("Application vault aliases are not allowed")
+        if expected != root:
+            # Only an independent vault may bypass interception.
+            if expected.is_relative_to(root) or root.is_relative_to(expected):
+                raise WikiError("Application vault does not match its registration")
+            return None
+        trash_root = root.parent.parent.parent / "trash" / root.parent.name
+        if trash_root.resolve() != trash_root:
+            raise WikiError("Application vault trash path is not trusted")
+    except (OSError, RuntimeError, ValueError) as error:
+        raise WikiError("Cannot verify application vault path") from error
+    return WikiHistory(registry.store(user_id)), config, trash_root
+
+
+async def _begin(app_row, method, endpoint, query, body=b""):
+    if method in {"GET", "HEAD", "OPTIONS"} or endpoint not in {
+        "save", "upload", "rename", "delete", "restore", "git",
+    }:
         return None
-    history = await complete_cleanup(asyncio.to_thread(lambda: WikiHistory(registry.store(user_id))))
+    user_id = app_row.get("user_id")
+    binding = await registry.run_sync(_bound_vault, app_row, query)
+    if binding is None:
+        return None
+    if _stopping or user_id in _blocked_owners:
+        raise WikiError("Wiki application writes are stopped during service transition", 503)
+    history, config, trash_root = binding
+    state = history.state
     borrow = history.store.borrow()
-    lease = borrow.__enter__()
+    lease = None
     handle = None
     mutation = None
     try:
-        try:
+        def open_lock():
+            nonlocal handle, lease
+            lease = borrow.__enter__()
             handle = storage.open_lock_file(state / "vault.lock")
+
+        try:
+            await registry.run_sync(open_lock)
         except OSError as exc:
             raise WikiError("Wiki vault lock unavailable; state retained", 503) from exc
         while True:
@@ -428,7 +470,7 @@ async def _begin(app_row, method, endpoint, query, body=b""):
             raise WikiError("Wiki application writes are stopped during service transition", 503)
 
         def prepare():
-            with history.under_existing_lock(handle, lease):
+            with history.under_existing_lock(handle, lease), registry.registered(user_id, history.store, config):
                 history.require_settled()
                 try:
                     payload = json.loads(body)
@@ -439,7 +481,6 @@ async def _begin(app_row, method, endpoint, query, body=b""):
                 paths = []
                 restored = None
                 restore_input = None
-                trash_root = Path(app_row["app_dir"] + ".data").resolve() / "trash" / str(vault)
                 trash_id = payload.get("id") if endpoint == "restore" else None
                 if endpoint == "git":
                     paths = None if payload.get("action") in {"pull", "sync"} else []
@@ -491,7 +532,7 @@ async def _begin(app_row, method, endpoint, query, body=b""):
         # before releasing its lock, including its final journal rename.
         async def take_ownership():
             nonlocal mutation
-            before, payload = await asyncio.to_thread(prepare)
+            before, payload = await registry.run_locked(prepare)
             mutation = AppMutation(
                 history, handle, before, journal, f"app:{app_row['id']}", endpoint, payload, borrow, lease, user_id
             )
@@ -506,7 +547,13 @@ async def _begin(app_row, method, endpoint, query, body=b""):
     except BaseException:
         if mutation is not None:
             raise  # The mutation already released its lock and borrow.
-        if handle is not None:
-            handle.close()
-        borrow.__exit__(None, None, None)
+        if lease is not None:
+            def release():
+                try:
+                    if handle is not None:
+                        handle.close()
+                finally:
+                    borrow.__exit__(None, None, None)
+
+            await registry.run_locked(release)
         raise

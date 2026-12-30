@@ -268,7 +268,7 @@ async def test_archive_restore_preserves_concurrent_application_worktree_release
         shutil.rmtree(row["app_dir"])
         deleted, histories = await db.delete_application(row["id"], release_rewind_worktree=True)
         assert deleted
-        assert "rewind_worktree_id" not in json.loads(histories[rewind.id])
+        assert rewind.id in histories
 
     async def overlap_restore_and_cleanup(*args, **kwargs):
         if cleanup_commits == "before-restore":
@@ -285,7 +285,7 @@ async def test_archive_restore_preserves_concurrent_application_worktree_release
             await mgr.unarchive_session(rewind.id, rewind.user_id)
     [archived] = await db.load_archived_sessions(session_id=rewind.id)
     metadata = json.loads(archived["fork_metadata"])
-    assert "rewind_worktree_id" not in metadata
+    assert archived["rewind_binding"] is None
     assert "rewind_restore_pending" not in metadata
     assert mgr.get_session(rewind.id) is None
     assert (await mgr.unarchive_session(rewind.id, rewind.user_id)).id == rewind.id
@@ -342,7 +342,7 @@ async def test_archive_restore_confirms_live_session_when_application_releases_s
         restored = await restoring
     [persisted] = await db.load_sessions(session_id=rewind.id, include_archived=True)
     assert not persisted["archived"] and mgr.get_session(rewind.id) is restored
-    assert "rewind_worktree_id" not in json.loads(persisted["fork_metadata"])
+    assert persisted["rewind_binding"] is None and restored.rewind_binding is None
     assert restored.fork_metadata == persisted["fork_metadata"]
     assert len(events) == 1 and events[0]["session"]["configuration_version"] == persisted["configuration_version"]
     assert events[0]["session"]["archived"] is False
@@ -384,7 +384,7 @@ async def test_application_cleanup_settles_rewind_restore_deferred_at_startup(
     [stored] = await db.load_sessions(session_id=rewind.id, include_archived=True)
     metadata = json.loads(stored["fork_metadata"])
     assert "rewind_restore_pending" not in metadata
-    assert ("rewind_worktree_id" in metadata) is keep_files
+    assert (stored["rewind_binding"] is not None) is keep_files
     if keep_files and move_directory:
         assert stored["archived"] and restarted.get_session(rewind.id) is None
         moved.rename(code)
@@ -401,7 +401,7 @@ async def test_deleted_application_rewind_can_resume_after_restart(am, db, mgr, 
     await models.emit(mgr, {"type": "result", "session_id": parent_id})
     rewind = await mgr.fork_session(parent_id, 0)
     code = Path(row["app_dir"])
-    assert "rewind_worktree_id" in json.loads(rewind.fork_metadata)
+    assert rewind.rewind_binding is not None
     if scenario == "retry":
         await mgr.archive_session(rewind.id, replace=False)
         rewind = await mgr.unarchive_session(rewind.id, rewind.user_id)
@@ -425,7 +425,7 @@ async def test_deleted_application_rewind_can_resume_after_restart(am, db, mgr, 
     else:
         await am.delete_application(row["id"])
         assert not code.exists()
-        assert "rewind_worktree_id" not in json.loads(rewind.fork_metadata)
+        assert rewind.rewind_binding is None
 
     await mgr.close_session_owners()
     restarted = SessionManager()
@@ -484,7 +484,7 @@ async def test_deleted_application_rewind_can_resume_after_restart(am, db, mgr, 
     assert not restarted.get_session(rewind.id).fork_needs_replay
 
 
-@pytest.mark.parametrize("action", ["archive", "delete"])
+@pytest.mark.parametrize("action", ["archive", "delete", "archive_agent"])
 @pytest.mark.parametrize("history", ["builder", "rewind"])
 async def test_build_history_retires_its_background_writers_before_losing_link(
     am, db, mgr, sent, models, monkeypatch, tmp_path, action, history,
@@ -515,6 +515,8 @@ async def test_build_history_retires_its_background_writers_before_losing_link(
     try:
         if action == "archive":
             await mgr.archive_session(session_id, replace=False)
+        elif action == "archive_agent":
+            await mgr.archive_agent(row["agent_id"])
         else:
             await mgr.delete_session(session_id)
         assert own.id not in background._running
@@ -661,6 +663,18 @@ async def test_delegated_rewind_keeps_app_writers_but_a_full_copy_is_independent
     assert await am.queue_app_id(shared) == (None if data_chat else row["id"])
     assert await am.resolve_writable_app_id(shared) == (None if data_chat else row["id"])
     if not data_chat:
+        # A new data alias cannot turn a delegated builder's rewind into a chat.
+        alias = Path(row["app_dir"]).with_name("alias")
+        alias.mkdir()
+        Path(str(alias) + ".data").symlink_to(shared.working_dir)
+        async with db.transaction(write=True) as tx:
+            await tx.execute("UPDATE applications SET app_dir=? WHERE id=?", (str(alias), row["id"]))
+        assert await am.resolve_writable_app_id(shared) == row["id"]
+        await db.append_message(session_id=shared.id, seq=0, role="user", type="text", content="Rewind again")
+        shared.restore_message_state(1, 1, 0)
+        with pytest.raises(ForkError) as rejected:
+            await mgr.fork_session(shared.id, 0, revert_files=True)
+        assert rejected.value.reason == "application_busy"
         holder = am.try_claim_write_turn(row["id"], builder, "current", "work")
         assert holder is not None
         try:
@@ -668,13 +682,15 @@ async def test_delegated_rewind_keeps_app_writers_but_a_full_copy_is_independent
         finally:
             await am.release_write_holder(holder)
 
-    for fork in (shared, copy):
-        await db.update_session_field(fork.id, fork_status="reverting", fork_metadata="{}")
+    async with db.transaction() as tx:
+        await tx.execute("UPDATE sessions SET fork_status='reverting',fork_metadata='{}' WHERE id IN (?,?)",
+                         (shared.id, copy.id))
     ids, _, _ = await db.application_writer_facts(row["id"])
     assert shared.id in ids and copy.id not in ids
     assert set(ids) == set(await db.application_session_ids(row["id"]))
     assert await fork_git.application_git_pending(db, row["id"], ids)
-    await db.update_session_field(shared.id, fork_status="ready")
+    async with db.transaction() as tx:
+        await tx.execute("UPDATE sessions SET fork_status='ready' WHERE id=?", (shared.id,))
     assert not await fork_git.application_git_pending(db, row["id"], ids)
 
 
@@ -1103,13 +1119,17 @@ async def test_build_commit_failure_exits_and_cold_read_keeps_original_result(tm
         await asyncio.wait_for(output, 5)
 
 
-def application_model(manager, monkeypatch, *, entrypoint_exists, starts_path=None):
+def application_model(manager, monkeypatch, *, entrypoint_exists, starts_path=None, fail_on=None):
     from server.harness import HarnessEvent
 
     entered, release = asyncio.Event(), asyncio.Event()
     starts = []
 
     class Run(FakeRunBase):
+        def __init__(self):
+            super().__init__()
+            self.started = asyncio.Event()
+
         async def _start(self, prompt, working_dir, resume_id=None, credential=None):
             starts.append(prompt)
             if starts_path is not None:
@@ -1117,11 +1137,16 @@ def application_model(manager, monkeypatch, *, entrypoint_exists, starts_path=No
                     stream.write(json.dumps(prompt) + "\n")
             if entrypoint_exists:
                 Path(working_dir, "index.html").write_text("<h1>Verified application</h1>")
+            self.started.set()
             entered.set()
 
         async def _stream(self):
+            await self.started.wait()
             await release.wait()
-            yield HarnessEvent(type="result", is_error=False)
+            if len(starts) == fail_on:
+                yield HarnessEvent(type="result", is_error=True, content="Build failed validation")
+            else:
+                yield HarnessEvent(type="result", is_error=False)
 
         async def _stop_process(self):
             release.set()
@@ -1131,6 +1156,141 @@ def application_model(manager, monkeypatch, *, entrypoint_exists, starts_path=No
 
     monkeypatch.setattr(manager, "_make_run", model_run_factory(lambda *args, **kwargs: Run()))
     return entered, release, starts
+
+
+async def _paused_build_pair(am, db, mgr, monkeypatch, *, fail_b=False, entrypoint=True):
+    _, release, starts = application_model(mgr, monkeypatch, entrypoint_exists=entrypoint, fail_on=2 if fail_b else None)
+    projected = asyncio.Queue()
+
+    async def observe(sid, result):
+        await am._on_completion(sid, result)
+        projected.put_nowait(result)
+
+    mgr.on_request_complete(am.BROADCAST_KEY, observe)
+    release.set()
+    async with asyncio.timeout(6):
+        row = await _create_app(am, db)
+        app_id, sid = row["id"], row["session_id"]
+        await projected.get()
+        previous = (await am.get_application(app_id))["last_built_at"]
+        await mgr.interrupt(sid)
+        queued = await am.request_build(app_id, "queued A")
+        assert mgr.dispatch_snapshot(sid)["paused"]
+        b = await mgr.start_message(sid, "priority B", source="human")
+        result = await projected.get()
+        assert result.request_id == b.request_id
+        assert result.outcome.status == ("failed" if fail_b else "success")
+        assert (await am.get_application(app_id))["status"] == "building"
+        return row, previous, projected, starts, queued["latest_build"]["request_id"], b.request_id
+
+
+@pytest.mark.parametrize(("fail_b", "entrypoint"), [(False, True), (True, True), (False, False)])
+async def test_last_queued_exit_projects_latest_admitted_build(am, db, mgr, monkeypatch, fail_b, entrypoint):
+    row, previous, projected, starts, a, b = await _paused_build_pair(
+        am, db, mgr, monkeypatch, fail_b=fail_b, entrypoint=entrypoint,
+    )
+    app_id, sid = row["id"], row["session_id"]
+    async with asyncio.timeout(6):
+        await mgr.resume_dispatch(sid)
+        assert (await projected.get()).request_id == a
+        assert "priority B" in starts[1] and "queued A" in starts[2]
+        final = await am.get_application(app_id, include_latest_build=True)
+        assert final["status"] == ("ready" if entrypoint else "failed")
+        assert final["latest_build"]["request_id"] == b
+        assert final["latest_build"]["state"] == ("failed" if fail_b else "succeeded")
+        assert final["last_built_at"] > previous
+
+
+async def test_older_completion_cannot_supply_a_missing_latest_terminal(am, db, mgr, models, sent):
+    row = await _create_app(am, db)
+    sid = row["session_id"]
+    Path(row["app_dir"], "index.html").write_text("Available")
+    await db.admit_client_submission(sid, "newer", "newer-digest", "request-b",
+        payload={"operation": {"kind": "message", "content": "B", "attachment_ids": []}},
+        receipt={"accepted": True, "disposition": "accepted"})
+    assert await db.claim_client_submission(sid, "request-b", "request-b", "controlled-model")
+    await db.complete_client_submission(sid, "request-b", owner="request-b", state="unknown", reason="unavailable")
+    await models.emit(mgr, {"type": "result", "session_id": sid})
+    final = await am.get_application(row["id"], include_latest_build=True)
+    assert final["status"] == "ready" and final["last_built_at"] is None
+    assert final["latest_build"]["request_id"] == "request-b"
+    assert final["latest_build"]["state"] == "unconfirmed"
+
+
+@pytest.mark.parametrize("race", ["newer", "rebind", "deletion", "blocked", "latest_writer", "rewind", "retired"])
+async def test_reverse_build_rechecks_eligibility_at_commit(am, db, mgr, monkeypatch, race):
+    from server.bg_tasks import bg_task_manager
+
+    row, previous, projected, _, a, b = await _paused_build_pair(am, db, mgr, monkeypatch)
+    app_id, sid = row["id"], row["session_id"]
+    project = db.project_application_terminal
+    first_attempt = asyncio.Event()
+    holder = None
+
+    async def change_after_entry_check(*args, **kwargs):
+        nonlocal holder
+        if first_attempt.is_set():
+            return await project(*args, **kwargs)
+        if race == "newer":
+            await db.admit_client_submission(sid, "newer", "newer-digest", "request-c",
+                payload={"operation": {"kind": "message", "content": "C", "attachment_ids": []}},
+                receipt={"accepted": True, "disposition": "accepted"})
+        elif race == "rebind":
+            replacement = await mgr.create_session(
+                agent_id=row["agent_id"], working_dir=row["app_dir"], origin="application", app_id=app_id,
+            )
+            await db.update_application(app_id, session_id=replacement.id)
+        elif race == "deletion":
+            await db.set_application_deletion(app_id, {"phase": "retiring", "keep_files": True})
+        elif race == "blocked":
+            db.blocked_app_writers.add(app_id)
+        elif race in {"rewind", "retired"}:
+            holder = await am.acquire_rewind_write_lease(app_id, row["app_dir"], mgr.get_session(sid))
+            Path(row["app_dir"], "index.html").unlink()
+            if race == "retired":
+                await am.release_write_holder(holder)
+        else:
+            holder = am.try_claim_write_turn(app_id, mgr.get_session(sid), b, None)
+            assert holder is not None
+            # B's execution holder can retire before its child writer.
+            await am.prepare_write_lease(holder)
+            monkeypatch.setattr(bg_task_manager, "_db", db)
+            child = SimpleNamespace(work_id=None, caller=holder.lease.caller, writer_retired=False)
+            monkeypatch.setitem(bg_task_manager._starting, "child-b", child)
+            await am.release_write_holder(holder)
+            assert not holder.lease.released.is_set()
+        try:
+            return await project(*args, **kwargs)
+        finally:
+            first_attempt.set()
+
+    monkeypatch.setattr(db, "project_application_terminal", change_after_entry_check)
+    async with asyncio.timeout(6):
+        try:
+            await mgr.resume_dispatch(sid)
+            await first_attempt.wait()
+            current = await am.get_application(app_id, include_latest_build=True)
+            if race == "retired":
+                assert current["status"] != "ready"
+            else:
+                assert current["status"] == "building"
+                assert current["last_built_at"] == previous
+            if race == "newer":
+                assert current["latest_build"]["request_id"] == "request-c"
+            if race == "rebind":
+                assert current["session_id"] and current["session_id"] != sid
+        finally:
+            if race == "latest_writer":
+                bg_task_manager._starting.pop("child-b", None)
+                bg_task_manager._notify_work_retired(None)
+            await am.release_write_holder(holder)
+        assert (await projected.get()).request_id == a
+        if race == "latest_writer":
+            assert (await am.get_application(app_id))["status"] == "ready"
+        if race in {"rewind", "retired"}:
+            final = await am.get_application(app_id, include_latest_build=True)
+            assert final["status"] == "failed" and final["last_built_at"] > previous
+            assert final["latest_build"]["request_id"] == b
 
 
 async def test_failed_builder_retires_before_reopening_and_restored_session_can_build(am, db, mgr, monkeypatch):
@@ -1428,7 +1588,9 @@ async def test_draining_chat_releases_only_the_application_observers_waiting_for
             await holder
 
 
-@pytest.mark.parametrize("stage", ["before_discovery", "waiting_for_storage", "before_projection", "slow_sql", "sqlite_begin"])
+@pytest.mark.parametrize("stage", [
+    "before_discovery", "waiting_for_storage", "before_projection", "slow_sql", "sqlite_begin", "late_begin",
+])
 async def test_shutdown_preserves_a_committed_build_before_observer_acquires_storage(
     am, db, mgr, sent, models, monkeypatch, tmp_path, stage,
 ):
@@ -1452,7 +1614,7 @@ async def test_shutdown_preserves_a_committed_build_before_observer_acquires_sto
                 holder = asyncio.create_task(hold_storage())
                 await locked.wait()
             waiting.set()
-            if stage in {"before_discovery", "slow_sql", "sqlite_begin"}:
+            if stage in {"before_discovery", "slow_sql", "sqlite_begin", "late_begin"}:
                 await release.wait()
         return await discover(session_id, **options)
 
@@ -1522,6 +1684,23 @@ async def test_shutdown_preserves_a_committed_build_before_observer_acquires_sto
                     pass
                 async with db.conn.execute("DETACH DATABASE contended"):
                     pass
+        if stage == "late_begin":
+            from server.db.base import DatabaseAdmissionExpired
+
+            execute = db.conn.execute
+
+            async def delayed_begin(sql, parameters=()):
+                cursor = await execute(sql, parameters)
+                if sql == "BEGIN IMMEDIATE":
+                    await asyncio.sleep(.15)
+                return cursor
+
+            with monkeypatch.context() as delay:
+                delay.setattr(db.conn, "execute", delayed_begin)
+                with pytest.raises(DatabaseAdmissionExpired):
+                    await am.confirm_shutdown_projections(lock_timeout=.1)
+            assert await db.get_committed_terminal(session_id, root.request_id) == terminal
+            assert (await db.get_application(row["id"]))["status"] == "building"
         if stage == "slow_sql":
             execute = db.conn.execute
             reads = []
@@ -1645,6 +1824,63 @@ async def test_completion_and_new_input_are_ordered_by_the_store(am, db, mgr, mo
         proceed.set()
         await mgr.interrupt(row["session_id"])
         mgr.remove_broadcast("ordered-app-projection")
+
+
+async def test_app_retirement_releases_only_the_original_writer_during_terminal_publication(am, db, mgr, monkeypatch):
+    entered, finish, _ = application_model(mgr, monkeypatch, entrypoint_exists=True)
+    row = await _create_app(am, db)
+    sid = row["session_id"]
+    await asyncio.wait_for(entered.wait(), 3)
+    session = mgr.get_session(sid)
+    execution = mgr._session_owners[id(session)].runtime.current
+    holder = execution.app_write_holder
+    assert holder is not None
+    releases = []
+    release = am.release_write_holder
+    publishing, deliver = asyncio.Event(), asyncio.Event()
+    releasing, finish_release = asyncio.Event(), asyncio.Event()
+
+    async def observe_release(original):
+        releases.append(original)
+        await release(original)
+        releasing.set()
+        await finish_release.wait()
+
+    async def subscriber(event):
+        if event.get("terminal") and event.get("session_id") == sid:
+            publishing.set()
+            await deliver.wait()
+
+    monkeypatch.setattr(am, "release_write_holder", observe_release)
+    mgr.on_broadcast("terminal-writer", subscriber)
+    successor = None
+    retirement = None
+    try:
+        finish.set()
+        await asyncio.wait_for(publishing.wait(), 3)
+        retirement = asyncio.create_task(mgr.retire_application_writers([sid]))
+        await asyncio.wait_for(releasing.wait(), 3)
+        assert holder.released and execution.app_write_holder is None
+        assert not execution.completed.done()
+        successor = am.try_claim_write_turn(row["id"], session, "successor", None)
+        assert successor is not None
+        deliver.set()
+        async with asyncio.timeout(3):
+            while execution.phase != "finishing":
+                await asyncio.sleep(.01)
+        assert not execution.completed.done() and not retirement.done()
+        finish_release.set()
+        await asyncio.wait_for(retirement, 3)
+        await asyncio.wait_for(asyncio.shield(execution.completed), 3)
+        assert releases == [holder] and not successor.released
+        assert am.try_claim_write_turn(row["id"], session, "other", None) is None
+    finally:
+        deliver.set()
+        finish_release.set()
+        if retirement is not None:
+            await asyncio.gather(retirement, return_exceptions=True)
+        mgr.remove_broadcast("terminal-writer")
+        await release(successor)
 
 
 async def test_waiting_application_subscriber_finishes_on_current_building(am, db, mgr, monkeypatch):
@@ -3364,6 +3600,38 @@ async def test_api_archive_snapshot_and_followup_notice_stay_ordered(client, nex
     finally:
         session_manager.remove_broadcast("archive-followup")
         session_manager.remove_broadcast("archive-followup-observer")
+
+
+async def test_application_list_reads_entry_icon_and_start_script_off_loop(client, db, monkeypatch):
+    import threading
+
+    from server import app_backends, applications
+
+    row = await _api_create(client)
+    uri = "data:image/png;base64,AAAA"
+    (Path(row["app_dir"]) / "index.html").write_text(f'<link rel="icon" href="{uri}">')
+    await db.update_application(row["id"], status="ready", icon_src=uri)
+    loop_thread = threading.get_ident()
+    reads = {}
+
+    def watch(module, name):
+        read = getattr(module, name)
+
+        def checked(*args, **kwargs):
+            reads[name] = threading.get_ident()
+            return read(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, checked)
+
+    watch(applications, "entry_available")
+    watch(applications, "entry_icon_src")
+    watch(app_backends, "backend_script")
+    response = await client.get("/api/applications")
+    assert response.status_code == 200
+    item, = response.json()
+    assert (item["status"], item["icon_src"], item["backend"]["state"]) == ("ready", uri, "absent")
+    assert set(reads) == {"entry_available", "entry_icon_src", "backend_script"}
+    assert loop_thread not in reads.values()
 
 
 async def test_management_read_never_waits_for_a_fifo_substituted_for_an_inline_icon_page(client, db, monkeypatch):

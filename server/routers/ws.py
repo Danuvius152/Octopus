@@ -125,6 +125,12 @@ async def websocket_endpoint(session_manager: SessionMgr, ws: WebSocket, token: 
                 continue
 
             msg_type = data.get("type")
+            if msg_type == "ping":
+                probe_id = data.get("probe_id")
+                if type(probe_id) is int and 0 < probe_id < 2**53:
+                    delivery.pong(probe_id)
+                continue
+
             if msg_type == "send_message":
                 delivery.offer(await _message_submission(session_manager, data, user_id), session_scoped=False)
                 continue
@@ -143,8 +149,10 @@ async def websocket_endpoint(session_manager: SessionMgr, ws: WebSocket, token: 
 
             if msg_type == "resume_dispatch":
                 session_id = data.get("session_id")
-                session = session_manager.get_session(session_id) if session_id else None
-                if session is not None and session.user_id == user_id and isinstance(session_id, str):
+                if not isinstance(session_id, str) or not session_id.strip():
+                    continue
+                session = session_manager.get_session(session_id)
+                if session is not None and session.user_id == user_id:
                     try:
                         await session_manager.resume_dispatch(session_id)
                     except QuotaExceeded as exc:

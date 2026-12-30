@@ -173,6 +173,23 @@ async def test_message_history_keeps_unique_sequences_and_both_range_directions(
         await database.close()
 
 
+@pytest.mark.parametrize("entry", ["profile", "metrics"])
+def test_offline_path_checks_reject_another_format_before_querying_business_tables(tmp_path, entry):
+    from server.db.schema import UnsupportedMainStorage
+    from server.monitor.files import installed_metrics_path
+    from server.service_installation import read_service_profile
+
+    config, _ = installation_settings(tmp_path)
+    with closing(sqlite3.connect(config.db_path)) as db, db:
+        db.execute("PRAGMA user_version=999")
+        db.execute("CREATE TABLE users (foreign_name TEXT)")
+        db.execute("INSERT INTO users VALUES ('retained')")
+    original = Path(config.db_path).read_bytes()
+    with pytest.raises(UnsupportedMainStorage, match="current storage format"):
+        (read_service_profile if entry == "profile" else installed_metrics_path)(config)
+    assert Path(config.db_path).read_bytes() == original
+
+
 @pytest.mark.parametrize("entry", ["database", "service"])
 @pytest.mark.parametrize("damage", ["future_version", "future_version_wal", "previous_version", "unmarked"])
 async def test_unsupported_format_is_refused_without_writes(tmp_path, monkeypatch, entry, damage):
@@ -210,7 +227,8 @@ os._exit(0)
         assert path.read_bytes() == main_bytes
     elif damage != "unmarked":
         with closing(sqlite3.connect(path)) as writer:
-            writer.execute(f"PRAGMA user_version={999 if damage == 'future_version' else 18}")
+            version = 999 if damage == "future_version" else CURRENT_VERSION - 1
+            writer.execute(f"PRAGMA user_version={version}")
             writer.commit()
     original = path.read_bytes()
     wal = Path(str(path) + "-wal")

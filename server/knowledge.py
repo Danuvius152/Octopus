@@ -115,10 +115,7 @@ def for_entry(session, prompt: str, *, request_id: str, selected: str | None = N
     """Capture current registration and host assignment before admission yields."""
     from .wiki.tasks import tasks
 
-    assignment = tasks.assignments.get(session.id)
-    worker = bool(assignment and assignment.get("assigned_request_id") in {None, request_id})
-    requested = _requested_mode(prompt, selected)
-    mode = tasks.mode_for(session, requested, request_id=request_id)
+    mode, worker = tasks.entry_policy(session, _requested_mode(prompt, selected), request_id=request_id)
     context = for_account(session_id=session.id, request_id=request_id, user_id=session.user_id,
                           prompt=prompt, selected=mode, worker=worker)
     if mode is None:
@@ -139,6 +136,19 @@ def for_account(*, session_id: str, request_id: str, user_id: str | None,
         registration = None
     return admit(session_id=session_id, request_id=request_id, user_id=user_id, prompt=prompt,
                  selected=selected, worker=worker, registration=registration)
+
+
+async def capture_entry(session, scope: McpScope | None, *, prompt: str, selected: str | None = None) -> AdmittedRequest:
+    """Only an independent account entry needs a fresh registration read."""
+    if scope is not None:
+        return capture(session, scope, prompt=prompt, selected=selected)
+    from types import SimpleNamespace
+
+    from .wiki.registry import registry
+
+    original = SimpleNamespace(id=session.id, user_id=session.user_id,
+                               _next_message_seq=getattr(session, "_next_message_seq", None))
+    return await registry.run_sync(capture, original, None, prompt=prompt, selected=selected)
 
 
 def capture(session, scope: McpScope | None, *, prompt: str, selected: str | None = None) -> AdmittedRequest:

@@ -9,18 +9,87 @@ authenticated `request` tool scoped to the connector's API base.
 
 from __future__ import annotations
 
+import json
 import time
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlencode
 
 import httpx
 
 from ..oauth_providers import OAuthTokenSet
+from ..transport_logging import suppress_http_client_logs
 from .base import ConnectorBase
-from .errors import refresh_body
+from .errors import ConnectorRefreshError, ConnectorTokenError, token_failure_kind
 from .registry import get_connector as _get_builtin
 
 _TIMEOUT = 15.0
+_OAUTH_ERRORS = {
+    "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type",
+    "invalid_scope", "access_denied", "server_error", "temporarily_unavailable",
+}
+
+
+def _invalid_response() -> ConnectorTokenError:
+    return ConnectorTokenError("Invalid OAuth token response", kind="unknown", code="invalid_response")
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # Last-key-wins could turn conflicting errors into a permanent grant rejection.
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate OAuth response field")
+    return fields
+
+
+def _token_body(response: httpx.Response, *, refreshing: bool) -> dict[str, Any]:
+    def reject_constant(_: str) -> None:
+        raise ValueError("Invalid JSON constant in OAuth response")
+
+    status = response.status_code
+    try:
+        # Decoding bytes inside json.loads would accept UTF-8 encoded surrogates.
+        body = json.loads(response.content.decode("utf-8-sig"), object_pairs_hook=_unique_fields,
+                          parse_constant=reject_constant)
+    except (ValueError, RecursionError):
+        body = None
+    if not isinstance(body, dict):
+        body = {}
+    success = status == 200 if refreshing else response.is_success
+    if success and "error" not in body:
+        return body
+
+    # Only an unambiguous refusal can invalidate the stored grant. Temporary
+    # HTTP failures take precedence even when the body is contradictory.
+    if status != 429 and status < 500 and ("access_token" in body or "refresh_token" in body):
+        raise _invalid_response()
+    error = body.get("error")
+    if success and (not isinstance(error, str) or not error.strip()):
+        raise _invalid_response()
+    code = error if isinstance(error, str) and error in _OAUTH_ERRORS else None
+    if refreshing:
+        raise ConnectorRefreshError(status, code or "refresh_failed")
+    code = code or "exchange_failed"
+    raise ConnectorTokenError(
+        f"Token exchange HTTP {status} ({code})", kind=token_failure_kind(status, code, refreshing=False), code=code,
+    )
+
+
+def _expires_at(value: object) -> float:
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        try:
+            value = int(value)
+        except ValueError:
+            raise _invalid_response() from None
+    if type(value) is not int or value <= 0:
+        raise _invalid_response()
+    try:
+        epoch = time.time() + value
+        # Installation and refresh both persist the UTC representation.
+        datetime.fromtimestamp(epoch, tz=UTC)
+    except (ValueError, OverflowError, OSError):
+        raise _invalid_response() from None
+    return epoch
 
 
 class GenericOAuthProvider:
@@ -82,46 +151,49 @@ class GenericOAuthProvider:
         }
         if code_verifier:
             data["code_verifier"] = code_verifier
-        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-            resp = await client.post(
-                self.token_url, data=data, headers={"Accept": "application/json"}
-            )
-        resp.raise_for_status()
-        body = resp.json()
-        if "error" in body:
-            raise RuntimeError(body.get("error_description") or body["error"])
-        return self._parse(body)
+        return await self._request_tokens(data)
 
     async def refresh(
         self, *, client_id: str, client_secret: str, refresh_token: str
     ) -> OAuthTokenSet:
-        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-            resp = await client.post(
-                self.token_url,
-                data={
-                    "client_id": client_id,
-                    "client_secret": client_secret,
-                    "refresh_token": refresh_token,
-                    "grant_type": "refresh_token",
-                },
-                headers={"Accept": "application/json"},
-            )
-        ts = self._parse(refresh_body(resp))
-        if ts.refresh_token is None:
-            ts.refresh_token = refresh_token
-        return ts
+        return await self._request_tokens({
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token",
+        })
 
-    @staticmethod
-    def _parse(body: dict) -> OAuthTokenSet:
-        scope = body.get("scope") or ""
-        scopes = scope.replace(",", " ").split()
-        expires_in = body.get("expires_in")
+    async def _request_tokens(self, data: dict[str, str]) -> OAuthTokenSet:
+        try:
+            with suppress_http_client_logs():
+                async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+                    response = await client.post(self.token_url, data=data, headers={"Accept": "application/json"})
+        except httpx.HTTPError:
+            # Protocol errors can quote untrusted response headers in the traceback.
+            raise ConnectorTokenError("Token request transport failed", kind="temporary", code="transport") from None
+        body = _token_body(response, refreshing=data["grant_type"] == "refresh_token")
+
+        # The resource client always builds an ASCII Bearer header. Refresh
+        # tokens, in contrast, are opaque values sent in a UTF-8 form.
+        access = body.get("access_token")
+        token_type = body.get("token_type", "Bearer")
+        refresh = body.get("refresh_token", data.get("refresh_token"))
+        scope = body.get("scope", "")
+        if (not isinstance(access, str) or not access or not access.isascii()
+                or not access.isprintable() or " " in access
+                or not isinstance(token_type, str) or token_type.lower() != "bearer"
+                or not isinstance(scope, str) or not scope.isprintable()):
+            raise _invalid_response()
+        if "refresh_token" in body and (
+            not isinstance(refresh, str) or not refresh.strip() or not refresh.isprintable()
+        ):
+            raise _invalid_response()
         return OAuthTokenSet(
-            access_token=body["access_token"],
-            refresh_token=body.get("refresh_token"),
-            expires_at_epoch=(time.time() + int(expires_in)) if expires_in else 0.0,
-            scopes=scopes,
-            token_type=body.get("token_type", "Bearer"),
+            access_token=access,
+            refresh_token=refresh,
+            expires_at_epoch=_expires_at(body["expires_in"]) if "expires_in" in body else 0.0,
+            scopes=scope.replace(",", " ").split(),
+            token_type=token_type,
         )
 
 

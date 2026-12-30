@@ -99,6 +99,7 @@ async def test_offline_body_root_keeps_recovery_diagnostics_and_evidence_availab
     result = await plan(client)
     await approve(client, result)
     registry.recoveries().close()
+    registry.recoveries().resume()
     before = sql(store, "SELECT * FROM filesystem_state")
     identities = sql(store, "SELECT * FROM document_identities")
     offline = root.with_name("offline-vault")
@@ -585,23 +586,210 @@ async def test_handoff_retry_keeps_receiving_on_the_installed_permit(uncertain, 
     assert read.status_code == 200 and read.json()["content"] == "# During handoff\n"
 
 
-async def test_completion_commit_before_publish_is_retried_by_its_exact_receipt(uncertain, monkeypatch):
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_publication_waits_for_the_last_receiver_outside_observer_lock(uncertain, monkeypatch, timeout):
+    client, root, store, _, _ = uncertain
+    result = await plan(client)
+    await approve(client, result)
+    await stage(client, result, "handoff")
+    h = handle()
+    owner, thread, drain, publish = h.metadata.user_id, h.thread, h.drain, registry.publish_recovery
+    entered, resume, drained = threading.Event(), threading.Event(), threading.Event()
+    join = thread.join
+    publications = []
+
+    def slow_receiver():
+        if threading.current_thread() is thread:
+            entered.set()
+            assert resume.wait(5)
+            drain()
+            drained.set()
+        else:
+            drain()
+
+    def wait_for_receiver(seconds):
+        if not timeout:
+            resume.set()
+            assert drained.wait(3), "stop waited while holding the observer lock"
+            join(seconds)
+
+    def publish_after_stop(*args):
+        publications.append(thread.is_alive())
+        (root / "Library/final.md").write_text("# Final\nBefore publication.\n")
+        publish(*args)
+        (root / "Library/final.md").rename(root / "Library/online.md")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(h, "drain", slow_receiver)
+        patch.setattr(thread, "join", wait_for_receiver)
+        patch.setattr(registry, "publish_recovery", publish_after_stop)
+        assert await asyncio.to_thread(entered.wait, 3)
+        try:
+            response = await apply(client, result)
+            if timeout:
+                assert response.status_code == 503
+                assert not publications and handle() is h
+                with pytest.raises(WikiError):
+                    registry.store(owner)
+                resume.set()
+                await asyncio.to_thread(join, 3)
+                response = await apply(client, result)
+            assert response.status_code == 200, response.text
+        finally:
+            resume.set()
+    assert publications == [False] and not thread.is_alive()
+    assert sql(store, "SELECT seq FROM filesystem_inbox WHERE status='pending'")
+    current = registry.store(owner)
+    assert current.events is h.observer
+    with pytest.raises(WikiError, match="transferred"):
+        h.drain()
+    assert current.search("publication")["items"][0]["path"] == "Library/online.md"
+    assert not sql(store, "SELECT seq FROM filesystem_inbox WHERE status='pending'")
+
+
+async def test_caller_revoked_while_retiring_intake_cannot_publish(uncertain, monkeypatch):
+    from server import deps
+
     client, _, store, _, _ = uncertain
     result = await plan(client)
     await approve(client, result)
     await stage(client, result, "handoff")
+    h = handle()
+    entered, release = threading.Event(), threading.Event()
+    stop = h.stop_pump
+
+    def pause(**kwargs):
+        entered.set()
+        assert release.wait(5)
+        stop(**kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(h, "stop_pump", pause)
+        pending = asyncio.create_task(apply(client, result))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            await deps.get_user_manager().revoke_token(client.headers["Authorization"].removeprefix("Bearer "))
+        finally:
+            release.set()
+            response = await pending
+    assert response.status_code == 403 and not h.published
+    assert h.thread.is_alive() and sql(store, "SELECT uncertain FROM filesystem_state")[0]["uncertain"]
+    with pytest.raises(WikiError):
+        registry.store(h.metadata.user_id)
+
+
+@pytest.mark.parametrize("boundary", ["stop", "classified"])
+async def test_cold_publication_revocation_preserves_original_jobs(client, tmp_path, monkeypatch, boundary):
+    from server import deps
+
+    root = tmp_path / "vault"
+    root.mkdir()
+    await wiki_api.configure(client, root)
+    owner = (await wiki_api.session_manager.db.get_system_agent())["user_id"]
+    jobs = WikiJobs(owner)
+    running = jobs.maintain("running", "", "Review", [], None, [], "human",
+                            creation={"purpose": "requested_knowledge_page", "paths": ["Library/a.md"]})
+    assert jobs.next_queued() == running["id"]
+    cancelled = jobs.maintain("cancelled", "", "Review", [], None, [], "human",
+                              creation={"purpose": "requested_knowledge_page", "paths": ["Library/b.md"]})
+    jobs.mark_cancelled(cancelled["id"])
+    store = jobs.store
+    with store.connect() as db:
+        db.execute("UPDATE filesystem_state SET uncertain='cold loss' WHERE singleton=1")
+    registry.close()
+    registry._recovery_results.clear()
+    registry.resume_access()
+    result = await plan(client)
+    await approve(client, result)
+    await stage(client, result, "handoff")
+    h = handle()
+    before = [sql(store, f"SELECT * FROM {table}") for table in ("jobs", "wiki_job_state", "wiki_path_reservations")]
+    entered, release = threading.Event(), threading.Event()
+    target, name = (h, "stop_pump") if boundary == "stop" else (WikiJobs, "recover_jobs")
+    original = getattr(target, name)
+
+    def pause(*args, **kwargs):
+        original(*args, **kwargs)
+        entered.set()
+        assert release.wait(5)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(target, name, pause)
+        pending = asyncio.create_task(apply(client, result))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            await deps.get_user_manager().revoke_token(client.headers["Authorization"].removeprefix("Bearer "))
+        finally:
+            release.set()
+            response = await pending
+    assert response.status_code == 403 and not h.published
+    assert before == [sql(store, f"SELECT * FROM {table}") for table in ("jobs", "wiki_job_state", "wiki_path_reservations")]
+    assert not sql(store, "SELECT 1 FROM filesystem_recovery_audit WHERE kind='published'")
+    client.headers["Authorization"] = "Bearer " + await deps.get_user_manager().issue_token(owner)
+    await finish(client, result)
+    jobs = WikiJobs(owner)
+    assert jobs.get(running["id"])["status"] == "failed"
+    assert jobs.get(cancelled["id"])["grant"]["reservations"][0]["state"] == "released"
+
+
+async def test_lost_publish_response_does_not_restore_recovery_ownership(uncertain, monkeypatch):
+    client, root, _, _, _ = uncertain
+    result = await plan(client)
+    await approve(client, result)
+    await stage(client, result, "handoff")
+    h = handle()
+    publish = registry.publish_recovery
+
+    def lost(*args):
+        publish(*args)
+        raise RuntimeError("lost after transfer")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(registry, "publish_recovery", lost)
+        with pytest.raises(RuntimeError, match="lost after transfer"):
+            await apply(client, result)
+    assert h.thread is None and not registry.recoveries().owns(h)
+    (root / "Library/online.md").write_text("# Online\nAfter takeover.\n")
+    assert (await apply(client, result)).status_code == 200
+    assert registry.store(h.metadata.user_id).read("Library/online.md")["characters"] > 0
+
+
+async def test_completion_commit_before_publish_is_retried_by_its_exact_receipt(uncertain, monkeypatch):
+    client, root, store, _, _ = uncertain
+    result = await plan(client)
+    await approve(client, result)
+    await stage(client, result, "handoff")
+
+    h = handle()
+    thread, drain = h.thread, h.drain
+    received = threading.Event()
+
+    def receive_again():
+        written = (root / "Library/again.md").is_file()
+        drain()
+        if threading.current_thread() is h.thread and written:
+            received.set()
 
     def fail_publish(*args):
+        assert not thread.is_alive()
         raise RuntimeError("Publish response lost after completion commit")
 
     with monkeypatch.context() as patch:
         patch.setattr(registry, "publish_recovery", fail_publish)
+        patch.setattr(h, "drain", receive_again)
         with pytest.raises(RuntimeError, match="completion commit"):
             await apply(client, result)
+        replacement = h.thread
+        assert handle() is h and replacement is not thread
+        (root / "Library/again.md").write_text("# Again\nReceived during retry.\n")
+        assert await asyncio.to_thread(received.wait, 3)
+        assert sql(store, "SELECT seq FROM filesystem_inbox WHERE status='pending'")
     receipt = sql(store, "SELECT completion_receipt FROM filesystem_recoveries")[0]["completion_receipt"]
     assert receipt and not handle().observer._closed
     repeated = await apply(client, result)
     assert repeated.status_code == 200 and repeated.json()["completion_receipt"] == receipt
+    assert not replacement.is_alive() and registry.store(h.metadata.user_id).events is h.observer
+    assert registry.store(h.metadata.user_id).read("Library/again.md")["characters"] > 0
     assert len(sql(store, "SELECT * FROM filesystem_recovery_audit WHERE kind='complete'")) == 1
     assert len(sql(store, "SELECT * FROM filesystem_recovery_audit WHERE kind='mapping'")) == 1
 
@@ -703,6 +891,7 @@ async def test_completed_recovery_retry_cannot_publish_a_later_recovery(uncertai
     sql(store, "UPDATE filesystem_state SET uncertain='Second filesystem loss' WHERE singleton=1")
     second = await plan(client)
     assert second["recovery_id"] != first["recovery_id"]
+    assert len(sql(store, "SELECT DISTINCT observer_epoch FROM filesystem_recoveries")) == 1
     await approve(client, second)
     await stage(client, second, "handoff")
 
@@ -775,9 +964,13 @@ async def test_recovery_publication_observes_uncertainty_after_completion(uncert
     assert status.status_code == 200 and status.json()["completion_receipt"]
     assert sql(store, "SELECT uncertain FROM filesystem_state")[0]["uncertain"]
     assert (await client.get("/api/wiki/read", params={"doc": original["path"]})).status_code == 503
+    registry.recoveries().close()
+    registry.recoveries().resume()
+    assert (await apply(client, result)).status_code == 409
+    assert (await plan(client))["recovery_id"] != result["recovery_id"]
 
 
-@pytest.mark.parametrize("root_loss", ["replacement", "absent-on-drain", "absent-on-stat", "absent-before-registry", "absent-before-registry-with-pump"])
+@pytest.mark.parametrize("root_loss", ["replacement", "after-drain", "absent-on-drain", "absent-on-stat", "absent-before-registry", "absent-before-registry-with-pump"])
 async def test_root_replaced_during_publication_requires_a_new_recovery_plan(uncertain, monkeypatch, root_loss):
     client, root, store, original, _ = uncertain
     result = await plan(client)
@@ -807,7 +1000,20 @@ async def test_root_replaced_during_publication_requires_a_new_recovery_plan(unc
 
     publish = registry.publish_recovery
     with monkeypatch.context() as patch:
-        if root_loss.startswith("absent-before-registry"):
+        if root_loss == "after-drain":
+            original_drain = h.drain
+
+            def drain_then_replace():
+                original_drain()
+                root.rename(old_path)
+                create_replacement()
+
+            def swap_at_transfer(*args):
+                patch.setattr(h, "drain", drain_then_replace)
+                return publish(*args)
+
+            patch.setattr(registry, "publish_recovery", swap_at_transfer)
+        elif root_loss.startswith("absent-before-registry"):
             h.stop_pump()
             patch.setattr(registry, "publish_recovery", remove_before_publication)
         else:
@@ -823,7 +1029,10 @@ async def test_root_replaced_during_publication_requires_a_new_recovery_plan(unc
     assert sql(store, "SELECT uncertain FROM filesystem_state")[0]["uncertain"]
     assert (await client.get("/api/wiki/read", params={"doc": original["path"]})).status_code == 503
 
-    if root_loss != "replacement":
+    assert not sql(store, "SELECT 1 FROM filesystem_recovery_audit WHERE kind='published'")
+    if root_loss == "after-drain":
+        assert "root changed" in sql(store, "SELECT uncertain FROM filesystem_state")[0]["uncertain"]
+    if root_loss not in {"replacement", "after-drain"}:
         create_replacement()
     revised = await plan(client)
     assert revised["recovery_id"] != result["recovery_id"]
@@ -956,6 +1165,144 @@ async def test_registration_change_invalidates_old_approval_and_requires_new_gen
     await finish(client, revised)
 
 
+@pytest.mark.parametrize("operation", ["export", "flush", "publish"])
+async def test_registration_wait_does_not_pin_observer_or_accept_rebind(uncertain, monkeypatch, operation):
+    client, _, store, _, _ = uncertain
+    result = await plan(client)
+    manager = registry.recoveries()
+    h = handle()
+    owner = h.metadata.user_id
+    h.stop_pump()
+    if operation == "publish":
+        await approve(client, result)
+        await stage(client, result, "handoff")
+    waiting = threading.Event()
+    lock_name = "_account_lock" if operation == "publish" else "registration_lock"
+    lock = getattr(registry, lock_name)
+
+    def observe(*args, **kwargs):
+        waiting.set()
+        return lock(*args, **kwargs)
+
+    def run():
+        if operation == "publish":
+            return manager.apply(owner, result["recovery_id"], result["plan_hash"])
+        return getattr(manager, operation)(owner)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(registry, lock_name, observe)
+        with lock(owner) if operation == "publish" else lock(owner, shared=False):
+            running = asyncio.create_task(asyncio.to_thread(run))
+            assert await asyncio.to_thread(waiting.wait, 3)
+            assert h.observer._lock.acquire(timeout=2)
+            try:
+                path = store.state / "config.json"
+                config = json.loads(path.read_text())
+                config["registration_generation"] = uuid.uuid4().hex
+                path.write_text(json.dumps(config))
+            finally:
+                h.observer._lock.release()
+        with pytest.raises(WikiError, match="registration|binding"):
+            await running
+    assert handle() is h and not h.published
+    assert not (store.state / "recovery-exports").exists()
+
+
+@pytest.mark.parametrize("operation", ["export", "flush"])
+async def test_close_fences_waiting_recovery_controls(uncertain, monkeypatch, operation):
+    client, _, store, _, _ = uncertain
+    await plan(client)
+    manager = registry.recoveries()
+    owner = handle().metadata.user_id
+    entered, closing = threading.Event(), threading.Event()
+    gate = manager._gates[manager.key(owner)]
+
+    class Gate:
+        def __enter__(self):
+            (closing if manager._closing else entered).set()
+            return gate.__enter__()
+
+        def __exit__(self, *args):
+            return gate.__exit__(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setitem(manager._gates, manager.key(owner), Gate())
+        with gate:
+            blocked = asyncio.create_task(asyncio.to_thread(getattr(manager, operation), owner))
+            queued = await asyncio.to_thread(entered.wait, 2)
+            close = asyncio.create_task(asyncio.to_thread(manager.close))
+            assert await asyncio.to_thread(closing.wait, 3)
+        await close
+        with pytest.raises(WikiError, match="cleanup"):
+            await blocked
+        assert queued
+    with pytest.raises(WikiError, match="cleanup"):
+        getattr(manager, operation)(owner)
+    assert not (store.state / "recovery-exports").exists()
+
+
+@pytest.mark.parametrize("operation", ["flush", "export"])
+async def test_close_while_control_waits_for_registration_with_history_reader(uncertain, monkeypatch, operation):
+    from server.wiki.history import WikiHistory
+    from server.wiki.registry import WikiRegistry
+
+    client, root, store, _, config = uncertain
+    result = await plan(client)
+    await approve(client, result)
+    await stage(client, result, "handoff")
+    h = handle()
+    h.stop_pump()
+    owner = h.metadata.user_id
+    manager = registry.recoveries()
+    writer = WikiRegistry()
+    writing, release, waiting, closing = (threading.Event() for _ in range(4))
+    gate = manager._gates[manager.key(owner)]
+    registration_lock = registry.registration_lock
+
+    def authorize():
+        writing.set()
+        assert release.wait(8)
+
+    def observe(*args, **kwargs):
+        waiting.set()
+        return registration_lock(*args, **kwargs)
+
+    class Gate:
+        def __enter__(self):
+            if manager._closing:
+                closing.set()
+            return gate.__enter__()
+
+        def __exit__(self, *args):
+            return gate.__exit__(*args)
+
+    monkeypatch.setitem(manager._gates, manager.key(owner), Gate())
+    monkeypatch.setattr(registry, "registration_lock", observe)
+    monkeypatch.setattr(h, "drain", lambda: pytest.fail("old binding drained after close"))
+    history = WikiHistory(h.store)
+    with history.locked(shared=True):
+        history.snapshots()
+        change = asyncio.create_task(asyncio.to_thread(writer.configure, owner, root, "other-curator", authorize=authorize))
+        try:
+            assert await asyncio.to_thread(writing.wait, 3)
+            control = asyncio.create_task(asyncio.to_thread(getattr(manager, operation), owner))
+            assert await asyncio.to_thread(waiting.wait, 3)
+            assert h.observer._lock.acquire(timeout=2)
+            h.observer._lock.release()
+            close = asyncio.create_task(asyncio.to_thread(manager.close))
+            assert await asyncio.to_thread(closing.wait, 3)
+        finally:
+            release.set()
+        with pytest.raises(WikiError, match="cleanup"):
+            await asyncio.wait_for(control, 3)
+    await asyncio.wait_for(close, 3)
+    with pytest.raises(WikiError, match="registration committed"):
+        await asyncio.wait_for(change, 3)
+    writer.close()
+    assert registry.config(owner)["registration_generation"] != config["registration_generation"]
+    assert not (store.state / "recovery-exports").exists()
+
+
 async def test_export_rejects_symlink_destination_without_touching_other_files(uncertain, tmp_path):
     client, _, store, _, _ = uncertain
     outside = tmp_path / "outside-export"
@@ -1049,6 +1396,7 @@ async def test_begin_releases_new_handle_and_lock_on_precommit_failure(uncertain
     manager = registry.recoveries()
     if manager._closing:
         manager.resume()
+    caller = recovery_mod.WikiCaller()
     key = manager.key(owner)
     assert key not in manager._handles
 
@@ -1061,7 +1409,7 @@ async def test_begin_releases_new_handle_and_lock_on_precommit_failure(uncertain
     try:
         try:
             with manager.gate(owner), pytest.raises(WikiError) as exc_info:
-                manager._begin(metadata)
+                manager._begin(metadata, caller=caller)
             assert exc_info.value.status == 503
             assert key not in manager._handles
             with manager.handoff_guard():
@@ -1077,7 +1425,7 @@ async def test_begin_releases_new_handle_and_lock_on_precommit_failure(uncertain
         try:
             fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with manager.gate(owner), pytest.raises(WikiError) as exc_info:
-                manager._begin(metadata)
+                manager._begin(metadata, caller=caller)
             assert exc_info.value.status == 503
             assert key not in manager._handles
             with manager.handoff_guard():
@@ -1089,7 +1437,7 @@ async def test_begin_releases_new_handle_and_lock_on_precommit_failure(uncertain
         real_mode = recovery_mod.VaultEvents.mode.fget
         monkeypatch.setattr(recovery_mod.VaultEvents, "mode", property(lambda self: "disabled"))
         with manager.gate(owner), pytest.raises(WikiError) as exc_info:
-            manager._begin(metadata)
+            manager._begin(metadata, caller=caller)
         assert exc_info.value.status == 503
         assert key not in manager._handles
         with manager.handoff_guard():
@@ -1108,7 +1456,7 @@ async def test_begin_releases_new_handle_and_lock_on_precommit_failure(uncertain
 
         monkeypatch.setattr(recovery_mod.Handle, "close", fail_close_once)
         with manager.gate(owner), pytest.raises(RuntimeError, match="observer release failed"):
-            manager._begin(metadata)
+            manager._begin(metadata, caller=caller)
         assert key in manager._handles
         with pytest.raises(WikiError) as exc_info, manager.handoff_guard():
             pass
@@ -1121,9 +1469,12 @@ async def test_begin_releases_new_handle_and_lock_on_precommit_failure(uncertain
         # 3. After restoring observer mode, _begin succeeds and replan failure keeps the live receiver pumping.
         monkeypatch.setattr(recovery_mod.VaultEvents, "mode", property(real_mode))
         with manager.gate(owner):
-            live = manager._begin(metadata)
+            live = manager._begin(metadata, caller=caller)
         assert live.thread is not None and live.thread.is_alive()
         assert manager._handles.get(key) is live
+        # As in plan(), replan has its own metadata. The old pump must not
+        # consume the failure meant for the new registration check.
+        metadata = recovery_mod.Metadata(registry, owner, health=registry.health)
         real_check = metadata.check_binding
         calls = 0
 
@@ -1136,7 +1487,7 @@ async def test_begin_releases_new_handle_and_lock_on_precommit_failure(uncertain
 
         monkeypatch.setattr(metadata, "check_binding", fail_inside_tx)
         with manager.gate(owner), pytest.raises(WikiError) as exc_info:
-            manager._begin(metadata)
+            manager._begin(metadata, caller=caller)
         assert exc_info.value.status == 409
         assert manager._handles.get(key) is live
         assert live.thread is not None and live.thread.is_alive()
@@ -1153,7 +1504,7 @@ async def test_begin_releases_new_handle_and_lock_on_precommit_failure(uncertain
 
         monkeypatch.setattr(registry, "block", fail_after_commit)
         with manager.gate(owner), pytest.raises(WikiError) as exc_info:
-            manager._begin(metadata)
+            manager._begin(metadata, caller=caller)
         assert exc_info.value.status == 503
         assert key in manager._handles
         with pytest.raises(WikiError) as exc_info, manager.handoff_guard():

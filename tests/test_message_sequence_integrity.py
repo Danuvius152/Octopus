@@ -86,12 +86,17 @@ async def test_append_failure_hole_survives_reload_and_unarchive(history, monkey
 async def test_fork_floor_does_not_become_a_snapshot_watermark(history):
     db, manager, parent = history
     # A copied prefix may contain no surviving row near its replay cutoff.
-    await db.update_session_field(parent.id, fork_after_seq=9)
+    await db.create_fork_session(
+        fork_id="copy", name="Copy", working_dir=parent.working_dir, created_at=parent.created_at,
+        parent_id=parent.id, backend=parent.backend, user_id=parent.user_id, agent_id=parent.agent_id,
+        credential_id=None, resume_id=None, fork_after_seq=9,
+    )
+    await db.finish_rewind_fork("copy", require_current_directory=lambda: None)
     manager.sessions.clear()
     await manager.initialize(db)
-    session = manager.get_session(parent.id)
+    session = manager.get_session("copy")
     assert session._next_message_seq == 10 and session._message_count == 0
-    detail = await get_session(manager, parent.id, user_id=None)
+    detail = await get_session(manager, session.id, user_id=None)
     assert detail.next_message_seq == 0 and detail.messages == []
     assert await manager._persist_message(session, MessageContent(role="user", type="text", content="new")) == 10
 

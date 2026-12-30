@@ -190,7 +190,7 @@ export function useModelSettings(
   const allowProjection = canRead && editor && (!result.error || revalidate) && !result.names?.retained;
   useEffect(() => {
     if (!allowProjection || !token || hasNames()) return;
-    const read = readCatalog(key + (revalidate ? "/recheck" : "/names"), url + "&candidates_only=true", token, backend);
+    const read = readCatalog(key + (revalidate ? "/recheck" : "/names"), url + (url.includes("?") ? "&" : "?") + "candidates_only=true", token, backend);
     let current = true;
     void read.result.then((projection) => {
       if (!current) return;

@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
 from ..config import settings
+from ..db.base import DatabaseBusy
 from ..diagnostics import exception_diagnostic
 from ..harness import BackendForkNotSupported, HarnessRun
 from ..harness.events import event_payload_size
@@ -115,7 +116,9 @@ class SessionOwner:
         self._control_space.set()
         self._control_burst = 0
         self._closing = False
+        self._shutdown_reply: asyncio.Future[Any] | None = None
         self._current: _NoticeCommand | _QuestionCommand | _RuntimeCommand | None = None
+        self._preparing: _RuntimeCommand | None = None
         self._idle = asyncio.Event()
         self._idle.set()
         self._commands_drained = asyncio.Event()
@@ -134,6 +137,11 @@ class SessionOwner:
     @property
     def failed(self) -> bool:
         return self.task.done() and (self.task.cancelled() or self.task.exception() is not None)
+
+    @property
+    def failed_during_shutdown(self) -> bool:
+        """The owner exited while executing the accepted shutdown command."""
+        return self.failed and self._current is not None and self._current.reply is self._shutdown_reply
 
     @property
     def sealed(self) -> bool:
@@ -205,6 +213,15 @@ class SessionOwner:
             self._context_refresh.set()
             self._wake.set()
 
+    def take_failed_preparation(self) -> asyncio.Task[Any] | None:
+        """Transfer the unfinished mailbox read to original resource cleanup."""
+        if self._preparing is None:
+            return None
+        command = self._preparing.command
+        assert self.failed and isinstance(command, Submit) and command.entry is not None
+        self._preparing = None
+        return command.entry
+
     def control_conflicts(self, data: dict[str, Any]) -> bool:
         """The first original envelope owns its ID before a receipt can commit."""
         for entry in (self._current, *self._controls):
@@ -215,7 +232,7 @@ class SessionOwner:
 
     def schedule_replies(self, delivery_id: str) -> tuple[asyncio.Future, ...]:
         """The original schedule commands still capable of committing."""
-        return tuple(entry.reply for entry in (self._current, *self._commands)
+        return tuple(entry.reply for entry in (self._current, self._preparing, *self._commands)
                      if isinstance(entry, _RuntimeCommand) and isinstance(entry.command, Submit)
                      and entry.command.schedule is not None and entry.command.request.delivery_id == delivery_id
                      and not entry.reply.done())
@@ -224,6 +241,9 @@ class SessionOwner:
         if asyncio.current_task() is self.task:
             return await self.runtime.handle(command, stop=self.runtime.admit_stop(command))
         self.require_available()
+        shutdown = isinstance(command, CloseExecution) and command.reason == "shutdown"
+        if shutdown and self._shutdown_reply is not None:
+            return await asyncio.shield(self._shutdown_reply)
         size = ((len(command.request.prompt.encode("utf-8")) + len(command.request.attachment_ids) * 64
                  if command.request.operation == "message" else 128)
                 if isinstance(command, Submit) else
@@ -252,6 +272,10 @@ class SessionOwner:
         reply = asyncio.get_running_loop().create_future()
         reply.add_done_callback(self._observe_reply)
         envelope = _RuntimeCommand(command, reply, size, stop=stop)
+        if shutdown:
+            # Timeouts and later database hooks join the same command even
+            # after it leaves the mailbox and starts changing live state.
+            self._shutdown_reply = reply
         if ordinary:
             self._commands.append(envelope)
             self._command_bytes += size
@@ -346,9 +370,28 @@ class SessionOwner:
         if not self.publisher.in_callback():
             await asyncio.shield(self.task)
 
+    async def wait_failure_handoff(self) -> asyncio.Task[None]:
+        # gather() may return synchronously for a done task. Queue our
+        # acknowledgement behind Manager's original registration callback.
+        if self.cleanup is None:
+            registered = asyncio.Event()
+            self.task.add_done_callback(lambda _: registered.set())
+            await registered.wait()
+        if self.cleanup is None:
+            raise RuntimeError("Original Session cleanup has not been registered")
+        return self.cleanup
+
+    async def join_failed_cleanup(self) -> None:
+        cleanup = await self.wait_failure_handoff()
+        await asyncio.shield(cleanup)
+        # A refused archive can still have a return admitted during Stop.
+        # Explicit retirement may subsequently resolve that live obligation.
+        if self.runtime._auto_archive_operation is not None and (reasons := self.drain_blockers()):
+            raise RuntimeError(f"Session {self.session.id} cleanup is unconfirmed: {', '.join(reasons)}")
+
     @property
     def idle(self) -> bool:
-        return (self._current is None and not self._commands and not self._controls
+        return (self._current is None and self._preparing is None and not self._commands and not self._controls
                 and not self._context_refresh.is_set()
                 and not self.questions.has_waiting_notifications and self.publisher.idle
                 and self.runtime.idle)
@@ -364,9 +407,9 @@ class SessionOwner:
         if live and (session._forking or session._archive_reservation is not None):
             return ("session lifecycle",)
         if self.failed:
-            cleanup = self.cleanup
-            if cleanup is None or not cleanup.done() or cleanup.cancelled() or cleanup.exception() is not None:
-                return ("failed owner cleanup",)
+            for cleanup in (self.resource_cleanup, self.state_cleanup, self.cleanup, self.publisher.task):
+                if cleanup is None or not cleanup.done() or cleanup.cancelled() or cleanup.exception() is not None:
+                    return ("failed owner cleanup",)
             return ()
         if not self.idle or any(question.state == "pending" for question in session._questions.values()):
             return ("command, execution, question or publication",)
@@ -380,7 +423,7 @@ class SessionOwner:
 
     async def wait_commands(self) -> None:
         """A row can retire after its original commands, before subscriber I/O."""
-        while self._current is not None or self._commands or self._controls:
+        while self._current is not None or self._preparing is not None or self._commands or self._controls:
             if self.failed:
                 raise SessionOwnerUnavailable("Session owner failed before its commands retired")
             await self._commands_drained.wait()
@@ -459,10 +502,14 @@ class SessionOwner:
                 urgent_control = admitted_stop or self._urgent_control()
                 control = urgent_control or next((entry for entry in self._controls
                                 if not isinstance(entry, _RuntimeCommand) or self.runtime.can_handle(entry.command)), None)
-                if control is not None or self._commands:
+                # One ordinary command may be in flight alongside controls.
+                # It keeps its place ahead of the bounded waiting queue.
+                ready = (self.runtime.can_handle(self._preparing.command)
+                         if self._preparing is not None else bool(self._commands))
+                if control is not None or ready:
                     current: _NoticeCommand | _QuestionCommand | _RuntimeCommand
                     captured_observation = False
-                    if control is not None and (urgent_control is not None or not self._commands or self._control_burst < 8):
+                    if control is not None and (urgent_control is not None or not ready or self._control_burst < 8):
                         self._controls.remove(control)
                         current = self._current = control
                         captured_observation = (isinstance(current, _RuntimeCommand)
@@ -473,8 +520,12 @@ class SessionOwner:
                             self._control_space.set()
                         self._control_burst += 1
                     else:
-                        current = self._current = self._commands.popleft()
-                        self._command_bytes -= current.size
+                        if self._preparing is not None:
+                            current = self._current = self._preparing
+                            self._preparing = None
+                        else:
+                            current = self._current = self._commands.popleft()
+                            self._command_bytes -= current.size
                         self._control_burst = 0
                     try:
                         if isinstance(current, _RuntimeCommand):
@@ -484,6 +535,13 @@ class SessionOwner:
                                 if not current.reply.done():
                                     current.reply.set_exception(error)
                             else:
+                                if isinstance(result, Submit):
+                                    assert self._preparing is None and result.entry is not None
+                                    current.command = result
+                                    result.entry.add_done_callback(self._observe_reply)
+                                    self._preparing = current
+                                    self._current = None
+                                    continue
                                 if isinstance(result, IdlePublication):
                                     result.reply = current.reply
                                     if captured_observation:
@@ -501,9 +559,19 @@ class SessionOwner:
                                 if not current.reply.done():
                                     current.reply.set_result(result)
                         else:
-                            retained = await self._retain(current.notice)
-                            if not current.reply.done():
-                                current.reply.set_result(retained)
+                            sequence = self.session._next_message_seq
+                            try:
+                                retained = await self._retain(current.notice)
+                            except DatabaseBusy as error:
+                                # This Owner reserved the sequence, but no notice
+                                # transaction began and no publication was offered.
+                                self.manager.input_database().health.require_healthy()
+                                self.session._next_message_seq = sequence
+                                if not current.reply.done():
+                                    current.reply.set_exception(error)
+                            else:
+                                if not current.reply.done():
+                                    current.reply.set_result(retained)
                     except SessionMailboxFull as error:
                         if not current.reply.done():
                             current.reply.set_exception(error)
@@ -511,12 +579,13 @@ class SessionOwner:
                         assert isinstance(current, _RuntimeCommand) and isinstance(current.command, IdleEvent)
                         self.release_observation(current.command, current.size)
                     self._current = None
-                    if not self._commands and not self._controls:
+                    if self._preparing is None and not self._commands and not self._controls:
                         self._commands_drained.set()
                     continue
                 if self.idle:
                     self._idle.set()
-                if self._closing and self.publisher.idle and self.runtime.idle and not self.questions.mcp_calls:
+                if (self._closing and self._preparing is None and self.publisher.idle
+                        and self.runtime.idle and not self.questions.mcp_calls):
                     await self.publisher.close()
                     return
                 await self._wake.wait()
@@ -527,7 +596,7 @@ class SessionOwner:
             self._control_space.set()
             unavailable = SessionOwnerUnavailable("Session owner ended before confirming this command")
             self.runtime.end_reports(unavailable)
-            remaining = (([self._current] if self._current is not None else [])
+            remaining = ([item for item in (self._current, self._preparing) if item is not None]
                          + list(self._controls) + list(self._commands))
             for command in remaining:
                 if not command.reply.done():

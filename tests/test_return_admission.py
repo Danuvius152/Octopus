@@ -5,6 +5,7 @@ from dataclasses import replace
 
 import pytest
 
+from server.db.base import DatabaseBusy
 from server.knowledge import capture, derive
 from server.service_health import ServiceUnavailable
 from server.sessions.runtime_types import SessionMailboxFull, SessionOwnerUnavailable
@@ -59,6 +60,45 @@ async def test_lost_ack_then_owner_failure_observes_original_input_without_prepa
     assert starts.qsize() == 1
     row = await db.get_source_submission("bg", target.delivery_id, session_id=session.id)
     assert row["request_id"] == original.request_id
+
+
+@pytest.mark.parametrize("gate", ["agent", "session-handoff"])
+async def test_return_does_not_queue_behind_a_lifecycle_owner_or_its_successor(runtime, monkeypatch, gate):
+    manager, _, session, _, starts, _ = runtime
+    target = target_for(session)
+    lock = manager._agent_lifecycle_lock if gate == "agent" else manager._session_lifecycle_lock(session.id)
+    release = asyncio.Event()
+    waiting = asyncio.Event()
+
+    async def successor():
+        waiting.set()
+        async with lock:
+            await release.wait()
+
+    async def prepare():
+        return ReturnBody("Return during lifecycle transition")
+
+    restore = manager._unarchive_session
+
+    async def release_at_restore(*args, **kwargs):
+        lock.release()  # The first waiter is entitled to the next acquisition.
+        return await restore(*args, **kwargs)
+
+    await lock.acquire()
+    queued = asyncio.create_task(successor())
+    try:
+        await waiting.wait()
+        if gate == "session-handoff":
+            monkeypatch.setattr(manager, "_unarchive_session", release_at_restore)
+        result = await asyncio.wait_for(manager.admit_return(target, prepare=prepare, wait_for_lifecycle=False), .5)
+        assert isinstance(result, ReturnRefused) and result.reason == "busy"
+    finally:
+        release.set()
+        if gate == "agent":
+            lock.release()
+        await queued
+    assert starts.empty()
+    assert await manager.source_receipt(target.source, target.delivery_id, session_id=session.id) is None
 
 
 async def test_slow_preparation_does_not_block_human_input_or_restore_a_closed_work(runtime):
@@ -199,6 +239,46 @@ async def test_known_handoff_failures_do_not_claim_success_or_replay(runtime, mo
         assert result.reason == "capacity"
     assert calls == ["bg:original"] and starts.empty()
     assert await db.get_source_submission("bg", "bg:original", session_id=session.id) is None
+
+
+async def test_parent_owner_survives_storage_refusal_of_a_return(runtime, monkeypatch):
+    manager, db, session, _, _, _ = runtime
+    target = target_for(session)
+    await manager.interrupt(session.id)
+
+    async def prepare():
+        return ReturnBody("Original result")
+
+    async def busy(*args, **kwargs):
+        raise DatabaseBusy("Original write did not start")
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(db, "admit_client_submission", busy)
+        result = await manager.admit_return(target, prepare=prepare)
+        assert isinstance(result, ReturnRefused) and result.reason == "busy"
+    accepted = await manager.admit_return(target, prepare=prepare)
+    assert isinstance(accepted, SubmissionReceipt) and accepted.accepted
+    assert [item["request_id"] for item in manager.dispatch_snapshot(session.id)["items"]] == [accepted.request_id]
+
+
+@pytest.mark.parametrize("phase", ["receipt", "submission"])
+async def test_database_busy_only_allows_retry_before_writing(runtime, monkeypatch, phase):
+    manager, _, session, _, starts, _ = runtime
+    busy = DatabaseBusy("Transaction was not acquired")
+
+    async def blocked(*args, **kwargs):
+        raise busy
+
+    async def prepare():
+        return ReturnBody("Returned material")
+
+    monkeypatch.setattr(manager, "source_receipt" if phase == "receipt" else "start_message", blocked)
+    result = await manager.admit_return(target_for(session), prepare=prepare)
+    if phase == "receipt":
+        assert isinstance(result, ReturnUnconfirmed)
+    else:
+        assert isinstance(result, ReturnRefused) and result.reason == "busy"
+    assert result.cause is busy and starts.empty()
 
 
 @pytest.mark.parametrize("phase", ["initial", "after_prepare"])

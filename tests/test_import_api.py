@@ -56,6 +56,100 @@ async def client(tmp_path):
     await db.close()
 
 
+async def test_claude_handoff_only_lossless_paths_reach_showme(client, tmp_path):
+    from server.cli import build_import_payload
+    from server.showme_ai import resolve_showme_reference
+
+    target = tmp_path / "report�.md"
+    target.write_text("a real file")
+    path = tmp_path / "history.jsonl"
+    path.write_text(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "name": "Write", "id": "w",
+         "input": {"file_path": str(target).replace("�", "\ud800")}},
+        {"type": "tool_use", "name": "Read", "id": "r", "input": {"file_path": str(target)}},
+    ]}}))
+    reply = await client.post("/api/sessions/import", json=build_import_payload(path))
+    assert reply.status_code == 201, reply.text
+    saved = await client.get(f"/api/sessions/{reply.json()['id']}/message-export")
+    messages = saved.json()["messages"]
+    assert [m["tool_input"]["file_path"] for m in messages] == [str(target), str(target)]
+
+    async def check_prompt(context):
+        assert f"Assistant used Read with path={str(target)!r}" in context.prompt
+        assert "Assistant used Write" not in context.prompt
+        return json.dumps({"path": str(target)})
+
+    result = await resolve_showme_reference("the report", harness=None, runner=check_prompt, model=None,
+                                            credential=None, working_dir=str(tmp_path), messages=messages)
+    assert result.path == str(target)
+
+
+async def test_claude_handoff_isolates_unsavable_tools_before_pairing(client, tmp_path):
+    from server.cli import build_import_payload
+
+    path = tmp_path / "history.jsonl"
+    times = ["2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z", "2026-01-01T00:00:02Z"]
+    rows = [
+        ("user", "before"),
+        ("assistant", [
+            {"type": "tool_use", "id": "bad", "name": "Read", "input": {"nested": ["OVERFLOW"]}},
+            {"type": "tool_use", "id": "deep", "name": "Read", "input": {"nested": "DEEP"}},
+            {"type": "text", "text": "valid sibling"},
+            {"type": "tool_use", "id": "ok", "name": "Read", "input": {"nested": [1e100]}},
+        ]),
+        ("user", [
+            {"type": "tool_result", "tool_use_id": "ok",
+             "content": [{"type": "text", "text": "wrong", "extra": {"value": "OVERFLOW"}}]},
+            {"type": "tool_result", "tool_use_id": "ok", "content": "matched"},
+            {"type": "text", "text": "after"},
+        ]),
+    ]
+    path.write_text("\n".join(
+        json.dumps({"type": role, "timestamp": when, "message": {"role": role, "content": content}})
+        for when, (role, content) in zip(times, rows, strict=True)
+    ).replace('"OVERFLOW"', "1e400").replace('"DEEP"', "[" * 260 + "1" + "]" * 260))
+    payload = build_import_payload(path)
+    reply = await client.post("/api/sessions/import", content=json.dumps(payload),
+                              headers={"Content-Type": "application/json"})
+    assert reply.status_code == 201, reply.text
+    messages = reply.json()["messages"]
+    assert [(row["role"], row["content"], row["created_at"]) for row in messages] == [
+        ("user", "before", times[0]), ("assistant", "valid sibling", times[1]),
+        ("assistant", "matched", times[1]), ("user", "after", times[2]),
+    ]
+    assert messages[2]["tool_input"] == {"nested": [1e100]}
+
+
+async def test_claude_handoff_selects_importable_history_and_keeps_unicode(client, tmp_path):
+    from server.cli import build_import_payload
+
+    bad = {"sessionId": "-bad", "cwd": "/wrong", "timestamp": "wrong", "type": "user",
+           "message": {"role": "user", "content": "wrong"}}
+    good = {"sessionId": "real", "timestamp": "2026-01-01T00:00:00Z",
+            "type": "user", "message": {"role": "user", "content": "ask\ud800🐙"}}
+    runtime = {"request_id": "req", "attempt_id": "a", "tool_call_id": "t"}
+    rows = [bad] * 4 + [
+        good,
+        {**good, "type": "assistant", "octopusRuntime": runtime,
+         "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "Read"}]}},
+        {**good, "octopusRuntime": runtime, "message": {"role": "user", "content": [
+            {"type": "tool_result", "content": "wrong", "octopusRuntime": {}},
+            {"type": "tool_result", "content": "data"},
+        ]}},
+    ]
+    path = tmp_path / "unknown.jsonl"
+    path.write_text("\n".join(map(json.dumps, rows)))
+    payload = build_import_payload(path)
+    assert payload["claude_session_id"] == "real"
+    assert payload["name"] == "Handoff: ask�🐙" and payload["working_dir"] is None
+    reply = await client.post("/api/sessions/import", json=payload)
+    assert reply.status_code == 201, reply.text
+    question, tool = reply.json()["messages"]
+    assert (question["content"], question["created_at"]) == ("ask�🐙", good["timestamp"])
+    assert tool["type"] == "tool_use" and tool["content"] == "data"
+    assert tool["runtime_metadata"]["tool_call_id"] == "t"
+
+
 @pytest.mark.asyncio
 async def test_import_basic(client):
     resp = await client.post(

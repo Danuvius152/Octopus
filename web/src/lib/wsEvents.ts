@@ -47,6 +47,13 @@ const countMap: Guard<Record<string, number>> = (v): v is Record<string, number>
 const dispatch: Guard<DispatchState> = (v): v is DispatchState => readDispatchState(v) !== null;
 const archiveResult: Guard<Dto["SessionArchiveResult"]> = (v): v is Dto["SessionArchiveResult"] => readArchiveResult(v) !== null;
 const runtime: Guard<Dto["RuntimeMetadata"]> = (v): v is Dto["RuntimeMetadata"] => readRuntimeMetadata(v) !== undefined;
+function closedFields<const S extends Rules>(rules: S): Guard<Fields<S>> {
+  const matches = fields(rules);
+  return (v): v is Fields<S> => matches(v) && Object.keys(v).every(key => Object.hasOwn(rules, key));
+}
+const childPosition = closedFields({ request_id: id, attempt_id: id, native: closedFields({
+  thread_id: id, turn_id: id, root_thread_id: id, root_turn_id: id, parent_thread_id: optional(id),
+}) });
 const backend = oneOf("claude-code", "codex", "antigravity-cli");
 const tier = optional(nullable(oneOf("default", "fast")));
 const settings = { model: maybeText, reasoning_effort: maybeText, service_tier: tier };
@@ -163,6 +170,8 @@ function event<const K extends string, const S extends Rules>(type: K, rules: S)
   return { type, matches: fields({ ...envelope, type: oneOf(type), ...rules }) };
 }
 const definitions = [
+  event("pong", { probe_id: positive }),
+  event("reader_busy", {}),
   event("browser_unavailable", { message: text, detail_ref: maybeText, root_text: optional(isRootRange) }),
   event("context_state", { ...inSession, generation: id,
     context_state: ((value: unknown): value is ContextState | null => readContextState(value) !== undefined) }),
@@ -257,7 +266,9 @@ function identitiesAgree(data: WsEvent): boolean {
     case "hidden_record":
       // A continuity proof has a closed shape. Never admit a display payload.
       return data.role === (data.record_type === "thinking" ? "assistant" : "tool") &&
-        Object.keys(data).every(key => ["type", "session_id", "seq", "record_type", "role"].includes(key));
+        Object.keys(data).every(key => ["type", "session_id", "seq", "record_type", "role"].includes(key) ||
+          key === "runtime_metadata" && data.record_type === "thinking" && childPosition(data.runtime_metadata) &&
+          data.runtime_metadata.native.thread_id !== data.runtime_metadata.native.root_thread_id);
     case "browser_unavailable":
       return !data.root_text || data.identity_unavailable === true && data.runtime_metadata == null &&
         validRootPlaceholder(data.session_id, data.seq, data.detail_ref, data.root_text);

@@ -27,9 +27,7 @@ async def test_app_conversation_roundtrips_all_persisted_fields(tmp_path, empty_
             "model": "" if empty_settings else "model-id",
             "reasoning_effort": "" if empty_settings else "high",
             "service_tier": "" if empty_settings else "fast",
-            "forked_from_session_id": parent.id, "fork_after_seq": 1,
-            "fork_needs_replay": True, "fork_metadata": '{"prefilled_prompt":"original"}',
-            "fork_revert_record": '{"status":"completed"}', "fork_status": "ready",
+            "fork_metadata": '{"prefilled_prompt":"original"}',
         }
         await db.update_session_field(session.id, **settings)
         await db.append_message(session.id, 0, "user", "text", "persisted input")
@@ -37,8 +35,7 @@ async def test_app_conversation_roundtrips_all_persisted_fields(tmp_path, empty_
         app.session_mgr = manager
         assert app._require_conversation("owned-app", session.id).id == session.id
         await manager.archive_session(session.id, replace=False)
-        expected_count, stored_next, _ = await db.message_sequence_state(session.id)
-        expected_next = max(stored_next, settings["fork_after_seq"] + 1)
+        expected_count, expected_next, _ = await db.message_sequence_state(session.id)
         restored = await manager.unarchive_session(session.id)
         assert app._require_conversation("owned-app", session.id) is restored
         with pytest.raises(AppAgentError) as error:
@@ -65,5 +62,39 @@ async def test_app_conversation_roundtrips_all_persisted_fields(tmp_path, empty_
         for field in [*settings, "app_id", "parent_session_id", "delegation_request", "user_id", "backend"]:
             assert getattr(loaded, field) == getattr(restored, field)
         assert loaded._next_message_seq == expected_next and loaded._message_count == expected_count
+    finally:
+        await db.close()
+
+
+async def test_ready_fork_roundtrips_replay_and_revert_fields(tmp_path):
+    db = Database(":memory:")
+    await db.initialize()
+    try:
+        owner, _ = await create_account(db, extra_roots=[tmp_path])
+        agent = await db.get_system_agent()
+        await db.save_session("parent", "Parent", str(tmp_path), "now", agent_id=agent["id"], user_id=owner["id"])
+        await db.create_fork_session(
+            fork_id="copy", name="Copy", working_dir=str(tmp_path), created_at="now", parent_id="parent",
+            backend="claude-code", user_id=owner["id"], agent_id=agent["id"], credential_id=None,
+            resume_id=None, fork_after_seq=1, fork_metadata='{"prefilled_prompt":"original"}',
+        )
+        # Seed the durable outcome without running a Git revert.
+        async with db.transaction(write=True) as tx:
+            await tx.execute(
+                "UPDATE sessions SET fork_status='ready', fork_needs_replay=1, fork_revert_record=? WHERE id='copy'",
+                ('{"status":"completed"}',),
+            )
+        manager = SessionManager()
+        await manager.initialize(db)
+        loaded = manager.get_session("copy")
+        await manager.archive_session("copy", replace=False)
+        restored = await manager.unarchive_session("copy")
+        for session in (loaded, restored):
+            assert session.origin == "fork" and session.fork_status == "ready"
+            assert session.forked_from_session_id == "parent" and session.fork_after_seq == 1
+            assert session.fork_needs_replay and session._next_message_seq == 2
+            assert session.fork_metadata == '{"prefilled_prompt":"original"}'
+            assert session.fork_revert_record == '{"status":"completed"}'
+        await manager.drain_turns()
     finally:
         await db.close()

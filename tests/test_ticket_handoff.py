@@ -41,6 +41,7 @@ from server.sessions.handoff import (
     limit_ticket_batch,
     ticket_handoff,
 )
+from server.sessions.runtime_types import SessionAdmissionBusy, TicketReturnPending
 from server.sessions.submission import (
     ReturnBody,
     ReturnRefused,
@@ -205,7 +206,8 @@ def review_native_runtime(native_runtime, tmp_path, monkeypatch):
             roots[scope.session_id] = root
         root = roots[scope.session_id]
         argv[3] = str(root)
-        options["env"]["CODEX_HOME"] = str(root / "codex-home")
+        # The peer writes native-history.jsonl directly in this child's root.
+        options["env"]["CODEX_HOME"] = str(root)
         return argv, options
 
     monkeypatch.setattr(codex_app_server, "build_argv", isolated_argv)
@@ -809,6 +811,8 @@ async def test_only_started_final_acceptance_can_finish_the_registered_batch(nat
         assert isinstance(result, ReturnRefused)
         delivery_reasons.append(result.reason)
         if result.reason == "busy":
+            assert isinstance(result.cause, TicketReturnPending)
+            assert isinstance(result.cause, SessionAdmissionBusy)
             first_busy.set()
         if result.reason == "admission_closed":
             retry_closed.set()
@@ -2411,6 +2415,137 @@ async def test_claude_handoff_restart_distinguishes_claim_before_write_from_poss
             await restored.close_session_owners()
             await stored.close()
     assert len(await claude_inputs(tmp_path, 2)) == 2
+
+
+@pytest.mark.parametrize("recheck", ["still-running", "settled", "first-refusal"])
+async def test_resume_during_ticket_input_preserves_remaining_return_budget(
+    native_runtime, tmp_path, monkeypatch, recheck,
+):
+    from server.sessions import return_retry
+    from server.sessions.runtime_types import SessionMailboxFull
+
+    manager, database, chat, mode, _, _ = native_runtime
+    mode[0] = "control_output"
+    original = await manager.start_message(chat.id, "Implement the ticket batch")
+    await until(lambda: chat._steer_open)
+    scope = live_scope(chat)
+    await begin_ticket_batch(manager, scope)
+    now = 299 if recheck == "first-refusal" else 0
+    monkeypatch.setattr(return_retry, "monotonic", lambda: now)
+    submit = manager.start_message
+    waiting, rechecked = asyncio.Event(), asyncio.Event()
+    finish_recheck = asyncio.Event()
+    background = BgTaskManager()
+
+    async def refuse_first(*args, **kwargs):
+        if now == 0 or (now == 900 and recheck == "first-refusal"):
+            raise SessionMailboxFull("No capacity")
+        return await submit(*args, **kwargs)
+
+    def advance(instant):
+        nonlocal now
+        now = instant
+
+    async def deliver(record):
+        if now == 899:
+            advance(900)  # More time passes while the original input is still running.
+        result = await manager.deliver_bg_result(record)
+        if now == 0:
+            asyncio.get_running_loop().call_soon(advance, 299)
+        elif isinstance(result, ReturnRefused):
+            if now == 299:
+                assert isinstance(result.cause, TicketReturnPending)
+                waiting.set()
+            else:
+                assert isinstance(result.cause, SessionMailboxFull if recheck == "first-refusal" else TicketReturnPending)
+                rechecked.set()
+                if recheck == "settled":
+                    await finish_recheck.wait()
+        return result
+
+    monkeypatch.setattr(manager, "start_message", refuse_first)
+    background.bind(database, deliver, manager._broadcast)
+    await background.start()
+    try:
+        job = await background.start_task(
+            session_id=chat.id, working_dir=str(tmp_path), command="echo material",
+            scope=scope, owned_context=derive(capture(chat, scope, prompt="Review"), "Review"),
+        )
+        await asyncio.wait_for(waiting.wait(), 3)
+        advance(899)
+        assert await manager.resume_dispatch(chat.id)
+        await asyncio.wait_for(rechecked.wait(), 2)
+        assert live_scope(chat) == scope
+        advance(1300)
+        mode[0] = "normal"
+        inject(tmp_path, {"method": "turn/completed", "params": {
+            "threadId": ROOT, "turn": {"id": "turn-1", "status": "completed"},
+        }})
+        assert (await original.wait()).outcome.status == "success"
+        if recheck == "settled":
+            await wait_dispatch_idle(manager, chat.id)
+            advance(1301)
+            finish_recheck.set()
+        async with asyncio.timeout(3):
+            while background.drain_blockers():
+                await asyncio.sleep(.01)
+        receipt = await manager.source_receipt("bg", f"bg:{job.id}", session_id=chat.id)
+        result = await background.get_task(job.id)
+        if recheck == "settled":
+            assert result.delivery_disposition == "stopped" and "300" in result.delivery_error
+            assert receipt is None
+        else:
+            assert result.delivery_disposition is None
+            assert receipt is not None and receipt[1].accepted
+        await wait_dispatch_idle(manager, chat.id)
+    finally:
+        finish_recheck.set()
+        await background.shutdown()
+
+
+async def test_batch_stop_wakes_background_busy_even_while_lifecycle_is_locked(native_runtime, tmp_path):
+    manager, database, chat, mode, _, _ = native_runtime
+    mode[0] = "control_output"
+    original = await manager.start_message(chat.id, "Implement the ticket batch")
+    await until(lambda: chat._steer_open)
+    scope = live_scope(chat)
+    await begin_ticket_batch(manager, scope)
+    busy, deliver = asyncio.Event(), asyncio.Event()
+    background = BgTaskManager()
+
+    async def return_when_idle(record):
+        await deliver.wait()
+        result = await manager.deliver_bg_result(record)
+        if isinstance(result, ReturnRefused) and isinstance(result.cause, SessionAdmissionBusy):
+            assert not isinstance(result.cause, TicketReturnPending)
+            busy.set()
+        return result
+
+    background.bind(database, return_when_idle, manager._broadcast)
+    await background.start()
+    try:
+        job = await background.start_task(
+            session_id=chat.id, working_dir=str(tmp_path), command="echo material",
+            scope=scope, owned_context=derive(capture(chat, scope, prompt="Review"), "Review"),
+        )
+        inject(tmp_path, {"method": "turn/completed", "params": {
+            "threadId": ROOT, "turn": {"id": "turn-1", "status": "completed"},
+        }})
+        assert (await original.wait()).outcome.status == "success"
+        await wait_dispatch_idle(manager, chat.id)
+        async with manager._session_lifecycle_lock(chat.id):
+            deliver.set()
+            await asyncio.wait_for(busy.wait(), 3)
+            await manager.interrupt(chat.id)
+            assert await database.ticket_batch_state(chat.id, original.request_id) == "stopped"
+            async with asyncio.timeout(.7):
+                while background.drain_blockers():
+                    await asyncio.sleep(.01)
+        assert (await background.get_task(job.id)).delivery_disposition == "stopped"
+        assert await manager.source_receipt("bg", f"bg:{job.id}", session_id=chat.id) is None
+    finally:
+        deliver.set()
+        await background.shutdown()
 
 
 async def test_confirmed_steer_survives_handoff_and_late_background_output_stays_at_its_source(native_runtime, tmp_path):

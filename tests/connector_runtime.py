@@ -1,6 +1,7 @@
 """Controlled host/provider HTTP and clocks for real connector wrapper tests."""
 
 import asyncio
+import json
 import sqlite3
 from contextlib import asynccontextmanager, contextmanager
 from types import SimpleNamespace
@@ -12,6 +13,24 @@ import httpx._api
 import pytest
 
 from server.mcp_servers.connectors import _shared, github
+
+
+def patch_resource(monkeypatch, handler):
+    """Expose the actual HTTPX provider request to the tool projection fixtures."""
+    client = httpx.AsyncClient
+
+    def build(**options):
+        def dispatch(request):
+            return handler(
+                request.method, str(request.url.copy_with(query=None)),
+                headers=request.headers, params=dict(request.url.params),
+                json=json.loads(request.content) if request.content else None,
+                follow_redirects=options.get("follow_redirects"),
+            )
+
+        return client(**options, transport=httpx.MockTransport(dispatch))
+
+    monkeypatch.setattr(httpx, "AsyncClient", build)
 
 
 @asynccontextmanager

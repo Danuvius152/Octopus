@@ -351,7 +351,8 @@ def test_directory_rename_preserves_all_children_and_ownership(store):
 
 
 @pytest.mark.parametrize("synchronize", ["synchronize", "refresh"])
-def test_transaction_failure_replays_consumed_lifecycle(store, monkeypatch, synchronize):
+@pytest.mark.parametrize("move", [False, True])
+def test_transaction_failure_replays_consumed_lifecycle(store, monkeypatch, synchronize, move):
     original = note(store)
     path = store.path(original["path"])
     with path.open("rb"):
@@ -370,8 +371,16 @@ def test_transaction_failure_replays_consumed_lifecycle(store, monkeypatch, sync
             assert failure.value.status == 503
         with store.connect() as db:
             assert db.execute("SELECT path FROM document_identities WHERE id=?", (original["id"],)).fetchone()[0] == original["path"]
+        if move:
+            # Append another observation before retrying the rolled-back prefix.
+            path.rename(store.root / "Library/renamed.md")
+            store.events.collect_recovery()
+            with store.connect() as db:
+                assert db.execute("SELECT received_seq-applied_seq FROM filesystem_state").fetchone()[0] == 2
         getattr(store, synchronize)()
-    assert store.read(original["path"])["id"] != original["id"]
+    assert store.read("Library/renamed.md" if move else original["path"])["id"] != original["id"]
+    with store.connect() as db:
+        assert not db.execute("SELECT seq FROM filesystem_inbox WHERE status='pending' OR payload<>''").fetchall()
     retired(store, original)
 
 

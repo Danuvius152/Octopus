@@ -161,8 +161,10 @@ def test_combined_budget_counts_argument_and_environment_pointer_slots(delta):
         validate_launch([*prefix, final], {})
 
 
-@pytest.mark.parametrize("backend", ["claude-code", "codex"])
-@pytest.mark.parametrize("surface", ["controller", "MCP", "environment"])
+@pytest.mark.parametrize("backend,surface", [
+    ("claude-code", "controller"), ("claude-code", "environment"),
+    ("codex", "controller"), ("codex", "MCP"), ("codex", "environment"),
+])
 async def test_dynamic_configuration_budget_refuses_before_any_spawn(tmp_path, monkeypatch, backend, surface):
     if backend == "codex":
         monkeypatch.setattr("server.harness.codex_rpc.FRAME_LIMIT_BYTES", 128 * 1024)

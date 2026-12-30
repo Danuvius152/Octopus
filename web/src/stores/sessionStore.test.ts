@@ -466,4 +466,67 @@ describe("sessionStore", () => {
     expect(useSessionStore.getState().wikiJobConfirmations[sharedKey].confirmedBy.has("b")).toBe(true);
     expect(useSessionStore.getState().wikiJobConfirmations[onlyAKey]).toBeDefined();
   });
+
+  it.each([false, true])("keeps previews across unrelated saved rows (streaming=%s)", streaming => {
+    const windowToken = Symbol("window");
+    useSessionStore.setState({
+      streamingItems: {},
+      messages: { s1: [{ role: "assistant", type: "text", seq: 2, content: "saved" }] },
+      oldestSeq: { s1: 2 },
+      messageWindows: { s1: windowToken },
+    });
+    const store = useSessionStore.getState();
+    const attempt = { request_id: "current", attempt_id: "live" };
+    const metadata = (thread: string) => ({ ...attempt, native: { thread_id: thread, turn_id: "turn",
+      root_thread_id: "root", root_turn_id: "turn", item_id: "item" } });
+    if (streaming) {
+      store.setActiveAttempt("s1", attempt);
+      store.appendStreamingText("s1", "root", metadata("root"));
+      store.appendStreamingText("s1", "child", metadata("child"));
+    }
+    const before = useSessionStore.getState().streamingItems;
+    useSessionStore.getState().addMessage("s1", {
+      role: "assistant", type: "result", seq: 3, content: "done",
+      runtime_metadata: { request_id: "r1", attempt_id: "a1" },
+    });
+    expect(useSessionStore.getState().streamingItems).toBe(before);
+    const prepended = useSessionStore.getState().prependMessages(
+      "s1",
+      [{ role: "user", type: "text", seq: 1, content: "older" }],
+      1,
+      false,
+      { window: windowToken, beforeSeq: 2 },
+    );
+    expect(prepended.state).toBe("merged");
+    expect(useSessionStore.getState().streamingItems).toBe(before);
+    if (streaming) {
+      const [root, child] = Object.values(before.s1);
+      expect([root.content, child.content]).toEqual(["root", "child"]);
+      store.appendStreamingText("s1", " update", metadata("child"));
+      const [sameRoot, updated] = Object.values(useSessionStore.getState().streamingItems.s1);
+      expect(sameRoot).toBe(root);
+      expect(updated).not.toBe(child);
+      expect(updated.content).toBe("child update");
+    }
+  });
+
+  it("updates preference flags even when localStorage throws", () => {
+    const originalSet = Storage.prototype.setItem;
+    const originalRemove = Storage.prototype.removeItem;
+    Storage.prototype.setItem = () => { throw new Error("QuotaExceededError"); };
+    Storage.prototype.removeItem = () => { throw new Error("SecurityError"); };
+    try {
+      useSessionStore.getState().setShowDelegations(true);
+      expect(useSessionStore.getState().showDelegations).toBe(true);
+      useSessionStore.getState().setShowDelegations(false);
+      expect(useSessionStore.getState().showDelegations).toBe(false);
+      useSessionStore.getState().setSidebarCollapsed(true);
+      expect(useSessionStore.getState().sidebarCollapsed).toBe(true);
+      useSessionStore.getState().setSidebarCollapsed(false);
+      expect(useSessionStore.getState().sidebarCollapsed).toBe(false);
+    } finally {
+      Storage.prototype.setItem = originalSet;
+      Storage.prototype.removeItem = originalRemove;
+    }
+  });
 });

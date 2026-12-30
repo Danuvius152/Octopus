@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from functools import partial
 from typing import TYPE_CHECKING
 
-from ..aio import complete_cleanup
 from ..applications import ApplicationError
 from .caller import WikiCaller
+from .registry import registry
 from .store import WikiError
 
 if TYPE_CHECKING:
@@ -35,6 +33,6 @@ class WikiEffects:
 
     async def run_sync(self, function, *args, **kwargs):
         async def finish():
-            return await complete_cleanup(asyncio.to_thread(partial(function, *args, **kwargs)))
+            return await registry.run_sync(function, *args, **kwargs)
 
         return await self.run(finish)

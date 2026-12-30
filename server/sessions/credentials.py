@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -31,6 +32,15 @@ from .base import (
 )
 
 
+def _oauth_access_valid(expiry: object, minimum_lifetime: int) -> bool:
+    return isinstance(expiry, (int, float)) and expiry > time.time() + minimum_lifetime
+
+
+def _oauth_refresh_token(bundle: dict[str, Any]) -> str | None:
+    token = bundle.get("refresh_token")
+    return token if isinstance(token, str) and token else None
+
+
 class CredentialsMixin(SessionManagerBase):
 
     async def _account_data_key(self, user_id: str | None) -> str:
@@ -46,7 +56,31 @@ class CredentialsMixin(SessionManagerBase):
 
     async def read_credential_for_validation(self, cred_id: str | None, *, backend: str,
                                              user_id: str | None) -> HarnessCredential | None:
-        """Read the selected launch representation without refresh or auth I/O.
+        """Replay sizing only needs the saved launch representation."""
+        credential, _ = await self._credential_snapshot(cred_id, backend=backend, user_id=user_id)
+        return credential
+
+    async def prepare_schedule_credential(
+        self, cred_id: str | None, *, backend: str, user_id: str | None,
+    ) -> tuple[CredentialUse | None, Callable[[], None]]:
+        """Keep only non-secret evidence through the Owner and SQLite waits."""
+        credential, expiry = await self._credential_snapshot(cred_id, backend=backend, user_id=user_id)
+        if credential and credential.home_dir:
+            path = os.path.join(credential.home_dir, "auth.json")
+            if not await asyncio.to_thread(os.path.isfile, path):
+                raise CredentialBindingError("Credential has no completed login")
+
+        def require_lifetime() -> None:
+            if expiry is not None and not _oauth_access_valid(expiry, self._OAUTH_REFRESH_LEEWAY_SEC):
+                raise CredentialBindingError("Credential cannot be refreshed. Reconnect it before sending new work.")
+
+        require_lifetime()
+        return credential.use if credential else None, require_lifetime
+
+    async def _credential_snapshot(
+        self, cred_id: str | None, *, backend: str, user_id: str | None,
+    ) -> tuple[HarnessCredential | None, float | None]:
+        """Read launch data and the expiry of an OAuth token that cannot refresh.
 
         This snapshot grants no execution authority. Normal input preparation
         still resolves current credentials and checks authorization at send.
@@ -54,18 +88,19 @@ class CredentialsMixin(SessionManagerBase):
         if not cred_id:
             if cred_id is not None:
                 require_storable_credential(backend)
-            return None
+            return None, None
         assert self.db is not None
         await validate_credential_binding(self.db, cred_id, backend, user_id)
         if get_harness(backend).profile.credential_style == "home_dir":
-            return await self.resolve_credential_by_id(cred_id, backend=backend, user_id=user_id, require_auth=False)
+            credential = await self.resolve_credential_by_id(cred_id, backend=backend, user_id=user_id, require_auth=False)
+            return credential, None
         key = await self._account_data_key(user_id)
         row = await self.db.get_credential(cred_id, user_id)
         if row is None or row["user_id"] != user_id or row["backend"] != backend:
             raise CredentialBindingError("Credential not found")
-        # Expiration/reconnect state governs execution, not this byte estimate.
-        # Decode the saved representation without refreshing or requiring that
-        # it could authenticate a request now; actual input resolves it anew.
+        if not isinstance(row["secret_encrypted"], str):
+            raise CredentialBindingError("Credential launch data is missing. Reconnect it before sending new work.")
+        expiry = None
         try:
             secret = await decrypt_async(row["secret_encrypted"], key)
             auth_type = "api_key"
@@ -74,11 +109,14 @@ class CredentialsMixin(SessionManagerBase):
                 access_token = bundle.get("access_token") if isinstance(bundle, dict) else None
                 if not isinstance(access_token, str):
                     raise ValueError("Missing stored access token")
+                if _oauth_refresh_token(bundle) is None:
+                    value = bundle.get("expires_at_epoch")
+                    expiry = value if isinstance(value, (int, float)) else 0
                 secret = access_token
                 auth_type = "oauth"
         except ValueError as error:
-            raise CredentialBindingError("Credential launch data could not be read. Reconnect it before rewinding.") from error
-        return HarnessCredential(backend=backend, auth_type=auth_type, secret=secret, use=CredentialUse.from_row(row))
+            raise CredentialBindingError("Credential launch data could not be read. Reconnect it before continuing.") from error
+        return HarnessCredential(backend=backend, auth_type=auth_type, secret=secret, use=CredentialUse.from_row(row)), expiry
 
     async def _resolve_credential(
         self, session: Session, agent: dict[str, Any] | None, harness
@@ -239,8 +277,6 @@ class CredentialsMixin(SessionManagerBase):
         if not isinstance(bundle, dict):
             return None
         access_token = bundle.get("access_token")
-        refresh_token = bundle.get("refresh_token")
-        expires_at_epoch = bundle.get("expires_at_epoch", 0)
         if not isinstance(access_token, str):
             logger.warning(
                 "Credential %s: OAuth bundle missing access_token",
@@ -249,10 +285,7 @@ class CredentialsMixin(SessionManagerBase):
             return None
 
         minimum_lifetime = self._OAUTH_REFRESH_LEEWAY_SEC if refresh else 0
-        if (
-            isinstance(expires_at_epoch, (int, float))
-            and expires_at_epoch - time.time() > minimum_lifetime
-        ):
+        if _oauth_access_valid(bundle.get("expires_at_epoch"), minimum_lifetime):
             return HarnessCredential(backend=backend, auth_type="oauth", secret=access_token,
                                      use=CredentialUse.from_row(captured))
 
@@ -261,7 +294,8 @@ class CredentialsMixin(SessionManagerBase):
 
         failure: Exception | None = None
         fields: dict[str, Any] = {}
-        if not isinstance(refresh_token, str) or not refresh_token:
+        refresh_token = _oauth_refresh_token(bundle)
+        if refresh_token is None:
             failure = OAuthRefreshError("OAuth bundle has no refresh token", RefreshErrorCode.refresh_token_other, reconnect=True)
         else:
             try:

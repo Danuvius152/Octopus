@@ -13,11 +13,12 @@ import struct
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
-from contextlib import closing, contextmanager, nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, BinaryIO, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -205,11 +206,13 @@ def _ownership_markers(paths: dict[str, str]) -> dict[str, Path]:
 
 
 def _account_work_roots(config: Settings) -> list[Path] | None:
+    from .db.schema import current_main_reader
+
     database = persistent_database_file(config.db_path)
     if database is None:
         return None
     try:
-        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
+        with current_main_reader(database) as connection:
             if connection.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='users'").fetchone() is None:
                 return None
             if connection.execute("SELECT 1 FROM users LIMIT 1").fetchone() is None:
@@ -467,17 +470,17 @@ def read_service_profile(config: Settings) -> ServiceProfile | None:
 
 
 def guard_vault(config: Settings, root: Path, state: Path, *, bind: bool = False,
-                health: ServiceHealth | None = None) -> None:
+                health: ServiceHealth | None = None, authorize: Callable[[], None] | None = None) -> None:
     """Claim one authoritative ledger for a non-overlapping body range."""
     root = root.expanduser().resolve()
     state = state.expanduser().resolve()
     profile = read_service_profile(config)
     target = profile_path(config) if profile is not None else None
-    _claim_vault(config, root, state, target, bind=bind, health=health)
+    _claim_vault(config, root, state, target, bind=bind, health=health, authorize=authorize)
 
 
 def _claim_vault(config: Settings, root: Path, state: Path, target: Path | None, *, bind: bool,
-                 health: ServiceHealth | None = None):
+                 health: ServiceHealth | None = None, authorize: Callable[[], None] | None = None):
     if not root.is_dir():
         raise InstallationError("Wiki vault root is unavailable; retained ownership requires verification")
     if target is not None:
@@ -491,9 +494,9 @@ def _claim_vault(config: Settings, root: Path, state: Path, target: Path | None,
                 raise InstallationError("Wiki vault overlaps another authoritative state; use its existing registration")
         if target is not None and not references and not bind:
             raise InstallationError("Managed Wiki vault ownership is missing; rerun service setup for its existing registration")
-        _claim(root / ".octopus-vault", state, health=health)
+        _claim(root / ".octopus-vault", state, health=health, authorize=authorize)
         if target is not None:
-            _claim(root / ".octopus-installation", target, health=health)
+            _claim(root / ".octopus-installation", target, health=health, authorize=authorize)
 
 
 
@@ -659,7 +662,8 @@ def _publish(path: Path, text: str, *, health: ServiceHealth | None = None) -> N
                 temporary.unlink(missing_ok=True)
 
 
-def _claim(marker: Path, target: Path, *, health: ServiceHealth | None = None) -> None:
+def _claim(marker: Path, target: Path, *, health: ServiceHealth | None = None,
+           authorize: Callable[[], None] | None = None) -> None:
     """Publish a complete ownership reference without replacing another owner."""
     with file_effect(health) if health is not None else nullcontext():
         marker.parent.mkdir(parents=True, exist_ok=True)
@@ -670,6 +674,8 @@ def _claim(marker: Path, target: Path, *, health: ServiceHealth | None = None) -
                 handle.write(str(target) + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())
+            if authorize is not None:
+                authorize()
             try:
                 os.link(temporary, marker)
             except FileExistsError:
@@ -789,6 +795,7 @@ def main() -> int:
     import argparse
 
     from .config import settings
+    from .db.schema import UnsupportedMainStorage
 
     parser = argparse.ArgumentParser(description="Preview or install Octopus's managed service after natural drain")
     parser.add_argument("--unit", default="octopus.service")
@@ -837,9 +844,12 @@ def main() -> int:
             subprocess.run([*(["sudo", "-n"] if privileged else []), *command, "daemon-reload"], check=True)
         print(f"Installed {args.unit}; start it after the candidate has passed release checks. Readiness: /ready")
         return 0
-    except (InstallationError, ValidationError, OSError, subprocess.SubprocessError) as error:
+    except (InstallationError, UnsupportedMainStorage, ValidationError, OSError, subprocess.SubprocessError) as error:
         print(str(error), file=sys.stderr)
         return 78
+
+
+_CONFIRMATION_SECONDS = 90
 
 
 def _confirmation_address(profile: ServiceProfile) -> str:
@@ -848,10 +858,10 @@ def _confirmation_address(profile: ServiceProfile) -> str:
     return "\0octopus-confirm-" + sha256(identity.encode()).hexdigest()
 
 
-def _same_user(peer: socket.socket) -> bool:
+def _same_user(peer: socket.socket, *, expected_pid: int | None = None) -> bool:
     credentials = struct.Struct("iII")
-    _, uid, _ = credentials.unpack(peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, credentials.size))
-    return uid == os.geteuid()
+    pid, uid, _ = credentials.unpack(peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, credentials.size))
+    return uid == os.geteuid() and (expected_pid is None or pid == expected_pid)
 
 
 def start_with_confirmation(config: Settings, profile: ServiceProfile, command: list[str], apps: frozenset[str]) -> None:
@@ -866,26 +876,54 @@ def start_with_confirmation(config: Settings, profile: ServiceProfile, command: 
             if owner.profile != profile:
                 raise InstallationError("Managed installation changed before confirmation")
             listener.bind(_confirmation_address(profile))
-            listener.listen(1)
+            listener.listen()
         finally:
             owner.close()
-        subprocess.run(command, check=True)
-        listener.settimeout(90)
-        peer, _ = listener.accept()
-        listener.close()
-        with peer:
-            if not _same_user(peer):
-                raise InstallationError("Run confirmation as the service process owner")
-            peer.settimeout(90)
-            peer.sendall(payload)
-            if peer.recv(16) != b"confirmed":
-                raise InstallationError("Writer exit was not confirmed. Check the service startup log.")
+        deadline = monotonic() + _CONFIRMATION_SECONDS
+
+        def remaining() -> float:
+            seconds = deadline - monotonic()
+            if seconds <= 0:
+                raise TimeoutError
+            return seconds
+
+        try:
+            subprocess.run(command, check=True, timeout=remaining())
+            # Type=simple starts the server directly. A different local client
+            # must not receive the operator's one-shot consent.
+            show = ["systemctl", *(["--user"] if profile.manager == "user" else []),
+                    "show", "--property=MainPID", "--", profile.unit]
+            result = subprocess.run(show, check=True, capture_output=True, text=True, timeout=remaining())
+            field, _, value = result.stdout.strip().partition("=")
+            if field != "MainPID" or not value.isdecimal() or int(value) <= 0:
+                raise InstallationError("Cannot identify the started service. Check its startup log.")
+            pid = int(value)
+            while True:
+                listener.settimeout(remaining())
+                peer, _ = listener.accept()
+                with peer:
+                    if not _same_user(peer, expected_pid=pid):
+                        continue
+                    listener.close()
+                    peer.settimeout(remaining())
+                    peer.sendall(payload)
+                    peer.settimeout(remaining())
+                    receipt = peer.recv(16)
+                    remaining()
+                    if receipt != b"confirmed":
+                        raise InstallationError("Startup outcome is unknown. Check the service startup log.")
+                    break
+        except (TimeoutError, subprocess.TimeoutExpired) as error:
+            raise InstallationError("Service startup timed out. Startup outcome is unknown. Check the service before retrying.") from error
+        except ConnectionError as error:
+            raise InstallationError("Lost confirmation connection. Startup outcome is unknown. Check the service log.") from error
         print("Confirmed application writer exit for " + ", ".join(sorted(apps)))
 
 
 class InstallationOwner:
-    def __init__(self, config: Settings):
+    def __init__(self, config: Settings, *, lock_parent: int | None = None):
         self.config = config
+        self._lock_parent = lock_parent
         self.db_path = None if config.db_path == ":memory:" else Path(config.db_path).expanduser().resolve()
         self._lock: BinaryIO | None = None
         self._writer_lock: BinaryIO | None = None
@@ -904,7 +942,9 @@ class InstallationOwner:
         if self._lock is None or self._offline:
             raise InstallationError("Only the serving installation owner can consume a confirmation")
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
-            peer.settimeout(10)
+            # Type=simple can connect before systemctl returns. Allow the full
+            # CLI window. Its earlier deadline closes the queued peer on expiry.
+            peer.settimeout(_CONFIRMATION_SECONDS)
             try:
                 peer.connect(_confirmation_address(self.profile))
             except ConnectionRefusedError:
@@ -974,12 +1014,6 @@ class InstallationOwner:
                 _check_writer_vaults(self.config, list(_registered_vaults(self.config)))
             if service_process and self.profile is not None:
                 self.git_writer_scope = _verify_service(self.profile)
-            if service_process and self.db_path is not None:
-                # Both upgrade and standalone runtime claims can create a
-                # directory before Database.initialize opens the main writer.
-                from .db.schema import require_current_main_format
-
-                require_current_main_format(str(self.db_path))
             if self.profile is not None:
                 if service_process:
                     if "writer_runtime" not in self.profile.paths and self.db_path is not None:
@@ -1029,7 +1063,12 @@ class InstallationOwner:
         lock_path = self.lock_path
         if lock_path is None:
             return
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        if self._lock_parent is None:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            if not os.path.samestat(lock_path.parent.lstat(), os.fstat(self._lock_parent)):
+                raise InstallationError("Target home changed before acquiring the installation lock")
+            lock_path = Path(f"/proc/self/fd/{self._lock_parent}") / lock_path.name
         handle = open(lock_path, "a+b", opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW, 0o666))
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -1,3 +1,7 @@
+import { useFileTransfer } from "../hooks/useFileTransfer";
+import { imageUrl as prepareImage, releaseImage } from "../lib/fileMedia";
+import { PrivateImage } from "./PrivateImage";
+import { MarkdownImage } from "./MarkdownImage";
 import { accountFetch as fetch } from "../lib/accountFetch";
 import { formatBytes } from "../lib/utils";
 /**
@@ -13,8 +17,8 @@ import { formatBytes } from "../lib/utils";
  *   image    → <img> with click-to-zoom
  *   pdf      → PDF.js reader in an <iframe>
  *
- * The session file API supplies metadata and bytes. Link actions and
- * embedded Markdown images authenticate with a query token.
+ * The session file API supplies metadata and bytes. Original file actions
+ * and relative images use the same account header as the reader.
  *
  * Visual reference: VM0's AttachmentLightbox
  * (vm0/turbo/apps/platform/src/views/zero-page/zero-attachment-chips.tsx)
@@ -60,7 +64,7 @@ import { useCopyFeedback } from "../hooks/useCopyFeedback";
 import { cn } from "../lib/utils";
 import { decodeFileReference, filePositionSuffix, parseFilePosition, splitFileLink } from "../lib/filePosition";
 import { documentLinkUrl, readFileReference, type FileReference } from "../lib/fileReference";
-import { FileReferenceButton } from "./MarkdownFileLink";
+import { FileReferenceButton, MarkdownAnchor } from "./MarkdownFileLink";
 import { FileSourceView, linePositionNote } from "./FileSourceView";
 import { FilePicker } from "./FilePicker";
 import { PdfReaderFrame } from "./PdfReaderFrame";
@@ -580,12 +584,13 @@ function FileViewerPanel({ tab, panelId, visible, openingLabels, actions, token,
   </section>;
 }
 
-function OriginalPdfLinks({ request, meta, token }: { request: FileViewerRequest; meta: FileViewerMetadata; token: string }) {
+function OriginalPdfActions({ request, meta, token }: { request: FileViewerRequest; meta: FileViewerMetadata; token: string }) {
   const url = confirmedFileUrl(request, meta);
-  const download = `${url}&token=${encodeURIComponent(token)}`;
+  const transfer = useFileTransfer({ url }, token, meta.path.split("/").at(-1)!);
   return <>
-    <a className="underline" href={`${download}&preview=true`} target="_blank" rel="noreferrer">Open original PDF</a>
-    <a className="underline" href={download} download={meta.path.split("/").at(-1)}>Download original PDF</a>
+    <button type="button" className="underline" onClick={() => void transfer.run("pdf")}>Open original PDF</button>
+    <button type="button" className="underline" onClick={() => void transfer.run("download")}>Download original PDF</button>
+    {transfer.error && <span role="alert">{transfer.error}</span>}
   </>;
 }
 
@@ -641,7 +646,7 @@ function OpeningFailureNotice({ failure, label = failure.request.path, token, re
       {failure.recovery === "edit" && edit && <button type="button" className="break-all text-left underline" onClick={() => edit(failure)}>
         Edit path for {label}
       </button>}
-    {failure.originalPdf && <OriginalPdfLinks request={failure.request} meta={failure.originalPdf} token={token} />}
+    {failure.originalPdf && <OriginalPdfActions request={failure.request} meta={failure.originalPdf} token={token} />}
     </div>
   </div>;
 }
@@ -719,10 +724,7 @@ function ConfirmFileReuse({ attempt, request, label, token, settle, retry, hidde
   </div>;
 }
 
-type FileAction = { label: string; icon: ReactNode } & (
-  { run: () => void; disabled?: boolean; movesFocus?: boolean } |
-  { href: string; download?: string; target?: "_blank" }
-);
+type FileAction = { label: string; icon: ReactNode; run: () => void; disabled?: boolean; movesFocus?: boolean };
 const fileToolClass = "flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50";
 
 function FileActions({ actions }: { actions: FileAction[] }) {
@@ -730,11 +732,7 @@ function FileActions({ actions }: { actions: FileAction[] }) {
   return (
     <>
       <div className="file-viewer-actions items-center gap-1">
-        {actions.map((action) => "href" in action ? (
-          <a key={action.label} href={action.href} download={action.download} target={action.target}
-            rel={action.target ? "noreferrer" : undefined} title={action.label} aria-label={action.label}
-            className={fileToolClass}>{action.icon}</a>
-        ) : (
+        {actions.map((action) => (
           <button key={action.label} type="button" onClick={action.run} disabled={action.disabled}
             title={action.label} aria-label={action.label} className={fileToolClass}>{action.icon}</button>
         ))}
@@ -753,12 +751,7 @@ function FileActions({ actions }: { actions: FileAction[] }) {
               action();
             }}
             className="file-viewer-menu z-20 rounded-md border border-border bg-card p-1 shadow-lg">
-            {actions.map((action) => "href" in action ? (
-              <DropdownMenu.Item key={action.label} asChild>
-                <a href={action.href} download={action.download} target={action.target}
-                  rel={action.target ? "noreferrer" : undefined}>{action.icon}{action.label}</a>
-              </DropdownMenu.Item>
-            ) : (
+            {actions.map((action) => (
               <DropdownMenu.Item key={action.label} disabled={action.disabled} onSelect={() => {
                 if (action.movesFocus) afterMenuClose.current = action.run;
                 else action.run();
@@ -936,8 +929,7 @@ function FileViewerInner({ tab, failureDraft, setFailureDraft, reload, retained,
   const filename = (error && reload?.name) || displayPath.split("/").pop() || displayPath ||
     (description ? "Find a file" : "Open file");
   const canonicalUrl = visibleMeta && confirmedFileUrl(viewer, visibleMeta);
-  const bytesUrl = canonicalUrl && `${canonicalUrl}&token=${encodeURIComponent(token)}`;
-  const previewUrl = bytesUrl && (visibleMeta?.kind === "pdf" ? `${bytesUrl}&preview=true` : bytesUrl);
+  const transfer = useFileTransfer(canonicalUrl ? { url: canonicalUrl } : null, token, filename);
   const search = (text: string) => open(text, { mode: "description" });
   const retry = () => tabActions.reload(viewer);
   const choose = () => tabActions.showPicker(viewer);
@@ -1043,11 +1035,11 @@ function FileViewerInner({ tab, failureDraft, setFailureDraft, reload, retained,
   } else if (phase === "opening" && confirmedMeta) {
     actions.push({ label: "Retry file", icon: <IconRefresh size={16} />, run: retryPending, disabled: draft !== null });
   }
-  if (previewUrl && visibleMeta?.kind === "pdf") {
-    actions.push({ label: "Open in new tab", icon: <IconExternalLink size={16} />, href: previewUrl, target: "_blank" });
+  if (canonicalUrl && visibleMeta?.kind === "pdf") {
+    actions.push({ label: "Open in new tab", icon: <IconExternalLink size={16} />, run: () => void transfer.run("pdf") });
   }
-  if (bytesUrl) {
-    actions.push({ label: "Download file", icon: <IconDownload size={16} />, href: bytesUrl, download: filename });
+  if (canonicalUrl) {
+    actions.push({ label: "Download file", icon: <IconDownload size={16} />, run: () => void transfer.run("download") });
   }
   const textFile = visibleMeta && visibleMeta.kind !== "image" && visibleMeta.kind !== "pdf";
   return (
@@ -1077,6 +1069,7 @@ function FileViewerInner({ tab, failureDraft, setFailureDraft, reload, retained,
           </label>}
           <FileActions actions={actions} />
         </div>
+        {transfer.error && <span role="alert" className="col-span-full">{transfer.error}</span>}
         {displayPath && displayPath !== filename && (
           <div className="file-viewer-path text-muted-foreground">
             <button type="button" aria-expanded={pathExpanded} onClick={() => setPathExpanded(!pathExpanded)}
@@ -1175,11 +1168,11 @@ function FileViewerInner({ tab, failureDraft, setFailureDraft, reload, retained,
         {error ? (
           <FileError failure={error} compact={!!searchableDescription}
             originalPdf={error.originalPdf && reload ?
-              <OriginalPdfLinks request={viewer} meta={error.originalPdf} token={token} /> : undefined}
+              <OriginalPdfActions request={viewer} meta={error.originalPdf} token={token} /> : undefined}
             retry={!resolvesCommand || !description || confirmedMeta ? retry : undefined}
             edit={!retained && draft === null ? edit : undefined} choose={choose}
             search={canSearchDescription && !error.descriptionUnavailable ? () => search(path) : undefined} />
-        ) : mode === "edit" || clarification ? null : !visibleMeta || !canonicalUrl || !previewUrl ? (
+        ) : mode === "edit" || clarification ? null : !visibleMeta || !canonicalUrl ? (
           tab.slow ? <SlowFileLoading onRetry={canRetryPendingFile(tab) ? retryPending : undefined}>The file has not finished loading.</SlowFileLoading>
             : <FileLoading>{mode === "description" ? "Searching the conversation…"
             : mode === "command" ? "Loading file or searching the conversation…" : "Loading…"}</FileLoading>
@@ -1304,28 +1297,10 @@ function FileBody({ active, onRetry, slow, ...props }: TextBodyProps & MediaLoad
   return <TextBody {...props} onRetry={onRetry} slow={slow} />;
 }
 
-async function readImage(response: Response, signal: AbortSignal): Promise<string> {
-  const image = await response.blob();
-  signal.throwIfAborted();
-  if (image.type !== "image/svg+xml") return URL.createObjectURL(image);
-  // A data URL stays opaque if opened as a document from the image menu.
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    const abort = () => reader.abort();
-    reader.onloadend = () => {
-      signal.removeEventListener("abort", abort);
-      if (signal.aborted) reject(signal.reason);
-      else if (typeof reader.result === "string") resolve(reader.result);
-      else reject(new FileReadFailure("Couldn't load the preview.", "retry"));
-    };
-    signal.addEventListener("abort", abort, { once: true });
-    reader.readAsDataURL(image);
-  });
+async function readImage(response: Response, signal: AbortSignal, request: string) {
+  return prepareImage(await response.blob(), signal, request, response.url);
 }
 
-function releaseImage(url: string) {
-  if (url.startsWith("blob:")) URL.revokeObjectURL(url);
-}
 const readText = (response: Response) => response.text();
 const readPdf = (response: Response) => response.arrayBuffer();
 
@@ -1436,7 +1411,7 @@ function PdfBody({ active, onReaderAction, onRetry, slow, ...props }: PdfBodyPro
 
 function useFileContent<T>(
   { contentUrl, token, isCurrent, onError }: BodyProps,
-  read: (response: Response, signal: AbortSignal) => Promise<T>,
+  read: (response: Response, signal: AbortSignal, request: string) => Promise<T>,
   release?: (body: T) => void,
 ) {
   const [body, setBody] = useState<T | null>(null);
@@ -1456,7 +1431,7 @@ function useFileContent<T>(
         });
         if (!current()) return;
         if (!res.ok) throw await fileReadError(res);
-        const content = await read(res, abort.signal);
+        const content = await read(res, abort.signal, contentUrl);
         if (current()) {
           retained = content;
           setBody(content);
@@ -1700,7 +1675,7 @@ function MarkdownBody({ text, meta, sessionId, panelId, token, hidden, headingCh
         const reference = readFileReference(node);
         if (reference) return <FileReferenceButton position={reference.position} title={props.title}
           onOpen={() => openReference(reference)}>{props.children}</FileReferenceButton>;
-        if (!href?.startsWith("#")) return <a {...props} href={href} />;
+        if (!href?.startsWith("#")) return <MarkdownAnchor {...props} href={href} />;
         return <a {...props} href={href}
           aria-describedby={props["aria-describedby"] === "footnote-label" ? footnoteLabel : props["aria-describedby"]}
           onClick={(event) => {
@@ -1722,12 +1697,12 @@ function MarkdownBody({ text, meta, sessionId, panelId, token, hidden, headingCh
         void node;
         if (hidden) return null;
         const reference = relativeImageReference(src);
-        if (!reference) return <img {...props} src={src || undefined} alt={alt} />;
+        if (!reference) return <MarkdownImage {...props} src={src} alt={alt} />;
         const target = decodeFileReference(reference.path);
         if (!target) return <img {...props} alt={alt} />;
-        const bytes = `${fileUrl(sessionId, target, { source, sourceDirectory: directory })}&token=${encodeURIComponent(token)}`;
+        const bytes = fileUrl(sessionId, target, { source, sourceDirectory: directory });
         const fragment = reference.fragment === undefined ? "" : `#${reference.fragment}`;
-        return <img {...props} src={bytes + fragment} alt={alt} />;
+        return <PrivateImage {...props} key={bytes} url={bytes} token={token} fragment={fragment} alt={alt} />;
       },
     };
   }, [directory, meta.absolute_path, meta.path, source, sessionId, token, canInteract, hidden, footnoteLabel, onOpen, onLocate, prefix, text]);

@@ -23,6 +23,17 @@ it("accepts only bodyless hidden records with their original role and sequence",
   }
 });
 
+it("rejects root, incomplete or payload-bearing child positions before they reserve a sequence", () => {
+  const native = { thread_id: "child", turn_id: "step", root_thread_id: "root", root_turn_id: "turn" };
+  const identity = { request_id: "r", attempt_id: "a", native };
+  for (const runtime_metadata of [null, {}, { ...identity, summary: "private" }, { ...identity, request_id: "" },
+    { ...identity, native: { ...native, thread_id: "root" } }, { ...identity, native: { ...native, turn_id: "" } },
+    { ...identity, native: { ...native, content: "private" } }]) {
+    expect(decodeWsEvent({ ...projections.thinking.event, runtime_metadata }).kind).toBe("invalid");
+  }
+  expect(decodeWsEvent({ ...projections.tool_progress.event, runtime_metadata: identity }).kind).toBe("invalid");
+});
+
 const delegationEvent = { type: "delegation_delivery", session_id: "parent", delegation: {
   delegation_id: "child", work_id: "work", sub_session_id: "child", parent_session_id: "parent",
   target_agent_id: "agent", target_agent_name: "Helper", request: "Work", state: "running",

@@ -118,6 +118,13 @@ class ReturnRefused:
 
     reason: Literal["source_withdrawn", "binding_unavailable", "destination_unavailable", "admission_closed", "capacity", "busy"]
     cause: Exception | None = None
+    shutdown: asyncio.Event | None = field(default=None, repr=False, compare=False)
+    dispatch_changed: asyncio.Event | None = field(default=None, repr=False, compare=False)
+    agent_closed: asyncio.Event | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def retryable(self) -> bool:
+        return self.reason in {"capacity", "busy"}
 
 
 @dataclass(frozen=True)

@@ -31,7 +31,7 @@ import stat
 import uuid
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -69,14 +69,19 @@ from .db.applications import (
     ApplicationNameConflict,
     ApplicationVisibilityField,
     BuildAdmission,
+    writer_role,
 )
-from .db.base import DatabaseBusy, DatabaseLockAdmission, DatabaseLockAdmissionClosed
+from .db.base import (
+    DatabaseAdmissionExpired,
+    DatabaseBusy,
+    DatabaseLockAdmission,
+    DatabaseLockAdmissionClosed,
+)
 from .db.sessions import ApplicationEntryChanged, ApplicationEntryCheck
 from .diagnostics import exception_diagnostic
 from .execution_identity import boot_identity
 from .fork_git import application_git_pending
 from .knowledge import RequestRef
-from .models import TurnOutcome
 from .monitor.files import overlaps_metrics
 from .sessions.runtime_types import SessionAdmissionClosed
 from .sessions.submission import RequestCompletion
@@ -261,7 +266,24 @@ _DEP_MANIFEST_NAMES = frozenset({
     "setup.cfg",
 })
 
-_DepFingerprint = bytes | None
+type _DepFingerprint = tuple[tuple[int, int], bytes] | None
+
+
+def _dependency_root(app_dir: str | int) -> tuple[int, int]:
+    root = os.stat(app_dir)
+    return root.st_dev, root.st_ino
+
+
+async def _scan_dependencies(app_dir: str) -> _DepFingerprint:
+    observed = await asyncio.to_thread(_dependency_snapshot, app_dir)
+    # The alias may have moved after the worker finished. Check the root
+    # on the event loop, with no yield before consuming the observation.
+    try:
+        if observed is not None and observed[0] == _dependency_root(app_dir):
+            return observed
+    except OSError:
+        pass
+    return None
 
 
 def _dependency_snapshot(app_dir: str) -> _DepFingerprint:
@@ -276,14 +298,22 @@ def _dependency_snapshot(app_dir: str) -> _DepFingerprint:
         # A partial walk cannot establish that the install inputs are unchanged.
         raise error
 
-    snapshot = hashlib.sha256()
     try:
-        for dirpath, dirnames, filenames in os.walk(app_dir, followlinks=False, onerror=unavailable):
+        fd = os.open(app_dir, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return None
+    try:
+        # A mutable alias can point elsewhere for just the duration of the
+        # walk. Observe the identity and all content through the same handle.
+        root = _dependency_root(fd)
+        pinned = f"/proc/self/fd/{fd}"
+        snapshot = hashlib.sha256()
+        for dirpath, dirnames, filenames in os.walk(pinned, followlinks=False, onerror=unavailable):
             dirnames[:] = sorted(d for d in dirnames if d != ".git")
             links = [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]
             for name in sorted(filenames + links):
                 full = os.path.join(dirpath, name)
-                rel = os.path.relpath(full, app_dir)
+                rel = os.path.relpath(full, pinned)
                 st = os.lstat(full)
                 digest: str | None = None
                 if stat.S_ISLNK(st.st_mode):
@@ -300,7 +330,9 @@ def _dependency_snapshot(app_dir: str) -> _DepFingerprint:
                 snapshot.update(f"{st.st_size}:{st.st_mode}:{stamp}\0".encode())
     except OSError:
         return None
-    return snapshot.digest()
+    finally:
+        os.close(fd)
+    return root, snapshot.digest()
 
 
 def _is_preparation_failure(row: dict[str, Any]) -> bool:
@@ -338,6 +370,7 @@ class _AppWriteHolder:
     work_id: str | None
     is_root: bool
     released: bool = False
+    rewind_directory: BuildDirectory | None = None
 
 
 @dataclass
@@ -357,7 +390,7 @@ class _PendingBackendHandoff:
     pause_token: object
     dep_fingerprint: _DepFingerprint
     sessions: dict[str, Session]
-    reopening: bool = False
+    reopening: asyncio.Task[None] | None = None
 
 
 class ApplicationManager:
@@ -1210,8 +1243,12 @@ class ApplicationManager:
         async with self._build_updates.setdefault(app_id, asyncio.Lock()):
             await db.set_application_deletion(app_id, state)
             backend_supervisor.close_application(app_id)
-            self._pending_handoffs.pop(app_id, None)
+            handoff = self._pending_handoffs.pop(app_id, None)
             self._write_waiters.pop(app_id, None)
+        if handoff is not None and handoff.reopening is not None:
+            # Deletion revoked reopen authority. Join even a cancelled scan
+            # before a later phase can fail and hand deletion to a retry.
+            await asyncio.wait({handoff.reopening})
         session_ids = await db.application_session_ids(app_id)
         try:
             # A preexisting conflict must not advance the original phase or
@@ -1231,9 +1268,10 @@ class ApplicationManager:
             # A later account task in a completed delegation is independent
             # of that round's cancellation, but still owns this App's files.
             # The lease covers both startup and execution until retirement.
-            lease = self._write_leases.get(app_id)
-            if lease is not None and not lease.releasing:
-                raise ApplicationError("Application deletion is waiting for an active writer to exit", status_code=409)
+            while (lease := self._write_leases.get(app_id)) is not None:
+                if not lease.releasing:
+                    raise ApplicationError("Application deletion is waiting for an active writer to exit", status_code=409)
+                await lease.released.wait()
             if state["phase"] == "retiring":
                 await backend_supervisor.stop(app_id)
                 if app_agent_manager.session_mgr is self.session_mgr:
@@ -1405,8 +1443,9 @@ class ApplicationManager:
             app = await self.db.get_application(retained, session.user_id)
             if not app or app["user_id"] != session.user_id:
                 return None
-            if session.working_dir == os.path.realpath(data_dir_for(app["app_dir"])):
-                return None
+            async with self.db.transaction(write=False) as tx:
+                if await writer_role(tx, session.id, retained) == "data":
+                    return None
             return retained
         if origin not in {"application", "fork"}:
             return None
@@ -1535,28 +1574,23 @@ class ApplicationManager:
             self._enqueue_write_waiter(app_id, session, request_id, work_id)
             return None
         self._remove_write_waiter(app_id, session.id, request_id)
+        return self._claim_root_writer(
+            app_id, session, request_id, work_id, caller=RequestRef(session.id, request_id, session.user_id),
+        )
 
+    def _claim_root_writer(
+        self, app_id: str, session: Session, request_id: str, work_id: str | None, *, caller: RequestRef | None,
+    ) -> _AppWriteHolder:
         handoff = self._pending_handoffs.pop(app_id, None)
+        lease = _AppWriteLease(
+            app_id=app_id, app_dir="", user_id=session.user_id, root_work_id=work_id, caller=caller,
+        )
         if handoff is not None:
-            lease = _AppWriteLease(
-                app_id=app_id,
-                app_dir=handoff.app_dir,
-                user_id=session.user_id,
-                root_work_id=work_id,
-                caller=RequestRef(session.id, request_id, session.user_id),
-                sessions=handoff.sessions,
-                pause_token=handoff.pause_token,
-                dep_fingerprint=handoff.dep_fingerprint,
-                paused=True,
-            )
-        else:
-            lease = _AppWriteLease(
-                app_id=app_id,
-                app_dir="",
-                user_id=session.user_id,
-                root_work_id=work_id,
-                caller=RequestRef(session.id, request_id, session.user_id),
-            )
+            lease.app_dir = handoff.app_dir
+            lease.sessions = handoff.sessions
+            lease.pause_token = handoff.pause_token
+            lease.dep_fingerprint = handoff.dep_fingerprint
+            lease.paused = True
         lease.sessions[session.id] = session
         holder = _AppWriteHolder(lease, session.id, request_id, work_id, is_root=True)
         lease.holders.add(holder)
@@ -1581,98 +1615,62 @@ class ApplicationManager:
 
     async def prepare_write_lease(self, holder: _AppWriteHolder) -> None:
         """Pause after the original input claim or independent BG reservation."""
+        lease = holder.lease
+        row = await self.get_application(lease.app_id, lease.user_id)
+        self.require_writable(row)
+        await self._pause_writer(lease, row["app_dir"])
+
+    async def _pause_writer(self, lease: _AppWriteLease, app_dir: str) -> None:
         from .app_backends import backend_supervisor
 
-        lease = holder.lease
-        db = self._require_db()
-        row = await db.get_application(lease.app_id)
-        if row is None:
-            raise ApplicationError("Application not found", status_code=404)
-        self.require_writable(row)
-        app_dir = row["app_dir"]
         if lease.paused:
             if lease.app_dir != app_dir:
                 raise ApplicationError("Application directory changed during backend handoff", status_code=409)
-            return
-        lease.app_dir = app_dir
-        token = await backend_supervisor.pause_for_build(lease.app_id, app_dir)
-        try:
-            dep_fp = await asyncio.to_thread(_dependency_snapshot, app_dir)
-        except BaseException:
-            backend_supervisor.reopen_after_build(
-                lease.app_id, app_dir, token=token, invalidate_install=False,
-            )
-            raise
-        lease.pause_token = token
-        lease.dep_fingerprint = dep_fp
-        lease.paused = True
+        else:
+            lease.app_dir = app_dir
+            token = await backend_supervisor.pause_for_build(lease.app_id, app_dir)
+            try:
+                lease.dep_fingerprint = await _scan_dependencies(app_dir)
+            except BaseException:
+                backend_supervisor.reopen_after_build(
+                    lease.app_id, app_dir, token=token, invalidate_install=True,
+                )
+                raise
+            lease.pause_token = token
+            lease.paused = True
+        if not backend_supervisor.owns_build_pause(lease.app_id, lease.pause_token):
+            raise ApplicationError("Application deletion superseded the write pause", status_code=409)
 
     async def acquire_rewind_write_lease(
-        self, app_id: str, app_dir: str, session: Session,
+        self, app_id: str, working_dir: str, session: Session,
     ) -> _AppWriteHolder:
         """Acquire an exclusive write lease before a file-reverting rewind."""
-        from .app_backends import backend_supervisor
-
+        row = await self.get_application(app_id, session.user_id)
+        self.require_writable(row)
+        # Git reserves the physical directory. The supervisor keys its
+        # installation by the registered address, which may be a symlink.
+        app_dir = row["app_dir"]
+        try:
+            directory = BuildDirectory(app_dir, os.stat(app_dir))
+            directory.require_current(working_dir)
+        except (OSError, BuildRefused) as error:
+            raise ApplicationError(str(error), status_code=409) from error
         if app_id in self._write_leases:
             raise ApplicationError(
                 "Another write is currently active for this application", status_code=409,
             )
-        handoff = self._pending_handoffs.pop(app_id, None)
-        if handoff is not None and handoff.app_dir == app_dir:
-            lease = _AppWriteLease(
-                app_id=app_id,
-                app_dir=app_dir,
-                user_id=session.user_id,
-                sessions=handoff.sessions,
-                root_work_id=None,
-                caller=None,
-                pause_token=handoff.pause_token,
-                dep_fingerprint=handoff.dep_fingerprint,
-                paused=True,
-            )
-            lease.sessions[session.id] = session
-            holder = _AppWriteHolder(lease, session.id, f"rewind-{uuid.uuid4().hex}", None, is_root=True)
-            lease.holders.add(holder)
-            self._write_leases[app_id] = lease
-            return holder
-
-        if handoff is not None and handoff.app_dir != app_dir:
-            backend_supervisor.reopen_after_build(
-                app_id, handoff.app_dir, token=handoff.pause_token, invalidate_install=False,
-            )
-            handoff = None
-
-        lease = _AppWriteLease(
-            app_id=app_id,
-            app_dir=app_dir,
-            user_id=session.user_id,
-            sessions={session.id: session},
-            root_work_id=None,
-            caller=None,
-        )
-        holder = _AppWriteHolder(lease, session.id, f"rewind-{uuid.uuid4().hex}", None, is_root=True)
-        lease.holders.add(holder)
-        self._write_leases[app_id] = lease
-        token: object = None
-        paused = False
+        holder = self._claim_root_writer(app_id, session, f"rewind-{uuid.uuid4().hex}", None, caller=None)
+        holder.rewind_directory = directory
         try:
-            token = await backend_supervisor.pause_for_build(app_id, app_dir)
-            paused = True
-            dep_fp = await asyncio.to_thread(_dependency_snapshot, app_dir)
+            await self._pause_writer(holder.lease, app_dir)
+            try:
+                directory.require_current(working_dir)
+            except BuildRefused as error:
+                holder.lease.dep_fingerprint = None
+                raise ApplicationError(str(error), status_code=409) from error
         except BaseException:
-            if paused:
-                backend_supervisor.reopen_after_build(
-                    app_id, app_dir, token=token, invalidate_install=False,
-                )
-            lease.holders.discard(holder)
-            holder.released = True
-            if self._write_leases.get(app_id) is lease:
-                del self._write_leases[app_id]
-            self._wake_app_waiters(app_id)
+            await self.release_write_holder(holder)
             raise
-        lease.pause_token = token
-        lease.dep_fingerprint = dep_fp
-        lease.paused = True
         return holder
 
     def _has_active_child_work(self, lease: _AppWriteLease) -> bool:
@@ -1687,7 +1685,7 @@ class ApplicationManager:
             if writing:
                 return True
             work_ids.update(child_ids)
-        return bg_task_manager._db is self.db and bg_task_manager.has_active_work(work_ids, lease.caller)
+        return bg_task_manager._db is self.db and bg_task_manager.has_active_writers(work_ids, lease.caller)
 
     def _on_work_retired(self, _work_id: str | None) -> None:
         if self.db is None:
@@ -1721,39 +1719,20 @@ class ApplicationManager:
 
     async def _finish_lease_release(self, lease: _AppWriteLease) -> None:
         try:
-            app_id = lease.app_id
-            if not lease.paused:
-                return
-            successors = self._waiting_writers(lease)
-            if not successors:
-                after_fp = await asyncio.to_thread(_dependency_snapshot, lease.app_dir)
-                # Keep ownership through the scan. Recheck immediately before
-                # unsealing the proxy, with no yield between decision and commit.
-                successors = self._waiting_writers(lease)
-                if not successors:
-                    self._reopen_and_recheck(
-                        app_id, lease.app_dir, lease.pause_token, lease.dep_fingerprint, after_fp,
-                    )
-                    return
-            lease.sessions.update(successors)
-            self._pending_handoffs[app_id] = _PendingBackendHandoff(
-                app_id=app_id,
-                app_dir=lease.app_dir,
-                user_id=lease.user_id,
-                pause_token=lease.pause_token,
-                dep_fingerprint=lease.dep_fingerprint,
-                sessions=lease.sessions,
-            )
-            if self.session_mgr is not None:
-                for session in successors.values():
-                    owner = self.session_mgr._session_owners.get(id(session))
-                    if owner is not None:
-                        owner.wake()
+            if lease.paused:
+                await self._finish_pause(lease)
         finally:
-            if self._write_leases.get(lease.app_id) is lease:
-                del self._write_leases[lease.app_id]
-            lease.released.set()
-            self._wake_app_waiters(lease.app_id)
+            self._retire_write_lease(lease)
+
+    def _retire_write_lease(self, lease: _AppWriteLease) -> None:
+        if self._write_leases.get(lease.app_id) is lease:
+            del self._write_leases[lease.app_id]
+        if lease.paused:
+            # Even a writer that handed the pause to a successor may have
+            # changed the entrypoint during an outstanding projection.
+            self._entry_observations.discard(lease.app_id)
+        lease.released.set()
+        self._wake_app_waiters(lease.app_id)
 
     def cancel_write_waiter_for_session(
         self, session_id: str, *, request_id: str | None = None, session: Session | None = None,
@@ -1788,10 +1767,10 @@ class ApplicationManager:
     def _reopen_if_unclaimed(self, handoff: _PendingBackendHandoff) -> None:
         if handoff.reopening or self._waiting_writers(handoff):
             return
-        handoff.reopening = True
         task = asyncio.create_task(
-            self._reopen_orphan(handoff), name=f"app-handoff-reopen-{handoff.app_id}",
+            self._finish_pause(handoff), name=f"app-handoff-reopen-{handoff.app_id}",
         )
+        handoff.reopening = task
         if self.session_mgr is not None:
             self.session_mgr._own_task(task)
 
@@ -1813,34 +1792,68 @@ class ApplicationManager:
         if self.session_mgr is not None:
             self.session_mgr._own_task(task)
 
-    async def _reopen_orphan(self, handoff: _PendingBackendHandoff) -> None:
-        after_fp = await asyncio.to_thread(_dependency_snapshot, handoff.app_dir)
-        # A newly eligible writer may inherit the pause during the scan.
-        if self._pending_handoffs.get(handoff.app_id) is not handoff:
-            return
-        # The successor may also have accepted a replacement whose Owner
-        # is still reading its input. Keep the token until claim or withdrawal.
-        if self._waiting_writers(handoff):
-            handoff.reopening = False
-            return
-        del self._pending_handoffs[handoff.app_id]
-        self._reopen_and_recheck(
-            handoff.app_id, handoff.app_dir, handoff.pause_token, handoff.dep_fingerprint, after_fp,
-        )
-
-    def _reopen_and_recheck(
-        self, app_id: str, app_dir: str, pause_token: object, before_fp: _DepFingerprint, after_fp: _DepFingerprint,
-    ) -> None:
+    def _owns_pause(self, pause: _AppWriteLease | _PendingBackendHandoff) -> bool:
         from .app_backends import backend_supervisor
 
-        if before_fp is None or after_fp is None:
-            invalidate = backend_script(app_dir, "install.sh") is not None
-        else:
-            invalidate = before_fp != after_fp
+        # A successor may inherit the very same token. Deletion replaces
+        # the temporary pause with a permanent seal.
+        if isinstance(pause, _PendingBackendHandoff) and self._pending_handoffs.get(pause.app_id) is not pause:
+            return False
+        return backend_supervisor.owns_build_pause(pause.app_id, pause.pause_token)
+
+    async def _finish_pause(self, pause: _AppWriteLease | _PendingBackendHandoff) -> None:
+        if not self._owns_pause(pause):
+            return
+        successors = self._waiting_writers(pause)
+        if successors:
+            self._handoff_pause(pause, successors)
+            return
+        after_fp = None
+        try:
+            after_fp = await _scan_dependencies(pause.app_dir)
+        except Exception:
+            logger.exception("Dependency scan unavailable app=%s", pause.app_id)
+        finally:
+            # The thread only reads. Even repeated cancellation cannot interrupt
+            # the ownership check and handoff, and a late result has no effects.
+            self._settle_pause(pause, after_fp)
+
+    def _settle_pause(self, pause: _AppWriteLease | _PendingBackendHandoff, after_fp: _DepFingerprint) -> None:
+        from .app_backends import backend_supervisor
+
+        app_id = pause.app_id
+        if not self._owns_pause(pause):
+            return
+        successors = self._waiting_writers(pause)
+        if successors:
+            if after_fp is None:
+                pause.dep_fingerprint = None
+            self._handoff_pause(pause, successors)
+            return
+        if isinstance(pause, _PendingBackendHandoff):
+            del self._pending_handoffs[app_id]
         backend_supervisor.reopen_after_build(
-            app_id, app_dir, token=pause_token, invalidate_install=invalidate,
+            app_id, pause.app_dir, token=pause.pause_token,
+            invalidate_install=after_fp is None or pause.dep_fingerprint != after_fp,
         )
         self._schedule_entry_recheck(app_id)
+
+    def _handoff_pause(
+        self, pause: _AppWriteLease | _PendingBackendHandoff, successors: dict[str, Session],
+    ) -> None:
+        pause.sessions.update(successors)
+        if isinstance(pause, _PendingBackendHandoff):
+            pause.reopening = None
+            return
+        self._pending_handoffs[pause.app_id] = _PendingBackendHandoff(
+            app_id=pause.app_id, app_dir=pause.app_dir, user_id=pause.user_id,
+            pause_token=pause.pause_token, dep_fingerprint=pause.dep_fingerprint, sessions=pause.sessions,
+        )
+        if self.session_mgr is not None:
+            for session in successors.values():
+                owner = self.session_mgr._session_owners.get(id(session))
+                if owner is not None:
+                    owner.wake()
 
     async def recheck_application_entry(self, app_id: str) -> dict[str, Any] | None:
         """Independently recheck entrypoint/icon without touching build outcome metadata."""
@@ -1923,13 +1936,13 @@ class ApplicationManager:
     async def _evaluate(
         self, row: dict[str, Any], *,
         completion: RequestCompletion | None = None,
+        before_commit: Callable[[], None] | None = None,
         lock_admission: DatabaseLockAdmission | None = None,
     ) -> dict[str, Any] | None:
         """Report entrypoint availability separately from the original request's outcome."""
         db = self._require_db()
         app_id = row["id"]
 
-        committed = completion is not None and completion.recording_state == "committed" and completion.outcome is not None
         built = self.is_built(row)
         if built:
             fields = {
@@ -1952,13 +1965,8 @@ class ApplicationManager:
             logger.exception("icon discovery failed for application %s", app_id)
 
         fields["updated_at"] = _now()
-        if committed:
-            # The browser can miss the building notification and read only
-            # this projection. A confirmed result versions it even when
-            # no entrypoint can be served.
-            fields["last_built_at"] = fields["updated_at"]
         projection = await db.project_application_terminal(
-            row, fields, completion=completion, lock_admission=lock_admission,
+            row, fields, completion=completion, before_commit=before_commit, lock_admission=lock_admission,
         )
         if projection is None:
             return None
@@ -1998,7 +2006,7 @@ class ApplicationManager:
         while True:
             try:
                 return await operation(*args, **kwargs)
-            except DatabaseBusy:
+            except (DatabaseBusy, DatabaseAdmissionExpired):
                 await asyncio.sleep(0.05)
 
     async def _project_completion(
@@ -2006,43 +2014,51 @@ class ApplicationManager:
         lock_admission: DatabaseLockAdmission,
     ) -> dict[str, Any] | None:
         db = self._require_db()
-        recover = completion.state == "unavailable" and completion.request_id in completion.ended_owner_inputs
-        committed = completion.recording_state == "committed" and completion.outcome is not None
         assert self.session_mgr is not None
         # A queued input may receive its failure callback before the same
         # Owner's active writer retires. Wait outside admission, then reread.
         retirement = self.session_mgr.active_request_retirement(session_id, completion.request_id)
         if retirement is not None:
             await asyncio.shield(retirement)
-        # This observer can wait for dependent writers without blocking the
-        # SessionOwner, its completion receipt or the next input admission.
-        lease = self._write_leases.get(app_id)
-        if (lease and lease.caller and lease.caller.session_id == session_id
-                and lease.caller.request_id == completion.request_id):
+
+        def require_retired() -> None:
+            if (app_id in db.blocked_app_writers or app_id in self._write_leases
+                    or app_id not in self._entry_observations):
+                raise ApplicationEntryChanged()
+
+        while app_id not in db.blocked_app_writers:
+            async with self._build_updates.setdefault(app_id, asyncio.Lock()):
+                row = await db.get_application(app_id, include_latest_build=True, lock_admission=lock_admission)
+                if (row is None or row["session_id"] != session_id or row["deletion"] is not None
+                        or row["status"] != STATUS_BUILDING):
+                    return None
+                latest = row["latest_build"]["request_id"]
+                if not latest:
+                    return None
+                retirement = self.session_mgr.active_request_retirement(session_id, latest)
+                if retirement is not None:
+                    if not retirement.done():
+                        # The original root still owns its upcoming projection.
+                        return None
+                    retirement.result()
+                # Only a responsible observer waits for other writers. A
+                # withdrawn steer must not join the root's pending cleanup.
+                lease = self._write_leases.get(app_id)
+                if lease is None:
+                    self._entry_observations.add(app_id)
+                    try:
+                        require_retired()
+                        return await self._evaluate(
+                            row, completion=completion, before_commit=require_retired, lock_admission=lock_admission,
+                        )
+                    except ApplicationEntryChanged:
+                        continue
+                    finally:
+                        self._entry_observations.discard(app_id)
+            # A child or independent writer can change the entrypoint.
+            # Wait outside admission and reread the binding and latest input.
             await lease.released.wait()
-        async with self._build_updates.setdefault(app_id, asyncio.Lock()):
-            projection = await db.get_application_build_projection(
-                app_id, session_id, unconfirmed_request_id=None if committed else completion.request_id,
-                recover_original_terminal=recover, lock_admission=lock_admission,
-            )
-            if projection is None:
-                return None
-            row, terminal = projection
-            if terminal is not None:
-                request_id, stored_outcome = terminal
-                if request_id != completion.request_id:
-                    retirement = self.session_mgr.active_request_retirement(session_id, request_id)
-                    if retirement is not None:
-                        if not retirement.done():
-                            # The original root still owns its upcoming projection.
-                            return None
-                        retirement.result()
-                completion = replace(
-                    completion, input_request_id=request_id, request_id=request_id,
-                    state="completed", recording_state="committed", outcome=TurnOutcome.model_validate(stored_outcome),
-                    ended_owner_inputs=completion.ended_owner_inputs if request_id == completion.request_id else (),
-                )
-            return await self._evaluate(row, completion=completion, lock_admission=lock_admission)
+        return None
 
     async def _on_completion(self, session_id: str, completion: RequestCompletion) -> None:
         """Also observe direct chat in the build session when publication fails."""

@@ -265,6 +265,41 @@ async def test_private_final_permit_checks_current_authority(acp_installation, m
         assert not process_groups.group_has_live_members_after_kill(process.pid)
 
 
+@pytest.mark.parametrize("read_number", [1, 2], ids=["mounted", "verified"])
+async def test_private_launch_readers_share_preparation_deadline(acp_installation, monkeypatch, read_number):
+    boot, db, work, agent_id = acp_installation
+    _private_host(monkeypatch)
+    await db.update_agent(agent_id, mcp_servers=["ask"])
+    confirm = AntigravityAskSettings.confirm_launch
+    blocked = []
+
+    async def hold_read(view, process, admit):
+        view._prepare_by = asyncio.get_running_loop().time() + .5
+        read = process.stdout.readline
+        reads = 0
+
+        async def readline():
+            nonlocal reads
+            reads += 1
+            if reads == read_number:
+                blocked.append(process)
+                await asyncio.Event().wait()
+            return await read()
+
+        monkeypatch.setattr(process.stdout, "readline", readline)
+        await confirm(view, process, admit)
+
+    monkeypatch.setattr(AntigravityAskSettings, "confirm_launch", hold_read)
+    managers = []
+    async with boot(managers.append) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await asyncio.wait_for(_turn(address, sid, "slow", "fixture response"), 5)
+        assert frames[-1]["content"]["provider_code"] == "agy_mcp_settings_unavailable"
+        await managers[0].await_session_execution(sid, timeout=3)
+        process, = blocked
+        assert process.returncode is not None and not _wire(work)
+
+
 async def test_private_reader_timeout_reports_failed_retirement_to_owner(acp_installation, monkeypatch):
     boot, db, work, agent_id = acp_installation
     _private_host(monkeypatch)
@@ -666,6 +701,8 @@ async def test_private_ask_keeps_original_question_during_steer(
 ):
     config = _private_host(monkeypatch, limit)
     boot, db, work, agent_id = acp_installation
+    monkeypatch.setenv("GEMINI_API_KEY", "agy-only")
+    monkeypatch.setenv("GOOGLE_API_KEY", "agy-only")
     await db.update_agent(agent_id, mcp_servers=["ask", "bg"])
     original = json.dumps({"mcpServers": {name: {"command": "/usr/bin/false"} for name in ("ask", "bg", "other")}})
     (config / "mcp_config.json").write_text(original)
@@ -698,6 +735,8 @@ async def test_private_ask_keeps_original_question_during_steer(
         qid = prefix[-1]["question_id"]
         before, = (await client.get(path)).json()["pending_questions"]
         assert before["question_id"] == qid and bool(before["deadline"]) == bool(limit)
+        if limit == 0:
+            assert any(frame.get("relay_isolated") for frame in _wire(work))
         run = manager.get_session(sid)._run.backend
         gate = mcp_input_gate(calls[0].scope)
         assert gate is not None
@@ -1085,6 +1124,36 @@ async def test_acp_native_form_rejects_lossy_wire_numbers_before_claim(acp_insta
             await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
         reply, = [entry["native_form_response"] for entry in _wire(work) if "native_form_response" in entry]
         assert reply == {"action": "accept", "content": {**content, "amount": 9007199254740991, "ratio": 0.1}}
+
+
+async def test_acp_native_form_unicode_byte_limits(acp_installation, monkeypatch):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"elicitation": {"form": {}}})
+    boot, _, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        async with connect(address) as socket:
+            await _send(socket, sid, "unicode", "fixture native typed form unicode limit")
+            frames = await _events(socket, lambda event: event["type"] == "question_request"
+                                   or event["type"] == "result" and event.get("terminal"))
+            question = frames[-1]
+            form = question["form"]
+            assert form["message"].startswith("🐙")
+            assert len(json.dumps([form["message"], form["requested_schema"]], ensure_ascii=False).encode()) == 16384
+            url = f"/api/sessions/{sid}/questions/{question['question_id']}"
+            content = {"approved": True, "amount": 0, "color": "2", "choices": ["x"], "note": ""}
+            answer = {"version": 1, "kind": "acp_form", "action": "accept", "content": content}
+            count, tail = divmod(16384 - len(json.dumps(answer).encode()), 4)
+            note = "🐙" * count + "x" * tail
+            content["note"] = note + "x"
+            assert (await client.post(f"{url}/answer", json={"answers": answer})).status_code == 400
+            assert (await client.get(f"{url}/result")).json()["state"] == "pending"
+            assert not any("native_form_response" in entry for entry in _wire(work))
+            content["note"] = note
+            assert (await client.post(f"{url}/answer", json={"answers": answer})).status_code == 200
+            tail_events = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+            assert tail_events[-1]["content"]["status"] == "success"
+            reply, = [entry["native_form_response"] for entry in _wire(work) if "native_form_response" in entry]
+            assert reply == {"action": "accept", "content": content}
 
 
 async def test_acp_native_form_validates_and_returns_original_values(acp_installation, monkeypatch):
@@ -1646,6 +1715,8 @@ async def test_acp_native_form_closes_original_scope_once(acp_installation, monk
 
 @pytest.mark.parametrize(("scenario", "expected_error", "expected_reason"), [
     ("unrepresentable", None, "unsupported_schema"),
+    ("invalid unicode", None, "unsupported_schema"),
+    ("unicode overflow", None, "unsupported_schema"),
     ("oversized", None, "unsupported_schema"),
     ("sensitive", None, "sensitive_input"),
     ("authenticator code", None, "sensitive_input"),

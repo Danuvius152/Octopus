@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from .codex_metrics import CodexResponseMetrics
+from .codex_metrics import CodexResponseMetrics, rollout_timestamp
 from .events import HarnessEvent
 
 logger = logging.getLogger(__name__)
@@ -180,9 +180,11 @@ class CodexActivityObserver:
             self._disable("rollout_replaced")
             return None
         if self._inode is None:
-            raw_header = os.read(fd, _MAX_LINE)
+            raw_header = os.read(fd, _MAX_LINE + 1)
             if b"\n" not in raw_header:
                 os.close(fd)
+                if len(raw_header) > _MAX_LINE:
+                    self._disable("rollout_header_limit")
                 return None
             header = raw_header.split(b"\n", 1)[0]
             obj = self._decode_metadata(header)
@@ -221,10 +223,9 @@ class CodexActivityObserver:
         if obj.get("type") != "event_msg" or obj.get("payload", {}).get("type") != "task_started":
             return
         try:
-            stamp = datetime.fromisoformat(obj["timestamp"].replace("Z", "+00:00"))
-            if stamp.tzinfo is None or not self._started <= stamp.timestamp() <= self._wall() + 2:
+            if rollout_timestamp(obj.get("timestamp"), self._wall()) < self._started:
                 return
-        except (KeyError, TypeError, ValueError, AttributeError):
+        except (ValueError, OverflowError):
             return
         value = obj["payload"].get("turn_id")
         self._native_turn = value if isinstance(value, str) else None

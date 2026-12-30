@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
 import secrets
+import threading
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -44,21 +44,25 @@ class WikiTask:
 
 class WikiTasks:
     def __init__(self) -> None:
+        # Only in-memory state is protected. Never hold this across Store I/O.
+        self._lock = threading.RLock()
         self.active: dict[str, WikiTask] = {}
         self.assignments: dict[str, dict] = {}
         self.run_bindings: dict[str, str] = {}
 
     def bind_run(self, lease: str, task_id: str | None, session_id: str | None, user_id: str | None) -> None:
-        self.run_bindings.pop(lease, None)
-        if task_id is None:
-            return
-        task = self.active.get(task_id)
-        if task is None or (task.session_id, task.user_id) != (session_id, user_id):
-            raise WikiError("The run cannot bind another task's Wiki authority", 403)
-        self.run_bindings[lease] = task_id
+        with self._lock:
+            self.run_bindings.pop(lease, None)
+            if task_id is None:
+                return
+            task = self.active.get(task_id)
+            if task is None or (task.session_id, task.user_id) != (session_id, user_id):
+                raise WikiError("The run cannot bind another task's Wiki authority", 403)
+            self.run_bindings[lease] = task_id
 
     def unbind_run(self, lease: str) -> None:
-        self.run_bindings.pop(lease, None)
+        with self._lock:
+            self.run_bindings.pop(lease, None)
 
     def token_for_scope(self, scope) -> str | None:
         if scope is None:
@@ -68,41 +72,75 @@ class WikiTasks:
         from ..mcp_identity import scope_is_live
         if not scope.run_lease_id or not scope_is_live(scope):
             return None
-        return self.run_bindings.get(scope.run_lease_id)
+        with self._lock:
+            return self.run_bindings.get(scope.run_lease_id)
 
     def resolve(self, scope) -> WikiTask | None:
-        token = self.token_for_scope(scope)
-        return self.active.get(token) if token is not None else None
+        with self._lock:
+            token = self.token_for_scope(scope)
+            return self.active.get(token) if token is not None else None
 
     def assign(self, session_id, job_id, items, *, registration=None, request_id=None, attempt=None):
         """Capture the host-selected batch, independently of later path moves."""
         items = tuple(items)
-        self.assignments[session_id] = {
-            "job_id": job_id,
-            "document_ids": tuple(dict.fromkeys(item["doc"] for item in items if item.get("doc"))),
-            "reservation_ids": tuple(dict.fromkeys(item["reservation_id"] for item in items if item.get("reservation_id"))),
-            "registration": dict(registration) if registration is not None else None,
-            "assigned_request_id": request_id,
-            "assigned_attempt": attempt,
-        }
+        with self._lock:
+            self.assignments[session_id] = {
+                "job_id": job_id,
+                "document_ids": tuple(dict.fromkeys(item["doc"] for item in items if item.get("doc"))),
+                "reservation_ids": tuple(dict.fromkeys(item["reservation_id"] for item in items if item.get("reservation_id"))),
+                "registration": dict(registration) if registration is not None else None,
+                "assigned_request_id": request_id,
+                "assigned_attempt": attempt,
+            }
 
     def unassign(self, session_id):
-        self.assignments.pop(session_id, None)
+        with self._lock:
+            self.assignments.pop(session_id, None)
+
+    def running(self):
+        with self._lock:
+            return tuple(self.active.values())
+
+    def lookup(self, token):
+        with self._lock:
+            return self.active.get(token)
+
+    def owns_job(self, job_id):
+        with self._lock:
+            return (any(item["job_id"] == job_id for item in self.assignments.values())
+                    or any(task.job_id == job_id for task in self.active.values()))
+
+    def amend(self, token, **changes):
+        with self._lock:
+            previous = self.active.get(token)
+            if previous is None:
+                return None
+            current = self.active[token] = replace(previous, **changes)
+            return previous, current
+
+    def restore(self, token, installed, previous):
+        with self._lock:
+            if installed is not None and self.active.get(token) is installed:
+                self.active[token] = previous
 
     def mode_for(self, session, requested: str | None, *, request_id=None) -> str | None:
-        """Default registered accounts to autonomous use; retain explicit restrictions."""
-        if requested in {"read", "maintain"}:
-            return requested
-        if requested not in {None, "auto"}:
+        return self.entry_policy(session, requested, request_id=request_id)[0]
+
+    def entry_policy(self, session, requested: str | None, *, request_id=None):
+        """Capture mode and worker status from the same host assignment."""
+        if requested not in {None, "auto", "read", "maintain"}:
             raise WikiError("Unknown wiki task mode")
         from .registry import registry
-        if (session.user_id in registry._blocked
-                or session.user_id is None
-                or not (registry.state(session.user_id) / "config.json").is_file()):
-            return None
-        assignment = self.assignments.get(session.id)
-        assigned = assignment and assignment.get("assigned_request_id") in {None, request_id}
-        return "maintain" if assigned else "auto"
+
+        explicit = requested in {"read", "maintain"}
+        enabled = explicit or (session.user_id is not None and session.user_id not in registry._blocked
+                               and (registry.state(session.user_id) / "config.json").is_file())
+        with self._lock:
+            assignment = self.assignments.get(session.id)
+            worker = bool(assignment and assignment.get("assigned_request_id") in {None, request_id})
+        if explicit:
+            return requested, worker
+        return ("maintain" if worker else "auto") if enabled else None, worker
 
     def open(self, session, mode: str, request: str = "", *, request_id: str = "",
              knowledge: KnowledgeContext | None = None) -> str:
@@ -111,29 +149,31 @@ class WikiTasks:
         if knowledge is not None and knowledge.origin.user_id != session.user_id:
             raise WikiError("The knowledge request belongs to another account", 403)
         token = secrets.token_hex(24)
-        assignment = self.assignments.get(session.id, {})
-        if assignment.get("assigned_request_id") not in {None, request_id}:
-            assignment = {}
-        self.active[token] = WikiTask(
-            session.id,
-            session.user_id,
-            session.agent_id,
-            mode,
-            request,
-            request_id=request_id,
-            origin=getattr(session, "origin", "user"),
-            app_id=getattr(session, "app_id", None),
-            knowledge=knowledge,
-            **assignment,
-        )
-        return token
+        with self._lock:
+            assignment = self.assignments.get(session.id, {})
+            if assignment.get("assigned_request_id") not in {None, request_id}:
+                assignment = {}
+            self.active[token] = WikiTask(
+                session.id,
+                session.user_id,
+                session.agent_id,
+                mode,
+                request,
+                request_id=request_id,
+                origin=getattr(session, "origin", "user"),
+                app_id=getattr(session, "app_id", None),
+                knowledge=knowledge,
+                **assignment,
+            )
+            return token
 
     def close(self, token: str | None) -> None:
-        if token:
-            self.active.pop(token, None)
-            for lease, bound in list(self.run_bindings.items()):
-                if bound == token:
-                    self.unbind_run(lease)
+        with self._lock:
+            if token:
+                self.active.pop(token, None)
+                for lease, bound in list(self.run_bindings.items()):
+                    if bound == token:
+                        self.unbind_run(lease)
 
     def is_curator_worker(self, task):
         if task is None or task.mode != "maintain" or not task.job_id:
@@ -340,25 +380,33 @@ class WikiTasks:
         if task is None or document.get("page") or read_status(document) != "ok":
             return
         key = self.text_key(document)
-        task.reads.setdefault(key, []).append((document["start"], document["end"]))
-        task.read_sizes[key] = document["characters"]
+        with self._lock:
+            task.reads.setdefault(key, []).append((document["start"], document["end"]))
+            task.read_sizes[key] = document["characters"]
 
     def delivered(self, task, document):
-        """Extracted coordinates, including raw delivery verified to be identical."""
-        if not task or read_status(document) != "ok":
-            return []
-        ranges = task.reads.get(self.text_key(document), [])
-        merged = []
-        for first, last in sorted(ranges):
-            if merged and first <= merged[-1][1]:
-                merged[-1] = merged[-1][0], max(merged[-1][1], last)
-            else:
-                merged.append((first, last))
-        return merged
+        with self._lock:
+            """Extracted coordinates, including raw delivery verified to be identical."""
+            if not task or read_status(document) != "ok":
+                return []
+            ranges = task.reads.get(self.text_key(document), [])
+            merged = []
+            for first, last in sorted(ranges):
+                if merged and first <= merged[-1][1]:
+                    merged[-1] = merged[-1][0], max(merged[-1][1], last)
+                else:
+                    merged.append((first, last))
+            return merged
 
     def reading_summary(self, task, store):
         documents = []
-        identifiers = list(dict.fromkeys(key[0] for key in [*task.reads, *task.raw_reads]))
+        with self._lock:
+            identifiers = list(dict.fromkeys(key[0] for key in [*task.reads, *task.raw_reads]))
+            recent = set(identifiers[-8:])
+            task = replace(task,
+                           reads={k: v.copy() for k, v in task.reads.items() if k[0] in recent},
+                           raw_reads={k: v.copy() for k, v in task.raw_reads.items() if k[0] in recent},
+                           read_sizes=task.read_sizes.copy(), raw_read_sizes=task.raw_read_sizes.copy())
         for identifier in identifiers[-8:]:
             try:
                 document = store.read(identifier, length=1, index_error_limit=0)
@@ -382,8 +430,9 @@ class WikiTasks:
                 'scope': 'This task only. Delivery does not prove text remains in model context.'}
 
     def full_text(self, task, document, ranges):
-        return (bool(ranges) and task.read_sizes.get(self.text_key(document)) == document["characters"]
-                and self.coverage(ranges, 0) >= document["characters"])
+        with self._lock:
+            return (bool(ranges) and task.read_sizes.get(self.text_key(document)) == document["characters"]
+                    and self.coverage(ranges, 0) >= document["characters"])
 
     def require_read(self, task, store, path, expected_revision):
         if task is None:
@@ -402,17 +451,19 @@ class WikiTasks:
         return covered
 
     def record_raw_read(self, task, document, start, end, size):
-        if task is not None:
-            key = (document["id"], document["path"], document["revision"])
-            task.raw_reads.setdefault(key, []).append((start, end))
-            task.raw_read_sizes[key] = size
+        with self._lock:
+            if task is not None:
+                key = (document["id"], document["path"], document["revision"])
+                task.raw_reads.setdefault(key, []).append((start, end))
+                task.raw_read_sizes[key] = size
 
     def require_raw_read(self, task, document, start, end):
-        if task is None:
-            return
-        key = (document["id"], document["path"], document["revision"])
-        if key not in task.raw_read_sizes or self.coverage(task.raw_reads.get(key, []), start) < end:
-            raise WikiError("Read the current raw passage and context before revising it", 422)
+        with self._lock:
+            if task is None:
+                return
+            key = (document["id"], document["path"], document["revision"])
+            if key not in task.raw_read_sizes or self.coverage(task.raw_reads.get(key, []), start) < end:
+                raise WikiError("Read the current raw passage and context before revising it", 422)
 
     def require_source_read(self, task, store, source, *, confirming=False):
         from .links import source_span
@@ -530,14 +581,16 @@ async def confirm_selection(message: str, context: KnowledgeContext) -> None:
     if path is not None:
         if context.registration is None:
             raise SplitWikiCommand()
-        await asyncio.to_thread(_check_path, context.origin.user_id, path, context.registration)
+        from .registry import registry
+        await registry.run_sync(_check_path, context.origin.user_id, path, context.registration)
 
 
 async def confirm_app_selection(message: str, user_id: str | None) -> tuple[str, str] | None:
     """An App has an account but no session or request yet."""
     _, _, path = _parse_command(message)
     if path is not None:
-        return await asyncio.to_thread(_check_path, user_id, path, None)
+        from .registry import registry
+        return await registry.run_sync(_check_path, user_id, path, None)
     return None
 
 

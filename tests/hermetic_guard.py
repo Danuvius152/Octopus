@@ -14,7 +14,6 @@ _CLI_NAMES = {"claude", "codex", "agy"}
 _HARNESS = Path(__file__).resolve().parents[1] / "server/harness"
 _AGY_LAUNCH_CHECK = str(_HARNESS / "_agy_mcp_config.py")
 _PYTHON = Path(sys.executable).resolve()
-_CODEX_TEXT_WORKER = str(_HARNESS / "codex_text.py")
 _CLI_VIOLATION = "Hermetic test attempted a real model CLI; replace its execution boundary or mark the test real"
 
 
@@ -113,13 +112,10 @@ def install(monkeypatch):
         configured = {settings.codex_app_server_binary, os.path.expanduser(settings.antigravity_cli_binary)}
         names = _CLI_NAMES | {name for name in configured if not os.path.dirname(name)}
         agy_mount_launch = len(argv) > 3 and argv[2] == _AGY_LAUNCH_CHECK and "--" in argv[4:-1]
-        codex_text_launch = len(argv) > 6 and argv[2] == _CODEX_TEXT_WORKER and argv[5] == "--codex"
         if agy_mount_launch:
             # The native settings check invokes the mount helper with the selected CLI after --.
             executable = argv[argv.index("--", 4) + 1]
-        elif codex_text_launch:
-            executable = argv[6]
-        is_cli = agy_mount_launch or codex_text_launch or os.path.basename(executable) in names
+        is_cli = agy_mount_launch or os.path.basename(executable) in names
         paths = {name for name in configured if os.path.dirname(name)}
         login = None if is_cli else _login_target(executable, argv, kwargs.get("cwd"), kwargs.get("env"))
         if login is not None and not violations.allows_login_command(login):

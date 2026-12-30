@@ -13,6 +13,7 @@ from server.wiki.references import local_references
 from server.wiki.store import WikiError
 from tests.test_wiki_reference_writers import note
 from tests.test_wiki_reference_writers import store as store
+from tests.wiki_job_runtime import Curator
 from tests.wiki_job_runtime import client as client
 from tests.wiki_job_runtime import jobs as jobs
 
@@ -126,6 +127,18 @@ async def test_f03_failed_material_without_item_exposes_retry_and_reuses_ingesti
     assert failed["items"] == []
     response = await client.get(f"/api/wiki/jobs/{job['id']}/details", headers=client.headers)
     assert response.status_code == 200, response.text
+    if original:
+        actions = response.json()["actions"]
+        assert actions["verify"] and not actions["retry"]
+        with pytest.raises(WikiError, match="Verify the original material receipt"):
+            jobs.retry(job["id"])
+        curator = Curator(jobs)
+        verified = await jobs.verify(job["id"], curator)
+        assert curator.turns == curator.sessions == 0
+        item, = verified["items"]
+        assert item["doc"] == original["id"] and item["revision"] == original["revision"]
+        response = await client.get(f"/api/wiki/jobs/{job['id']}/details", headers=client.headers)
+        assert response.status_code == 200, response.text
     assert response.json()["actions"]["retry"] is True
     retried = jobs.retry(job["id"])
     assert retried["status"] == "queued"

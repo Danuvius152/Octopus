@@ -156,7 +156,7 @@ at the managed installation's state or provider homes.
 
 ```bash
 # Terminal 1 — backend (hot-reload)
-.venv/bin/uvicorn server.main:app --host 0.0.0.0 --port 8000 --reload
+.venv/bin/uvicorn server.main:app --no-proxy-headers --host 0.0.0.0 --port 8000 --reload
 
 # Terminal 2 — frontend (Vite proxies /api + /ws to the backend)
 cd web && bun dev
@@ -169,9 +169,15 @@ Open `http://localhost:5173` for the hot-reloading dev server.
 ```bash
 octopus serve                  # Start server (API + UI on port 8000)
 octopus serve --tunnel         # ... with a public Cloudflare Tunnel (HTTPS)
-octopus handoff                # Import a local Claude Code session
-octopus pull <session-id>      # Export an Octopus session as local JSONL
+octopus handoff --token-file /private/octopus.token
+octopus pull <session-id> --token-file /private/octopus.token
 ```
+
+Handoff imports a local Claude Code session. Pull exports a session as JSONL.
+Supply one Octopus token in an owner-only file (mode 600) or use `--token`
+if exposure in process arguments is acceptable. Neither command follows
+redirects. If a handoff response is lost, check for the imported session
+before retrying. Pull has a shared 120-second deadline across pages.
 
 Pull reads the complete captured history and verifies it before replacing a
 local transcript. Supported formats and failure boundaries are described in the

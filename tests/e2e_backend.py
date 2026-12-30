@@ -75,6 +75,14 @@ record = install(audit_path, agy_binary=agy_binary, codex_binary=codex_binary, a
 from server import app_backends, applications, fork_git, fork_helpers
 from server.harness import OneshotAdapter, all_backends, get_harness
 from server.harness.claude_code import ClaudeDriver
+from server.harness.codex_app_server import build_argv as codex_argv
+
+
+def offline_codex_argv(context):
+    argv, options = codex_argv(context)
+    # The offline peer writes its native history next to its wire fixtures.
+    options["env"]["CODEX_HOME"] = context.working_dir
+    return argv, options
 
 product_backend_script = applications.backend_script
 
@@ -143,6 +151,7 @@ for backend in all_backends():
         # Admission records the transport before the turn config is captured.
         # Use the same App Server profile for admission and the actual launch.
         harness.profile = replace(harness.profile, discover_model_settings=None,
+                                  build_turn_argv=offline_codex_argv,
                                   oneshot=OneshotAdapter.strict(offline_oneshot_argv, str.strip))
         continue
     assert backend == "claude-code"

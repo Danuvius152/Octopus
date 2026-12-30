@@ -64,10 +64,14 @@ function record(value: unknown): Record<string, unknown> | undefined {
   if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
 }
 
-export function nativeToolItem(message: Message) {
+export function nativeToolSource(message: Message) {
   const meta = readRuntimeMetadata(message.runtime_metadata);
   const savedSource = meta?.record?.source;
-  const source = meta?.native ?? (savedSource?.kind === "codex" && versionedToolOrigin(meta) ? savedSource : undefined);
+  return meta?.native ?? (savedSource?.kind === "codex" && versionedToolOrigin(meta) ? savedSource : undefined);
+}
+
+export function nativeToolItem(message: Message) {
+  const source = nativeToolSource(message);
   if (!source?.item_id) return;
   const input = message.tool_input;
   let item = record(input?.native_item);

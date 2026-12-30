@@ -80,7 +80,11 @@ count and conversation list until its receipt and original driver finish,
 including cleanup after a failed SessionOwner. A reusable host may remain alive;
 releasing the ordinary request slot does not require host exit. Admission is serialized per app
 through conversation creation and turn registration, so concurrent requests
-cannot exceed either the execution or conversation cap.
+cannot exceed either the execution or conversation cap. Release the slot once,
+even if observation fails and deletion joins the same execution. On cancelled
+creation or confirmed admission refusal, remove only a newly created session
+whose Owner confirms it has no input. Preserve concurrent human input and
+unknown admissions. Recheck after contention.
 This is distinct from `ApplicationManager`'s build-status consumer, which also
 observes the original completion, including direct chat in the build session.
 Application deletion closes conversation creation and input admission before

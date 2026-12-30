@@ -1442,10 +1442,14 @@ def _json_prefix_progress(source: str, start: int = 0) -> tuple[bool, int]:
 
 def _bom_beyond_broken_quote(raw: str, start: int, end: int) -> int | None:
     """Find BOM-framed JSON syntax that extends past a broken quote."""
-    for marker in _JSON_BOM_CONTAINER.finditer(raw, start + 1, end - 1):
+    # Before the token's closing quote every quote is escaped. A JSON
+    # container starting here therefore cannot have opened a string by
+    # the next BOM, and a BOM outside a string stops its parser.
+    last = raw.rfind("\ufeff", start + 1, end - 1)
+    if last != -1 and (marker := _JSON_BOM_CONTAINER.match(raw, last, end - 1)):
         _, parsed = _json_prefix_progress(raw, marker.end() - 1)
         if parsed > end:
-            return marker.start()
+            return last
     return None
 
 
@@ -3122,9 +3126,10 @@ def previous_acp_delegation_query(
             WHERE m.session_id=:session AND m.seq<handoff.opening AND m.type='tool_result'
               AND CASE WHEN json_valid(m.runtime_metadata) THEN
                 json_extract(m.runtime_metadata,'$.receipt.kind')='delegation'
-                AND EXISTS (SELECT 1 FROM json_each(:work) w
-                    WHERE json_extract(w.value,'$[0]')=json_extract(m.runtime_metadata,'$.receipt.delegation_id')
-                      AND json_extract(w.value,'$[1]')=json_extract(m.runtime_metadata,'$.receipt.work_id'))
+                AND (json_extract(m.runtime_metadata,'$.receipt.delegation_id'),
+                     json_extract(m.runtime_metadata,'$.receipt.work_id')) IN (
+                    SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(:work)
+                )
               END
         )
         SELECT DISTINCT i.request_id,t.seq,CASE WHEN length(CAST(n.value AS BLOB))<=4096 THEN n.value END
@@ -3533,6 +3538,50 @@ class RuntimeHistory:
             raise RuntimeRecordError()
         if fact.patch_mode == "update" and fact.seq <= call.first_seq:
             raise RuntimeRecordError()
+
+
+def validate_runtime_transcript(messages: Iterable[dict[str, Any]], backend: str) -> None:
+    """Audit a complete import or fork projection without reading outside it."""
+    history = RuntimeHistory()
+    observations = AcpGroupObservations()
+    group_terminals: list[VersionedTerminal] = []
+    for row in messages:
+        if row["type"] == "result":
+            read_acp_input_group(row, backend)
+        if row["role"] == "user" and row["type"] == "text":
+            validate_acp_history_observation(row["tool_input"], backend)
+            if (link := acp_steer_link(row["seq"], row["tool_input"])) is not None:
+                observations.add_link(link)
+        if (has_versioned_record(row["type"], row["content"], row.get("runtime_metadata"))
+                or claims_acp_group_record(row["type"], row.get("terminal_request_id"), row["tool_input"])):
+            if row["type"] == "result":
+                terminal = inspect_runtime_terminal(row, backend)
+                if terminal.invalid_reference:
+                    raise RuntimeRecordError()
+                validate_acp_resume_exit_terminal(row, backend, parsed=terminal)
+                if terminal.needs_acp_input_check:
+                    group_terminals.append(terminal)
+                observations.add_source(terminal.fact.seq, terminal.fact.metadata, terminal=True)
+                history.add(terminal.fact)
+            else:
+                fact = inspect_runtime_fact(row, backend)
+                observations.add_source(fact.seq, fact.metadata)
+                history.add(fact)
+            continue
+        validate_acp_resume_exit_terminal(row, backend)
+        if row["type"] == "result":
+            validate_native_response_terminal(row, backend)
+    history.check(history.facts.values())
+    for terminal in group_terminals:
+        links = observations.opening_links(terminal)
+        if terminal.acp_steer_writes is None and not terminal.requires_acp_opening:
+            if links:
+                raise RuntimeRecordError("invalid_acp_group_member")
+            continue
+        if not observations.matches_source(terminal) or not observations.matches_links(terminal.fact, links):
+            raise RuntimeRecordError("invalid_acp_group_opening_source")
+        if not matches_acp_group_links(terminal, links):
+            raise RuntimeRecordError("invalid_acp_group_member")
 
 
 def history_message(row: Mapping[str, Any]) -> MessageRead:

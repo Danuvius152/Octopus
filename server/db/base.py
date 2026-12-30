@@ -14,6 +14,8 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import asynccontextmanager, contextmanager, nullcontext
+from dataclasses import dataclass, field
+from threading import Event
 from typing import Any, NamedTuple
 
 import aiosqlite
@@ -36,6 +38,21 @@ from .transaction import Transaction
 
 logger = logging.getLogger(__name__)
 
+_BEGIN_RETRY_SECONDS = .02
+
+
+@dataclass(eq=False)
+class AccountAccess:
+    """One in-flight external effect. Only the account writer can revoke it."""
+
+    user_id: str
+    token_hash: str | None = field(repr=False)
+    expires_at: str | None = None
+    revoked: Event = field(default_factory=Event)
+
+    def current(self) -> bool:
+        return not self.revoked.is_set() and not is_expired(self.expires_at)
+
 
 class ConfigurationGuard(NamedTuple):
     """Recheck database grants under BEGIN IMMEDIATE and runtime evidence at COMMIT."""
@@ -46,7 +63,11 @@ class ConfigurationGuard(NamedTuple):
 
 
 class DatabaseBusy(TimeoutError):
-    """The transaction could not acquire ownership and ran no domain SQL."""
+    """No transaction was acquired and no domain SQL ran."""
+
+
+class DatabaseAdmissionExpired(TimeoutError):
+    """BEGIN succeeded too late and was rolled back before any domain SQL."""
 
 
 class DatabaseLockAdmissionClosed(RuntimeError):
@@ -65,33 +86,32 @@ class DatabaseLockAdmission:
     def exhausted(self) -> bool:
         return self._wait_budget is not None and self._wait_budget <= 0
 
+    def lock_timeout(self, explicit: float | None, default: float) -> float:
+        if self._wait_budget is None:
+            return default if explicit is None else explicit
+        return self._wait_budget if explicit is None else min(explicit, self._wait_budget)
+
     @contextmanager
     def waiting(self, deadline: asyncio.Timeout) -> Iterator[None]:
         if self.closed:
             raise DatabaseLockAdmissionClosed()
-        started = None
-        if self._wait_budget is not None:
-            # A serial drain shares its remaining budget only across lock
-            # acquisitions. The transaction has a separate SQL deadline.
-            started = asyncio.get_running_loop().time()
-            limit = started + max(0, self._wait_budget)
-            current = deadline.when()
-            if current is None or limit < current:
-                deadline.reschedule(limit)
+        started = asyncio.get_running_loop().time()
         self._waits.add(deadline)
         try:
             yield
         finally:
             self._waits.remove(deadline)
-            if started is not None:
-                assert self._wait_budget is not None
-                self._wait_budget -= asyncio.get_running_loop().time() - started
+            self.charge_wait(asyncio.get_running_loop().time() - started)
 
     def close(self) -> None:
         self.closed = True
         for deadline in self._waits:
             if not deadline.expired():
                 deadline.reschedule(0)
+
+    def charge_wait(self, elapsed: float) -> None:
+        if self._wait_budget is not None:
+            self._wait_budget -= elapsed
 
 
 class DatabaseBase:
@@ -182,6 +202,7 @@ class DatabaseBase:
         self._close_task: asyncio.Task[None] | None = None
         self._write_lock = asyncio.Lock()
         self.tool_grants: weakref.WeakSet[ToolGrant] = weakref.WeakSet()
+        self.account_access: weakref.WeakSet[AccountAccess] = weakref.WeakSet()
         # Agent defaults, live session overrides and request capture share
         # this short boundary across all managers using this database.
         self.configuration_lock = asyncio.Lock()
@@ -189,7 +210,7 @@ class DatabaseBase:
         self._write_owner: asyncio.Task[Any] | None = None
         # Work that has to unwind before the connection goes away; see
         # `add_close_hook`.
-        self._close_hooks: list[Callable[[], Awaitable[object]]] = []
+        self._close_hooks: list[Callable[[float], Awaitable[object]]] = []
         self._session_delete_hooks: list[Callable[[str], None]] = []
         self._pending_unbinds: dict[tuple[str, str], tuple[bool, list[dict[str, Any]]]] = {}
 
@@ -222,18 +243,109 @@ class DatabaseBase:
                 await guard.authorize(tx)
             yield tx
 
+    async def _try_begin(self, write: bool, check: Callable[[], BaseException | None]) -> tuple[BaseException | None, int]:
+        """One shielded driver attempt. Restore the handler before any retry or refusal."""
+        connection = self.conn
+        original = 0
+        if write:
+            [(original,)] = await connection.execute_fetchall("PRAGMA busy_timeout")
+            if original:
+                await connection.execute_fetchall("PRAGMA busy_timeout=0")
+        try:
+            # No suspension between checking the physical directory and
+            # queuing BEGIN. Preparing the busy handler can itself yield.
+            refusal = check()
+            if refusal is not None:
+                return refusal, 0
+            try:
+                cursor = await connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            except sqlite3.OperationalError as error:
+                code = getattr(error, "sqlite_errorcode", 0) & 255
+                if code not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED} or connection.in_transaction:
+                    raise
+                busy = DatabaseBusy("SQLite did not grant transaction ownership")
+                busy.__cause__ = error
+                return busy, original if code == sqlite3.SQLITE_BUSY else 0
+            await cursor.close()
+            return None, 0
+        finally:
+            if original:
+                await connection.execute_fetchall(f"PRAGMA busy_timeout={original}")
+
+    async def _begin(self, tx: Transaction, timer: asyncio.Timeout, write: bool, limit: float,
+                     timeout: float, total_deadline: float | None, admission: DatabaseLockAdmission | None,
+                     before_begin: Callable[[], None] | None) -> None:
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        # Leave 10% (10–250 ms) for the driver's reply on a shared deadline.
+        reserve = min(.25, max(.01, timeout / 10))
+        if total_deadline is not None:
+            limit = min(limit, total_deadline - reserve)
+        # Expiry in backoff or PRAGMA preparation supplies no new BEGIN
+        # result. Keep the last confirmed refusal, including its SQLite cause.
+        last_refusal: BaseException | None = None
+
+        def check() -> BaseException | None:
+            if tx.cancelled is not None:
+                return tx.cancelled
+            if before_begin is not None:
+                # No driver operation is outstanding during this synchronous
+                # guard. A refusal can outlast admission, but restoring the
+                # connection must still have a bounded acknowledgement.
+                timer.reschedule(None)
+                try:
+                    before_begin()
+                except (Exception, asyncio.CancelledError) as refusal:
+                    return refusal
+                finally:
+                    now = loop.time()
+                    if total_deadline is not None and now < limit:
+                        timer.reschedule(total_deadline)
+                    else:
+                        timer.reschedule(now + timeout)
+            if admission is not None and admission.closed:
+                return DatabaseLockAdmissionClosed()
+            if loop.time() >= limit:
+                return last_refusal or DatabaseBusy("Database admission deadline passed before BEGIN")
+            return None
+
+        while True:
+            if admission is not None and admission.closed:
+                raise DatabaseLockAdmissionClosed()
+            now = loop.time()
+            if now >= limit or timeout <= reserve:
+                raise last_refusal or DatabaseBusy("Insufficient time to start a transaction")
+            timer.reschedule(total_deadline if total_deadline is not None else now + timeout)
+            try:
+                denied, retry_ms = await tx._wait(self._try_begin(write, check))
+            except BaseException as error:
+                self.health.fail(error)
+            if denied is None:
+                return
+            timer.reschedule(None)
+            if tx.cancelled is not None:
+                raise tx.cancelled
+            if admission is not None and admission.closed:
+                raise DatabaseLockAdmissionClosed()
+            limit = min(limit, started + retry_ms / 1000)
+            if limit - loop.time() <= _BEGIN_RETRY_SECONDS:
+                raise denied
+            last_refusal = denied
+            await asyncio.sleep(_BEGIN_RETRY_SECONDS)
+
     @asynccontextmanager
     async def transaction(self, *, write: bool = True, timeout: float = 5.0,
                           lock_timeout: float | None = None,
                           lock_admission: DatabaseLockAdmission | None = None,
                           before_begin: Callable[[], None] | None = None,
                           before_commit: Callable[[], None] | None = None) -> AsyncIterator[Transaction]:
-        """Own BEGIN, SQL, cursors and commit/rollback under one total deadline.
+        """Own BEGIN, SQL, cursors and commit/rollback under a total deadline by default.
 
         Helpers receive this transaction explicitly. A public operation cannot
         recursively enter another public operation on the same connection.
         An explicit lock timeout or observer admission bounds the lock wait
-        separately. Acquiring the lock starts the normal storage deadline.
+        through BEGIN. In that case, each driver attempt has a hard timeout
+        and the full SQL deadline starts after confirmed acquisition.
         A synchronous before_begin guard rechecks external facts after the
         lock wait and before SQLite takes transaction ownership.
         A before_commit guard can refuse the commit without failing storage.
@@ -242,16 +354,15 @@ class DatabaseBase:
         if self._write_owner is asyncio.current_task():
             raise RuntimeError("Nested database operation; pass the current transaction to its SQL helper")
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
-        lock_deadline = deadline if lock_timeout is None else loop.time() + lock_timeout
-        lock_wait = asyncio.timeout_at(lock_deadline)
+        if lock_admission is not None:
+            lock_timeout = lock_admission.lock_timeout(lock_timeout, timeout)
+        lock_limit = loop.time() + (timeout if lock_timeout is None else lock_timeout)
+        total_deadline = lock_limit if lock_timeout is None else None
+        lock_wait = asyncio.timeout_at(lock_limit)
         try:
             async with lock_wait:
                 with lock_admission.waiting(lock_wait) if lock_admission is not None else nullcontext():
                     await self._write_lock.acquire()
-                    if lock_admission is not None and lock_admission.closed:
-                        self._write_lock.release()
-                        raise DatabaseLockAdmissionClosed()
         except TimeoutError as error:
             if lock_admission is not None:
                 if lock_admission.closed:
@@ -260,26 +371,32 @@ class DatabaseBase:
                     raise DatabaseLockAdmissionClosed("Database lock-wait budget exhausted") from error
             raise DatabaseBusy("Timed out waiting for the database transaction lock") from error
         try:
-            if lock_timeout is not None or lock_admission is not None:
-                deadline = loop.time() + timeout
-            async with asyncio.timeout_at(deadline):
-                self.health.require_healthy()
-                await self._ensure_connected()
-                # Check external preconditions after the writer wait, outside SQLite.
-                if before_begin is not None:
-                    before_begin()
-                self._write_owner = asyncio.current_task()
-                tx = Transaction(self.conn, self.health, deadline)
+            self.health.require_healthy()
+            await self._ensure_connected()
+            if lock_admission is not None and lock_admission.exhausted:
+                raise DatabaseLockAdmissionClosed("Database lock-wait budget exhausted")
+            self._write_owner = asyncio.current_task()
+            async with asyncio.timeout(None) as timer:
+                tx = Transaction(self.conn, self.health, timer)
                 tx.blocked_app_writers = self.blocked_app_writers
+                started = loop.time()
                 try:
-                    await tx.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-                except sqlite3.OperationalError as error:
-                    if (getattr(error, "sqlite_errorcode", 0) & 255) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED} and not self.conn.in_transaction:
-                        raise DatabaseBusy("SQLite did not grant transaction ownership") from error
-                    self.health.fail(error)
-                except BaseException as error:
-                    self.health.fail(error)
+                    await self._begin(tx, timer, write, lock_limit, timeout, total_deadline, lock_admission, before_begin)
+                finally:
+                    if lock_admission is not None:
+                        lock_admission.charge_wait(loop.time() - started)
+                if total_deadline is None:
+                    # Only a separately budgeted admission starts a fresh SQL deadline.
+                    timer.reschedule(loop.time() + timeout)
                 try:
+                    # A late success owns a real transaction. Retire it via
+                    # the ordinary rollback path before releasing the connection.
+                    if tx.cancelled is not None:
+                        raise tx.cancelled
+                    if lock_admission is not None and lock_admission.closed:
+                        raise DatabaseLockAdmissionClosed()
+                    if loop.time() >= lock_limit:
+                        raise DatabaseAdmissionExpired("Database admission expired during BEGIN")
                     yield tx
                     changes = []
                     if tx.tool_agents or tx.tool_installations or tx.tool_kinds or tx.tool_users:
@@ -287,12 +404,11 @@ class DatabaseBase:
                             if grant.affected(tx):
                                 changes.append((grant, await grant.read(tx)))
                 except BaseException as error:
-                    storage_failure = isinstance(error, (OSError, sqlite3.DatabaseError)) and not isinstance(error, sqlite3.IntegrityError)
-                    if storage_failure:
+                    if isinstance(error, sqlite3.DatabaseError) and not isinstance(error, sqlite3.IntegrityError):
                         self.health.fail(error)
                     try:
                         await tx.finish()
-                        await tx._wait(self.conn.rollback())
+                        await tx.rollback()
                     except BaseException as failure:
                         self.health.fail(failure)
                     raise
@@ -305,6 +421,8 @@ class DatabaseBase:
                             # before COMMIT and until the new grant is published.
                             for grant in publishing:
                                 grant.invalidate_pending_entries()
+                            for signal in tx.revocations:
+                                signal.set()
                             refusal = await tx.commit(before_commit)
                         except BaseException as failure:
                             self.health.fail(failure)
@@ -335,7 +453,7 @@ class DatabaseBase:
         if self._conn is not None or self._closed:
             raise RuntimeError("A Database can only be initialized once")
         deadline = asyncio.get_running_loop().time() + timeout
-        async with asyncio.timeout_at(deadline):
+        async with asyncio.timeout_at(deadline) as timer:
             async with self._write_lock:
                 self._write_owner = asyncio.current_task()
                 try:
@@ -354,7 +472,7 @@ class DatabaseBase:
                     if durability_value is None or durability_value[0] != 2:
                         raise RuntimeError("Runtime database requires synchronous=FULL")
                     await durability.close()
-                    tx = Transaction(self.conn, self.health, deadline)
+                    tx = Transaction(self.conn, self.health, timer)
                     await tx._wait(self.conn.create_function("octopus_is_expired", 1, is_expired))
                     await tx._wait(self.conn.create_function("octopus_is_compact_submission", 1,
                                                             is_compact_submission, deterministic=True))
@@ -423,11 +541,10 @@ class DatabaseBase:
         rest = [row_id for row_id in current_ids if row_id not in named]
         scope = " AND user_id = ?" if user_id is not None else ""
         params = (user_id,) if user_id is not None else ()
-        for position, row_id in enumerate([*ordered_ids, *rest], start=1):
-            await tx.execute(
-                f"UPDATE {table} SET pin_order = ? WHERE id = ?{scope}",
-                (position, row_id, *params),
-            )
+        await tx.execute_many(
+            f"UPDATE {table} SET pin_order = ? WHERE id = ?{scope}",
+            [(position, row_id, *params) for position, row_id in enumerate([*ordered_ids, *rest], start=1)],
+        )
 
     async def _ensure_connected(self) -> None:
         # A retired connection never reopens. A late consumer exits through
@@ -451,10 +568,14 @@ class DatabaseBase:
         managers. A failed hook keeps the resource open and remains registered
         so a later close can confirm teardown before retiring the connection.
         """
+        self._close_hooks.append(lambda _deadline: hook())
+
+    def add_drain_hook(self, hook: Callable[[float], Awaitable[object]]) -> None:
+        """Register an owner that shares this close attempt's absolute drain deadline."""
         self._close_hooks.append(hook)
 
     async def close(self, *, timeout: float = 5.0) -> None:
-        """Drain registered owners, then retire the connection once."""
+        """Share one timeout across drain hooks, then bound driver retirement separately."""
         if self._write_owner is asyncio.current_task():
             raise RuntimeError("Cannot close a database from its active transaction")
         if self._close_task is None or self._close_task.done():
@@ -471,9 +592,10 @@ class DatabaseBase:
     async def _close(self, timeout: float) -> None:
         """A hook failure retains the resource; an uncertain driver exit is fatal."""
         failures: list[Exception] = []
+        drain_deadline = asyncio.get_running_loop().time() + timeout
         for hook in reversed(tuple(self._close_hooks)):
             try:
-                await hook()
+                await hook(drain_deadline)
             except Exception as error:
                 logger.exception("Database teardown remains unconfirmed")
                 failures.append(error)
@@ -490,6 +612,8 @@ class DatabaseBase:
                     return
                 self.health.require_healthy()
                 self._closed = True
+                for access in tuple(self.account_access):
+                    access.revoked.set()
                 for grant in tuple(self.tool_grants):
                     grant.committed(None)
                 try:

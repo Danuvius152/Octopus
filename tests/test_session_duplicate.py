@@ -90,6 +90,10 @@ async def test_default_account_can_fork_workspace_and_archive_twice(manager, tmp
     assert first is not None and first.working_dir == fork.working_dir
     second = await manager.archive_session(first.id)
     assert second is not None and second.working_dir == fork.working_dir
+    for fresh in (first, second):
+        [stored] = await manager.db.load_sessions(session_id=fresh.id, include_archived=True)
+        assert stored["origin"] == "fork"
+        assert stored["fork_status"] is None and stored["forked_from_session_id"] is None
     assert copy.parent == workspace.parent.resolve() / "fork"
     assert manager.get_session(second.id, account["id"]) is second
     other, _ = await create_account(manager.db, username="other-fork-account")
@@ -1001,7 +1005,9 @@ async def test_legacy_copy_archive_uses_current_account_directory_grant(client, 
         parent_id=parent.id, backend=parent.backend, user_id=owner["id"], agent_id=owner_agent["id"],
         credential_id=None, resume_id="native", fork_after_seq=0, fork_metadata=json.dumps(metadata),
     )
-    await db.update_session_field(fork_id, fork_status="ready", fork_needs_replay=False, archived=True)
+    async with db.transaction() as tx:
+        await tx.execute("UPDATE sessions SET fork_status='ready' WHERE id=?", (fork_id,))
+    await db.update_session_field(fork_id, fork_needs_replay=False, archived=True)
     url = f"/api/sessions/{fork_id}"
 
     async def restore(operation_id):
@@ -2082,7 +2088,8 @@ async def test_recovery_requires_confirmed_uninstalled_copy_ownership(manager, t
         fork_metadata=json.dumps(metadata),
     )
     if ownership == "installed":
-        await manager.db.update_session_field("deadbeef0001", fork_status="ready")
+        async with manager.db.transaction() as tx:
+            await tx.execute("UPDATE sessions SET fork_status='ready' WHERE id=?", ("deadbeef0001",))
     if ownership == "redirected":
         displaced = copied.parent.rename(tmp_path / "original-fork-parent")
         other_parent = tmp_path / "foreign-legacy"
@@ -2188,7 +2195,30 @@ async def _record_fork_installation(db, fork):
         payload={"content": "First input", "attachment_ids": [], "order": 1}, receipt={"accepted": True})
     await db.claim_client_submission(fork.id, "input", "input", "generation")
     await db.record_input_history(fork.id, "input", "attempt", "generation", "claude-code", "native", True)
-    fork.claude_session_id, fork.fork_needs_replay, fork.fork_metadata = await db.session_input_history(fork.id, "input")
+    fork.claude_session_id, fork.fork_needs_replay, fork.fork_metadata, fork.rewind_binding = await db.session_input_history(fork.id, "input")
+
+
+async def test_copy_delivery_marker_is_only_for_recovery_at_publication(manager, tmp_path):
+    parent = await _seed_parent(manager, _repo(tmp_path))
+    observed = []
+
+    async def publication(event):
+        if event["type"] == "session_forked":
+            sid = event["fork_session_id"]
+            branch = manager.get_session(sid, parent.user_id)
+            [row] = await manager.db.load_sessions(session_id=sid)
+            observed.append((branch.fork_metadata, row["fork_metadata"], branch.fork_needs_replay))
+
+    manager.on_broadcast("installed-copy", publication)
+    branch = await manager.duplicate_session(parent.id)
+    [(live, recovery, replay)] = observed
+    expected = json.loads(recovery)
+    assert expected.pop("copy_delivery_pending") is True
+    assert replay and expected["owned_copy_dir"]
+    assert json.loads(live) == expected
+    assert branch.fork_metadata == live
+    [published] = await manager.db.load_sessions(session_id=branch.id)
+    assert json.loads(published["fork_metadata"]) == expected
 
 
 async def test_delivery_ack_preserves_input_metadata_consumed_during_broadcast(manager, tmp_path, monkeypatch):

@@ -1210,9 +1210,10 @@ export interface paths {
         };
         /**
          * Download Attachment
-         * @description `ViewerUser` rather than `verify_token`, because an `<img src>` cannot
-         *     carry an Authorization header — it admits the request from the header, the
-         *     query or the cookie, and says whose sessions it may read.
+         * @description ViewerUser resolves the account for session ownership checks.
+         *
+         *     The browser sends a bearer header. Other clients retain query and
+         *     cookie support.
          */
         get: operations["download_attachment_api_sessions__session_id__attachments__attachment_id__get"];
         put?: never;
@@ -6979,7 +6980,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "cancelled" | "already_completed";
+            status: "cancelled" | "already_completed" | "already_failed";
         };
         /** OAuthCompleteRequest */
         OAuthCompleteRequest: {

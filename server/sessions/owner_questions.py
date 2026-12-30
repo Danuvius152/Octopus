@@ -24,6 +24,7 @@ from ..question_resolution import (
     structured_answers,
     validate_answers,
 )
+from ..unicode_text import display_identifier, display_json
 from .base import PendingQuestion
 from .mcp_questions import McpQuestionCall
 from .publication import Publication
@@ -370,7 +371,8 @@ class OwnerQuestions:
             details["native_question"] = {**event_input["native_question"], "request_id": native_ref.request_id,
                                            "attempt_id": native_ref.attempt_id}
         elif native_ref is not None:
-            details["native_question"] = asdict(native_ref)
+            details["native_question"] = display_json(asdict(native_ref))
+            details["native_question"]["question_ids"] = tuple(display_identifier(key) for key in native_ref.question_ids)
         if call is not None:
             details["mcp_call"] = {"scope": asdict(call.scope), **call.identity}
         event = {"type": "question_request", "session_id": session.id, "question_id": question_id, **details}
@@ -622,6 +624,7 @@ class OwnerQuestions:
             event = backend.take_question()
             if event is not None:
                 assert event.native_question is not None
+                event.tool_input = display_json(event.tool_input)
                 await self._create(RegisterNativeQuestion(event.tool_use_id or "", event.native_question.attempt_id,
                     (event.tool_input or {})["questions"], backend, event))
                 self.owner.wake()

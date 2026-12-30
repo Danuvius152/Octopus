@@ -434,6 +434,53 @@ def test_retained_registration_excludes_its_root_without_authorizing_business(re
     assert store.db_path.read_bytes() == original_database
 
 
+async def test_stop_notifies_reconciler_before_waiting_for_thread_exit(registered, monkeypatch):
+    registry, _, _ = registered
+    store = registry.store(None)
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    stop = registry._stop_admission
+
+    def held_stop():
+        stop()
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(4)
+
+    monkeypatch.setattr(registry, "_stop_admission", held_stop)
+    monkeypatch.setattr(settings, "wiki_reconcile_seconds", 0)
+    registry.start_reconciler()
+    reconciler = registry._task
+    stopping = asyncio.create_task(registry.stop())
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        await asyncio.wait_for(asyncio.shield(reconciler), 2)
+    finally:
+        release.set()
+        await stopping
+    assert store._retired and store._events_released
+    assert registry.idle
+
+
+async def test_other_dispatch_stays_responsive_during_a_slow_registry_operation(registered):
+    registry, _, _ = registered
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+
+    def slow_owner():
+        with registry._lock:
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(3)
+
+    pending = asyncio.create_task(registry.run_sync(slow_owner))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert await asyncio.wait_for(registry.run_sync(lambda: True), 1)
+        assert registry.drain_blockers()
+    finally:
+        release.set()
+        await pending
+
+
 async def test_stop_waits_for_a_registration_commit_before_finishing(registered, monkeypatch):
     registry, root, first = registered
     committed, release = threading.Event(), threading.Event()

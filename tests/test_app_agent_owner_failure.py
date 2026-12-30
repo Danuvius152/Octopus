@@ -25,6 +25,36 @@ db = app_fixtures.db
 mgr = app_fixtures.mgr
 
 
+async def test_owner_lost_after_committing_first_app_input_preserves_original_for_review(
+    aam, am, db, mgr, monkeypatch,
+):
+    entered, release, starts = application_model(mgr, monkeypatch, entrypoint_exists=False)
+    row = await app_fixtures._make_app(am, db)
+    await asyncio.wait_for(entered.wait(), 3)
+    release.set()
+    await mgr.await_session_execution(row["session_id"], timeout=5)
+    starts.clear()
+    admit = db.admit_client_submission
+    committed = []
+
+    async def lose_ack(session_id, client_id, digest, request_id, **kwargs):
+        await admit(session_id, client_id, digest, request_id, **kwargs)
+        committed.append((session_id, request_id))
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(db, "admit_client_submission", lose_ack)
+    with pytest.raises(AppAgentError) as failure:
+        await aam.ask(row, message="retain this exact request")
+    (session_id, request_id), = committed
+    await mgr.drain_turns(timeout=5)
+    assert await db.session_has_inputs(session_id)
+    assert [c["id"] for c in aam.list_conversations(row["id"])] == [session_id]
+    assert not starts and not aam.drain_blockers()
+    recovery = failure.value.recovery
+    assert recovery and recovery["conversation_id"] == session_id and recovery["request_id"] == request_id
+    assert recovery["status_url"].endswith(request_id)
+
+
 async def test_failed_owner_receipt_keeps_app_counted_until_original_backend_retires(
     aam, am, db, mgr, monkeypatch,
 ):

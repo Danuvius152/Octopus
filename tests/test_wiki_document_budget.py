@@ -2,7 +2,6 @@
 
 import os
 import uuid
-from pathlib import Path
 
 import pytest
 
@@ -121,7 +120,7 @@ def test_original_reads_are_bounded_despite_external_file_changes(store, monkeyp
     path = store.path("changing.txt")
     path.write_bytes(b"x" * 128)
     before = store.read(path.name)
-    opened, reads = Path.open, []
+    opened, reads = os.fdopen, []
     changed = False
 
     class ChangingFile:
@@ -145,18 +144,18 @@ def test_original_reads_are_bounded_despite_external_file_changes(store, monkeyp
                 changed = True
                 if change == "replacement":
                     path.rename(path.with_suffix(".old"))
-                    with opened(path, "wb") as writer:
+                    with path.open("wb") as writer:
                         writer.write(b"y" * 129)
                 else:
-                    with opened(path, "ab") as writer:
+                    with path.open("ab") as writer:
                         writer.write(b"y")
             return self.handle.read(size)
 
     def controlled_open(target, mode="r", *args, **kwargs):
         handle = opened(target, mode, *args, **kwargs)
-        return ChangingFile(handle) if target == path and mode == "rb" else handle
+        return ChangingFile(handle) if mode == "rb" and os.readlink(f"/proc/self/fd/{target}") == str(path) else handle
 
-    monkeypatch.setattr(Path, "open", controlled_open)
+    monkeypatch.setattr(os, "fdopen", controlled_open)
     if change == "unknown-size":
         fstat = os.fstat
 

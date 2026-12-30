@@ -1,5 +1,6 @@
 """Saved sidebar choices survive repeated current-format startup."""
 
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -57,6 +58,22 @@ async def test_existing_sidebar_order_and_ownership_survive_repeated_open(tmp_pa
         assert _order(apps) == [("app1", True, 1), ("app2", True, 2)]
         assert all(row["user_id"] == owner for row in [*agents, *apps])
         assert next(row for row in agents if row["id"] == "z")["archived"]
+
+
+async def test_rejected_later_pin_restores_the_entire_order(tmp_path):
+    path = tmp_path / "pins.db"
+    owner, default = await _seed(path)
+    db = Database(str(path))
+    await db.initialize()
+    try:
+        async with db.transaction() as tx:
+            await tx.execute("CREATE TEMP TRIGGER reject_pin BEFORE UPDATE OF pin_order ON agents "
+                             "WHEN NEW.id='a' BEGIN SELECT RAISE(ABORT, 'refused pin'); END")
+        with pytest.raises(sqlite3.IntegrityError, match="refused pin"):
+            await db.reorder_agent_pins(["b", "a"], user_id=owner)
+        assert _order(await db.load_agents(user_id=owner)) == [(default, True, 1), ("a", True, 2), ("b", True, 3)]
+    finally:
+        await db.close()
 
 
 @pytest.mark.asyncio

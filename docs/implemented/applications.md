@@ -205,6 +205,10 @@ entrypoint is missing. After reconnecting, the browser can retire a frame
 from an earlier build using the final row alone. Observing the end of building
 also reopens the page. If both the transition and a time change are absent,
 manual reload remains available.
+If an earlier request retires last, its completion wakes the observer to
+read the latest accepted independent request again. That request's terminal
+determines the outcome even when it finished first. A newer admission or
+binding change during a writer wait requires another read outside the wait.
 The narrow terminal transaction checks the same owner/binding/entrypoint, latest
 independent message and pending/running inputs against their actual committed
 terminal associations. The transaction verifies the committed outcome by

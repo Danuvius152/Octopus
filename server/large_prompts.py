@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 
 # 100 KB UTF-8 bytes. Sits comfortably under the 131,072-byte
 # MAX_ARG_STRLEN cap with room for the other argv elements
-# (--mcp-config JSON, --append-system-prompt text, --resume id, etc.)
+# (--mcp-config path, --append-system-prompt text, --resume id, etc.)
 # that share the same exec call.
 LARGE_PROMPT_THRESHOLD_BYTES = 100 * 1024
 

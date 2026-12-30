@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 from ..file_viewer import WorkingDirectoryUnavailable
-from ..process_groups import child_environment
 from ._agy_acp_codec import (
     FRAME_LIMIT,
     AcpCapabilities,
@@ -28,6 +27,7 @@ from .antigravity_execution import (
     HOST_LOGIN_MATERIAL,
     HOST_SETTINGS,
     NATIVE_CONFIG,
+    environment_identity,
     native_initial_settings,
     project_directories,
     project_settings,
@@ -41,7 +41,6 @@ from .model_settings import (
 from .profile import ManagedProbeRunner, SpawnAuthorizer
 from .run import parse_json_line
 from .spawn import (
-    augmented_path,
     require_process_working_directory,
     which_with_fallback,
 )
@@ -196,7 +195,7 @@ class AcpModelOptions:
         )
 
 
-def discovery_identity(binary: str, cwd: str | None) -> tuple[object, ...]:
+def discovery_identity(binary: str, cwd: str | None, env: Mapping[str, str] | None = None) -> tuple[object, ...]:
     def revision(path: Path) -> tuple[int, int, int, int, int] | None:
         try:
             value = file_revision(path.stat())
@@ -211,22 +210,12 @@ def discovery_identity(binary: str, cwd: str | None) -> tuple[object, ...]:
     home = Path.home()
     project = Path(cwd).resolve() if cwd else None
     paths = project_settings(project, project_directories(project)[-1]) if project is not None else ()
-    # Host login and project resolution can also depend on the inherited
-    # environment. Keep only a digest in the in-process directory key.
-    # Match prepare_spawn, including dynamically discovered NVM directories.
-    child = child_environment(os.environ)
-    child["PATH"] = augmented_path(child.get("PATH"), os.path.dirname(resolved))
-    environment = hashlib.sha256()
-    for key, value in sorted(child.items()):
-        if key == "OCTOPUS_AUDIT_NOOP":  # Synthetic diagnostic control, never a prefix rule.
-            continue
-        environment.update(os.fsencode(f"{key}={value}\0"))
     handshake = initialize_params({})
     return (
         executable, revision(executable), os.geteuid(), home,
         *(revision(home / path) for path in (*HOST_SETTINGS, HOST_LOGIN_MATERIAL)),
         tuple((path, revision(path)) for path in paths),
-        handshake["protocolVersion"], handshake["clientInfo"]["version"], environment.digest(),
+        handshake["protocolVersion"], handshake["clientInfo"]["version"], environment_identity(resolved, env),
     )
 
 

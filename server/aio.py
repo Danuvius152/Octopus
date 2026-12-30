@@ -13,9 +13,9 @@ which is right about the cancellation and silent about everything else
 (docs/post-mortems/2026-09-25-polish-pass.md). The `CancelledError` is expected and says
 nothing; any other exception is the task's last words — a stream decode that
 blew up, a DB write that failed on the way out — and a teardown path is exactly
-where those used to disappear. So: swallow the cancellation, log the rest, and
-never raise, because every caller is releasing a process or a lock and must
-finish doing it. `complete_cleanup` instead protects a captured writer and
+where those used to disappear. Suppress the child's cancellation and log its
+errors. A new cancellation of the caller still propagates after the join.
+`complete_cleanup` protects a captured writer and
 propagates cleanup failures and the first cancellation after it finishes.
 """
 
@@ -50,14 +50,29 @@ async def drain_cancelled(task: asyncio.Task | None, what: str) -> None:
     """
     if task is None:
         return
+    current = asyncio.current_task()
+    assert current is not None
+    initial_cancellations = current.cancelling()
+    cancellation = None
     if not task.done():
         task.cancel()
+        # Waiting on the set keeps repeated cancellation out of the child's
+        # finally block. Retrieve the child's outcome separately below.
+        with anyio.CancelScope(shield=True):
+            while not task.done():
+                try:
+                    await asyncio.wait({task})
+                except asyncio.CancelledError as error:
+                    if current.cancelling() > initial_cancellations and cancellation is None:
+                        cancellation = error
     try:
-        await task
+        task.result()
     except asyncio.CancelledError:
         pass  # expected: we just cancelled it
     except Exception:
         logger.debug("%s raised while shutting down", what, exc_info=True)
+    if cancellation is not None:
+        raise cancellation
 
 
 async def complete_cleanup[T](awaitable: Coroutine[Any, Any, T]) -> T:

@@ -6,15 +6,16 @@ import logging
 import os
 import stat
 import sys
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .aio import complete_cleanup
 from .application_resources import runtime_dir_for
 from .execution_identity import boot_identity, process_group_status
-from .process_groups import drain_process_pipes
 from .service_scope import GitWriterScope
 
 EXIT_MESSAGE = ("Previous writer exit is unconfirmed. Stop remaining processes and restart to verify. "
@@ -45,6 +46,27 @@ def _valid_boot(value: Any) -> bool:
         return isinstance(value, str) and str(uuid.UUID(value)) == value
     except ValueError:
         return False
+
+
+type _FileIdentity = tuple[int, int, int, int]
+
+
+def _file_identity(info: os.stat_result) -> _FileIdentity:
+    # A name and even an inode can be reused after a writer exits.
+    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size
+
+
+def _valid_handle(handle: dict[str, Any], app_id: str, *, background: bool) -> bool:
+    started, pgid, scope = handle.get("start_time"), handle.get("pgid"), handle.get("scope")
+    return (
+        handle.get("app_id") == app_id and _valid_boot(handle.get("boot_id"))
+        and handle.get("kind") in (("bg",) if background else ("install", "start"))
+        and (type(started) is float or type(started) is int) and 0 < started < float("inf")
+        and type(pgid) is int and 1 < pgid < 2**31
+        and (scope is None or (isinstance(scope, dict) and all(
+            isinstance(scope.get(key), str) and scope[key] for key in ("installation", "invocation")
+        )))
+    )
 
 
 def pending_legacy_apps(coverage: dict[str, Any]) -> set[str]:
@@ -114,6 +136,7 @@ class WriterRecovery:
             previous, receipts = None, {}
         boot = boot_identity()
         rebooted: set[str] = set()
+        rebooted_handles: set[str] = set()
         if upgrading:
             self.unresolved.add("legacy")
         if previous is not None:
@@ -121,7 +144,15 @@ class WriterRecovery:
             items = previous.get("unconfirmed")
             if (previous.get("app_id") == self.app_id and isinstance(items, list)
                     and all(isinstance(item, str) for item in items)):
-                (rebooted if boot and _valid_boot(old_boot) and old_boot != boot else self.unresolved).update(items)
+                if boot and _valid_boot(old_boot) and old_boot != boot:
+                    rebooted.update(items)
+                    # Older markers only name the path. A new writer can
+                    # occupy it before the first scan of the new boot.
+                    identities = previous.get("handle_identities")
+                    if isinstance(identities, list):
+                        rebooted_handles.update(item for item in identities if isinstance(item, str))
+                else:
+                    self.unresolved.update(items)
             else:
                 self.unresolved.add("invalid-marker")
         for sid, rid, generation, original_boot, pgid in executions:
@@ -177,9 +208,7 @@ class WriterRecovery:
                     if path.is_symlink() or not path.is_file():
                         raise OSError("Invalid handle path")
                     handle = read_writer_record(path) or {}
-                    stat = path.stat()
-                    # An old receipt must not bless a new file at the same name.
-                    identity = json.dumps([key, stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_size])
+                    identity = json.dumps([key, *_file_identity(path.stat())])
                 except OSError:
                     self.unresolved.add(key)
                     self.inaccessible = True
@@ -189,25 +218,21 @@ class WriterRecovery:
                     self.unresolved.discard(key)
                     expired.append(path)
                     continue
-                original_boot = handle.get("boot_id")
-                pgid = handle.get("pgid")
-                valid = (handle.get("app_id") == self.app_id and _valid_boot(original_boot)
-                         and handle.get("kind") in (("install", "start") if kind == "backend" else ("bg",))
-                         and type(handle.get("start_time")) in (float, int) and handle["start_time"] > 0
-                         and type(pgid) is int and pgid > 1)
-                status = process_group_status(pgid, original_boot if valid else None)
+                valid = _valid_handle(handle, self.app_id, background=kind == "bg")
+                status = process_group_status(handle["pgid"], handle["boot_id"]) if valid else "unknown"
                 if status == "live":
                     self.live.add(key)
                 covered = valid and scope is not None and scope.covers_previous(handle.get("scope"))
-                if status == "exited" or (status != "live" and (key in rebooted or covered)):
+                from_previous_boot = key in rebooted and identity in rebooted_handles
+                if status == "exited" or (status != "live" and (from_previous_boot or covered)):
                     self.unresolved.discard(key)
                     self.retired_handles.add(identity)
                     expired.append(path)
                 else:
                     self.unresolved.add(key)
                     self.handles[path] = identity
-        if not persist:
-            # Offline export observes the locked source without retiring its evidence.
+        if self.inaccessible or not persist:
+            # Only a complete online scan may prune receipts or remove handles.
             return
         # The old marker may be the only record of a previous boot.
         if self.retired | self.retired_handles != receipts.keys():
@@ -233,8 +258,10 @@ class WriterRecovery:
                                                 self.app_id, path, exc_info=True)
 
     def save_marker(self) -> bool:
-        return self._save(self.marker, dict(boot_id=boot_identity(), app_id=self.app_id,
-                                            unconfirmed=sorted(self.unresolved)))
+        record: dict[str, Any] = dict(boot_id=boot_identity(), app_id=self.app_id, unconfirmed=sorted(self.unresolved))
+        if self.unresolved and self.handles:
+            record["handle_identities"] = sorted(self.handles.values())
+        return self._save(self.marker, record)
 
     def record_retirement(self, *, confirmed: bool = False) -> bool:
         if confirmed:
@@ -275,13 +302,51 @@ def writer_directory(runtime: Path | None, app_id: str, app_dir: str) -> Path:
     return runtime / "apps" / app_id.encode().hex()
 
 
-@dataclass(frozen=True)
+@dataclass
+class _WriterPublication:
+    """Names of one launch's file, including any failed temporary unlink."""
+
+    names: list[Path] = field(default_factory=list)
+    identity: _FileIdentity | None = None
+
+    def publish(self, path: Path, data: dict[str, Any]) -> None:
+        with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as stream:
+            temporary = Path(stream.name)
+            self.names.append(temporary)
+            try:
+                try:
+                    json.dump(data, stream)
+                    stream.flush()
+                    os.link(temporary, path)
+                    self.names.append(path)
+                finally:
+                    temporary.unlink()
+                    self.names.remove(temporary)
+            finally:
+                self.identity = _file_identity(os.fstat(stream.fileno()))
+
+    def remove(self) -> None:
+        # Removing either hard link changes ctime for both. Identify the
+        # original names together before removing the first one.
+        owned = []
+        for path in self.names:
+            try:
+                if self.identity == _file_identity(path.lstat()):
+                    owned.append(path)
+            except FileNotFoundError:
+                pass
+        for path in owned:
+            path.unlink(missing_ok=True)
+
+
+@dataclass
 class WriterHandle:
     directory: Path
     app_id: str
     kind: str
     identity: str
     scope: GitWriterScope | None = None
+    _published: _WriterPublication | None = field(default=None, init=False, repr=False)
 
     @property
     def path(self) -> Path:
@@ -294,6 +359,9 @@ class WriterHandle:
     async def spawn(
         self, *command: str, protocol: asyncio.subprocess.SubprocessStreamProtocol | None = None, **kwargs: Any,
     ) -> asyncio.subprocess.Process:
+        if self._published is not None:
+            raise FileExistsError(self.path)
+        publication = _WriterPublication()
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         read, write = os.pipe()
         try:
@@ -306,18 +374,25 @@ class WriterHandle:
                 transport, _ = await loop.subprocess_exec(lambda: protocol, *argv, stdin=None, **kwargs)
                 proc = asyncio.subprocess.Process(transport, protocol, loop)
             try:
-                data = json.dumps(dict(boot_id=boot_identity(), pgid=proc.pid, start_time=time.time(),
-                                       app_id=self.app_id, kind=self.kind, scope=vars(self.scope) if self.scope else None))
-                with self.path.open("x") as stream:
-                    stream.write(data)
-                os.write(write, b"1")
+                data = dict(boot_id=boot_identity(), pgid=proc.pid, start_time=time.time(),
+                            app_id=self.app_id, kind=self.kind, scope=vars(self.scope) if self.scope else None)
+                if not _valid_handle(data, self.app_id, background=self.kind == "bg"):
+                    raise OSError("Incomplete application writer identity")
+                publication.publish(self.path, data)
+                if os.write(write, b"1") != 1:
+                    raise BrokenPipeError("Application writer gate did not open")
             except BaseException:
-                # The gate never opened. Reap the inert launcher before
-                # reporting a spawn failure to the original resource owner.
+                # Before exec the launcher only reads the gate. EOF makes it
+                # exit without producing output or starting other writers.
                 os.close(write)
                 write = -1
-                await drain_process_pipes(proc)
+                try:
+                    await complete_cleanup(proc.wait())
+                finally:
+                    if proc.returncode is not None:
+                        publication.remove()
                 raise
+            self._published = publication
             return proc
         finally:
             os.close(read)
@@ -325,4 +400,6 @@ class WriterHandle:
                 os.close(write)
 
     def retired(self) -> None:
-        self.path.unlink(missing_ok=True)
+        if self._published is not None:
+            self._published.remove()
+            self._published = None

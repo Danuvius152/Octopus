@@ -20,6 +20,7 @@ from server.harness.claude_code import (
 )
 from server.harness.events import HarnessCredential, HarnessOneshotError
 from server.harness.profile import OneShotContext, TurnContext
+from tests.harness_profiles import claude_config
 
 
 @pytest.mark.parametrize("oneshot", [False, True])
@@ -38,13 +39,13 @@ def test_selected_credential_overrides_all_host_auth_sources(tmp_path, monkeypat
     else:
         ctx = _assemble_ctx(prompt="hello", wd=tmp_path, resume=None, credential=credential)
         argv, kw = build_turn_argv(ctx)
-    overlay = kw["private_settings"].values
+    overlay = claude_config(argv, kw, "--settings")
     assert overlay["apiKeyHelper"] == ""
     expected = {name: secret if name == selected else "" for name in names}
     assert overlay["env"] == expected
     assert {name: kw["env"][name] for name in names} == expected
     assert "selected" not in str(argv) + repr(kw["private_settings"])
-    assert argv[kw["private_settings"].argument_index] == "<private-settings>"
+    assert argv[argv.index("--settings") + 1] == "<private-settings>"
     if oneshot:
         assert argv.index("--settings") < argv.index("--")
 
@@ -109,8 +110,6 @@ def test_turn_argv_full_config(tmp_path):
     """A rich config renders the expected `claude --print` command (VM0 shape)
     + the oauth credential env. (The faithful-port-vs-legacy equivalence was
     proven during the migration; this is the standing snapshot.)"""
-    import json
-
     ctx = _assemble_ctx(
         prompt="hello", wd=str(tmp_path), resume="resume-1",
         credential=HarnessCredential(backend="claude-code", auth_type="oauth", secret="tok-xyz"),
@@ -135,7 +134,7 @@ def test_turn_argv_full_config(tmp_path):
     assert argv[argv.index("--input-format") + 1] == "stream-json"
     assert "hello" not in argv
     assert "--" not in argv
-    cfg = json.loads(argv[argv.index("--mcp-config") + 1])["mcpServers"]
+    cfg = claude_config(argv, kw)["mcpServers"]
     assert set(cfg) == {"bg", "ask"}  # only the selected built-ins
     # …and nothing the host has configured for itself: an agent's tool surface
     # is exactly what Octopus gave it, or the per-agent MCP toggles are a lie
@@ -575,3 +574,32 @@ async def test_claude_accepts_underscore_session_ids(tmp_path, good_id):
     driver2 = ClaudeDriver(get_harness("claude-code").profile)
     driver2.receive({"type": "system", "subtype": "init", "session_id": good_id})
     assert driver2._session_id == good_id
+
+
+def test_claude_oneshot_rejects_non_dict_json():
+    from server.harness.claude_code import parse_oneshot_stdout
+    from server.harness.harness import HarnessOneshotError
+
+    for payload in ("null", "[]", "123", '"text"'):
+        with pytest.raises(HarnessOneshotError) as exc:
+            parse_oneshot_stdout(payload)
+        assert exc.value.code == "bad_output"
+
+
+def test_malformed_stream_fields_leave_the_next_message_and_terminal_readable():
+    parser = ClaudeEventParser()
+    for frame in (
+        {"type": "assistant", "message": None},
+        {"type": "user", "message": None},
+        {"type": "assistant", "message": {"content": None}},
+        {"type": "assistant", "message": {"content": [None, {"type": "text", "text": 3}]}},
+        {"type": "stream_event", "event": ["invalid"]},
+        {"type": "stream_event", "event": {"type": "content_block_delta", "delta": 1}},
+    ):
+        output = parser.parse(frame)
+        assert not output.events and not output.end_of_stream
+    mixed = parser.parse({"type": "assistant", "message": {"content": [None, {"type": "text", "text": "kept"}]}})
+    assert mixed.protocol_issue == "malformed_content_block"
+    assert [event.content for event in mixed.events] == ["kept"]
+    assert parser.parse(_delta("ok")).events[0].content == "ok"
+    assert parser.parse({"type": "result", "subtype": "success", "result": "ok"}).end_of_stream

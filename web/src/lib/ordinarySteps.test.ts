@@ -1,9 +1,11 @@
 import { expect, it } from "vitest";
 import type { Message } from "../stores/sessionStore";
-import { nativeChatMessages } from "./nativeOutput";
+import { nativeCardId, nativeCardState, nativeChatMessages, nativeDetailAnchor } from "./nativeOutput";
+import { handleWsMessage } from "../hooks/useWebSocket";
 import { flattenTranscriptRows, groupOrdinarySteps } from "./ordinarySteps";
 import { normalizeMessage, type MessageInput } from "./turnOutcome";
 import sample from "./agyReadProjection.json";
+import projections from "./browserProjectionReplay.json";
 import { applyTranscript } from "./transcript";
 import { useSessionStore } from "../stores/sessionStore";
 
@@ -73,6 +75,108 @@ it.each(["native", "record"])("counts one Codex command per %s settlement, keepi
   const conflicting = rows.slice(0, 4);
   conflicting[1] = { ...conflicting[1], runtime_metadata: rows[5].runtime_metadata };
   expect(project(conflicting).rows.some(row => row.group)).toBe(false);
+});
+
+const child = { request_id: "r", attempt_id: "a", native: {
+  thread_id: "child", turn_id: "step", root_thread_id: "root", root_turn_id: "turn" } };
+
+function replay(sid: string, rows: Message[], cut: number) {
+  applyTranscript(sid, { messages: rows.slice(0, cut), next_message_seq: (rows[cut - 1]?.seq ?? -1) + 1,
+    oldest_loaded_seq: cut ? 0 : null, has_more_messages: false });
+  for (const row of rows.slice(cut)) {
+    const frame = { session_id: sid, seq: row.seq, runtime_metadata: row.runtime_metadata };
+    if (row.type === "thinking") {
+      handleWsMessage({ ...frame, type: "hidden_record", record_type: "thinking", role: "assistant" });
+    } else if (row.type === "notice") {
+      handleWsMessage({ ...projections.child_thinking_unavailable.event, session_id: sid,
+        seq: row.seq, detail_ref: row.detail_ref });
+    } else if (row.type === "native_subagent") {
+      handleWsMessage({ ...frame, type: "subagent", ...row.tool_input });
+    } else if (row.type === "tool_use") {
+      handleWsMessage({ ...frame, type: row.type, tool: row.tool_name, input: row.tool_input });
+    } else if (row.type === "text") {
+      handleWsMessage({ ...frame, type: "assistant_text", content: row.content });
+    } else if (row.type === "question_request") {
+      handleWsMessage({ ...frame, type: row.type, question_id: "q", questions: [{ question: row.content }] });
+    } else {
+      handleWsMessage({ ...frame, type: row.type, tool_input: row.tool_input, is_error: row.is_error });
+    }
+  }
+  return useSessionStore.getState().messages[sid];
+}
+
+it("keeps the only saved child log anchor across the snapshot boundary", () => {
+  const row: Message = { seq: 4, role: "assistant", type: "thinking", runtime_metadata: child, content: "Saved thought" };
+  const command = (seq: number) => pair(seq, "Bash", { exitCode: 0 });
+  const rows = [...command(0), ...command(2), row, ...command(5), ...command(7)];
+  for (const cut of [rows.length, 5, 4, 0]) {
+    const sid = "only-child-" + cut;
+    replay(sid, rows, cut);
+    handleWsMessage({ type: "hidden_record", session_id: sid, seq: 4, record_type: "thinking",
+      role: "assistant", runtime_metadata: child });
+    const saved = useSessionStore.getState().messages[sid];
+    expect(saved).toHaveLength(rows.length);
+    const cards = project(saved).rows;
+    expect(cards.map(card => card.group?.summary ?? card.type)).toEqual(
+      ["Ran 2 commands", "native_subagent", "Ran 2 commands"]);
+    const state = nativeCardState(saved, nativeCardId(cards[1])!);
+    expect(state?.native_thread_id).toBe("child");
+    expect(nativeDetailAnchor(saved, state!)).toBe(4);
+    expect(saved[4].content).toBe(cut > 4 ? "Saved thought" : undefined);
+  }
+});
+
+it("lets overlapping history replace a live child position with its saved body", () => {
+  const sid = "overlap-child";
+  const state = useSessionStore.getState;
+  const row: Message = { seq: 2, role: "assistant", type: "thinking", runtime_metadata: child, content: "Saved thought" };
+  applyTranscript(sid, { messages: [{ seq: 1, role: "user", type: "text", content: "Start" }],
+    next_message_seq: 2, oldest_loaded_seq: 1, has_more_messages: true });
+  handleWsMessage({ type: "hidden_record", session_id: sid, seq: 2, record_type: "thinking",
+    role: "assistant", runtime_metadata: child });
+  expect(state().messages[sid][1].content).toBeUndefined();
+  state().prependMessages(sid, [{ seq: 0, role: "user", type: "text", content: "Earlier" }, row], 0, false,
+    { window: state().messageWindows[sid], beforeSeq: 1 });
+  expect(state().messages[sid].map(message => message.content)).toEqual(["Earlier", "Start", "Saved thought"]);
+});
+
+it("groups 13 commands across 19 child positions at every snapshot cut", () => {
+  const rows: Message[] = [{ seq: 0, role: "system", type: "native_subagent", runtime_metadata: child,
+    tool_input: { task_id: "child", card_id: "helper", native_thread_id: "child", native_turn_id: "step", status: "running" } }];
+  for (let i = 0; i < 13; i++) {
+    if (i) {
+      for (let j = 0; j < (i <= 7 ? 2 : 1); j++) {
+        rows.push({ seq: rows.length, role: "assistant", type: "thinking", runtime_metadata: child, content: "Saved" });
+      }
+    }
+    rows.push(...pair(rows.length, "Bash", { exitCode: 0 }));
+  }
+  const summary = (saved: Message[]) => project(saved).rows.map(row => row.group?.summary ?? row.type);
+  for (let cut = 0; cut <= rows.length; cut++) {
+    const saved = replay("parallel-" + cut, rows, cut);
+    expect(saved).toHaveLength(46);
+    expect(summary(saved)).toEqual(["native_subagent", "Ran 13 commands"]);
+  }
+  // Two thoughts separate the sixth command (21–22) from the seventh (25–26).
+  const sides = ["native_subagent", "Ran 6 commands"];
+  function checkBoundary(name: string, changed: Message[], tail: string[]) {
+    for (const cut of [0, 23, changed.length]) {
+      expect(summary(replay(name + cut, changed, cut))).toEqual([...sides, ...tail]);
+    }
+  }
+  checkBoundary("gap", rows.filter(row => row.seq !== 23), ["Ran 7 commands"]);
+  for (const cut of [0, 23, rows.length]) {
+    const sid = "oversize" + cut;
+    const notice = { ...projections.child_thinking_unavailable.message, seq: 23, detail_ref: `/api/sessions/${sid}/messages/23` };
+    const changed = rows.map(row => row.seq === 23 ? normalizeMessage(notice as unknown as MessageInput) : row);
+    expect(summary(replay(sid, changed, cut))).toEqual([...sides, "notice", "Ran 7 commands"]);
+  }
+  for (const type of ["text", "question_request"]) {
+    const boundary: Message = { seq: 23, type, role: "assistant", content: "Visible" };
+    checkBoundary(type, rows.map(row => row.seq === 23 ? boundary : row), [type, "Ran 7 commands"]);
+  }
+  const failed = pair(25, "Bash", { exitCode: 1 })[1];
+  checkBoundary("failure", rows.map(row => row.seq === 26 ? failed : row), ["tool_use", "Ran 6 commands"]);
 });
 
 it.each(["thinking", "text"])("respects a paged %s between commands while filling a gap", (type) => {

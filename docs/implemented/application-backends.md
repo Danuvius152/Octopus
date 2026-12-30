@@ -159,14 +159,29 @@ old installation or server group, readers and cleanup. Failure keeps the
 conflicting writer out and retains the cause for retry. No database transaction
 or HTTP submission waits for this handoff.
 
-The pause belongs to the original writer and its children. Cancellation,
-rebinding and a parent terminal alone cannot release it. Waiting successors
-recheck admission and inherit the pause without restarting between turns.
-After the final writer exits, the manager checks for another waiter again
-after scanning dependencies. Only the matching pause can reopen lazy startup.
+A writer and its children must retire before the manager can release their
+pause. Cancellation, rebinding and a parent terminal alone cannot release it.
+The manager checks
+pause ownership and waiting writers before and after scanning dependencies.
+A successor inherits the pause without a restart. If the scan failed or was
+cancelled, the successor inherits an unknown dependency fingerprint.
+
+With no successor, the current owner releases the pause for lazy startup.
+A changed or unknown fingerprint invalidates the matching installation, so
+the next start runs the installer if present. A stale owner or token cannot
+reopen the backend. Deletion revokes the token and keeps admission closed.
 The manager rechecks affected entrypoints even for a shared-directory writer
 outside the current binding. Late completion notifications cannot stop a
-replacement instance.
+replacement instance. Rewinds check the current account's application binding and
+physical directory before writing. Only code writers pause the backend.
+A new rewind after application deletion cannot inherit a former writer lease.
+
+Startup checks the listener. Before sending on each new upstream connection,
+including managed polling, verify that the original process group accepted it.
+An unrelated PID disappearing or becoming unreadable during group lookup
+does not end the search. Close without sending if the table or accepting
+owner cannot be verified. Retirement also waits for the [log writer](#logs)
+to finish the final diagnostics.
 
 Before reading a body, `BackendSupervisor.acquire` selects and registers the
 original port/process without an intervening await. The same `BackendUse`
@@ -293,8 +308,8 @@ whether a file happens to share its path — a rename in the code directory
 silently changes routing. A fixed prefix is predictable and greppable, and an
 agent can be told it in one line.
 
-The proxy carries the existing app-cookie auth (`_authorized`), buffers the
-request body, streams ordinary backend responses as raw bytes, and forwards the
+The proxy carries the existing app-cookie auth (`_authorized`), buffers up
+to 32 MiB of actual request bytes, streams ordinary backend responses as raw bytes, and forwards the
 method, path, query and a conservative header set.
 [Static app content and icons](applications.md#3-serving-the-app) use
 `Cache-Control: no-store`. Proxied cache headers
@@ -304,14 +319,18 @@ The reserved `token` query parameter authenticates to Octopus and is removed
 in every occurrence before forwarding. All other pairs retain their original
 order, including interleaved repeated keys, empty values and Unicode text.
 Authentication headers and cookies are excluded from the forwarded header set.
+Both paths remove hop-by-hop fields named by any Connection header in either
+direction. They discard upstream attempts to set or clear the host login
+cookie. Managed initial responses and polls must end cleanly within 4 MiB
+after decompression.
 
 For a protected Wiki mutation, `app_bridge`/`AppMutation` own admission, original
 backend revalidation, dispatch, response consumption, effect recording and cleanup.
 The proxy consumes the managed result. Decoded managed responses drop encoded
 representation headers; ordinary responses retain their compressed bytes and
 matching headers. Both paths forward the remaining upstream fields in their
-original order with their value bytes intact. Repeated fields such as
-`Set-Cookie` and `Vary` retain each separate occurrence. The route bypasses
+original order with their value bytes intact. Repeated allowed fields such as
+application `Set-Cookie` and `Vary` retain each separate occurrence. The route bypasses
 the site's GZip middleware. Site CORS still handles preflight and sets its
 policy headers on applicable responses. When that policy needs an origin
 vary and the response varies on neither `Origin` nor `*`, it appends a
@@ -360,23 +379,18 @@ Octopus does not enforce the script's bind address with an OS sandbox.
 <a id="8-logs-because-a-dead-backend-with-no-output-is-useless"></a>
 ## Logs
 
-Every `install.sh` and `start.sh` invocation appends to the same
-`<slug>--<app_id>.runtime/logs/backend.log`, alongside supervisor lifecycle messages.
-There is no automatic rotation, capacity limit or capacity-based deletion.
-Each script's output reader opens its append handle on the first decoded text,
-flushes each decoded chunk, and closes the handle when the reader exits, including
-on EOF or cancellation. After a disk I/O error, the next chunk can reopen the
-file. Supervisor lifecycle messages use their own append operations. When
-`install.sh` returns an exit code, the supervisor waits for cleanup to return
-before appending the success or nonzero-exit message. If `install.sh` times out,
-the supervisor appends the timeout diagnosis before starting cleanup, while
-the reader may still hold the handle.
-The supervisor preserves decoded output text, including whitespace and newline
-boundaries, independently of the display tail. UTF-8 decoding is incremental;
-invalid sequences, including an incomplete sequence at EOF, use replacement
-characters. This is a text diagnostic, not a byte-for-byte archive. A disk-write
-failure does not stop the application, so completeness is not guaranteed when
-the filesystem rejects a write.
+Each backend has one ordered disk writer for `install.sh`, `start.sh` and
+supervisor messages. It appends to `<slug>--<app_id>.runtime/logs/backend.log`.
+Before a UTF-8 fragment would take the file above 4 MiB, the writer replaces
+`backend.log.1` with the current log. An existing file already above the limit
+is discarded on the next append instead of becoming the backup.
+
+Pipe readers continue while a worker thread writes the current batch. The
+pending queue retains the latest 128 fragments. On overflow the next batch
+starts with `[earlier output omitted while disk was busy]`. A disk error closes
+the handle and a later fragment can reopen it. Invalid UTF-8 sequences use
+replacement characters. The log can lose output even when the application
+continues running. An unconfirmed writer exit still blocks retirement.
 
 Ordinary proxy requests reuse an instance-scoped HTTP connection pool
 (`httpx.AsyncHTTPTransport`) owned by the running backend instance, with no

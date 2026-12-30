@@ -168,6 +168,37 @@ async def test_committing_login_survives_cancelled_complete_and_cancel_waiters(o
         await asyncio.gather(waiter, *([cancelling] if cancelling else []), return_exceptions=True)
 
 
+async def test_cancel_reports_failed_commit_and_complete_recovers_original_error(oauth_runtime, monkeypatch):
+    connection, database, manager = oauth_runtime
+    patch_provider(monkeypatch)
+    entered, release = asyncio.Event(), asyncio.Event()
+    commits = []
+
+    async def refused(credential_id, *args, **kwargs):
+        commits.append(credential_id)
+        entered.set()
+        await release.wait()
+        raise ValueError("Account is unavailable")
+
+    monkeypatch.setattr(database, "save_credential", refused)
+    request = await start(connection)
+    complete = "/api/credentials/oauth/complete"
+    waiter = asyncio.create_task(connection.post(complete, json=request))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        cancelling = asyncio.create_task(connection.post("/api/credentials/oauth/cancel", json={"login_id": request["login_id"]}))
+        await asyncio.sleep(0)
+        assert not cancelling.done()
+    finally:
+        release.set()
+    failed, cancelled = await asyncio.gather(waiter, cancelling)
+    assert cancelled.status_code == 200 and cancelled.json() == {"status": "already_failed"}
+    repeated = await connection.post(complete, json=request)
+    assert repeated.status_code == failed.status_code == 403
+    assert repeated.json() == failed.json() == {"detail": "Account is unavailable"}
+    assert len(commits) == 1 and not manager.drain_blockers()
+
+
 async def test_completed_result_is_immutable_after_credential_deletion(oauth_runtime, monkeypatch):
     connection, database, _ = oauth_runtime
     provider = patch_provider(monkeypatch)

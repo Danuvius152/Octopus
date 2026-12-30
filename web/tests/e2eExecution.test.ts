@@ -23,6 +23,7 @@ describe("Playwright execution-mode boundary", () => {
       expect(servers.map((server) => server.port)).toEqual(scope === "accounts" ? [8766, 5175] : [8765, 5174]);
       expect(servers.every((server) => server.reuseExistingServer === false)).toBe(true);
       expect(servers[0].command).toContain(mode === "offline" ? "tests.e2e_backend:app" : "server.main:app");
+      expect(servers[0].command).toContain("--no-proxy-headers");
       expect(String(mode === "offline" ? config.grepInvert : config.grep)).toBe("/@llm/");
       const projects = config.projects!;
       const collectingOffline = mode === "offline" && !scope;

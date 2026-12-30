@@ -90,8 +90,12 @@ async function launch(mode: string) {
 
 it.each(["connection", "service"])("releases paging UI after an obsolete %s observation with a continuous snapshot", async (boundary) => {
   const replies: ((response: Response) => void)[] = [];
+  const cursors: (string | null)[] = [];
   mockSessionFetch(async (url) => {
-    if (url.includes("/messages?")) return new Promise<Response>((resolve) => { replies.push(resolve); });
+    if (url.includes("/messages?")) {
+      cursors.push(new URL(url, document.baseURI).searchParams.get("before_seq"));
+      return new Promise<Response>((resolve) => { replies.push(resolve); });
+    }
     return Response.json([parent]);
   });
   const source = { socket: {}, accountGeneration: useSessionStore.getState().accountGeneration };
@@ -99,27 +103,43 @@ it.each(["connection", "service"])("releases paging UI after an obsolete %s obse
   const snapshot = { messages: [{ role: "assistant", type: "text", seq: 200, content: "Reading" }],
     oldest_loaded_seq: 200, has_more_messages: true, next_message_seq: 201 };
   applyTranscript(parent.id, snapshot);
+  const messageWindow = useSessionStore.getState().messageWindows.parent;
   mount();
   fireEvent.click(screen.getByRole("button", { name: "Browse loaded content" }));
   // A mount-time top is not user navigation. Start this lifecycle check
   // through the same manual history entry a reader can always use.
-  fireEvent.click(await screen.findByRole("button", { name: "Load earlier messages" }));
+  const load = await screen.findByRole("button", { name: "Load earlier messages" });
+  load.focus();
+  fireEvent.click(load);
   await waitFor(() => expect(replies).toHaveLength(1));
+  expect(load).toHaveFocus();
+  expect(load).toHaveAttribute("aria-disabled", "true");
   const replacement = { ...source, socket: {} };
   act(() => {
     if (boundary === "connection") { sessionList.disconnect(source); sessionList.connect(replacement); }
     else useSessionStore.getState().applyDispatchState(parent.id, dispatch("replacement-service"));
     applyTranscript(parent.id, snapshot);
   });
-  const page = { messages: [{ role: "assistant", type: "text", seq: 199, content: "Earlier" }],
-    oldest_loaded_seq: 199, has_more_messages: false };
-  await act(async () => replies[0](Response.json(page)));
-  expect(useSessionStore.getState().oldestSeq.parent).toBe(200);
-  await waitFor(() => expect(screen.queryByText("Loading earlier messages…")).toBeNull());
-  fireEvent.click(screen.getByRole("button", { name: "Load earlier messages" }));
+  const page = (content: string) => Response.json({
+    messages: [{ role: "assistant", type: "text", seq: 199, content }],
+    oldest_loaded_seq: 199, has_more_messages: false,
+  });
+  await act(async () => replies[0](page("Obsolete answer")));
+  const current = useSessionStore.getState();
+  expect(current.messageWindows.parent).toBe(messageWindow);
+  expect(current.oldestSeq.parent).toBe(200);
+  expect(current.hasMoreMessages.parent).toBe(true);
+  expect(current.messages.parent.map(row => row.content)).toEqual(["Reading"]);
+  expect(await screen.findByRole("button", { name: "Load earlier messages" })).toBe(load);
+  expect(load).toHaveFocus();
+  expect(load).toHaveAttribute("aria-disabled", "false");
+  fireEvent.click(load);
   await waitFor(() => expect(replies).toHaveLength(2));
-  await act(async () => replies[1](Response.json(page)));
+  expect(cursors).toEqual(["200", "200"]);
+  await act(async () => replies[1](page("Current answer")));
   expect(useSessionStore.getState().oldestSeq.parent).toBe(199);
+  expect(await screen.findByText("Current answer")).toBeVisible();
+  expect(screen.queryByText("Obsolete answer")).toBeNull();
   sessionList.disconnect(boundary === "connection" ? replacement : source);
 });
 

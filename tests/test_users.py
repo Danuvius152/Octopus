@@ -928,6 +928,7 @@ async def test_a_registered_account_gets_its_workspace_provisioned(users):
 
     ws = paths_for(nancy["id"]).workspace
     assert ws.is_dir(), "a registered account's workspace was not created"
+    assert not (ws.parent / "codex").exists()
 
 
 @pytest.mark.asyncio

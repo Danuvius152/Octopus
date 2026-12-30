@@ -15,15 +15,19 @@ from typing import Any
 import aiosqlite
 
 
-def _since(window: str) -> float:
-    """`7d` / `24h` / `30m` -> a unix timestamp. Anything unparseable is 24h,
-    because a mistyped window should show something rather than nothing."""
+def report_window(window: str) -> tuple[str, int]:
+    """Return the displayed period and its duration in exactly representable seconds."""
     units = {"m": 60, "h": 3600, "d": 86400}
-    try:
-        n, unit = int(window[:-1]), window[-1]
-        return time.time() - n * units[unit]
-    except (ValueError, KeyError, IndexError):
-        return time.time() - 86400
+    digits, unit = window[:-1].lstrip("0"), window[-1:]
+    if unit in units and 0 < len(digits) <= 16 and digits.isascii() and digits.isdecimal():
+        seconds = int(digits) * units[unit]
+        if seconds < 2**53:
+            return digits + unit, seconds
+    return "24h", 86400
+
+
+def _since(window: str) -> float:
+    return time.time() - report_window(window)[1]
 
 
 async def _rows(conn: aiosqlite.Connection, sql: str, params: tuple) -> list[dict[str, Any]]:
@@ -186,8 +190,10 @@ async def request_summary(conn: aiosqlite.Connection, start: float, end: float) 
                    CASE WHEN outcome='success' AND duration_ms >= 0 THEN duration_ms END ms
             FROM request_outcomes WHERE completed_at >= ? AND completed_at < ?
         ), ranked AS (
-            SELECT *, ROW_NUMBER() OVER (PARTITION BY backend ORDER BY ms NULLS LAST) rank,
-                   COUNT(ms) OVER (PARTITION BY backend) timed FROM observed
+            SELECT *, ROW_NUMBER() OVER latency rank, COUNT(ms) OVER latency timed
+            FROM observed
+            WINDOW latency AS (PARTITION BY backend ORDER BY ms NULLS LAST
+                               ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
         )
         SELECT backend, SUM(outcome='success') success, SUM(outcome='failure') failed,
                SUM(outcome IN ('success','failure')) decided,
@@ -384,6 +390,7 @@ async def codex_anomalies(conn: aiosqlite.Connection, window: str = "24h") -> li
 
 async def overview(conn: aiosqlite.Connection, window: str = "24h") -> dict[str, Any]:
     """Aggregate the operator overview. The Monitor page uses the separate health endpoint."""
+    window, _ = report_window(window)
     counts = await _rows(
         conn,
         "SELECT kind, COUNT(*) n, SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END) failures "

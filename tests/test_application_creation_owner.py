@@ -356,6 +356,41 @@ async def test_alias_retargeted_during_writer_wait_cannot_redirect_the_request(r
     assert sum(frame.get("method") == "turn/start" for frame in wire_frames(tmp_path)) == 2
 
 
+async def test_build_rechecks_directory_after_sqlite_writer_preparation(ready_application, monkeypatch):
+    from server.applications import ApplicationError
+
+    runtime, apps, _, row = ready_application
+    database = runtime.database
+    root = Path(row["app_dir"])
+    original = root.with_name("original")
+    admit = database.admit_client_submission
+    execute = database.conn.execute_fetchall
+    attempts = []
+
+    async def replace_after_preparation(sql, parameters=()):
+        result = await execute(sql, parameters)
+        if sql == "PRAGMA busy_timeout=0" and not original.exists():
+            root.rename(original)
+            root.mkdir()
+        return result
+
+    async def admit_during_replacement(*args, **kwargs):
+        attempts.append(args[3])
+        with monkeypatch.context() as patch:
+            patch.setattr(database.conn, "execute_fetchall", replace_after_preparation)
+            return await admit(*args, **kwargs)
+
+    monkeypatch.setattr(database, "admit_client_submission", admit_during_replacement)
+    with pytest.raises(ApplicationError, match="directory"):
+        await apps.request_build(row["id"], "Keep the original project")
+    assert original.is_dir() and root.is_dir()
+    assert len(attempts) == 1
+    assert await database.get_submission_for_request(row["session_id"], attempts[0]) is None
+    assert (await database.get_application(row["id"]))["status"] == "ready"
+    assert await database.conn.execute_fetchall("PRAGMA busy_timeout") == [(5000,)]
+    database.health.require_healthy()
+
+
 @pytest.mark.parametrize("change", ["removed", "replaced"])
 async def test_queued_build_neither_recreates_nor_reuses_a_replaced_directory(ready_application, tmp_path, change):
     runtime, apps, _, row = ready_application

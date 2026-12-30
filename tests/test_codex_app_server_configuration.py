@@ -29,7 +29,7 @@ async def test_ask_cell_rules_reach_native_controller_without_rewriting_saved_pe
     assert "After the model turn containing an ask has ended, do not wait on its old cell id." in controller
     assert "A cell not found error does not prove whether a question was answered." in controller
     assert "same model turn" in controller and "functions.wait" in controller
-    assert _latest_checkpoint(str(tmp_path / "native-history.jsonl"), "exact-native-thread") == controller
+    assert _latest_checkpoint(str(tmp_path / "native-history.jsonl"), "exact-native-thread", home=tmp_path) == controller
     assert (await database.get_agent(session.agent_id))["system_prompt"] == persona
 
 

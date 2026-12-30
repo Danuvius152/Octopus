@@ -25,3 +25,8 @@ class UsageGroup[T]:
 def count(value: object) -> int | None:
     """Only non-negative integers that fit SQLite INTEGER can enter a batch."""
     return value if type(value) is int and 0 <= value < 2**63 else None
+
+
+def cache_conflict(inputs: int | None, reads: int | None, writes: int | None) -> bool:
+    """Known disjoint cache counts give a lower bound even if one is missing."""
+    return inputs is not None and (reads or 0) + (writes or 0) > inputs

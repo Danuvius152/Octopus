@@ -395,6 +395,33 @@ async def writer_application(tx: Transaction, session_id: str) -> tuple[str, str
     return (row[0], row[1]) if row else None
 
 
+async def writer_role(tx: Transaction, session_id: str, app_id: str) -> str:
+    """Resolve the role before severing a live delegation or sharing its directory."""
+    roles = await tx.fetch_all(
+        _WRITER_CHAIN + """
+        SELECT DISTINCT CASE WHEN s.origin='app' THEN 'data'
+                             WHEN s.origin='application' OR a.session_id=s.id THEN 'code'
+                             ELSE s.app_role END
+        FROM chain c JOIN sessions s ON s.id=c.id
+        LEFT JOIN applications a ON a.id=? AND a.user_id IS s.user_id
+        WHERE s.app_id=? OR s.id=a.session_id
+        """, (session_id, app_id, app_id),
+    )
+    if len(roles) != 1 or roles[0][0] not in {"code", "data"}:
+        raise ValueError("Application writer role is unresolved")
+    return str(roles[0][0])
+
+
+async def retain_delegated_roles(tx: Transaction, session_id: str, app_id: str) -> None:
+    """ON DELETE SET NULL removes the only edge of a direct delegate."""
+    role = await writer_role(tx, session_id, app_id)
+    await tx.execute(
+        "UPDATE sessions SET app_id=?, app_role=? WHERE parent_session_id=? AND origin='delegation' "
+        "AND app_id IS NULL AND user_id IS (SELECT user_id FROM applications WHERE id=?)",
+        (app_id, role, session_id, app_id),
+    )
+
+
 async def retain_application_session_owner(tx: Transaction, session_id: str) -> str | None:
     """Retain the same-account owner before unbinding or creating a shared Rewind."""
     rows = await tx.fetch_all(
@@ -409,7 +436,11 @@ async def retain_application_session_owner(tx: Transaction, session_id: str) -> 
     if not owners:
         return None
     app_id = owners.pop()
-    await tx.execute("UPDATE sessions SET app_id=? WHERE id=? AND app_id IS NULL", (app_id, session_id))
+    role = await writer_role(tx, session_id, app_id)
+    await tx.execute(
+        "UPDATE sessions SET app_id=?,app_role=CASE WHEN origin='delegation' THEN ? END WHERE id=? AND app_id IS NULL",
+        (app_id, role, session_id),
+    )
     return app_id
 
 
@@ -615,44 +646,6 @@ class ApplicationsMixin(DatabaseBase):
                 await _attach_latest_builds(tx, rows)
             return rows
 
-    async def get_application_build_projection(
-        self, app_id: str, session_id: str, *, unconfirmed_request_id: str | None,
-        recover_original_terminal: bool, lock_admission: DatabaseLockAdmission,
-    ) -> tuple[dict[str, Any], tuple[str, dict[str, Any]] | None] | None:
-        """Read the current build and the committed result that can settle it."""
-        async with self.transaction(write=False, lock_admission=lock_admission) as tx:
-            row = await tx.fetch_one(
-                f"SELECT {self._APPLICATION_COLS} FROM applications "
-                "WHERE id=? AND session_id=? AND deletion IS NULL AND status='building'", (app_id, session_id),
-            )
-            if row is None:
-                return None
-            terminal = None
-            if unconfirmed_request_id is not None:
-                withdrawn_steer = await tx.fetch_one(
-                    "SELECT 1 FROM client_submissions WHERE session_id=? AND request_id=? "
-                    "AND execution_state='withdrawn' AND delivery_state='none' "
-                    "AND json_extract(receipt,'$.disposition')='steered'", (session_id, unconfirmed_request_id),
-                )
-                if withdrawn_steer is not None:
-                    # Only a stored terminal can settle the previously blocked
-                    # root. The withdrawn steer supplies no build outcome.
-                    verdict, latest = await _latest_independent_build_request(tx, session_id)
-                    if verdict != "select" or latest is None:
-                        return None
-                    terminal = await tx.fetch_one(
-                        _BUILD_TERMINAL + "?", (session_id, latest.request_id),
-                    )
-                    if terminal is None or terminal[3] is None:
-                        return None
-            if terminal is None and recover_original_terminal and unconfirmed_request_id is not None:
-                terminal = await tx.fetch_one(
-                    _BUILD_TERMINAL + "?", (session_id, unconfirmed_request_id),
-                )
-            outcome = _build_outcome(terminal) if terminal is not None else None
-            result = (terminal[6], outcome) if terminal is not None and outcome is not None else None
-            return self._row_to_application(row), result
-
     async def update_application(self, app_id: str, **fields: Any) -> None:
         """Patch any of: name, description, icon, icon_src, agent_id,
         session_id, entrypoint, status, error, updated_at, last_built_at.
@@ -682,6 +675,7 @@ class ApplicationsMixin(DatabaseBase):
         self, expected: dict[str, Any], fields: dict[str, Any],
         *, completion: RequestCompletion | None = None,
         preparation_failure: bool = False, unavailable_request_id: str | None = None,
+        before_commit: Callable[[], None] | None = None,
         lock_admission: DatabaseLockAdmission | None = None,
     ) -> tuple[dict[str, Any], bool] | None:
         """Commit an evaluation or preparation diagnostic while it still owns the projection.
@@ -691,7 +685,7 @@ class ApplicationsMixin(DatabaseBase):
         Filesystem I/O and backend retirement belong outside this transaction.
         Return the row and whether this transaction confirmed a build result.
         """
-        async with self.transaction(write=True, lock_admission=lock_admission) as tx:
+        async with self.transaction(write=True, lock_admission=lock_admission, before_commit=before_commit) as tx:
             raw = await tx.fetch_one(
                 f"SELECT {self._APPLICATION_COLS} FROM applications WHERE id=?", (expected["id"],),
             )
@@ -720,7 +714,7 @@ class ApplicationsMixin(DatabaseBase):
             confirmed = False
             if completion is not None:
                 if (completion.input_request_id != completion.request_id or row["status"] != "building"
-                        or latest_id != completion.request_id):
+                        or binding is None or latest is None or latest_id != expected["latest_build"]["request_id"]):
                     return None
                 if completion.ended_owner_inputs:
                     if completion.input_request_id not in completion.ended_owner_inputs:
@@ -728,14 +722,19 @@ class ApplicationsMixin(DatabaseBase):
                     # This exact set stopped with the original Owner. Carrier
                     # links cannot add inputs to it.
                     ended_inputs = completion.ended_owner_inputs
+                # Admission order selects the result. The callback only proves
+                # which inputs ended, even when it arrives after a newer build.
+                terminal = await tx.fetch_one(_BUILD_TERMINAL + "?", (sid, latest_id))
+                outcome = _build_outcome(terminal) if terminal is not None else None
+                # A recording conflict can leave a different terminal under
+                # this ID. It remains visible but cannot version this build.
+                confirmed = outcome is not None and latest.can_use_terminal and latest.reason_code != "recording_failed"
                 if completion.recording_state == "committed" and completion.outcome is not None:
-                    terminal = await tx.fetch_one(
-                        _BUILD_TERMINAL + "?", (sid, completion.request_id),
-                    )
-                    if terminal is None or _build_outcome(terminal) != completion.outcome.model_dump(mode="json"):
+                    if latest_id == completion.request_id and outcome != completion.outcome.model_dump(mode="json"):
                         return None
-                    confirmed = latest is not None and latest.can_use_terminal
                 else:
+                    if latest_id == completion.request_id and not (completion.state == "unavailable" and ended_inputs):
+                        confirmed = False
                     if not ended_inputs:
                         diagnostic_request = completion.input_request_id
                         if completion.state == "unavailable":
@@ -748,10 +747,10 @@ class ApplicationsMixin(DatabaseBase):
                     row[key] != expected[key] for key in ("status", "error", "updated_at"))):
                 return None
             updates = {key: value for key, value in fields.items() if key in {
-                "status", "error", "last_built_at", "icon_src", "updated_at",
+                "status", "error", "icon_src", "updated_at",
             }}
-            if not confirmed:
-                updates.pop("last_built_at", None)
+            if confirmed:
+                updates["last_built_at"] = updates["updated_at"]
             if preparation_failure and "session_id" in fields:
                 updates["session_id"] = fields["session_id"]
             await tx.execute(
@@ -903,20 +902,19 @@ class ApplicationsMixin(DatabaseBase):
 
     async def delete_application(
         self, app_id: str, *, release_rewind_worktree: bool = False,
-    ) -> tuple[bool, dict[str, str]]:
+    ) -> tuple[bool, set[str]]:
         async with self.transaction(write=True) as tx:
-            updates: dict[str, str] = {}
+            updates: set[str] = set()
             if release_rewind_worktree:
                 rows = await tx.fetch_all(
-                    "UPDATE sessions SET fork_metadata=json_remove(fork_metadata, '$.rewind_worktree_id') "
-                    "WHERE fork_status='ready' "
-                    "AND CASE WHEN json_valid(fork_metadata) THEN json_type(fork_metadata, '$.rewind_worktree_id') END IS NOT NULL "
+                    "UPDATE sessions SET rewind_device=NULL,rewind_inode=NULL,app_device=NULL,app_inode=NULL "
+                    "WHERE fork_status='ready' AND (rewind_device IS NOT NULL OR app_device IS NOT NULL) "
                     "AND EXISTS (SELECT 1 FROM applications a WHERE a.id=? AND a.user_id IS sessions.user_id "
                     "AND (a.id=sessions.app_id OR a.session_id=sessions.id)) "
-                    "RETURNING id, fork_metadata",
+                    "RETURNING id",
                     (app_id,),
                 )
-                updates = dict(rows)
+                updates = {row[0] for row in rows}
             cursor = await tx.execute(
                 "DELETE FROM applications WHERE id = ?", (app_id,)
             )

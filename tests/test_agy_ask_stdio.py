@@ -9,7 +9,8 @@ import pytest
 _SCRIPT = Path(__file__).resolve().parents[1] / "server/harness/_agy_ask_stdio.py"
 
 
-@pytest.mark.parametrize("scenario", ["initialize", "tools/list", "tool-result", "tool-headers", "tool-eof", "reconnect"])
+@pytest.mark.parametrize("scenario", ["initialize", "tools/list", "tool-result", "tool-headers", "tool-eof",
+                                      "tool-reuse", "tool-discover", "tool-surrogate", "reconnect"])
 async def test_stdio_separates_connection_from_tool_wait(tmp_path, scenario):
     held = asyncio.Event()
     disconnected = asyncio.Event()
@@ -48,6 +49,11 @@ async def test_stdio_separates_connection_from_tool_wait(tmp_path, scenario):
             if request["method"] == "notifications/initialized":
                 writer.write(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 await writer.drain()
+                return
+            if scenario in {"tool-reuse", "tool-discover"} and request["method"] == "tools/list":
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+                await reader.read()
                 return
             if request["method"] == scenario:
                 held.set()
@@ -113,13 +119,24 @@ async def test_stdio_separates_connection_from_tool_wait(tmp_path, scenario):
                     if scenario == "reconnect":
                         await send(None, "notifications/initialized", {})
                     elif scenario.startswith("tool-"):
-                        await send(2, "tools/call", {"name": "user", "arguments": {}})
+                        if scenario == "tool-surrogate":
+                            await send(9, "tools/call", {"name": "user", "arguments": {"question": "坏\ud800"}})
+                            rejected = json.loads(await worker.stdout.readline())
+                            assert rejected["id"] == 9 and rejected["error"]["code"] == -32600
+                            assert not tool_calls
+                        if scenario in {"tool-reuse", "tool-discover"}:
+                            await send(2, "tools/list", {})
+                        if scenario == "tool-discover":
+                            await send(2, "server/discover", {})
+                            unsupported = json.loads(await worker.stdout.readline())
+                            assert unsupported["id"] == 2 and unsupported["error"]["code"] == -32601
+                        await send(3 if scenario == "tool-discover" else 2, "tools/call", {"name": "user", "arguments": {}})
                     else:
                         await send(2, "tools/list", {})
                 await held.wait()
-                if scenario == "tool-result":
+                if scenario in {"tool-result", "tool-reuse", "tool-discover", "tool-surrogate"}:
                     result = json.loads(await worker.stdout.readline())
-                    assert result["id"] == 2
+                    assert result["id"] == (3 if scenario == "tool-discover" else 2)
                     assert result["result"]["content"] == [{"type": "text", "text": "original answer"}]
                     worker.stdin.close()
                 elif scenario != "tool-eof":
@@ -131,7 +148,7 @@ async def test_stdio_separates_connection_from_tool_wait(tmp_path, scenario):
                     await retired.wait()
                 assert await worker.stdout.read() == b""
                 assert await worker.wait() == 0
-                assert tool_calls == ([2] if scenario.startswith("tool-") else [])
+                assert tool_calls == ([3] if scenario == "tool-discover" else [2] if scenario.startswith("tool-") else [])
         finally:
             if worker.returncode is None:
                 worker.kill()

@@ -36,6 +36,7 @@ from server.harness.registry import _REGISTRY
 from server.installation_admission import InstallationAdmission
 from server.service_health import ServiceHealth
 from server.sessions import SessionManager
+from server.usage.quotas import Quotas
 from server.wiki import app_bridge, job_events, job_notifications
 from server.wiki import jobs as wiki_jobs
 from server.wiki.registry import WikiRegistry
@@ -302,7 +303,7 @@ async def test_oneshot_unknown_keeps_original_process_in_handoff_drain(
 
     def argv(ctx):
         return [sys.executable, "-c", "import time; time.sleep(60)", "settings"], {
-            "cwd": str(tmp_path), "private_settings": PrivateSettings(3, {"env": {}}),
+            "cwd": str(tmp_path), "private_settings": PrivateSettings({3: {"env": {}}}),
         }
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", late_handle)
@@ -356,7 +357,7 @@ async def test_failed_oneshot_cleanup_remains_a_handoff_blocker(installation, tm
     from server import process_groups
     from server.harness.private_settings import PrivateSettings
 
-    private = PrivateSettings(3, {"env": {"SYNTHETIC_KEY": "test-only"}})
+    private = PrivateSettings({3: {"env": {"SYNTHETIC_KEY": "test-only"}}})
     close = private.close
     if failure == "exit_proof":
         async def reject_exit(*args, **kwargs):
@@ -464,6 +465,44 @@ async def test_handoff_waits_for_an_already_scheduled_sync_before_it_borrows_a_s
         release.set()
 
 
+async def test_quiesce_rejects_an_outbox_commit_after_the_disk_observation(installation, tmp_path, monkeypatch):
+    from tests.test_wiki_job_events import enqueue
+
+    running = installation
+    root = tmp_path / "vault"
+    root.mkdir()
+    running.registry.configure(running.session.user_id, root, "curator")
+    jobs = wiki_jobs.WikiJobs(running.session.user_id)
+    job = enqueue(jobs)
+    original = job_notifications.drain_blockers
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+
+    def pause_after_read():
+        assert threading.get_ident() != loop_thread
+        result = original()
+        assert not result
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return result
+
+    monkeypatch.setattr(job_notifications, "drain_blockers", pause_after_read)
+    request = asyncio.create_task(running.client.post("/api/installation/quiesce", json={"request_id": str(uuid4())}))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        with jobs.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            job_events.subscribe(db, job["id"], job_events.Requester(jobs.user_id, "human"))
+        jobs.update(job["id"], status="completed")
+    finally:
+        release.set()
+        response = await request
+    assert response.status_code == 409, response.text
+    assert running.app.state.installation_owner.offline_request is None
+    assert original() == ("unacknowledged notification",)
+
+
 async def test_terminal_wiki_job_keeps_unacked_delivery_owned_between_receiver_attempts(installation, tmp_path, monkeypatch):
     from tests.test_wiki_job_events import enqueue
 
@@ -519,9 +558,11 @@ async def test_a_partial_seal_never_publishes_a_success_receipt(installation, mo
 
 async def test_success_receipt_can_be_retrieved_only_by_its_original_request(installation):
     running = installation
+    running.app.state.quotas = Quotas(running.db)
     request_id = str(uuid4())
     first = await running.client.post("/api/installation/quiesce", json={"request_id": request_id})
     assert first.status_code == 200
+    assert running.app.state.quotas.closing
     second = await running.client.post("/api/installation/quiesce", json={"request_id": request_id})
     assert second.status_code == 200
     assert first.json() == second.json() == {"status": "stopping", "request_id": request_id}

@@ -189,8 +189,18 @@ it("keeps earlier index failures visible after a verified successor settles canc
   expect(screen.queryByText(/will be recovered|Retry is blocked/)).toBeNull();
 });
 
-it("cancels the displayed task and refreshes its persistent result without a message POST", async () => {
-  useSessionStore.getState().mergeWikiJobs("original", [wikiJob()]);
+it("does not offer cancellation for a failed attempt without pending items", () => {
+  useSessionStore.getState().mergeWikiJobs("original", [wikiJob({
+    status: "failed", progress: { total: 3, completed: 1, attention: 1, failed: 1 },
+  })]);
+  render(<WikiJobCards sessionId="original" />);
+  expect(screen.queryByRole("button", { name: "Cancel maintenance" })).toBeNull();
+});
+
+it.each(["running", "failed"])("cancels the displayed %s task with pending work and refreshes its result without a message POST", async (status) => {
+  useSessionStore.getState().mergeWikiJobs("original", [wikiJob({
+    status, progress: { total: 3, completed: 1, attention: 1, failed: 0 },
+  })]);
   const fetcher = vi.fn(async (_url: string, init?: RequestInit) => init?.method === "POST"
     ? new Response("{}") : new Response(JSON.stringify([wikiJob({ state_version: 2, status: "cancelled", settlement_phase: "confirmed" })])));
   vi.stubGlobal("fetch", fetcher);

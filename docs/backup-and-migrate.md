@@ -119,7 +119,7 @@ original process. Restoring committed installation records preserves saved
 relationships and grants. Provider access and new writes are established on
 the target through the [Connector lifecycle](implemented/connectors.md#oauth-and-lifecycle).
 
-Current archives contain main format 19 and Wiki format 17. GitHub
+Current archives contain main format 20 and Wiki format 17. GitHub
 installations preserve their canonical numeric identity, display label, original
 installation ID, encrypted grant and Agent links through export/import.
 A pending [GitHub rotation](implemented/connectors.md#github-token-rotation)
@@ -202,7 +202,7 @@ leases, waiters, threads, writers or permission to replay an operation.
 | App Server input evidence | Exclude `client_submissions` with chats. | Preserve original input/attempt/RPC/thread/turn associations and matching provider history. Unknown acceptance and preparation changes stay unknown; saved terminals do not establish consumption. Missing native history remains a resume failure. |
 | Ticket handoff | Exclude with chats and task history. | Preserve batch registration and marked returns with the human input. Preserve original receipt, replay boundary, exact human scope, source task position and matching native history. For Antigravity also preserve `handoff_intent`, `handoff_start`, `ticket_instruction_intent`, `settled_ticket_limit_instruction_id` and the terminal's `ticket_supplement` status and `ticket_supplement_receipt`. Check the bound request and attempt, settlement and exact limit selection as described in the [storage contract](implemented/current-storage-format.md#json-facts-and-unknown-values). Verify `return_handoff_parent` against the successful, natively accepted opening. Preserve `ticket_batch_progress_only` with its confirmed adoption binding and legacy answered progress IDs with their steer records. An adopted update without the progress flag remains a supplement. Check pending or uncertain work under the [original ID](implemented/input-reliability.md#ticket-handoffs). |
 | Fork creation and copied history | Exclude fork message/session records and work trees collected solely for excluded conversations. | Preserve `copied_input`, copied terminal keys, native creation checkpoints, selected native home and copied cwd while recovery depends on them. For a copied Antigravity supplement result, retain `ticket_supplement_receipt` with its terminal and verify the settlement against the fork's own terminal binding and copied carrier. Unknown creation stays unknown. Cleanup requires saved actual artifact identity and confirmed non-executing retirement; an ACK, preallocated hint or current transport cannot substitute. |
-| Rewind file revert | Exclude with chats. | Retain the `reverting` row, copied history, worktree path, saved writer scope and any revert result. A relocated backup carries the original writer identity. Reopening it cannot prove retirement outside that scope, and recovery never repeats Git file operations. See [rewind recovery](implemented/session-rewind.md#crash-recovery). |
+| Rewind file revert | Exclude with chats. | Preserve the [fork phase](implemented/current-storage-format.md#current-field-representations), copied history and all recorded evidence, including Git results, stash identity, worktree path and bindings, App directory and role, and original writer scope. Relocation cannot prove writer exit for `reverting`. Preserve confirmed retirement for `retired`. On restart, `pending` can only become `refused`. A refused fork stays hidden with its result and history intact. Never repeat Git file operations during [rewind recovery](implemented/session-rewind.md#crash-recovery). |
 | Fork-owned copy directory | Same session-JSON exclusion. | Keep the initializing row, `fork_metadata.owned_copy_dir` receipt and referenced independent directory while recovery depends on them. Missing/mismatched proof preserves the directory; relocation does not grant cleanup rights. Restore does not recreate the copy thread. See [fork recovery](implemented/session-fork.md#crash-safety--limits). |
 
 ### Instance metrics and account transfer
@@ -335,8 +335,12 @@ or remain stopped.
 octopus import-account /private/account.zip --home /home/target
 ```
 
-Import validates the inventory, hashes, build, key and empty target paths before
-writing. It restores privately, rebinds defined account paths and current Wiki
+Import bounds the ZIP directory, manifest and expanded size and budgets space
+for journal and rebinding writes. It checks the build and empty target paths, then
+streams members into private staging, checking the actual end of each stream,
+size and hash. Keep staging and destinations on one mount. Linux inotify must
+have enough watches to verify the objects through publication. The importer
+checks the key, rebinds defined account paths and current Wiki
 registration/file identities (including validating and rebinding
 `wiki_path_reservations.path_key` to the target vault root while preserving Wiki
 format 17 and its immutability trigger), and verifies the entire staged primary
@@ -427,6 +431,11 @@ Keep the source intact until verification completes. Export/import does not
 perform source cleanup or authorize a production migration by itself.
 
 ### Interrupted import
+
+Publication checks the original parent directories and staged identities
+under the installation lock. On failure, rollback removes only verified
+objects from this attempt. If ownership cannot be established, preserve the
+staging tree, guard and remaining roots for inspection.
 
 An interrupted publication leaves `<db_path>.importing`, which blocks startup
 before keys or databases initialize. Preserve its inventory and diagnostics.

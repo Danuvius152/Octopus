@@ -8,10 +8,11 @@ classification routing, safe-revert, and dispatch-only replay wrapping.
 import asyncio
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import threading
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 from pathlib import Path
 
@@ -19,10 +20,15 @@ import pytest
 
 from server import fork_git, fork_helpers
 from server import session_manager as sm
+from server.config import settings
+from server.conversation_handoff import handoff_snapshot
 from server.crypto import master_key
 from server.database import Database
 from server.db.base import DatabaseBusy
+from server.db.forks import RevertState, RewindBinding
 from server.db.portability import snapshot_account, verify_account_archive_rows
+from server.db.sessions import MessageExportError
+from server.db.transaction import Transaction
 from server.delegations import DelegationRunState, _RoundPublication, delegation_manager
 from server.harness import BackendForkNotSupported, get_harness
 from server.harness.events import HarnessEvent
@@ -35,6 +41,7 @@ from server.sessions.publication import WorkPublication
 from server.sessions.runtime_types import SessionAdmissionClosed
 from tests.accounts import create_account
 from tests.fake_run import FakeRunBase, model_run_factory
+from tests.installation_settings import installation_settings
 from tests.session_fork_support import run_git as _git
 
 
@@ -519,14 +526,15 @@ async def test_recover_reverting_requires_retirement_of_the_original_writer(mana
         written_by["installation"] = "another"
     if writer == "current":
         written_by["invocation"] = current.invocation
-    metadata = {} if writer == "legacy" else {"revert_writer": written_by}
     await manager.db.create_fork_session(
         fork_id="rev01", name="o", working_dir=parent.working_dir,
         created_at="2026-06-08T00:00:00+00:00", parent_id=parent.id,
         backend="codex", agent_id=parent.agent_id, credential_id=None,
         resume_id=None, fork_after_seq=1, user_id=parent.user_id,
     )
-    await manager.db.update_session_field("rev01", fork_status="reverting", fork_metadata=json.dumps(metadata))
+    async with manager.db.transaction() as tx:
+        await tx.execute("UPDATE sessions SET fork_status='reverting',revert_installation=?,revert_invocation=? "
+                         "WHERE id='rev01'", (None, None) if writer == "legacy" else tuple(written_by.values()))
     history = await manager.db.load_messages("rev01")
     assert len(history) == 2
 
@@ -560,7 +568,8 @@ async def test_recover_reverting_requires_retirement_of_the_original_writer(mana
     assert "were NOT reverted" not in note and "WERE reverted" not in note
 
 
-async def test_startup_propagates_failure_to_persist_revert_recovery(manager):
+@pytest.mark.parametrize("stage", ["result", "receipt"])
+async def test_startup_propagates_failure_to_persist_revert_recovery(manager, stage):
     parent = await _seed_parent(manager, backend="codex")
     db = manager.db
     await db.create_fork_session(
@@ -569,21 +578,32 @@ async def test_startup_propagates_failure_to_persist_revert_recovery(manager):
         backend=parent.backend, agent_id=parent.agent_id, credential_id=None,
         resume_id=None, fork_after_seq=1, user_id=parent.user_id,
     )
-    await db.update_session_field("reverting-fork", fork_status="reverting", fork_metadata=json.dumps({
-        "revert_writer": {"installation": "installation", "invocation": "previous"},
-    }))
+    async with db.transaction() as tx:
+        await tx.execute("UPDATE sessions SET fork_status='reverting',revert_installation='installation',"
+                         "revert_invocation='previous' WHERE id='reverting-fork'")
     before = await db.load_incomplete_forks()
+    column = "fork_revert_record" if stage == "result" else "fork_status"
     async with db.transaction(write=True) as tx:
         await tx.execute(
-            "CREATE TRIGGER reject_revert_recovery BEFORE UPDATE OF fork_status ON sessions "
-            "WHEN OLD.id = 'reverting-fork' AND NEW.fork_status = 'ready' "
+            f"CREATE TRIGGER reject_revert_recovery BEFORE UPDATE OF {column} ON sessions "
+            f"WHEN OLD.id = 'reverting-fork' AND NEW.fork_status = '{'pending' if stage == 'result' else 'ready'}' "
             "BEGIN SELECT RAISE(ABORT, 'revert recovery write failed'); END"
         )
 
     with pytest.raises(sqlite3.IntegrityError, match="revert recovery write failed"):
         await SessionManager().initialize(db, git_writer_scope=GitWriterScope("installation", "current"))
 
-    assert await db.load_incomplete_forks() == before
+    assert await db.get_session_binding("reverting-fork") is None
+    if stage == "result":
+        assert await db.load_incomplete_forks() == before
+    else:
+        [saved] = await db.load_incomplete_forks()
+        assert saved["fork_status"] == "pending"
+        assert json.loads(saved["fork_revert_record"])["status"] == "unknown_post_crash"
+        await SessionManager().initialize(db)
+        [retained] = await db.load_incomplete_forks()
+        assert retained["fork_revert_record"] == saved["fork_revert_record"]
+        assert retained["fork_status"] == "refused"
 
 
 async def test_pending_revert_survives_a_complete_backup_and_is_excluded_from_account_transfer(tmp_path, monkeypatch):
@@ -604,11 +624,10 @@ async def test_pending_revert_survives_a_complete_backup_and_is_excluded_from_ac
             created_at="2026-06-08T00:00:00+00:00", parent_id=parent.id, backend=parent.backend,
             agent_id=parent.agent_id, credential_id=None, resume_id=None, fork_after_seq=1, user_id=parent.user_id,
         )
-        await db.update_session_field("retained-fork", fork_status="reverting", fork_metadata=json.dumps({
-            "revert_worktree": str(worktree),
-            "rewind_worktree_id": fork_git.worktree_for(str(worktree)).identity,
-            "revert_writer": {"installation": "installation", "invocation": "previous"},
-        }))
+        async with db.transaction() as tx:
+            await tx.execute("UPDATE sessions SET fork_status='reverting',revert_installation='installation',"
+                             "revert_invocation='previous',revert_root=?,rewind_device=?,rewind_inode=? "
+                             "WHERE id='retained-fork'", (str(worktree), *fork_git.worktree_for(str(worktree)).identity))
         before = await db.load_incomplete_forks()
         history = await db.load_messages("retained-fork")
     finally:
@@ -655,10 +674,12 @@ async def test_pending_revert_survives_a_complete_backup_and_is_excluded_from_ac
 async def test_recovery_reference_survives_storage_and_public_projection(manager, stash_ref):
     parent = await _seed_parent(manager, backend="codex")
     record = {"ran": True, "files": ["a.py"], "stash_ref": stash_ref, "status": "completed"}
-    await manager.db.update_session_field(parent.id, fork_revert_record=json.dumps(record))
-    saved = next(row for row in await manager.db.load_sessions() if row["id"] == parent.id)
-    info = sm.fork_info_fields(backend="codex", forked_from_session_id=None,
-                              fork_after_seq=None, fork_metadata=None,
+    child = await manager.fork_session(parent.id, 2)
+    async with manager.db.transaction() as tx:
+        await tx.execute("UPDATE sessions SET fork_revert_record=? WHERE id=?", (json.dumps(record), child.id))
+    [saved] = await manager.db.load_sessions(session_id=child.id)
+    info = sm.fork_info_fields(backend="codex", forked_from_session_id=parent.id,
+                              fork_after_seq=1, fork_metadata=None,
                               fork_revert_record=saved["fork_revert_record"])
     assert info["fork_revert_record"] == record
 
@@ -749,6 +770,48 @@ async def test_fork_with_revert_restores_files(manager, tmp_path, monkeypatch, n
     assert fork.fork_status == "ready"
 
 
+async def test_complete_backup_rejects_reconstructed_ready_rewind(tmp_path, monkeypatch):
+    home = tmp_path / "installation"
+    config, _ = installation_settings(home)
+    for key, value in config.model_dump().items():
+        monkeypatch.setattr(settings, key, value)
+    db = Database(config.db_path)
+    await db.initialize()
+    manager = SessionManager()
+    try:
+        account, _ = await create_account(db, extra_roots=[home])
+        await manager.initialize(db)
+        parent, repo = await _rewind_repository(manager, home, "a.py")
+        fork = await manager.fork_session(parent.id, 0, revert_files=True)
+        [saved] = await db.load_sessions(session_id=fork.id)
+        assert json.loads(saved["fork_revert_record"])["status"] == "completed"
+        assert saved["rewind_binding"].worktree == fork_git.worktree_for(str(repo)).identity
+    finally:
+        await manager.close_session_owners()
+        await db.close()
+
+    backup = home.rename(tmp_path / "backup")
+    shutil.copytree(backup, home, symlinks=True)
+    assert fork_git.worktree_for(str(repo)).identity != saved["rewind_binding"].worktree
+    reopened = Database(config.db_path)
+    await reopened.initialize()
+    recovered = SessionManager()
+    try:
+        await recovered.initialize(reopened)
+        [restored] = await reopened.load_sessions(session_id=fork.id)
+        assert restored["rewind_binding"] == saved["rewind_binding"]
+        assert restored["fork_revert_record"] == saved["fork_revert_record"]
+        assert recovered.get_session(fork.id) is None
+        detail = await recovered.load_archived_session_detail(fork.id, account["id"])
+        assert detail is not None
+        with pytest.raises(SessionAdmissionClosed, match="not found"):
+            await recovered.start_message(fork.id, "Write to the original")
+        assert (repo / "a.py").read_text() == "v1\n"
+    finally:
+        await recovered.close_session_owners()
+        await reopened.close()
+
+
 async def test_legacy_revert_fences_the_outer_repository_after_a_nested_init(manager, tmp_path):
     parent, repo = await _rewind_repository(manager, tmp_path, "a.py", subdirectory=True)
     outside = await _seed_parent(manager, working_dir=str(repo))
@@ -762,7 +825,8 @@ async def test_legacy_revert_fences_the_outer_repository_after_a_nested_init(man
         agent_id=parent.agent_id, credential_id=None, resume_id=None, fork_after_seq=0,
         user_id=parent.user_id,
     )
-    await db.update_session_field("legacy-revert", fork_status="reverting")
+    async with db.transaction() as tx:
+        await tx.execute("UPDATE sessions SET fork_status='reverting' WHERE id='legacy-revert'")
     history = await db.load_messages("legacy-revert")
     _git(parent.working_dir, "init", "-q")
 
@@ -783,7 +847,7 @@ async def test_recover_partial_revert_without_claiming_stash_never_started(manag
     manager._git_writer_scope = GitWriterScope("installation", "previous")
     db = manager.db
     spawn, git = fork_git._spawn_git, fork_helpers._git
-    update = db.update_session_field
+    update = db.observe_fork_revert
     partial_saved, release, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
     stash_processes = []
 
@@ -799,10 +863,10 @@ async def test_recover_partial_revert_without_claiming_stash_never_started(manag
             kwargs["timeout"] = 0.12
         return await git(cwd, *args, **kwargs)
 
-    async def note_partial_write(session_id, **fields):
-        await update(session_id, **fields)
-        if set(fields) == {"fork_revert_record"}:
-            partial_saved.set()
+    async def note_partial_write(state, observation):
+        observed = await update(state, observation)
+        partial_saved.set()
+        return observed
 
     async def interrupt_before_terminal_write(*args, **kwargs):
         stopped.set()
@@ -811,7 +875,7 @@ async def test_recover_partial_revert_without_claiming_stash_never_started(manag
     monkeypatch.setattr(fork_git, "_spawn_git", hold_stash_result)
     monkeypatch.setattr(fork_helpers, "_git", shorten_stash_wait)
     monkeypatch.setattr(fork_git, "_RETIRE_TIMEOUT", 0.12)
-    monkeypatch.setattr(db, "update_session_field", note_partial_write)
+    monkeypatch.setattr(db, "observe_fork_revert", note_partial_write)
     monkeypatch.setattr(manager, "_install_reverted_fork", interrupt_before_terminal_write)
     try:
         with pytest.raises(ForkError) as rejected:
@@ -960,7 +1024,7 @@ async def test_second_git_root_lookup_keeps_original_rewind_and_owns_late_spawn(
     async with asyncio.timeout(4):
         while True:
             [retained] = await manager.db.load_incomplete_forks()
-            if json.loads(retained["fork_metadata"]).get("revert_git_retired"):
+            if retained["fork_status"] == "refused":
                 break
             await asyncio.sleep(0.01)
     assert manager.get_session(pending["id"]) is None
@@ -1340,9 +1404,200 @@ async def test_retired_git_failure_keeps_the_ready_fork_and_git_diagnostic(manag
     assert await manager.db.load_incomplete_forks() == []
 
 
-async def test_revert_retries_only_the_unstarted_result_transaction(manager, tmp_path, monkeypatch):
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("boundary", ["result", "publication"])
+async def test_revert_busy_compensation_never_repeats_ready(manager, tmp_path, monkeypatch, restart, boundary):
     parent, repo = await _rewind_repository(manager, tmp_path, "a.py")
-    original = manager.db.finish_fork_revert
+    manager._git_writer_scope = GitWriterScope("installation", "original")
+    db = manager.db
+    if restart:
+        await db.create_fork_session(
+            fork_id="pending", name="Pending", working_dir=str(repo), created_at=parent.created_at,
+            parent_id=parent.id, backend=parent.backend, agent_id=parent.agent_id,
+            credential_id=None, resume_id=None, fork_after_seq=0, user_id=parent.user_id,
+        )
+        async with db.transaction() as tx:
+            await tx.execute("UPDATE sessions SET fork_status='retired',rewind_device=?,rewind_inode=?,"
+                             "fork_revert_record=? WHERE id='pending'",
+                             (*fork_git.worktree_for(str(repo)).identity, '{"status":"unknown_post_crash"}'))
+    finish, transaction = db.finish_fork_revert, db.transaction
+    moved = tmp_path / "moved"
+    finished = []
+    busy = False
+
+    async def assert_hidden(sid, db=db):
+        assert await db.get_session_binding(sid) is None
+        async with db.transaction(write=False) as tx:
+            assert await handoff_snapshot(tx, sid, parent.user_id) is None
+        assert await db.load_session_for_restore(sid, parent.user_id) is None
+        assert not await db.load_archived_sessions(user_id=parent.user_id, unavailable_rewinds=(sid,))
+        with pytest.raises(MessageExportError, match="not_found"):
+            await db.read_message_export(sid, parent.user_id)
+
+    commit = db.conn.commit
+
+    def replace_directory():
+        repo.rename(moved)
+        repo.mkdir()
+
+    async def swap_during_publication():
+        await commit()
+        if finished and not moved.exists() and not busy:
+            replace_directory()
+
+    async def swap_after_ready(identifier, *args, **kwargs):
+        disposition = await finish(identifier, *args, **kwargs)
+        finished.append(identifier.id)
+        if boundary == "result":
+            replace_directory()
+        return disposition
+
+    @asynccontextmanager
+    async def busy_compensation(**kwargs):
+        nonlocal busy
+        if moved.exists() and not busy and kwargs.get("write", True):
+            busy = True
+            repo.rmdir()
+            moved.rename(repo)
+            await assert_hidden(finished[0])
+            with closing(sqlite3.connect(tmp_path / "crash.db")) as snapshot:
+                await db.conn.backup(snapshot)
+            raise DatabaseBusy("directory restored during compensation")
+        async with transaction(**kwargs) as tx:
+            yield tx
+
+    monkeypatch.setattr(db, "finish_fork_revert", swap_after_ready)
+    monkeypatch.setattr(db, "transaction", busy_compensation)
+    monkeypatch.setattr(db.conn, "commit", swap_during_publication)
+    if restart:
+        manager = SessionManager()
+        await manager.initialize(db)
+    else:
+        with pytest.raises(ForkError) as rejected:
+            await manager.fork_session(parent.id, 0, revert_files=True)
+        assert rejected.value.reason == "fork_worktree_changed"
+    [retained] = await db.load_incomplete_forks()
+    assert busy and finished == [retained["id"]]
+    await assert_hidden(retained["id"])
+    assert retained["fork_status"] == "refused"
+    assert json.loads(retained["fork_revert_record"])["status"] == ("unknown_post_crash" if restart else "completed")
+    assert manager.get_session(retained["id"]) is None
+    assert manager.get_session(parent.id) is not None
+
+    # Recover only the bytes present at the failed compensation, without
+    # the first process's visibility fence or its successful retry.
+    if restart:
+        repo.rename(moved)
+        repo.mkdir()
+    reopened = Database(str(tmp_path / "crash.db"))
+    await reopened.initialize()
+    try:
+        async def repeated_finish(*args, **kwargs):
+            pytest.fail("Restart repeated a committed Git result")
+
+        monkeypatch.setattr(reopened, "finish_fork_revert", repeated_finish)
+        await assert_hidden(retained["id"], reopened)
+        recovered = SessionManager()
+        await recovered.initialize(reopened, git_writer_scope=GitWriterScope("installation", "restart"))
+        assert recovered.get_session(retained["id"]) is None
+        assert await reopened.load_incomplete_forks() == [retained]
+        await assert_hidden(retained["id"], reopened)
+    finally:
+        await reopened.close()
+
+    # A subsequent boot sees the completed compensation, not another
+    # candidate for admission, even with the exact original directory back.
+    if restart:
+        repo.rmdir()
+        moved.rename(repo)
+    again = Database(str(tmp_path / "crash.db"))
+    await again.initialize()
+    try:
+        monkeypatch.setattr(again, "finish_fork_revert", repeated_finish)
+        next_boot = SessionManager()
+        await next_boot.initialize(again, git_writer_scope=GitWriterScope("installation", "next"))
+        assert next_boot.get_session(retained["id"]) is None
+        assert await again.load_incomplete_forks() == [retained]
+        assert not await again.has_reverting_fork([retained["id"]])
+        await assert_hidden(retained["id"], again)
+    finally:
+        await again.close()
+
+
+@pytest.mark.parametrize("change", ["directory", "archive"])
+async def test_revert_receipt_separates_admission_from_publication(manager, tmp_path, monkeypatch, change):
+    parent, repo = await _rewind_repository(manager, tmp_path, "a.py")
+    db = manager.db
+    publish, commit = db.publish_fork_revert, db.conn.commit
+    decisions = []
+
+    async def receipt(admission, metadata):
+        decisions.append(admission)
+        sid = admission.pending.id
+        assert manager.get_session(sid) is None
+        assert manager.get_session(parent.id) is parent
+        assert await db.get_session_binding(sid) is None
+        with pytest.raises(SessionAdmissionClosed, match="not found"):
+            await manager.start_message(sid, "Too early")
+        if len(decisions) == 1:
+            with closing(sqlite3.connect(tmp_path / "before.db")) as snapshot:
+                await db.conn.backup(snapshot)
+            if change == "archive":
+                await db.update_session_field(sid, archived=True)
+            raise DatabaseBusy("receipt has not started")
+
+        async def after_commit():
+            await commit()
+            if change == "directory":
+                repo.rename(tmp_path / "original")
+                repo.mkdir()
+            with closing(sqlite3.connect(tmp_path / "after.db")) as snapshot:
+                await db.conn.backup(snapshot)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(db.conn, "commit", after_commit)
+            return await publish(admission, metadata)
+
+    monkeypatch.setattr(db, "publish_fork_revert", receipt)
+    if change == "archive":
+        with pytest.raises(ForkError) as refused:
+            await manager.fork_session(parent.id, 0, revert_files=True)
+        assert refused.value.reason == "fork_archived"
+        assert manager.get_session(parent.id) is parent
+        assert manager.get_session(decisions[0].pending.id) is None
+    else:
+        child = await manager.fork_session(parent.id, 0, revert_files=True)
+        assert manager.get_session(child.id) is child
+        monkeypatch.setattr(manager, "_make_run", lambda *a, **kw: pytest.fail("started in replacement"))
+        attempt = await manager.start_message(child.id, "Use the original directory")
+        assert (await asyncio.wait_for(attempt.wait(), 3)).outcome.code == "fork_worktree_changed"
+
+    first, second = decisions
+    assert first is second
+    for stage in ("before", "after"):
+        reopened = Database(str(tmp_path / f"{stage}.db"))
+        await reopened.initialize()
+        try:
+            recovered = SessionManager()
+            await recovered.initialize(reopened)
+            assert recovered.get_session(first.pending.id) is None
+            binding = await reopened.get_session_binding(first.pending.id)
+            if stage == "before":
+                assert binding is None
+                [pending] = await reopened.load_incomplete_forks()
+                assert pending["fork_revert_record"] == first.pending.fork_revert_record
+            else:
+                assert binding["archived"] == (change == "archive")
+                assert not await reopened.load_incomplete_forks()
+                assert await recovered.load_archived_session_detail(first.pending.id, parent.user_id) is not None
+        finally:
+            await reopened.close()
+
+
+@pytest.mark.parametrize("step", ["finish_fork_revert", "admit_fork_revert", "publish_fork_revert"])
+async def test_revert_retries_only_the_unstarted_result_transaction(manager, tmp_path, monkeypatch, step):
+    parent, repo = await _rewind_repository(manager, tmp_path, "a.py")
+    original = getattr(manager.db, step)
     writes = []
 
     async def finish(*args, **kwargs):
@@ -1352,7 +1607,7 @@ async def test_revert_retries_only_the_unstarted_result_transaction(manager, tmp
             raise DatabaseBusy("transaction acquisition test")
         return await original(*args, **kwargs)
 
-    monkeypatch.setattr(manager.db, "finish_fork_revert", finish)
+    monkeypatch.setattr(manager.db, step, finish)
     fork = await manager.fork_session(parent.id, 0, revert_files=True)
     assert len(writes) == 2 and writes[0] == writes[1]
     record = json.loads(fork.fork_revert_record)
@@ -1415,7 +1670,7 @@ async def test_rewind_cancellation_cannot_separate_commit_from_original_handoff(
     parent, repo = await _rewind_repository(manager, tmp_path, "a.py")
     committed = asyncio.Event()
     release = asyncio.Event()
-    write = manager.db.update_session_field
+    write = manager.db.begin_fork_revert
     finish = manager.db.finish_fork_revert
     candidate_id = None
 
@@ -1425,18 +1680,19 @@ async def test_rewind_cancellation_cannot_separate_commit_from_original_handoff(
         committed.set()
         await release.wait()
 
-    async def write_reverting(session_id, **fields):
-        await write(session_id, **fields)
-        if phase == "reverting" and fields.get("fork_status") == "reverting":
-            await record_commit(session_id)
+    async def write_reverting(state, **fields):
+        started = await write(state, **fields)
+        if phase == "reverting":
+            await record_commit(state.id)
+        return started
 
-    async def write_ready(session_id, *args, **kwargs):
-        archived = await finish(session_id, *args, **kwargs)
+    async def write_ready(state, *args, **kwargs):
+        saved = await finish(state, *args, **kwargs)
         if phase == "ready":
-            await record_commit(session_id)
-        return archived
+            await record_commit(state.id)
+        return saved
 
-    monkeypatch.setattr(manager.db, "update_session_field", write_reverting)
+    monkeypatch.setattr(manager.db, "begin_fork_revert", write_reverting)
     monkeypatch.setattr(manager.db, "finish_fork_revert", write_ready)
     request = asyncio.create_task(manager.fork_session(parent.id, 0, revert_files=True))
     try:
@@ -1504,6 +1760,40 @@ class _FakeRun(FakeRunBase):
 
     async def interrupt(self):
         pass
+
+
+@pytest.mark.parametrize("stop", [False, True])
+async def test_replay_decision_retries_busy_history_without_resending(manager, monkeypatch, stop):
+    parent = await _seed_parent(manager, backend="codex")
+    fork = await manager.fork_session(parent.id, 2)
+    runs = []
+    busy = asyncio.Event()
+    read = manager.db.session_input_history
+
+    async def busy_at_decision(sid, request_id, *, check_replay=True):
+        if not check_replay and asyncio.current_task() is manager._session_owners[id(fork)].task and not busy.is_set():
+            busy.set()
+            raise DatabaseBusy("replay decision read")
+        return await read(sid, request_id, check_replay=check_replay)
+
+    def run(*args, **kwargs):
+        runs.append(_FakeRun())
+        return runs[-1]
+
+    monkeypatch.setattr(manager, "_make_run", model_run_factory(run))
+    monkeypatch.setattr(manager.db, "session_input_history", busy_at_decision)
+    receipt = await manager.start_message(fork.id, "One attempt")
+    await asyncio.wait_for(busy.wait(), 2)
+    if stop:
+        await manager.interrupt(fork.id)
+    completion = await asyncio.wait_for(receipt.wait(), 2)
+    assert len(runs) == 1 and not manager.session_owner_failed(fork.id)
+    assert completion.outcome.status == ("interrupted" if stop else "failed")
+    if not stop:
+        assert completion.outcome.code == "replay_installation_unknown"
+    assert await manager.db.get_committed_terminal(fork.id, receipt.request_id) == completion.outcome.model_dump()
+    assert (await manager.db.read_session_result(fork.id, receipt.request_id)).missing == "input_unconfirmed"
+    assert fork.fork_needs_replay
 
 
 @pytest.mark.asyncio
@@ -1583,6 +1873,62 @@ async def test_a_fork_inherits_the_model_and_the_copied_times(manager):
     assert copied[0]["created_at"] == original["created_at"]
 
 
+@pytest.mark.parametrize("step", ["begin", "settle", "revert", "admission", "rewind"])
+async def test_rewind_directory_replaced_during_cursor_cleanup_rolls_back(manager, tmp_path, monkeypatch, step):
+    parent, repo = await _rewind_repository(manager, tmp_path, "a.py")
+    db = manager.db
+    await db.create_fork_session(
+        fork_id="bound", name="Bound", working_dir=str(repo), created_at=parent.created_at,
+        parent_id=parent.id, backend=parent.backend, agent_id=parent.agent_id, credential_id=None,
+        resume_id=None, fork_after_seq=0, user_id=parent.user_id,
+    )
+    tree = fork_git.worktree_for(str(repo))
+    metadata = "{}"
+    result = '{"status":"completed"}'
+    async with db.transaction() as tx:
+        await tx.execute("UPDATE sessions SET rewind_device=?,rewind_inode=?,fork_metadata=? WHERE id='bound'",
+                         (*tree.identity, metadata))
+    if step in {"begin", "settle"}:
+        async with db.transaction() as tx:
+            await tx.execute("UPDATE sessions SET fork_status='ready',archived=1 WHERE id='bound'")
+    if step in {"revert", "admission"}:
+        async with db.transaction() as tx:
+            await tx.execute("UPDATE sessions SET fork_status='reverting' WHERE id='bound'")
+        [row] = await db.load_incomplete_forks()
+        original = RevertState.from_row(row)
+
+    def guard():
+        tree.require_current(str(repo))
+
+    if step == "settle":
+        assert await db.begin_bound_archive_restore("bound", metadata, "marker", binding=RewindBinding(tree.identity, None),
+                                                 require_current_directory=guard)
+    if step == "admission":
+        pending = await db.finish_fork_revert(original, result, require_current_directory=guard)
+    before = await db.load_sessions(include_archived=True)
+    finish = Transaction.finish
+
+    async def swap(tx):
+        await finish(tx)
+        repo.rename(tmp_path / "moved")
+        repo.mkdir()
+
+    with monkeypatch.context() as patch, pytest.raises(fork_git.WorktreeChanged):
+        patch.setattr(Transaction, "finish", swap)
+        if step == "begin":
+            await db.begin_bound_archive_restore("bound", metadata, "marker", binding=RewindBinding(tree.identity, None),
+                                                 require_current_directory=guard)
+        elif step == "settle":
+            await db.settle_bound_archive_restore("bound", "marker", archived=False, require_current_directory=guard)
+        elif step == "revert":
+            await db.finish_fork_revert(original, result, require_current_directory=guard)
+        elif step == "admission":
+            await db.admit_fork_revert(pending, guard)
+        else:
+            await db.finish_rewind_fork("bound", require_current_directory=guard)
+    assert await db.load_sessions(include_archived=True) == before
+
+
 async def test_finish_full_copy_fork_rechecks_directory_after_sql_and_before_commit(manager, tmp_path):
     agent = await manager.db.get_system_agent()
     parent = await manager.create_session(agent["id"], "Full Copy Parent")
@@ -1601,7 +1947,6 @@ async def test_finish_full_copy_fork_rechecks_directory_after_sql_and_before_com
         resume_id=None,
         fork_after_seq=0,
     )
-    await manager.db.update_session_field(fork_id, fork_status="initializing")
     calls = 0
 
     def fail_on_second_check():
@@ -1804,7 +2149,6 @@ async def test_legacy_codex_recovery_retains_row_until_cleanup_succeeds(manager,
             "cleanup_credential_id": None,
         }),
     )
-    await manager.db.update_session_field(fork_id, fork_status="initializing")
 
     if failure_mode == "unreadable_day":
         old_mode = day.stat().st_mode

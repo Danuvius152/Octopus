@@ -9,10 +9,12 @@ changed.
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import dataclass, field
+from threading import Event
 from typing import Any, Literal
 
 from ..credential_use import CredentialUse
-from .base import DatabaseBase
+from .base import AccountAccess, DatabaseBase
 from .transaction import Transaction
 from .users import owner_is_available
 
@@ -21,7 +23,19 @@ class CredentialOwnerUnavailable(ValueError):
     """The original deletion was refused before changing a binding."""
 
 
+@dataclass(eq=False, repr=False)
+class QuotaAccess(AccountAccess):
+    """Observe the selected publications only until their file read returns."""
+
+    rows: list[dict[str, Any]] = field(default_factory=list)
+    changed: dict[str, Event] = field(default_factory=dict)
+
+
 class CredentialsMixin(DatabaseBase):
+
+    def quota_readers(self, credential_id: str) -> list[Event]:
+        return [access.changed[credential_id] for access in tuple(self.account_access)
+                if isinstance(access, QuotaAccess) and credential_id in access.changed]
 
     async def require_run_authority(self, user_id: str | None, credential_id: str | None, backend: str) -> None:
         """Check the account and captured credential in one committed view."""
@@ -226,6 +240,8 @@ class CredentialsMixin(DatabaseBase):
             meta_updates["needs_reconnect"] = int(bool(meta_updates["needs_reconnect"]))
 
         secret_value = fields.get("secret_encrypted")
+        if secret_value is not None or meta_updates.keys() & {"status", "auth_type", "needs_reconnect"}:
+            tx.revocations.update(self.quota_readers(credential_id))
 
         if meta_updates:
             set_clause = ", ".join(f"{k} = ?" for k in meta_updates)
@@ -261,6 +277,7 @@ class CredentialsMixin(DatabaseBase):
             return row, unbound
 
     async def _delete_credential(self, tx: Transaction, credential_id: str) -> tuple[bool, dict[str, int]]:
+        tx.revocations.update(self.quota_readers(credential_id))
         await tx.execute("UPDATE agents SET context_settings_revision=context_settings_revision+1 WHERE credential_id=?", (credential_id,))
         # Session bindings predate the credential FK. Clear them in the
         # deletion's transaction, so a rejected delete leaves defaults

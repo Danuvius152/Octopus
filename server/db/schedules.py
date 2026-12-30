@@ -9,17 +9,19 @@ changed.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+from ..credential_use import CredentialUse
 from ..knowledge import require_open
 from ..mcp_identity import McpScope, scope_is_live, session_tool_is_current
 from ..models import ScheduleRunOutcome
 from ..schedule_ai import interval_trigger, local_timezone, validate_run_at
 from .agents import require_agent_not_deleting
 from .base import DatabaseBase
+from .forks import published_session
 from .transaction import Transaction
 
 if TYPE_CHECKING:
@@ -94,6 +96,8 @@ class ScheduleAdmission:
     fire: ScheduleFire
     definition: dict[str, Any]
     validate_admission: Callable[[], None]
+    credential_id: str | None = None
+    credential_use: CredentialUse | None = field(default=None, repr=False)
 
     def matches_input(self, row: dict[str, Any]) -> bool:
         payload = row["payload"] or {}
@@ -191,7 +195,7 @@ class _DefinitionGuard:
         source = caller.scope.session_id if caller.scope is not None else None
         for session_id in {source, origin} - {None}:
             target = await tx.fetch_one(
-                "SELECT user_id, agent_id FROM sessions WHERE id=? AND fork_status IS NOT 'reverting'", (session_id,),
+                f"SELECT user_id, agent_id FROM sessions WHERE id=? AND {published_session()}", (session_id,),
             )
             if target is None and session_id != source and not creating:
                 continue
@@ -305,7 +309,7 @@ class SchedulesMixin(DatabaseBase):
         columns.extend(
             f"EXISTS(SELECT 1 FROM sessions h JOIN agents owner ON owner.id=s.agent_id "
             f"WHERE h.id=s.{link}_id AND h.agent_id=s.agent_id AND h.user_id IS owner.user_id "
-            "AND (h.fork_status IS NULL OR h.fork_status='ready'))"
+            f"AND {published_session('h')})"
             for link in _SESSION_LINKS
         )
         sql = "SELECT " + ", ".join(columns) + " FROM schedules s"
@@ -366,6 +370,11 @@ class SchedulesMixin(DatabaseBase):
             if expected is not None:
                 await _read_for_edit(tx, schedule_id, expected)
                 await guard.authorize(tx, expected["agent_id"])
+            elif caller is not None:
+                row = await tx.fetch_one("SELECT agent_id FROM schedules WHERE id = ?", (schedule_id,))
+                if row is None:
+                    raise ScheduleNotFound(f"Schedule {schedule_id!r} not found")
+                await guard.authorize(tx, row[0])
             guard.validate()
             await tx.execute("DELETE FROM schedules WHERE id = ?", (schedule_id,))
 

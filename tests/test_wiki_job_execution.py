@@ -20,6 +20,43 @@ from tests.wiki_job_runtime import client as client
 from tests.wiki_job_runtime import jobs as jobs
 
 
+async def test_reading_summary_keeps_one_snapshot_while_the_run_is_replaced():
+    import threading
+    from types import SimpleNamespace
+
+    from server.wiki.tasks import WikiTasks
+
+    grants = WikiTasks()
+    session = SimpleNamespace(id="session", user_id="owner", agent_id="agent")
+    token = grants.open(session, "read")
+    task = grants.active[token]
+    note = dict(id="doc", path="note.md", revision="r", text_revision="t", start=0, end=1,
+                characters=2, quality="ok")
+    grants.record_read(task, note)
+    grants.record_raw_read(task, note, 0, 1, 2)
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def lookup(*_, **kwargs):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(3)
+        return note
+
+    pending = asyncio.create_task(asyncio.to_thread(grants.reading_summary, task, SimpleNamespace(read=lookup)))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        grants.close(token)
+        replacement = grants.open(session, "maintain")
+        grants.record_read(task, note | {"start": 1, "end": 2})
+        grants.record_raw_read(task, note, 1, 2, 2)
+    finally:
+        release.set()
+    summary, = (await pending)["documents"]
+    assert not summary["full_text_delivered"] and not summary["full_raw_delivered"]
+    assert grants.reading_summary(grants.active[replacement], None)["documents"] == []
+    assert grants.resolve(SimpleNamespace(wiki_task_id=token)) is None
+
+
 @pytest.fixture
 async def disk_manager(jobs, tmp_path):
     path = tmp_path / "execution-main.db"

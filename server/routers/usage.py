@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from .. import monitor
 from ..config import settings
+from ..db.schema import UnsupportedMainStorage
 from ..deps import CurrentUserNoQuery, ReadOnlyAccount, UserMgr
 from ..models import BackendKind
 from ..monitor import read_snapshot
@@ -95,5 +96,5 @@ async def summary(
                 health = store.health
                 limited |= any((health.dropped, health.failed_batches, health.uncertain_commits))
             return await summarize(snapshot, user["id"], window, zone, group, backend, agents, limited)
-    except (aiosqlite.Error, OSError, ValueError) as error:
+    except (aiosqlite.Error, OSError, ValueError, UnsupportedMainStorage) as error:
         raise HTTPException(503, "Usage temporarily unavailable") from error

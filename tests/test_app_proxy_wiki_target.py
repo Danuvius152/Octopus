@@ -2,10 +2,12 @@
 
 import asyncio
 import fcntl
+import gzip
 import json
 import shlex
 import sys
 import uuid
+import zlib
 from datetime import UTC, datetime
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
@@ -16,7 +18,7 @@ from starlette.middleware.cors import CORSMiddleware
 
 from server import deps
 from server.app_backends import BackendCapacityError, backend_supervisor
-from server.applications import ApplicationManager
+from server.applications import ApplicationManager, app_scope_token
 from server.database import Database
 from server.main import app
 from server.routers import applications as app_router
@@ -93,6 +95,17 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Vary", "*")
         cookie_action = parse_qs(urlsplit(self.path).query).get("cookie-action")
         if cookie_action:
+            if "X-Octopus-App-Token" in self.headers:
+                self.send_header("X-Saw-Credential", "yes")
+            self.send_header("Set-Cookie", "octopus_app_token=bad; Path=/apps")
+            self.send_header("Set-Cookie", " \tOcToPuS_App_Token \t=; Max-Age=0; Path=/")
+            self.send_header("Connection", "X-Drop, keep-alive")
+            self.send_header("Connection", "x-OTHER")
+            self.send_header("X-Drop", "local")
+            self.send_header("X-Other", "other")
+            for key, value in self.headers.items():
+                if key.lower().startswith("x-in-"):
+                    self.send_header("X-Seen", key.lower() + "=" + value)
             expiry = ("Wed, 01 Jan 2020 00:00:00 GMT" if cookie_action == ["clear"]
                       else "Thu, 01 Jan 2099 00:00:00 GMT")
             self.send_header("Set-Cookie", f"theme=dark; Expires={expiry}; Path=/")
@@ -189,6 +202,12 @@ async def test_proxy_preserves_repeated_response_fields_and_applies_each_cookie(
         base_url="http://test",
         headers={**ctx["headers"], "Accept-Encoding": "gzip"},
     ) as client:
+        fields_in = [
+            ("X-Octopus-App-Token", app_scope_token(uuid.uuid4().hex)),
+            ("Connection", "keep-alive, X-In-Drop"), ("x-in-ok", "first"),
+            ("x-in-drop", "local"), ("x-in-other", "other"),
+            ("Connection", "X-IN-OTHER"), ("x-in-second", "two"), ("x-in-ok", "last"),
+        ]
         revision = (await client.get("/api/wiki/read", params={"doc": "note.md"})).json()["revision"] if managed else None
         for action, expiry, cookies in (
             ("set", b"Thu, 01 Jan 2099 00:00:00 GMT", {"theme": "dark", "density": "compact"}),
@@ -196,11 +215,11 @@ async def test_proxy_preserves_repeated_response_fields_and_applies_each_cookie(
         ):
             if managed:
                 response = await client.post(
-                    path, params={"vault": "obv", "cookie-action": action},
+                    path, params={"vault": "obv", "cookie-action": action}, headers=fields_in,
                     json={"path": "note.md", "content": f"# {action}\n" + "body\n" * 300, "revision": revision},
                 )
             else:
-                response = await client.get(path, params={"cookie-action": action})
+                response = await client.get(path, params={"cookie-action": action}, headers=fields_in)
             assert response.status_code == 200, response.text
             if managed:
                 revision = response.json()["revision"]
@@ -209,6 +228,9 @@ async def test_proxy_preserves_repeated_response_fields_and_applies_each_cookie(
             else:
                 assert "content-length" not in response.headers
             raw = starts[-1]
+            assert "x-saw-credential" not in response.headers
+            assert response.headers.get_list("x-seen") == ["x-in-ok=first", "x-in-second=two", "x-in-ok=last"]
+            assert "x-drop" not in response.headers and "x-other" not in response.headers
             fields = [
                 (b"set-cookie", b"theme=dark; Expires=" + expiry + b"; Path=/"),
                 (b"x-app-tag", b"caf\xe9, first"),
@@ -224,6 +246,26 @@ async def test_proxy_preserves_repeated_response_fields_and_applies_each_cookie(
                 key for key, _ in raw
             )
             assert dict(client.cookies) == cookies
+
+
+@pytest.mark.parametrize("endpoint", ["save", "ordinary"])
+async def test_proxy_stops_chunked_upload_before_dispatch(sapphire_proxy, monkeypatch, endpoint):
+    ctx = sapphire_proxy
+    monkeypatch.setattr(app_router, "MAX_PROXY_REQUEST_BYTES", 8)
+    chunks = iter([b"12345678", b"9", b"unread"])
+
+    async def upload():
+        for chunk in chunks:
+            yield chunk
+
+    response = await ctx["client"].post(
+        f"{ctx['base']}/api/{endpoint}?vault=obv", headers=ctx["headers"], content=upload(),
+    )
+    assert response.status_code == 413
+    assert list(chunks) == [b"unread"]
+    assert not (ctx["data"] / "dispatched").exists()
+    assert not (ctx["state"] / "external-change.json").exists()
+    assert not backend_supervisor.drain_blockers()
 
 
 async def test_proxy_preserves_service_cors_and_404_cache_policy(sapphire_proxy, monkeypatch):
@@ -415,6 +457,61 @@ async def test_missing_blank_or_invalid_first_vault_does_not_write(sapphire_prox
     assert changes.status_code == 200, changes.text
     assert changes.json()["items"] == []
     assert not (ctx["state"] / "external-change.json").exists()
+
+
+@pytest.mark.parametrize("vault", [".", "..", "./obv", "../vaults/obv", "other\\obv", "alias", "other", "obv\0"])
+async def test_unsafe_vault_never_reaches_the_backend(sapphire_proxy, vault):
+    ctx = sapphire_proxy
+    vaults = ctx["data"] / "vaults"
+    (vaults / "alias").symlink_to(vaults / "obv", target_is_directory=True)
+    (vaults / "other").mkdir()
+    (vaults / "other" / "repo").symlink_to(ctx["root"], target_is_directory=True)
+    response = await ctx["client"].post(
+        ctx["base"] + "/api/save", params={"vault": vault}, headers=ctx["headers"],
+        json={"path": "note.md", "content": "must not write", "revision": ""},
+    )
+    assert response.status_code == 400, response.text
+    assert "vault" in response.json()["detail"].lower()
+    assert (ctx["root"] / "note.md").read_bytes() == ctx["original"]
+    assert not (ctx["state"] / "external-change.json").exists()
+
+
+@pytest.mark.parametrize("journal", ["external-change.json", "external-withdrawal.json", None])
+async def test_missing_registration_requires_no_pending_external_journal(sapphire_proxy, journal):
+    ctx = sapphire_proxy
+    (ctx["state"] / "config.json").unlink()
+    if journal:
+        (ctx["state"] / journal).write_bytes(b"retained")
+    response = await ctx["client"].post(
+        ctx["base"] + "/api/save?vault=obv", headers=ctx["headers"],
+        json={"path": "new.md", "content": "unregistered", "revision": ""},
+    )
+    target = ctx["root"] / "new.md"
+    if journal:
+        assert response.status_code == 409 and not target.exists()
+        assert (ctx["state"] / journal).read_bytes() == b"retained"
+    else:
+        assert response.status_code == 200 and target.read_bytes() == b"unregistered"
+
+
+async def test_independent_vault_can_share_a_registered_parent_name(sapphire_proxy, tmp_path, monkeypatch):
+    ctx = sapphire_proxy
+    independent = WikiRegistry()
+    monkeypatch.setattr(app_bridge, "registry", independent)
+    monkeypatch.setattr(independent, "state", lambda owner: tmp_path / "independent-state")
+    outside = tmp_path / "independent" / "obv" / "repo"
+    outside.mkdir(parents=True)
+    try:
+        independent.configure(ctx["owner"], outside, "curator", ctx["id"])
+        response = await ctx["client"].post(
+            ctx["base"] + "/api/save?vault=obv", headers=ctx["headers"],
+            json={"path": "new.md", "content": "independent", "revision": ""},
+        )
+        assert response.status_code == 200, response.text
+        assert (ctx["root"] / "new.md").read_bytes() == b"independent"
+        assert not (outside / "new.md").exists()
+    finally:
+        independent.close()
 
 
 @pytest.mark.parametrize("query", ["vault=other&vault=obv", "vault=&vault=other&vault=obv"])
@@ -674,6 +771,96 @@ async def test_async_mutation_keeps_its_original_job_after_http_waiter_cancellat
         await asyncio.gather(waiting, return_exceptions=True)
         if app_bridge._pending:
             await app_bridge.shutdown()
+
+
+@pytest.mark.parametrize("collision", [False, True])
+async def test_managed_job_accepts_stacked_initial_and_raw_deflate_poll(sapphire_proxy, monkeypatch, collision):
+    ctx = sapphire_proxy
+    real_client = httpx.AsyncClient
+    calls = []
+
+    class Stream(httpx.AsyncByteStream):
+        def __init__(self, data):
+            self.data = data
+
+        async def __aiter__(self):
+            yield self.data[:1]
+            yield self.data[1:]
+
+    def encode_raw(data):
+        if collision:
+            return b"\x78\x9c\x00\x63\xff" + data.ljust(156) + b"\x01\x00\x00\xff\xff"
+        return zlib.compress(data, wbits=-15)
+
+    def backend(request):
+        calls.append(request.method)
+        if request.method == "POST":
+            if collision:
+                return httpx.Response(202, headers={"Content-Encoding": "deflate"},
+                                      stream=Stream(encode_raw(b'{"id":"job"}')))
+            body = zlib.compress(gzip.compress(b'{"id":"job"}'))
+            return httpx.Response(202, headers=[("Content-Encoding", "gzip"), ("Content-Encoding", "deflate")],
+                                  stream=Stream(body))
+        return httpx.Response(200, headers={"Content-Encoding": "deflate"},
+                              stream=Stream(encode_raw(b'{"status":"done"}')))
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(backend), **kw))
+    result = await ctx["client"].post(ctx["base"] + "/api/git?vault=obv", headers=ctx["headers"], json={"action": "sync"})
+    assert result.status_code == 202 and result.json() == {"id": "job"}
+    assert "content-encoding" not in result.headers
+    async with asyncio.timeout(4):
+        while app_bridge._pending:
+            await asyncio.sleep(.01)
+    assert calls == ["POST", "GET"]
+    assert backend_supervisor.get(ctx["id"]).state == "running"
+    assert not app_bridge.drain_blockers()
+
+
+@pytest.mark.parametrize("poll", [False, True])
+@pytest.mark.parametrize("fault", ["overflow", "missing-trailer"])
+async def test_managed_response_limits_decoded_bytes_and_retires_stream(sapphire_proxy, monkeypatch, poll, fault):
+    ctx = sapphire_proxy
+    real_client = httpx.AsyncClient
+    requests, events = [], []
+    monkeypatch.setattr(app_bridge, "MAX_RECEIPT_BYTES", 64)
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            receipt = b'{"status":"done"}' if poll else b'{"id":"job"}'
+            if fault == "missing-trailer":
+                yield gzip.compress(receipt)[:-8]
+                return
+            yield gzip.compress(receipt.ljust(65))
+            events.append("overread")
+            yield b"more"
+
+        async def aclose(self):
+            events.append("closed")
+
+    def backend(request):
+        requests.append(request.method)
+        if poll and request.method == "POST":
+            return httpx.Response(202, json={"id": "job"})
+        if len(requests) == 3:
+            assert events == ["closed"]
+            return httpx.Response(200, json={"status": "done"})
+        return httpx.Response(200 if poll else 202, headers={"Content-Encoding": "gzip"}, stream=Stream())
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(backend), **kw))
+    result = await ctx["client"].post(ctx["base"] + "/api/git?vault=obv", headers=ctx["headers"], json={"action": "sync"})
+    if poll:
+        assert result.status_code == 202
+        async with asyncio.timeout(4):
+            while app_bridge._pending:
+                await asyncio.sleep(.01)
+        assert requests == ["POST", "GET", "GET"]
+    else:
+        assert result.status_code == 502
+        assert backend_supervisor.get(ctx["id"]).state == "stopped"
+        assert requests == ["POST"]
+    assert events == ["closed"]
+    assert not (ctx["state"] / "external-change.json").exists()
+    assert not app_bridge.drain_blockers()
 
 
 @pytest.mark.parametrize("receipt", [{}, {"id": "../another-job"}, []])

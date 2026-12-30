@@ -2019,3 +2019,96 @@ def test_confirm_vitest_inputs_uses_filtered_git_when_caller_present(tmp_path, m
     assert runner.confirm_vitest_inputs(tmp_path, tmp_path / "out", verification, [completion], caller=123, index=None)
     assert filtered_calls == [(123, tmp_path, ("status",))]
     assert direct_calls == []
+
+
+def completed_run(runs, name, *, timestamp=1, **fields):
+    run = runs / f"run-{name}"
+    run.mkdir(parents=True)
+    marker = run / "completed.json"
+    marker.write_text(json.dumps({"output": str(run), "ledgers": ["backend"], "control": None, **fields}))
+    os.utime(marker, (timestamp, timestamp))
+    return run
+
+
+def test_prune_default_runs_requires_valid_completion_and_retirement(tmp_path, monkeypatch):
+    runs = tmp_path / "runs"
+    unreadable = completed_run(runs, "unreadable")
+    read_text = Path.read_text
+
+    def read_marker(path, *args, **kwargs):
+        if path == unreadable / "completed.json":
+            raise PermissionError("unreadable marker")
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_marker)
+    corrupt = completed_run(runs, "corrupt")
+    (corrupt / "completed.json").write_text("{truncated")
+    missing = completed_run(runs, "missing")
+    (missing / "completed.json").write_text(json.dumps({"output": str(missing), "ledgers": ["backend"]}))
+    array = completed_run(runs, "array")
+    (array / "completed.json").write_text("[]")
+    for run in (corrupt, missing, array):
+        os.utime(run / "completed.json", (1, 1))
+    for i, ledgers in enumerate(({"backend": True}, "backend", [1], [], ["vitest-frontend"])):
+        completed_run(runs, f"ledgers-{i}", ledgers=ledgers)
+    control = tmp_path / "control"
+    for i, value in enumerate((False, "", [], {}, str(control), str(tmp_path / "unconfirmed"))):
+        completed_run(runs, f"control-{i}", control=value)
+    protected = set(runs.iterdir())
+    retired = tmp_path / "retired"
+    retired.mkdir()
+    (retired / "retirement.json").write_text(json.dumps({
+        "format_version": 1, "run_directory": str(retired), "runner_pid": 123, "returncode": 0,
+    }))
+    expired = completed_run(runs, "expired", timestamp=2, control=str(retired))
+    recent = [completed_run(runs, i, timestamp=3) for i in range(3)]
+    current = runs / "run-current"
+    current.mkdir()
+
+    runner.prune_default_runs(current, ["backend"], control, [])
+
+    assert not expired.exists()
+    assert set(runs.iterdir()) == {*protected, *recent, current}
+
+
+def test_prune_default_runs_continues_after_one_removal_fails(tmp_path, monkeypatch, capsys):
+    runs = tmp_path / "runs"
+    denied = completed_run(runs, "denied")
+    expired = completed_run(runs, "expired", timestamp=2)
+    recent = [completed_run(runs, i, timestamp=3) for i in range(2)]
+    current = runs / "run-current"
+    current.mkdir()
+    remove = shutil.rmtree
+
+    def deny_one(path, *args, **kwargs):
+        if path == denied:
+            raise PermissionError("read-only run")
+        return remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", deny_one)
+    runner.prune_default_runs(current, ["backend"], None, [])
+
+    assert str(denied) in capsys.readouterr().err
+    assert not expired.exists()
+    assert set(runs.iterdir()) == {denied, *recent, current}
+
+
+def test_prune_default_runs_keeps_current_output_after_clock_rollback(tmp_path):
+    runs = tmp_path / "runs"
+    future = int(time.time()) + 3600
+    recent = [completed_run(runs, i, timestamp=future) for i in range(3)]
+    current = runs / "run-current"
+    current.mkdir()
+
+    runner.prune_default_runs(current, ["backend"], None, [])
+
+    assert set(runs.iterdir()) == {*recent, current}
+
+
+def test_gate_requires_linux_subreaper_before_starting(tmp_path, monkeypatch):
+    marker = tmp_path / "executed"
+    check = gate(tmp_path, "child", f"open({str(marker)!r},'w').close()")
+    monkeypatch.setattr(sys, "platform", "unsupported")
+    with pytest.raises(OSError, match="requires Linux child subreaper support"):
+        runner.run_gate(check, None, {})
+    assert not marker.exists()

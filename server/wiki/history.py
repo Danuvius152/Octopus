@@ -32,12 +32,12 @@ from .store import (
     file_revision,
     is_maintainable_text,
     observation_stamp,
+    open_wiki_file,
     read_document_bytes,
     read_regular_document,
     require_document_bytes,
     revision,
     vault_path,
-    wiki_file_stat,
 )
 
 _owners = threading.local()
@@ -47,8 +47,7 @@ logger = logging.getLogger(__name__)
 
 def _history_bytes(path: Path) -> bytes:
     """Historical originals and legacy settlement may exceed today's edit limit."""
-    with path.open("rb") as handle:
-        wiki_file_stat(handle.fileno())
+    with open_wiki_file(path) as (handle, _):
         return handle.read()
 
 
@@ -228,7 +227,7 @@ class WikiHistory:
         self.store = store
         self.state = store.state
         self.blobs = self.state / "blobs"
-        self.require_write = require_write
+        self.require_write = require_write or (lambda: None)
 
     @contextlib.contextmanager
     def under_existing_lock(self, handle, lease=None):
@@ -289,7 +288,7 @@ class WikiHistory:
                 atomic(path, raw)
             else:
                 # A prior process may have lost the directory-sync receipt.
-                with path.open("rb") as handle:
+                with open_wiki_file(path) as (handle, _):
                     os.fsync(handle.fileno())
                 sync_directory(self.blobs)
         return digest
@@ -474,9 +473,10 @@ class WikiHistory:
                     "INSERT INTO change_proposals VALUES(?,?)",
                     (row["id"], json.dumps(proposal, ensure_ascii=False)),
                 )
+            self.require_write()
         return row
 
-    def status(self, change_id, value, *, transaction=None):
+    def status(self, change_id, value, *, transaction=None, unchanged_stamp=None):
         with self._connection(transaction) as db:
             if not db.in_transaction:
                 db.execute("BEGIN IMMEDIATE")
@@ -486,7 +486,7 @@ class WikiHistory:
                     """SELECT c.path,c.after_hash,t.document_id
                     FROM changes c JOIN change_retention t ON t.change_id=c.id WHERE c.id=?""", (change_id,)
                 ).fetchone()
-                origins.apply(db, change_id)
+                origins.apply(db, change_id, unchanged_stamp=unchanged_stamp)
                 source_bindings.apply(db, change_id)
                 if change and change["after_hash"] is None:
                     binding = target_binding(db, change["path"])
@@ -623,7 +623,7 @@ class WikiHistory:
             self.status(row["id"], "applied", transaction=db)
             if row["after_hash"] is None and binding is not None and binding["id"] == receipt["doc_id"]:
                 self.store.detach_path(db, row["path"])
-            self._resolve_proposals(db, [intent["change_id"]])
+            self.resolve_proposals_in_transaction(db, [intent["change_id"]])
             return True
 
     def recover_restores(self) -> tuple[set[str], bool]:
@@ -726,7 +726,9 @@ class WikiHistory:
                 self.settle_restore(row, sync=True)
                 continue
             if row["current_creation"]:
-                self.status(row["id"], "applied" if self.creation_effect_matches(row) else "interrupted")
+                with self.store.connect() as db:
+                    applied = self.creation_effect_matches(db, row["id"])
+                self.status(row["id"], "applied" if applied else "interrupted")
                 continue
             if row["ordinary_save"]:
                 with self.store.connect() as db:
@@ -765,7 +767,7 @@ class WikiHistory:
         if not journal.is_file():
             raise WikiError("The original application mutation intent changed; retained without replacement", 409)
         with file_effect(self.store.health):
-            entry = decode_external(journal.read_bytes(), self.state, self.store.root, self.store.vault_id)
+            entry = decode_external(_history_bytes(journal), self.state, self.store.root, self.store.vault_id)
         if expected is not None and entry != expected:
             raise WikiError("The original application mutation intent changed; retained without replacement", 409)
         return entry
@@ -862,15 +864,25 @@ class WikiHistory:
         def check_target():
             from . import grants
 
+            def settle_refusal(status):
+                # No file operation has started. A prepared creation cannot
+                # return to reserved or be attributed to a later writer.
+                with self.store.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    self.status(row["id"], status, transaction=db)
+                    if publication and publication.get("reservation_id"):
+                        grants.settle_creation(db, self.store, row["id"])
+
             try:
                 with self.store.connect() as db:
                     authorize(db, row["id"])
                 unchanged, live = verify_target()
-            except (grants.NavigationDrift, DocumentTooLarge):
-                self.status(row["id"], refused)
+                self.require_write()
+            except WikiError as error:
+                settle_refusal(refused if isinstance(error, (grants.NavigationDrift, DocumentTooLarge)) else "rejected")
                 raise
             if not unchanged:
-                self.status(row["id"], refused)
+                settle_refusal(refused)
                 # Keep the original preimage and proposal, and separately
                 # retain the observed human bytes. Recovery never applies a
                 # conflict, including one whose bytes equal our proposed bytes.
@@ -893,8 +905,6 @@ class WikiHistory:
                                          details=operation_details, store=self.store)
                     else:
                         row = prepare(db)
-                    if self.require_write is not None:
-                        self.require_write()
                     authorize(db, None if receipt_only else row["id"])
                     current_binding = target_binding(db, relative)
                     unchanged, live = verify_target()
@@ -902,8 +912,9 @@ class WikiHistory:
                             or binding["file_key"] != self.store.file_key(identity)):
                         raise TargetDrift(live)
                     if not receipt_only:
-                        self.status(row["id"], "applied", transaction=db)
+                        self.status(row["id"], "applied", transaction=db, unchanged_stamp=file_stamp(identity))
                         db.execute("UPDATE documents SET signature='' WHERE path=?", (relative,))
+                    self.require_write()
             except TargetDrift as error:
                 conflict = retain_conflict(error.live)
                 raise WikiError(f"Target changed during journal preparation; proposal retained as change {conflict['id']}", 409) from None
@@ -940,16 +951,20 @@ class WikiHistory:
             return None
         return None
 
-    def creation_effect_matches(self, row):
-        with self.store.connect() as db:
-            receipt = db.execute(history_restore.CREATION_RECEIPTS + " AND c.id=?", (row["id"],)).fetchone()
-            if receipt is None or (stamp := history_restore.decode_creation(receipt)) is None:
-                return False
-            binding = target_binding(db, row["path"])
-            if binding is None or binding["id"] != receipt["doc_id"]:
-                return False
-            observed = self.observe_creation(row, self.store.root / row["path"], tuple(stamp))
-            return observed is not None and binding["file_key"] == self.store.file_key(observed)
+    def creation_effect_matches(self, db, change_id):
+        """Check the writer's receipt and the physical object in this installation."""
+        receipt = db.execute(history_restore.CREATION_RECEIPTS + " AND c.id=?", (change_id,)).fetchone()
+        if receipt is None or (stamp := history_restore.decode_creation(receipt)) is None:
+            return False
+        _, identity = origins.current(db, receipt["doc_id"])
+        stamp = history_restore.creation_stamp(receipt, stamp, identity)
+        if stamp is None:
+            return False
+        binding = target_binding(db, receipt["path"])
+        if binding is None or binding["id"] != receipt["doc_id"]:
+            return False
+        observed = self.observe_creation(receipt, self.store.root / receipt["path"], tuple(stamp))
+        return observed is not None and binding["file_key"] == self.store.file_key(observed)
 
     def confirm_creation(self, row, path, installed):
         """Record the original creation effect and binding in the same transaction."""
@@ -1048,6 +1063,7 @@ class WikiHistory:
                                   document_id=uuid.uuid4().hex if before is None else None)
                 raise WikiError(f"Revision conflict; proposal retained as change {row['id']}", 409)
             if before is None and raw is None:
+                self.require_write()
                 return {"path": relative, "revision": None, "change_id": None, "receipt_id": None,
                         "changed": False, **self.store.index_state()}
             if before == raw:
@@ -1056,13 +1072,12 @@ class WikiHistory:
                         db.execute("BEGIN IMMEDIATE")
                         row = self.record(relative, before, raw, actor, reason, "prepared", management,
                                           origin_builder=origin_builder, source_plan=source_plan, transaction=db)
-                        if self.require_write is not None:
-                            self.require_write()
                         live = self._restore_target_drift(relative, path, directories[-1], parent, before, stamp)
                         if selected != target_binding(db, relative) or live is not _UNCHANGED:
                             raise TargetDrift(before if live is _UNCHANGED else live)
-                        self.status(row["id"], "applied", transaction=db)
+                        self.status(row["id"], "applied", transaction=db, unchanged_stamp=stamp)
                         db.execute("UPDATE documents SET signature='' WHERE path=?", (relative,))
+                        self.require_write()
                 except TargetDrift as error:
                     conflict = self.record(
                         relative, error.live, raw, actor,
@@ -1122,9 +1137,8 @@ class WikiHistory:
 
         def before_replace():
             nonlocal ready
-            if self.require_write is not None:
-                self.require_write()
             self.verify_restore_target(row["path"], path, descriptor, pinned_parent, before, before_stamp)
+            self.require_write()
             ready = True
 
         def on_replace(stamp=None, *, rejected=False):
@@ -1187,7 +1201,7 @@ class WikiHistory:
         return response(self.store, result) if raw is not None else result
 
     def history(self, path, offset=0, limit=50):
-        with self.locked():
+        with self.locked(shared=True):
             return self._history(path, offset, limit)
 
     def candidate_recovery_error(self, db, row, proposal):
@@ -1342,10 +1356,10 @@ class WikiHistory:
         with self.locked():
             with self.store.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
-                self._resolve_proposals(db, change_ids)
+                self.resolve_proposals_in_transaction(db, change_ids)
 
     @staticmethod
-    def _resolve_proposals(db, change_ids):
+    def resolve_proposals_in_transaction(db, change_ids):
         for change_id in change_ids:
             db.execute(
                 "UPDATE change_retention SET resolved_at=? WHERE change_id=? AND resolved_at IS NULL AND EXISTS(SELECT 1 FROM changes WHERE id=? AND status IN ('conflict','rejected'))",
@@ -1478,7 +1492,7 @@ class WikiHistory:
     def sync_trash(self, directory):
         with file_effect(self.store.health):
             for name in ("file", "info.json"):
-                with (directory / name).open("rb") as handle:
+                with open_wiki_file(directory / name) as (handle, _):
                     os.fsync(handle.fileno())
             for parent in (directory, directory.parent, directory.parent.parent, directory.parent.parent.parent):
                 sync_directory(parent)
@@ -1546,7 +1560,7 @@ class WikiHistory:
             for relative in affected:
                 path = self.store.path(relative)
                 if relative in after:
-                    with path.open("rb") as handle:
+                    with open_wiki_file(path) as (handle, _):
                         os.fsync(handle.fileno())
                 for directory in path.parents:
                     if directory.is_dir():
@@ -1764,18 +1778,18 @@ class WikiHistory:
         )
 
     def snapshots(self):
-        with self.locked():
+        with self.locked(shared=True):
             return self._snapshots()
 
     def _snapshots(self):
         directory = self.state / "snapshots"
         retired = {
-            path.stem: json.loads(path.read_text())
+            path.stem: json.loads(_history_bytes(path))
             for path in (self.state / "retired-snapshots").glob("*.json")
         }
         return {
             "items": [
-                json.loads(path.read_text()) | {"recoverable": True}
+                json.loads(_history_bytes(path)) | {"recoverable": True}
                 for path in sorted(
                     directory.glob("*.json"),
                     key=lambda p: p.stat().st_mtime_ns,
@@ -1810,7 +1824,7 @@ class WikiHistory:
             raise WikiError("This full-vault snapshot has been retired", 410)
         if not file.is_file():
             raise WikiError("Snapshot not found", 404)
-        manifest = json.loads(file.read_text())
+        manifest = json.loads(_history_bytes(file))
         if (
             not paths
             or len(paths) != len(set(paths))

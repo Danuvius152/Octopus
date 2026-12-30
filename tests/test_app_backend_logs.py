@@ -5,6 +5,7 @@ import errno
 import io
 import shlex
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -45,6 +46,91 @@ def log_appends(monkeypatch):
 
     monkeypatch.setattr(app_backends, "open", open_log, raising=False)
     return log_opens, overlapping
+
+
+async def test_slow_backend_log_keeps_draining_and_rotates_the_recent_tail(tmp_path, monkeypatch):
+    limit = 64 * 1024
+    monkeypatch.setattr(app_backends, "LOG_FILE_BYTES", limit, raising=False)
+    _script(tmp_path, "install.sh", (
+        "import os\n"
+        "from pathlib import Path\n"
+        "for _ in range(2048): os.write(1, '跨'.encode() * 2048)\n"
+        "print('last diagnostic')\n"
+        "Path('drained').touch()\n"
+    ))
+    logs = tmp_path.with_name(tmp_path.name + ".runtime") / "logs"
+    logs.mkdir(parents=True)
+    (logs / "backend.log").write_bytes(b"old" * limit)
+    blocked, resume = threading.Event(), threading.Event()
+    writers = set()
+
+    def slow_open(*args, **kwargs):
+        writers.add(threading.get_ident())
+        blocked.set()
+        resume.wait(5)
+        return open(*args, **kwargs)
+
+    monkeypatch.setattr(app_backends, "open", slow_open, raising=False)
+    supervisor = BackendSupervisor()
+    install = asyncio.create_task(supervisor.install("logs", str(tmp_path)))
+    try:
+        await _wait(blocked.is_set)
+        assert threading.get_ident() not in writers
+        await _wait(lambda: (tmp_path / "drained").exists())
+        await _wait(lambda: any("last diagnostic" in line for line in supervisor.describe("logs", str(tmp_path))["log_tail"]))
+        assert not install.done()
+        resume.set()
+        assert await install
+        files = list(logs.glob("backend.log*"))
+        assert len(files) == 2 and all(path.stat().st_size <= limit for path in files)
+        assert sum(path.stat().st_size for path in files) <= 2 * limit
+        for path in files:
+            assert "�" not in path.read_text()
+        assert (logs / "backend.log").read_text().endswith("last diagnostic\ninstall.sh ok\n")
+    finally:
+        resume.set()
+        await asyncio.gather(install, return_exceptions=True)
+        await supervisor.shutdown()
+
+
+async def test_stop_rejoins_the_original_slow_terminal_log_before_releasing_files(tmp_path, monkeypatch):
+    _script(tmp_path, "install.sh", "print('installed')")
+    blocked, resume = threading.Event(), threading.Event()
+    original = open
+
+    def slow_marker(*args, **kwargs):
+        handle = original(*args, **kwargs)
+        append = handle.write
+
+        def write(text):
+            if "install.sh ok" in text:
+                blocked.set()
+                resume.wait(5)
+            return append(text)
+
+        handle.write = write
+        return handle
+
+    monkeypatch.setattr(app_backends, "open", slow_marker, raising=False)
+    supervisor = BackendSupervisor()
+    install = asyncio.create_task(supervisor.install("logs", str(tmp_path)))
+    try:
+        await _wait(blocked.is_set)
+        assert not install.done()
+        supervisor.close_application("logs")
+        monkeypatch.setattr(app_backends, "_TASK_DRAIN_SECONDS", .05)
+        with pytest.raises(RuntimeError, match="log writer"):
+            await supervisor.stop("logs")
+        assert supervisor.drain_blockers()
+        resume.set()
+        await supervisor.stop("logs")
+        assert not supervisor.drain_blockers()
+        path = tmp_path.with_name(tmp_path.name + ".runtime") / "logs" / "backend.log"
+        assert path.read_text().endswith("installed\ninstall.sh ok\n")
+    finally:
+        resume.set()
+        await asyncio.gather(install, return_exceptions=True)
+        await supervisor.shutdown()
 
 
 @pytest.mark.parametrize("exit_code", [0, 7])
@@ -142,6 +228,7 @@ async def test_eof_timeout_reports_truncation_and_keeps_capacity_until_reader_ex
         proc = state.process
         assert proc is not None
         await _wait(lambda: "[app] alive" in supervisor.describe("logs", str(tmp_path))["log_tail"])
+        await _wait(lambda: any(not handle.closed for handle in log_opens))
         (output_log,) = [handle for handle in log_opens if not handle.closed]
         if delayed_cancel:
             with pytest.raises(RuntimeError, match="output readers did not exit"):
@@ -314,7 +401,7 @@ async def test_install_display_survives_failed_flush_and_close_and_recovers_disk
     installation = asyncio.create_task(supervisor.install("logs", str(tmp_path)))
     try:
         await _wait(lambda: "[install] display during failure" in supervisor.describe("logs", str(tmp_path))["log_tail"])
-        assert failed_log.closed
+        await _wait(lambda: failed_log.closed)
         assert "display during failure" not in log.read_text()
         (tmp_path / "continue").touch()
         assert await installation

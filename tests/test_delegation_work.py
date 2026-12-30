@@ -131,10 +131,10 @@ async def test_parent_delete_releases_retired_work_while_child_notice_is_pending
     parent_error = RuntimeError("Original question receipt read failed")
     fail_read = False
 
-    async def observe_parent_wait(*, return_session_id=None):
+    async def observe_parent_wait(*, return_session_id=None, deadline=None):
         if return_session_id == parent.id:
             waiting_for_parent.set()
-        return await confirm(return_session_id=return_session_id)
+        return await confirm(return_session_id=return_session_id, deadline=deadline)
 
     async def lose_confirmation(session_id, prompt, **kwargs):
         receipt = await submit(session_id, prompt, **kwargs)

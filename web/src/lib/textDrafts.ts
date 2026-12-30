@@ -310,7 +310,14 @@ export class TextDraft {
       const state = this.store.getState();
       if (this.key !== chatKey) {
         if (state.version) this.save();
-        else this.store.setState({ text: sessionStorage.getItem(storageKey(owner, this.key)) ?? "", saveError: cleanupError, readError: null });
+        else {
+          const saved = sessionStorage.getItem(storageKey(owner, this.key));
+          // A submitted App draft deliberately has no tab copy. Identity
+          // refresh must not erase its in-memory text while waiting for a receipt.
+          if (saved !== null) this.recoverable = true;
+          const text = saved ?? (this.recoverable ? "" : state.text);
+          this.store.setState({ text, saveError: cleanupError, readError: null });
+        }
         return;
       }
       const { saved, damage, primary } = readChat(owner);
@@ -409,6 +416,12 @@ export class TextDraft {
   consume(version: number) {
     if (!this.current() || this.store.getState().version !== version) return;
     this.recoverable = false;
+    this.save();
+  }
+  /** An invalid App receipt returns the original text to tab recovery, never a later edit. */
+  restoreConsumed(version: number) {
+    if (!this.current() || this.store.getState().version !== version) return;
+    this.recoverable = true;
     this.save();
   }
   /** A retired composer cannot present a consumed command without its receipt context. */

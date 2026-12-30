@@ -729,8 +729,13 @@ def event_view(event: dict[str, Any]) -> dict[str, Any]:
 
 def _event_view(event: dict[str, Any]) -> dict[str, Any]:
     if event.get("type") == "hidden_record":
+        # Keep the position budget through publication, then expose the same
+        # saved-record fallback as a history row whose identity did not fit.
+        if event.get("detail_ref"):
+            return unavailable_event(event, event["detail_ref"])
         # Owner routing fields on the internal bus are not part of the proof.
-        return {key: event[key] for key in ("type", "session_id", "seq", "record_type", "role")}
+        return {key: event[key] for key in ("type", "session_id", "seq", "record_type", "role", "runtime_metadata")
+                if key in event}
     if event.get("_dispatch_observation"):
         return {key: value for key, value in event.items() if key != "_dispatch_observation"}
     if event.get("type") == "assistant_delta":

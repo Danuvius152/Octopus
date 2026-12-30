@@ -4,7 +4,6 @@ import asyncio
 import fcntl
 import json
 import os
-import sqlite3
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
@@ -132,37 +131,287 @@ def admission_evidence(jobs):
             "maintenance_selection_items", "job_selection_evidence", "wiki_job_controls")]
 
 
-def hold_wiki_sql(monkeypatch, predicate, *, committed=False):
+async def test_external_save_during_last_database_check_is_preserved(bound, monkeypatch):
+    from server.wiki import history
+
+    client, jobs, _ = bound
+    method, body = human_mutation(jobs, "document")
+    target = jobs.store.path(body["path"])
+    original = history.atomic
+    saved = b"# Concurrent human save\n"
+    edited = False
+
+    def atomic(path, raw, **options):
+        nonlocal edited
+        if path != target:
+            return original(path, raw, **options)
+        connect = jobs.store.connect
+
+        def external_edit(*args, **kwargs):
+            nonlocal edited
+            if not edited:
+                target.write_bytes(saved)
+                edited = True
+            return connect(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(jobs.store, "connect", external_edit)
+            return original(path, raw, **options)
+
+    monkeypatch.setattr(history, "atomic", atomic)
+    before = mutation_evidence(jobs)[1][0]
+    response = await client.request(method, "/api/wiki/document", json=body)
+    assert edited and response.status_code == 409, response.text
+    assert target.read_bytes() == saved
+    changes = mutation_evidence(jobs)[1][0][len(before):]
+    assert changes and all(row[6] == "conflict" for row in changes)
+
+
+@pytest.mark.parametrize("operation", CONTENT_OPERATIONS + ["delete", "confirm_sources"])
+async def test_revoked_bearer_cannot_finish_prepared_content(bound, monkeypatch, operation):
+    from server import deps
+
+    client, jobs, _ = bound
+    if operation == "delete":
+        created = WikiHistory(jobs.store).write("Library/new.md", b"# Keep me", None, "human", "create")
+        method, operation = "POST", "restore"
+        body = {"change_id": created["change_id"], "expected_revision": created["revision"], "side": "before"}
+    elif operation == "confirm_sources":
+        source = jobs.store.read("Library/note.md")
+        summary = jobs.store.root / "summary.md"
+        summary.write_text("---\ntype: Synthesis\nsources:\n  - {resource: Library/note.md, revision: '"
+                           + source["revision"] + "', location: L2-L2}\n---\n# Summary\nCurrent facts.\n")
+        target = jobs.store.read("summary.md")
+        method, operation = "POST", "revise"
+        body = {"doc": target["id"], "expected_revision": target["revision"], "operation": "confirm_sources",
+                "checks": [{"resource": "Library/note.md", "doc": source["id"],
+                            "revision": source["revision"], "location": "L2-L2"}], "reason": "Rechecked"}
+    else:
+        method, body = human_mutation(jobs, operation)
+    files, records = mutation_evidence(jobs)
+    receipt_only = operation == "revise"
+    table = "operation_receipts" if receipt_only else "changes"
+    entered, release = api.hold_wiki_sql(
+        monkeypatch, lambda sql: sql.startswith("INSERT INTO " + table), committed=not receipt_only,
+    )
+    pending = asyncio.create_task(client.request(method, "/api/wiki/" + operation, json=body))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        await deps.get_user_manager().revoke_token(client.headers["Authorization"].removeprefix("Bearer "))
+    finally:
+        release.set()
+        response = await asyncio.wait_for(pending, 5)
+    assert response.status_code == 403, response.text
+    after, evidence = mutation_evidence(jobs)
+    assert after == files
+    if receipt_only:
+        assert evidence == records
+    else:
+        assert evidence[0][:-1] == records[0]
+        assert evidence[0][-1][6] == "rejected"
+
+
+@pytest.mark.parametrize("same_bytes", [True, False])
+async def test_no_change_refuses_replaced_document_inside_receipt(bound, monkeypatch, same_bytes):
+    client, jobs, _ = bound
+    method, body = human_mutation(jobs, "revise")
+    path = jobs.store.path("Library/note.md")
+    before = mutation_evidence(jobs)[1]
+    entered, release = api.hold_wiki_sql(monkeypatch, lambda sql: sql.startswith("INSERT INTO operation_receipts"))
+    request = asyncio.create_task(client.request(method, "/api/wiki/revise", json=body))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        replacement = path.with_suffix(".tmp")
+        replacement.write_bytes(path.read_bytes() if same_bytes else b"external")
+        replacement.replace(path)
+    finally:
+        release.set()
+        response = await request
+    assert response.status_code == 409, response.text
+    assert mutation_evidence(jobs)[1] == before
+
+
+async def test_app_owner_cannot_revive_the_request_during_registration_lookup(bound, monkeypatch):
+    from server import deps
+
+    client, jobs, headers = bound
+    method, body = human_mutation(jobs, "document")
+    original = registry.config
     entered, release = asyncio.Event(), threading.Event()
     loop = asyncio.get_running_loop()
-    connect = sqlite3.connect
 
-    def hold():
+    def slow_lookup(*args, **kwargs):
         loop.call_soon_threadsafe(entered.set)
-        assert release.wait(5), "Original Wiki transaction was not released"
+        assert release.wait(5)
+        return original(*args, **kwargs)
 
-    class HeldConnection(sqlite3.Connection):
-        effect_seen = False
+    monkeypatch.setattr(registry, "config", slow_lookup)
+    url = "/apps/parameters/wiki/document"
+    before = mutation_evidence(jobs)
+    request = asyncio.create_task(client.request(method, url, headers=headers, json=body))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        await deps.get_user_manager().set_disabled(jobs.user_id, True)
+        await deps.get_user_manager().set_disabled(jobs.user_id, False)
+    finally:
+        release.set()
+        response = await request
+    assert response.status_code == 401, response.text
+    assert mutation_evidence(jobs) == before
+    assert (await client.request(method, url, headers=headers, json=body)).status_code == 200
 
-        def execute(self, statement, *args, **kwargs):
-            cursor = super().execute(statement, *args, **kwargs)
-            if predicate(statement):
-                self.effect_seen = True
-                if not committed:
-                    hold()
-            return cursor
 
-        def commit(self):
-            result = super().commit()
-            if committed and self.effect_seen:
-                hold()
-            return result
+@pytest.mark.parametrize("keep", [True, False])
+async def test_app_account_bearer_observes_bulk_revocation(bound, monkeypatch, keep):
+    from server import deps
+    from server.users import token_digest
 
-    def connection(*args, **kwargs):
-        return connect(*args, **(kwargs | {"factory": HeldConnection}))
+    client, jobs, _ = bound
+    manager = deps.get_user_manager()
+    token = client.headers["Authorization"].removeprefix("Bearer ")
+    other = await manager.issue_token(jobs.user_id)
+    method, body = human_mutation(jobs, "document")
+    before = jobs.store.path(body["path"]).read_bytes()
+    entered, release = api.hold_wiki_sql(monkeypatch, lambda sql: sql.startswith("INSERT INTO changes"), committed=True)
+    pending = asyncio.create_task(client.request(method, "/apps/parameters/wiki/document", json=body))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        await manager.db.revoke_all_tokens(jobs.user_id, at=datetime.now(UTC).isoformat(),
+                                           keep=token_digest(token if keep else other))
+    finally:
+        release.set()
+        response = await asyncio.wait_for(pending, 5)
+    assert response.status_code == (200 if keep else 401), response.text
+    assert jobs.store.path(body["path"]).read_bytes() == (body["content"].encode() if keep else before)
 
-    monkeypatch.setattr(sqlite3, "connect", connection)
-    return entered, release
+
+async def test_expiry_during_conflict_rolls_back_the_proposal(bound, monkeypatch):
+    from server.db import base
+
+    client, jobs, _ = bound
+    method, body = human_mutation(jobs, "document")
+    body["expected_revision"] = "0" * 64
+    before = mutation_evidence(jobs)
+    entered, release = api.hold_wiki_sql(monkeypatch, lambda sql: sql.startswith("INSERT INTO changes"))
+    pending = asyncio.create_task(client.request(method, "/api/wiki/document", json=body))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        monkeypatch.setattr(base, "is_expired", lambda _: True)
+    finally:
+        release.set()
+        response = await asyncio.wait_for(pending, 5)
+    assert response.status_code == 403, response.text
+    assert mutation_evidence(jobs) == before
+
+
+async def test_revoked_curate_replay_cannot_subscribe_or_wake(bound, monkeypatch):
+    from server import deps
+    from server.wiki.jobs import worker
+
+    client, jobs, headers = bound
+    body = {"idempotency_key": "curate-repeat", "scope": "Review current documents"}
+    wakes = []
+    monkeypatch.setattr(worker, "wake", wakes.append)
+    first = await client.post("/api/wiki/curate", json=body)
+    assert first.status_code == 200 and first.json()["status"] == "queued"
+    wakes.clear()
+
+    def subscriptions():
+        with jobs.store.connect() as db:
+            return [list(map(tuple, db.execute(f"SELECT * FROM {table} ORDER BY rowid")))
+                    for table in ("wiki_job_subscribers", "wiki_job_deliveries")]
+
+    before = subscriptions()
+    entered, release = api.hold_wiki_sql(monkeypatch, lambda sql: sql.startswith("INSERT INTO wiki_job_deliveries"))
+    pending = asyncio.create_task(client.post("/apps/parameters/wiki/curate", headers=headers, json=body))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        await deps.get_user_manager().set_disabled(jobs.user_id, True)
+        await deps.get_user_manager().set_disabled(jobs.user_id, False)
+    finally:
+        release.set()
+        result = await pending
+    assert result.status_code == 401, result.text
+    assert subscriptions() == before and not wakes
+
+
+@pytest.mark.parametrize("operation", ADMISSION_OPERATIONS + CONTROL_OPERATIONS)
+async def test_disabled_app_owner_cannot_commit_admission_or_control(bound, monkeypatch, operation):
+    from server import deps
+
+    client, jobs, headers = bound
+    if operation in CONTROL_OPERATIONS:
+        endpoint, body = control_body(jobs, operation)
+        table = "wiki_job_controls"
+    else:
+        endpoint, body = operation, await admission_body(client, headers, operation)
+        table = "maintenance_selections" if operation == "maintenance-selections" else "jobs"
+    before = admission_evidence(jobs)
+    entered, release = api.hold_wiki_sql(monkeypatch, lambda sql: sql.startswith("INSERT INTO " + table))
+    pending = asyncio.create_task(client.post(f"/apps/parameters/wiki/{endpoint}", headers=headers, json=body))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        await deps.get_user_manager().set_disabled(jobs.user_id, True)
+        await deps.get_user_manager().set_disabled(jobs.user_id, False)
+    finally:
+        release.set()
+        result = await asyncio.wait_for(pending, 5)
+    assert result.status_code == 401, result.text
+    assert admission_evidence(jobs) == before
+
+
+@pytest.mark.parametrize("managed", [False, True])
+async def test_revoked_first_registration_cannot_claim_vault(client, tmp_path, monkeypatch, managed):
+    from server import deps, service_installation
+
+    root = tmp_path / "new"
+    root.mkdir()
+    agent = await api.session_manager.db.get_system_agent()
+    if managed:
+        monkeypatch.setattr(service_installation, "read_service_profile", lambda config: object())
+    original = service_installation._check_installation_range
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+
+    def held(path, *args, **kwargs):
+        result = original(path, *args, **kwargs)
+        if path == root:
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(4)
+        return result
+
+    monkeypatch.setattr(service_installation, "_check_installation_range", held)
+    request = asyncio.create_task(client.put("/api/wiki/config", json={
+        "root": str(root), "curator_agent_id": agent["id"]}))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        await deps.get_user_manager().revoke_token(client.headers["Authorization"].removeprefix("Bearer "))
+    finally:
+        release.set()
+        result = await request
+    assert result.status_code == 403, result.text
+    assert not list(root.iterdir())
+    state = registry.state(agent["user_id"])
+    assert not (state / "index.sqlite3").exists() and not (state / "config.json").exists()
+
+
+async def test_configure_rejects_a_bearer_revoked_during_root_lookup(bound, monkeypatch):
+    from server import deps
+
+    client, jobs, _ = bound
+    original = api.session_manager._owner_extra_roots
+
+    async def lookup(user_id):
+        roots = await original(user_id)
+        await deps.get_user_manager().revoke_token(client.headers["Authorization"].removeprefix("Bearer "))
+        return roots
+
+    monkeypatch.setattr(api.session_manager, "_owner_extra_roots", lookup)
+    result = await client.put("/api/wiki/config", json={
+        "root": str(jobs.store.root), "curator_agent_id": jobs.registration["curator_agent_id"],
+    })
+    assert result.status_code == 403, result.text
+    assert registry.config(jobs.user_id) == jobs.registration
 
 
 @pytest.mark.parametrize("operation", ADMISSION_OPERATIONS + CONTROL_OPERATIONS)
@@ -175,7 +424,7 @@ async def test_app_effect_retains_commit_and_handoff_after_http_cancellation(bou
     else:
         endpoint, body = operation, await admission_body(client, headers, operation)
         table = "maintenance_selections" if operation == "maintenance-selections" else "jobs"
-    entered, release = hold_wiki_sql(monkeypatch, lambda sql: sql.startswith("INSERT INTO " + table), committed=committed)
+    entered, release = api.hold_wiki_sql(monkeypatch, lambda sql: sql.startswith("INSERT INTO " + table), committed=committed)
     deleting = asyncio.Event()
     delete = app_routes._get_manager().delete_application
 
@@ -255,6 +504,12 @@ async def test_original_app_admission_eligibility_survives_body_wait(bound, oper
         if change == "same":
             assert response.status_code == 200, response.text
             assert admission_evidence(current) != before
+            if operation == "cancel":
+                # The HTTP receipt may precede cleanup. Keep the original
+                # installation alive until its cancellation owner exits.
+                job_id = response.json()["id"]
+                await current.settle_cancelled(job_id, None)
+                assert current.get(job_id)["settlement_phase"] == "confirmed"
         else:
             assert response.status_code in {403, 404, 409}, response.text
             assert admission_evidence(current) == before
@@ -514,7 +769,7 @@ async def test_protected_human_mutation_finishes_before_rebinding_can_commit(bou
 
     monkeypatch.setattr(os, "replace", held_effect)
     if operation == "revise":
-        entered, release = hold_wiki_sql(monkeypatch, lambda sql: sql.startswith("INSERT INTO operation_receipts"))
+        entered, release = api.hold_wiki_sql(monkeypatch, lambda sql: sql.startswith("INSERT INTO operation_receipts"))
     pending = asyncio.create_task(client.request(method, f"/apps/parameters/wiki/{operation}", headers=headers, json=body))
     change = None
     try:
@@ -587,15 +842,141 @@ async def test_admitted_wiki_worker_continues_after_app_deletion(bound, monkeypa
         await worker.stop()
 
 
-@pytest.mark.parametrize("rebind", [False, True])
-async def test_verify_rechecks_original_binding_before_recovering_prior_execution(bound, monkeypatch, rebind):
+@pytest.mark.parametrize("window", ["before-settlement", "after-settlement", "after-claim", "before-commit"])
+async def test_verification_keeps_original_dispatch_across_retry(bound, monkeypatch, window):
+    from server.wiki import jobs as module
+    from tests.fake_run import capture_model_runs
+
+    client, jobs, headers = bound
+    runs = capture_model_runs(api.session_manager, monkeypatch)
+    job = jobs.maintain("verify-retry", "", "Create", [], None, [], "human",
+                        creation={"purpose": "requested_knowledge_page", "paths": ["Library/new.md"]})
+    job_id = job["id"]
+    jobs.mark_cancelled(job_id)
+    await jobs.settle_cancelled(job_id, None)
+    original = jobs.get(job_id)
+    assert original["settlement_phase"] == "confirmed"
+    settle, offload = WikiJobs.settle_cancelled, module._io
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def pause():
+        entered.set()
+        await release.wait()
+
+    async def settlement(self, *args, **kwargs):
+        if window == "before-settlement":
+            await pause()
+        await settle(self, *args, **kwargs)
+        if window in {"after-settlement", "after-claim"}:
+            await pause()
+
+    async def offload_commit(function, *args, **kwargs):
+        if window == "before-commit" and getattr(function, "__func__", None) is WikiJobs._commit_verification:
+            await pause()
+        return await offload(function, *args, **kwargs)
+
+    monkeypatch.setattr(WikiJobs, "settle_cancelled", settlement)
+    monkeypatch.setattr(module, "_io", offload_commit)
+    pending = asyncio.create_task(client.post(
+        f"/apps/parameters/wiki/jobs/{job_id}/verify", headers=headers,
+        json={"operation_id": "old-verify", "expected_attempt": original["attempt"]},
+    ))
+    try:
+        await asyncio.wait_for(entered.wait(), 4)
+        assert jobs.retry(job_id)["status"] == "queued"
+        if window == "after-claim":
+            assert jobs.next_queued() == job_id
+            jobs.update(job_id, status="failed", error="Successor failed")
+        else:
+            # Requeue changes dispatch immediately, but not the attempt until claim.
+            assert jobs.mark_cancelled(job_id)["attempt"] == original["attempt"]
+            if window == "before-commit":
+                await settle(jobs, job_id, None)
+        successor = jobs.get(job_id)
+        if window == "before-commit":
+            assert jobs.verification_input(successor) == jobs.verification_input(original)
+        before = admission_evidence(jobs)
+    finally:
+        release.set()
+        response = await pending
+    assert response.status_code == 409, response.text
+    assert jobs.get(job_id) == successor
+    assert admission_evidence(jobs) == before
+    assert not runs
+
+
+async def test_verify_cannot_start_cancellation_settlement_after_revocation(bound, monkeypatch):
+    from server import deps
+    from server.wiki.store import WikiStore
+
+    client, jobs, _ = bound
+    job = jobs.maintain("verify-cancel", "", "Review", ["Library/note.md"], None, [], "human")
+    job = jobs.mark_cancelled(job["id"])
+    before = admission_evidence(jobs)
+    refresh = WikiStore.refresh
+    loop = asyncio.get_running_loop()
+
+    def revoke_after_refresh(store):
+        refresh(store)
+        revoke = deps.get_user_manager().revoke_token(client.headers["Authorization"].removeprefix("Bearer "))
+        asyncio.run_coroutine_threadsafe(revoke, loop).result(timeout=5)
+
+    monkeypatch.setattr(WikiStore, "refresh", revoke_after_refresh)
+    result = await client.post(f"/api/wiki/jobs/{job['id']}/verify", json={
+        "operation_id": "verify-cancel", "expected_attempt": job["attempt"]})
+    assert result.status_code == 403, result.text
+    assert jobs.get(job["id"])["settlement_phase"] == job["settlement_phase"]
+    assert admission_evidence(jobs) == before
+
+
+async def test_verify_rechecks_cancelled_owner_before_settling_items(bound, monkeypatch):
+    from server import deps
+    from server.wiki.jobs import WikiWorker
+
+    client, jobs, headers = bound
+    job = jobs.maintain("cancel-verify", "", "Create", [], None, [], "human",
+                        creation={"purpose": "requested_knowledge_page", "paths": ["Library/new.md"]})
+    job = jobs.mark_cancelled(job["id"])
+    before = admission_evidence(jobs)
+    entered, release = api.hold_wiki_sql(monkeypatch, lambda sql: sql.startswith("UPDATE jobs SET items="))
+    pending = asyncio.create_task(client.post(f"/api/wiki/jobs/{job['id']}/verify", json={
+        "operation_id": "recheck", "expected_attempt": job["attempt"]}))
+    worker = WikiWorker()
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        stopping = asyncio.create_task(worker.stop())
+        await asyncio.sleep(0)
+        assert worker._stopping and not stopping.done()
+        await deps.get_user_manager().revoke_token(client.headers["Authorization"].removeprefix("Bearer "))
+    finally:
+        release.set()
+        result = await pending
+    assert result.status_code == 403, result.text
+    await asyncio.wait_for(stopping, 3)
+    assert not worker.drain_blockers()
+    assert admission_evidence(jobs) == before
+    current = jobs.get(job["id"])
+    assert current["settlement_phase"] == "pending"
+    assert current["grant"]["reservations"][0]["state"] == "reserved"
+    key = (str(jobs.store.state), job["id"], job["attempt"])
+    response = await client.post(f"/apps/parameters/wiki/jobs/{job['id']}/cancel", headers=headers,
+                                 json={"operation_id": "accepted-cancel", "expected_attempt": job["attempt"]})
+    assert response.status_code == 200, response.text
+    if stopping := WikiWorker.cancellations.get(key):
+        await asyncio.wait_for(asyncio.shield(stopping), 3)
+    settled = jobs.get(job["id"])
+    assert settled["settlement_phase"] == "confirmed"
+    assert settled["grant"]["reservations"][0]["state"] == "released"
+    assert key not in WikiWorker.cancellations
+
+
+async def retired_execution(jobs, monkeypatch, phase):
     from server.wiki import job_execution
     from server.wiki.jobs import worker
     from tests.fake_run import capture_model_runs
 
-    client, jobs, headers = bound
     manager = api.session_manager
-    capture_model_runs(manager, monkeypatch)
+    runs = capture_model_runs(manager, monkeypatch)
     session = await manager.create_session(jobs.registration["curator_agent_id"])
     receipt = await manager.start_message(session.id, "Complete the original execution")
     assert (await receipt.wait()).outcome.status == "success"
@@ -603,33 +984,154 @@ async def test_verify_rechecks_original_binding_before_recovering_prior_executio
     job = jobs.maintain("verify-target", "", "Review", ["Library/note.md"], None, [], "human")
     running = jobs.update(job["id"], status="running")
     reference = job_execution.prepare(jobs, running, running["items"], session.id, receipt.request_id)
-    job_execution.transition(jobs, job["id"], reference, "unknown", retired=True, recording_state="pending")
+    job_execution.transition(jobs, job["id"], reference, phase, retired=True, recording_state="pending")
     jobs.update(job["id"], status="interrupted")
     monkeypatch.setattr(worker, "manager", manager)
-    entered, release = asyncio.Event(), asyncio.Event()
-    get_terminal = manager.db.get_committed_terminal
+    return session, running, runs
 
-    async def held_terminal(*args):
-        terminal = await get_terminal(*args)
+
+@pytest.mark.parametrize(("window", "action"), [
+    ("owner", "retry"), ("write", "retry"), ("commit", "retry"),
+    ("commit", "readmit"), ("commit", "other-job"),
+])
+async def test_verify_archive_is_scoped_to_original_dispatch(bound, monkeypatch, window, action):
+    from server.db.transaction import Transaction
+
+    client, jobs, headers = bound
+    manager = api.session_manager
+    # Once verification records the terminal, an accepted, retired request
+    # with unfinished work permits retry. An unknown item would still block it.
+    session, job, runs = await retired_execution(jobs, monkeypatch, "accepted")
+    target_id = job["id"]
+    if action == "readmit":
+        registry.configure(jobs.user_id, jobs.store.root, "new-curator", "parameters")
+        jobs = WikiJobs(jobs.user_id)
+    elif action == "other-job":
+        other = jobs.maintain("other", "", "Review", ["Library/note.md"], None, [], "human")
+        target_id = jobs.update(other["id"], status="failed")["id"]
+    entered, release = asyncio.Event(), asyncio.Event()
+    closed = []
+    retire_resources = manager._retire_archive_resources
+
+    async def after_close(original_session):
+        closed.append(original_session.id)
+        await retire_resources(original_session)
+
+    monkeypatch.setattr(manager, "_retire_archive_resources", after_close)
+    target, method = {
+        "owner": (manager, "_close_original_execution"),
+        "write": (manager.db, "update_session_field"),
+        "commit": (Transaction, "execute"),
+    }[window]
+    original = getattr(target, method)
+
+    async def held(*args, **kwargs):
+        if window == "commit":
+            result = await original(*args, **kwargs)
+            if args[1].startswith("UPDATE sessions SET archived = ?") and args[2][-1] == session.id:
+                entered.set()
+                await release.wait()
+            return result
         entered.set()
         await release.wait()
-        return terminal
+        return await original(*args, **kwargs)
 
-    monkeypatch.setattr(manager.db, "get_committed_terminal", held_terminal)
+    monkeypatch.setattr(target, method, held)
+    pending = asyncio.create_task(client.post(
+        f"/apps/parameters/wiki/jobs/{job['id']}/verify", headers=headers,
+        json={"operation_id": "verify-original", "expected_attempt": job["attempt"]},
+    ))
+    try:
+        await asyncio.wait_for(entered.wait(), 4)
+        if action == "readmit":
+            successor = await registry.run_sync(jobs.readmit, target_id, ["Library/note.md"])
+        else:
+            successor = await registry.run_sync(jobs.retry, target_id)
+        assert successor["status"] == "queued"
+    finally:
+        release.set()
+        response = await asyncio.wait_for(pending, 4)
+    assert len(runs) == 1
+    assert jobs.get(target_id) == successor
+    archived = (await manager.db.get_session_binding(session.id))["archived"]
+    with jobs.store.connect() as db:
+        receipt = db.execute("SELECT 1 FROM wiki_job_controls WHERE job_id=? AND operation_id=?",
+                             (job["id"], "verify-original")).fetchone()
+    if action == "other-job":
+        assert response.status_code == 200, response.text
+        assert archived and receipt and manager.get_session(session.id) is None
+    else:
+        assert response.status_code == 409, response.text
+        assert closed == ([] if window == "owner" else [session.id])
+        assert not archived and not receipt
+        assert manager.get_session(session.id) is session and not session._admission_closed
+
+
+@pytest.mark.parametrize("change", ["rebind", "aba", "disable", "archive", "transition", "archive-write", "archive-owner",
+                                    "archive-owner-aba", "archive-write-aba"])
+async def test_verify_rechecks_original_binding_before_recovering_prior_execution(bound, monkeypatch, change):
+    client, jobs, headers = bound
+    manager = api.session_manager
+    session, job, runs = await retired_execution(jobs, monkeypatch, "unknown")
+    entered, release = asyncio.Event(), asyncio.Event()
+    retirement_threads = []
+    original_release = jobs.store.release_events
+
+    def retire():
+        retirement_threads.append(threading.get_ident())
+        original_release()
+
+    monkeypatch.setattr(jobs.store, "release_events", retire)
+    phase = change.removesuffix("-aba")
+    target, lookup = {
+        "archive": (manager.db, "blocked_writer"),
+        "archive-write": (manager.db, "update_session_field"),
+        "archive-owner": (manager, "_close_original_execution"),
+    }.get(phase, (manager.db, "get_committed_terminal"))
+    original = getattr(target, lookup)
+
+    async def held_lookup(*args, **kwargs):
+        if phase in {"archive-write", "archive-owner"}:
+            entered.set()
+            await release.wait()
+            return await original(*args, **kwargs)
+        result = await original(*args, **kwargs)
+        entered.set()
+        await release.wait()
+        return result
+
+    if change == "transition":
+        entered, release = api.hold_wiki_sql(monkeypatch, lambda sql: sql.startswith("UPDATE jobs SET items="))
+    else:
+        monkeypatch.setattr(target, lookup, held_lookup)
     before = admission_evidence(jobs)
     pending = asyncio.create_task(client.post(f"/apps/parameters/wiki/jobs/{job['id']}/verify", headers=headers,
-        json={"operation_id": "verify-original", "expected_attempt": running["attempt"]}))
+        json={"operation_id": "verify-original", "expected_attempt": job["attempt"]}))
     try:
         await asyncio.wait_for(entered.wait(), 3)
-        registry.configure(jobs.user_id, jobs.store.root, jobs.registration["curator_agent_id"], "another-app")
-        if rebind:
-            registry.configure(jobs.user_id, jobs.store.root, jobs.registration["curator_agent_id"], "parameters")
+        rebound = change == "rebind" or change.endswith("aba")
+        if not rebound:
+            await manager.db.set_user_disabled(jobs.user_id, at=datetime.now(UTC).isoformat())
+        else:
+            registry.configure(jobs.user_id, jobs.store.root, jobs.registration["curator_agent_id"], "another-app")
+            if change.endswith("aba"):
+                registry.configure(jobs.user_id, jobs.store.root, jobs.registration["curator_agent_id"], "parameters")
         release.set()
         response = await asyncio.wait_for(pending, 3)
         # A captured Store can retire during the main-database wait; its
         # existing 503 is a refusal, never authority to reacquire for effects.
-        assert response.status_code in {403, 409, 503}, response.text
+        assert response.status_code in ({403, 409, 503} if rebound else {401}), response.text
+        assert len(runs) == 1
+        if rebound:
+            assert retirement_threads and threading.get_ident() not in retirement_threads
         current = WikiJobs(jobs.user_id)
+        assert not (await manager.db.get_session_binding(session.id))["archived"]
+        assert manager.get_session(session.id) is session
+        if change.startswith("archive"):
+            assert not session._admission_closed
+            # Preceding authorized recovery is durable, not a control receipt.
+            assert admission_evidence(current)[-1] == before[-1]
+            return
         assert admission_evidence(current) == before
         assert current.get(job["id"])["items"][0]["worker_request"]["phase"] == "unknown"
     finally:

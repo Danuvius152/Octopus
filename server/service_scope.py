@@ -71,11 +71,17 @@ def current_scope(unit: str, *, proc_root: Path = Path("/proc")) -> ServiceScope
 def check_prestart(unit: str, *, proc_root: Path = Path("/proc")) -> ServiceScope:
     scope = current_scope(unit, proc_root=proc_root)
     try:
-        count = int((scope.root / "pids.current").read_text())
         members = [int(pid) for pid in (scope.current / "cgroup.procs").read_text().split()]
+        # pids.current counts threads throughout the unit, including sibling
+        # cgroups. Account for every task using only this process's own TIDs.
+        own = {int(path.name) for path in (proc_root / "self/task").iterdir()}
+        threads = {int(tid) for tid in (scope.current / "cgroup.threads").read_text().split()}
+        count = int((scope.root / "pids.current").read_text())
+        after = {int(path.name) for path in (proc_root / "self/task").iterdir()}
     except (OSError, ValueError) as error:
         raise ScopeError(f"Cannot verify service task membership: {error}") from error
-    if count != 1 or members != [os.getpid()]:
+    if (members != [os.getpid()] or os.getpid() not in threads or threads != own
+            or count != len(threads) or after != own):
         raise ScopeError(f"Service scope still contains other tasks: pids.current={count}; refusing startup")
     return scope
 

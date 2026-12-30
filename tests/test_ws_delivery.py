@@ -632,6 +632,202 @@ async def test_outgoing_account_frame_uses_one_read_and_no_activity_write(runtim
         assert not [s for s in statements if s.startswith("UPDATE")]
 
 
+async def test_resume_dispatch_skips_invalid_and_foreign_ids_without_losing_the_socket(runtime, monkeypatch):
+    from server.agent_manager import AgentManager
+    from server.users import UserManager
+
+    manager, db, bearer = runtime
+    agent = await db.get_system_agent()
+    other = await UserManager(db).create_user(username="other-owner", password="password2")
+    foreign = await AgentManager(db).create_agent(name="other", user_id=other["id"])
+    own = await manager.create_session(agent["id"], "own")
+    theirs = await manager.create_session(foreign["id"], "theirs")
+    await manager.interrupt(own.id)
+    await manager.interrupt(theirs.id)
+    lookups = []
+    get_session = manager.get_session
+
+    def observe_lookup(sid):
+        lookups.append(sid)
+        return get_session(sid)
+
+    monkeypatch.setattr(manager, "get_session", observe_lookup)
+    async with connection(manager, bearer) as (incoming, outgoing, *_):
+        async def send(**data):
+            await incoming.put({"type": "websocket.receive", "text": json.dumps(data)})
+
+        for value in ([own.id], {"id": own.id}, [], {}, True, False, 1, 0, 3.5, None, "", " "):
+            await send(type="resume_dispatch", session_id=value)
+        await send(type="ping", probe_id=1)
+        assert await receipt_frame(outgoing, "pong") == {"type": "pong", "probe_id": 1}
+        assert not lookups
+        assert manager.dispatch_snapshot(own.id)["paused"]
+        assert manager.dispatch_snapshot(theirs.id)["paused"]
+        await send(type="resume_dispatch", session_id=theirs.id)
+        await send(type="resume_dispatch", session_id=own.id)
+        await send(type="ping", probe_id=2)
+        assert await receipt_frame(outgoing, "pong") == {"type": "pong", "probe_id": 2}
+        assert not manager.dispatch_snapshot(own.id)["paused"]
+        assert manager.dispatch_snapshot(theirs.id)["paused"]
+
+
+async def test_probe_preserves_receipt_order_and_business_progress_during_a_blocked_command(runtime, monkeypatch):
+    manager, db, bearer = runtime
+    session = await manager.create_session((await db.get_system_agent())["id"], "Foreground")
+    await manager.interrupt(session.id)
+    writing, processing, resume = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    original = manager.resume_dispatch
+
+    async def hold_resume(sid):
+        processing.set()
+        await resume.wait()
+        return await original(sid)
+
+    monkeypatch.setattr(manager, "resume_dispatch", hold_resume)
+    first, second = ({"type": "schedules_changed", "marker": n} for n in (1, 2))
+    async with connection(manager, bearer) as other:
+        subscriptions = set(manager._broadcast_callbacks)
+        async with connection(manager, bearer, release=writing) as browser:
+            async def send(**data):
+                await browser[0].put({"type": "websocket.receive", "text": json.dumps(data)})
+
+            try:
+                await manager._broadcast(first)
+                await asyncio.wait_for(browser[3].wait(), 1)
+                await send(type="cancel_compact", session_id=session.id, client_command_id="cancel",
+                           request_id="old", generation="retired")
+                await send(type="ping", probe_id=1)
+                await send(type="resume_dispatch", session_id=session.id)
+                await asyncio.wait_for(processing.wait(), 1)
+                await send(type="ping", probe_id=2)
+                await manager._broadcast(second)
+                assert await frame(other[1]) == first
+                assert await frame(other[1]) == second
+                writing.set()
+                assert await frame(browser[1]) == first
+                receipt = await frame(browser[1])
+                assert receipt["type"] == "command_receipt"
+                assert receipt["client_command_id"] == "cancel" and receipt["code"] == "stale_command"
+                assert await frame(browser[1]) == second
+                assert await frame(browser[1]) == {"type": "pong", "probe_id": 1}
+                assert browser[1].empty()
+            finally:
+                resume.set()
+            assert await receipt_frame(browser[1], "pong") == {"type": "pong", "probe_id": 2}
+            assert not manager.dispatch_snapshot(session.id)["paused"]
+        assert set(manager._broadcast_callbacks) == subscriptions
+        await manager._broadcast(first)
+        assert await receipt_frame(other[1], "schedules_changed") == first
+
+
+@pytest.fixture
+def probe_queued(monkeypatch):
+    from server import ws_delivery
+
+    queued = asyncio.Queue()
+    pong = ws_delivery.SocketDelivery.pong
+
+    def observe(self, probe_id):
+        pong(self, probe_id)
+        queued.put_nowait(probe_id)
+
+    monkeypatch.setattr(ws_delivery.SocketDelivery, "pong", observe)
+    return queued
+
+
+@pytest.mark.parametrize("limit", ["frames", "bytes"])
+@pytest.mark.parametrize("probe_first", [False, True])
+async def test_probe_does_not_consume_business_capacity(runtime, monkeypatch, probe_queued, limit, probe_first):
+    from server import ws_delivery
+    from server.browser_messages import encode_browser_event
+
+    manager, _, bearer = runtime
+    first, second = ({"type": "schedules_changed", "marker": n} for n in (1, 2))
+    if limit == "frames":
+        monkeypatch.setattr(ws_delivery, "MAX_PENDING_FRAMES", 2)
+    else:
+        budget = sum(len(encode_browser_event(msg).encode()) for msg in (first, second))
+        monkeypatch.setattr(ws_delivery, "MAX_PENDING_BYTES", budget)
+    release = asyncio.Event()
+    async with connection(manager, bearer, release=release) as (incoming, outgoing, _, entered):
+        await manager._broadcast(first)
+        await asyncio.wait_for(entered.wait(), 1)
+        if not probe_first:
+            await manager._broadcast(second)
+        for probe_id in (1, 2):
+            await incoming.put({"type": "websocket.receive", "text": json.dumps({"type": "ping", "probe_id": probe_id})})
+            assert await asyncio.wait_for(probe_queued.get(), 1) == probe_id
+        if probe_first:
+            await manager._broadcast(second)
+        release.set()
+        assert await frame(outgoing) == first
+        assert await frame(outgoing) == second
+        assert await frame(outgoing) == {"type": "pong", "probe_id": 2}
+        await manager._broadcast(first)
+        assert await frame(outgoing) == first
+
+
+async def test_queued_probe_rechecks_authority_before_send(runtime, monkeypatch, probe_queued):
+    manager, _, _ = runtime
+    users, _, token = await account(runtime, monkeypatch)
+    release = asyncio.Event()
+    async with connection(manager, token, release=release) as (incoming, outgoing, task, entered):
+        await manager._broadcast({"type": "schedules_changed"})
+        await asyncio.wait_for(entered.wait(), 1)
+        await incoming.put({"type": "websocket.receive", "text": '{"type":"ping","probe_id":1}'})
+        assert await asyncio.wait_for(probe_queued.get(), 1) == 1
+        await users.revoke_token(token)
+        release.set()
+        assert await frame(outgoing) == {"type": "schedules_changed"}
+        closed = await asyncio.wait_for(outgoing.get(), 1)
+        assert closed["type"] == "websocket.close" and closed["code"] == 4001
+        await asyncio.wait_for(task, 1)
+        assert outgoing.empty()
+
+
+async def test_quiet_command_reports_progress_until_the_reader_can_answer(runtime, monkeypatch):
+    from server import ws_delivery
+
+    manager, db, bearer = runtime
+    session = await manager.create_session((await db.get_system_agent())["id"], "Quiet command")
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def hold_resume(sid):
+        calls.append(sid)
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(manager, "resume_dispatch", hold_resume)
+    assert ws_delivery.BUSY_INTERVAL_SECONDS == 10
+    monkeypatch.setattr(ws_delivery, "BUSY_INTERVAL_SECONDS", 0.02)
+    async with connection(manager, bearer) as (incoming, outgoing, *_):
+        try:
+            await incoming.put({"type": "websocket.receive", "text": json.dumps({
+                "type": "resume_dispatch", "session_id": session.id,
+            })})
+            await asyncio.wait_for(entered.wait(), 1)
+            await incoming.put({"type": "websocket.receive", "text": '{"type":"ping","probe_id":2}'})
+            for _ in range(3):
+                assert await frame(outgoing) == {"type": "reader_busy"}
+        finally:
+            release.set()
+        assert await receipt_frame(outgoing, "pong") == {"type": "pong", "probe_id": 2}
+        assert calls == [session.id]
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(outgoing.get(), 0.08)
+
+
+async def test_foreground_probe_round_trips_only_its_identity(runtime):
+    manager, _, bearer = runtime
+    async with connection(manager, bearer) as (incoming, outgoing, *_):
+        for probe_id in (True, -1, 0, 1.5, "2", {}, 2**53, 7):
+            await incoming.put({"type": "websocket.receive", "text": json.dumps({
+                "type": "ping", "probe_id": probe_id, "session_id": "ignored",
+            })})
+        assert await frame(outgoing) == {"type": "pong", "probe_id": 7}
+
+
 async def test_incoming_account_activity_is_throttled_independently(runtime, monkeypatch):
     manager, db, _bearer = runtime
     _, _, token = await account(runtime, monkeypatch)

@@ -1386,14 +1386,14 @@ async def test_cold_resume_uses_delegation_follow_up_disposition(acp_installatio
             raise OSError("child admission response was lost")
         return await original_submit(manager, session_id, prompt, **kwargs)
 
-    async def check_admission(manager, rec, child, request_id):
+    async def check_admission(manager, rec, child, request_id, digest, *, conflict):
         if rec.request == "Fixture second round" and not attempts:
             saved, = await db.load_delegation_states()
             assert json.loads(saved["delegation_state"])["work_id"] == rec.work_id
             attempts.append(rec.work_id)
             if unknown:
                 raise ValueError("child admission remains unknown")
-        return await original_observe(manager, rec, child, request_id)
+        return await original_observe(manager, rec, child, request_id, digest, conflict=conflict)
 
     monkeypatch.setattr(SessionManager, "start_message", lose_ack)
     monkeypatch.setattr(DelegationManager, "_observe_child_input", check_admission)

@@ -18,18 +18,21 @@ class ConnectorTokenError(ConnectorError):
         self.code = code
 
 
+def token_failure_kind(status: int, code: str, *, refreshing: bool) -> TokenFailureKind:
+    if status == 429 or status >= 500:
+        return "temporary"
+    if status in {400, 401} and code == "invalid_grant":
+        return "reconnect" if refreshing else "permission"
+    if code in {"invalid_client", "unauthorized_client", "unsupported_grant_type", "invalid_scope"}:
+        return "configuration"
+    if status == 403:
+        return "permission"
+    return "unknown"
+
+
 class ConnectorRefreshError(ConnectorTokenError):
     def __init__(self, status: int, code: str) -> None:
-        if status == 429 or status >= 500:
-            kind: TokenFailureKind = "temporary"
-        elif status in {400, 401} and code == "invalid_grant":
-            kind = "reconnect"
-        elif code in {"invalid_client", "unauthorized_client", "unsupported_grant_type", "invalid_scope"}:
-            kind = "configuration"
-        elif status == 403:
-            kind = "permission"
-        else:
-            kind = "unknown"
+        kind = token_failure_kind(status, code, refreshing=True)
         super().__init__(f"Token refresh HTTP {status} ({code})", kind=kind, code=code)
         self.status = status
 

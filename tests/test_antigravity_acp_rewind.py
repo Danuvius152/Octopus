@@ -163,6 +163,8 @@ async def test_acp_replay_checks_refused_input_before_allowing_recovery(
     ("compact-before-opening", False, "failed"),
     ("probe5c", False, "interrupted"),
     ("probe5c-child", False, "interrupted"),
+    ("probe5c-load-error", False, "interrupted"),
+    ("probe5c-load-eof", False, "interrupted"),
     ("private-error", False, "failed"),
     ("budget", False, "failed"),
     ("byte-budget", False, "failed"),
@@ -176,8 +178,11 @@ async def test_acp_first_history_load_installs_group_before_first_assistant_fram
     if observe_child:
         monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
         case = "probe5c"
+    load_error = case in {"probe5c-load-error", "probe5c-load-eof"}
+    if load_error:
+        (work / ("refuse-load" if case == "probe5c-load-error" else "history-load-eof")).touch()
     (work / "group-install-case").write_text(case)
-    if case == "probe5c":
+    if case.startswith("probe5c"):
         (work / "native-steer-cancelled").touch()
     if case == "later-tail-split":
         (work / "three-install-members").touch()
@@ -194,6 +199,7 @@ async def test_acp_first_history_load_installs_group_before_first_assistant_fram
         assert (await _turn(address, parent, "replaced", "Replaced opening"))[-1]["content"]["status"] == "success"
         child = await _rewind_at_latest_user(client, db, parent)
 
+        boundary = len(_wire(work))
         prompt = "fixture steering group-install" if case == "unmarked" else "fixture steering marked group-install"
         await _send(socket, child, "opening", prompt)
         await _events(socket, lambda event: event.get("session_id") == child and event["type"] == "assistant_delta")
@@ -206,7 +212,7 @@ async def test_acp_first_history_load_installs_group_before_first_assistant_fram
                                and event["type"] == "result" and event.get("terminal"))
         assert frames[-1]["content"]["status"] == outcome
         row, = await db.load_sessions(session_id=child)
-        assert row["fork_needs_replay"] == (outcome == "failed")
+        assert row["fork_needs_replay"] == (outcome == "failed" or load_error)
         if case == "unmarked":
             opening = await db.get_client_submission(child, "opening")
             assert opening["native_inputs"][0]["state"] == "accepted"
@@ -222,8 +228,22 @@ async def test_acp_first_history_load_installs_group_before_first_assistant_fram
             for key in ("opening", "tail"):
                 saved = await db.get_client_submission(child, key)
                 assert saved["payload"]["acp_history_installation"]["state"] == "unknown"
-        if case == "probe5c":
+        if case.startswith("probe5c"):
             assert member["native_inputs"][0]["stop_reason"] == "cancelled"
+            saved, = [row["content"] for row in await db.load_messages(child)
+                      if row["type"] == "result" and row["content"]["request_id"] == frames[-1]["request_id"]]
+            assert saved["status"] == saved["native_status"] == "interrupted"
+            # EOF during installation closes the stream before the result event.
+            assert saved["provider_code"] == (None if case == "probe5c-load-eof" else "native_turn_interrupted")
+            assert not any(saved["recovery"].values())
+            wire = _wire(work)[boundary:]
+            opening_prompt, correction = [frame["prompt"] for frame in wire if "prompt" in frame]
+            assert prompt in opening_prompt and correction == "Install this member"
+            if load_error:
+                assert sum(frame.get("method") == "session/load" for frame in wire) == 1
+                assert saved["code"] == "replay_installation_unknown"
+                opening = await db.get_client_submission(child, "opening")
+                assert opening["payload"]["acp_history_installation"]["state"] == "unknown"
         if observe_child:
             tails = [row["content"] for row in await db.load_messages(child)
                      if row["type"] == "text" and row["content"].startswith("Cancelled tail")]
@@ -1374,6 +1394,8 @@ async def _rewrite_acp_history(db: Database, work: Path, sid: str, storage_type:
     pytest.param(b"\xff", "suffix", "utf-8", "", id="suffix"),
     pytest.param(b"\xff", "prefix", "utf-8", "", id="prefix"),
     pytest.param(b"\xff\xfe", "prefix", "utf-8", "", id="fake-bom"),
+    pytest.param(('"' + "\ufeff[" * 2048).encode(), "prefix", "utf-8", "\ufeff",
+                 id="many-boms-before-declaration"),
     pytest.param(b"\xff", "prefix", "utf-16-le", "\ufeff", id="real-utf16le-bom"),
     pytest.param(b"\xff", "prefix", "utf-16-be", "\ufeff", id="real-utf16be-bom"),
     pytest.param(b"{\x00", "prefix", "utf-16-le", "\ufeff", id="bom-after-partial-object"),
@@ -2648,6 +2670,7 @@ async def test_antigravity_rewind_uses_only_unique_completed_structured_file_eff
         assert summary["agent_touched_paths"] == [str(strong)]
         disclosed = {entry["path"] for entry in summary["file_edits"]}
         assert "relative.txt" in disclosed
+        assert str(work / "human�.txt") in disclosed
         expected = ("strong", "failed", "cancelled", "pending", "reused", "stale", "conflict", "other",
                     "original", "intermediate", "shell", "mislabelled-shell")
         assert {str(work / f"{name}.txt") for name in expected} <= disclosed

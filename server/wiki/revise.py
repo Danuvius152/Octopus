@@ -43,6 +43,8 @@ def revise(curation: Any, body: Any, actor: str, task: Any, *, owner: bool = Fal
             with store.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
                 receipt = operations.record(db, doc_id=document["id"], path=path, before=document["revision"], after=document["revision"], operation="no_change", reason=body.reason, publication=context, store=store)
+                source_confirmations.validate_versions(db, store, {document["id"]: document["text_revision"]})
+                curation.history.require_write()
             from .readback import response
 
             return response(store, {"id": document["id"], "path": path, "revision": document["revision"], "changed": False, "change_id": None, "receipt_id": receipt, "operation": "no_change", **store.index_state()})
@@ -62,6 +64,7 @@ def revise(curation: Any, body: Any, actor: str, task: Any, *, owner: bool = Fal
                     operation=body.operation, reason=body.reason, publication=context,
                     details={"source_confirmation": confirmation}, store=store)
                 source_confirmations.validate(db, store, document, confirmation, versions)
+                curation.history.require_write()
             from .readback import response
 
             return response(store, {"id": document["id"], "path": path, "revision": document["revision"],

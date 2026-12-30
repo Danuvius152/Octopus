@@ -166,8 +166,7 @@ def test_oneshot_argv(tmp_path, monkeypatch):
     assert argv[1] == "-I" and Path(argv[2]).name == "codex_text.py"
     assert "exec" not in argv and "--dangerously-bypass-approvals-and-sandbox" not in argv
     assert kw["cwd"] == str(tmp_path)
-    assert argv[argv.index("--home") + 1] == home
-    assert argv[argv.index("--codex") + 1] == "/fake/bin/codex"
+    assert kw["control_argv"] == ["/fake/bin/codex", "app-server"]
     assert argv[argv.index("--model") + 1] == "gpt-5.5"
     assert argv[-2:] == ["--", "parse this"]
     assert argv[argv.index("--tier") + 1] == "default"
@@ -178,3 +177,87 @@ def test_oneshot_extracts_only_the_completed_text_envelope():
     assert parse_oneshot_stdout(json.dumps({"text": '{"name":"x"}'})) == '{"name":"x"}'
     assert parse_oneshot_stdout("garbage\n{not json") == ""  # nothing extractable
     assert parse_oneshot_stdout('{"type":"item.completed","item":{"type":"agent_message","text":"partial"}}') == ""
+
+
+def test_toml_basic_string_escapes_del():
+    from server.harness.codex import _toml_basic_string
+
+    assert _toml_basic_string("a\x7fb") == '"a\\u007fb"'
+
+
+@pytest.mark.parametrize("frame", [
+    {"id": True, "result": {}}, {"id": 1.0, "result": {}}, {"id": 1, "result": []},
+    {"id": 1, "result": {}, "error": {}}, {"id": 1, "method": "notice", "result": {}},
+    {"method": "notice", "params": []},
+])
+async def test_quota_and_acp_do_not_consume_malformed_envelopes(frame):
+    import asyncio
+    from types import SimpleNamespace
+
+    from server.harness import _agy_acp_codec, quota
+
+    with pytest.raises(_agy_acp_codec.AcpProtocolError):
+        _agy_acp_codec.require_envelope({"jsonrpc": "2.0", **frame})
+
+    class Sink:
+        def write(self, data):
+            writes.append(json.loads(data))
+
+        async def drain(self):
+            pass
+
+    writes = []
+    reader = asyncio.StreamReader()
+    for response in [frame, {"id": 1, "result": {}}]:
+        reader.feed_data(json.dumps(response).encode() + b"\n")
+    reader.feed_eof()
+    with pytest.raises(ValueError):
+        await quota.codex_read(SimpleNamespace(stdin=Sink(), stdout=reader), None)
+    assert [request["method"] for request in writes] == ["initialize"]
+
+
+@pytest.mark.asyncio
+async def test_codex_rpc_receive_handles_unhashable_id_and_non_dict_error():
+    from server.harness.codex_rpc import (
+        NativeProtocolError,
+        NativeRpcError,
+        RpcConnection,
+    )
+
+    conn = RpcConnection()
+    req = conn.request("test/method", {})
+    with req:
+        conn.receive({"id": ["unhashable"], "result": {}}, format_error=lambda err: err)
+        conn.receive({"id": req.identifier, "error": "boom"}, format_error=lambda err: err)
+        with pytest.raises(NativeProtocolError, match="Malformed native RPC error"):
+            await req.response
+    assert NativeRpcError("bad", diagnostic={}).provider_error == {"message": None}  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad", [{"result": []}, {"error": {"code": -32602}, "result": {}}, {"result": {}, "params": {}}])
+async def test_invalid_response_only_fails_its_own_waiter(bad):
+    from server.harness.codex_rpc import NativeProtocolError, RpcConnection
+
+    connection = RpcConnection()
+    with connection.request("one", {}) as first, connection.request("two", {}) as second:
+        connection.receive({"id": first.identifier, **bad}, format_error=dict)
+        with pytest.raises(NativeProtocolError, match="Malformed"):
+            await first.response
+        assert not second.response.done()
+        connection.receive({"id": second.identifier, "result": {"ok": True}}, format_error=dict)
+        assert await second.response == {"ok": True}
+
+
+def test_native_wire_escapes_only_invalid_utf8_and_counts_emitted_bytes(monkeypatch):
+    from server.harness import _agy_acp_codec, codex_rpc
+
+    params = {"text": "中🙂\ud800尾"}
+    for module, limit, encode in (
+        (codex_rpc, "FRAME_LIMIT_BYTES", lambda: codex_rpc.encode_frame("id", "turn/start", params)),
+        (_agy_acp_codec, "FRAME_LIMIT", lambda: _agy_acp_codec.encode_frame(method="session/prompt", params=params)),
+    ):
+        wire = encode()
+        assert b"\\ud800" in wire and "中🙂".encode() in wire and json.loads(wire)["params"] == params
+        monkeypatch.setattr(module, limit, len(wire) - 1)
+        with pytest.raises(ValueError, match="limit"):
+            encode()

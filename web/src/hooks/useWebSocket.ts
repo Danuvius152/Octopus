@@ -19,12 +19,16 @@ import { connectorInstallations } from "../lib/connectorInstallations";
 import { applications, type ListEventSource } from "../lib/applicationList";
 import { refreshWikiJobs } from "../lib/wikiJobs";
 import type { WikiMessageMode } from "../lib/wikiComposer";
-import { hasTranscriptBaseline, isHiddenPosition, onSessionForgotten, useSessionStore } from "../stores/sessionStore";
+import { hasTranscriptBaseline, invalidateBrowserLogin, isHiddenPosition, onSessionForgotten, useSessionStore } from "../stores/sessionStore";
 import { readAttemptIdentity, sameAttempt } from "../lib/toolIdentity";
 import type { DispatchState } from "../lib/sessionDispatch";
 
 const WS_PROTOCOL = window.location.protocol === "https:" ? "wss:" : "ws:";
 const WS_URL = `${WS_PROTOCOL}//${window.location.host}/ws`;
+// The route processes commands serially and the writer preserves receipt
+// order. A queued pong alone cannot distinguish a busy socket from a dead one.
+const RESUME_SILENCE_MS = 30_000;
+const RESUME_PROBE_LIMIT_MS = 120_000;
 
 // Access store actions directly (stable references, no re-renders)
 const getState = () => useSessionStore.getState();
@@ -135,7 +139,8 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
       // An archive successor reads its first window before selection.
       if (!hasTranscriptBaseline(state, sessionId) && (state.messageWindows[sessionId] ||
           state.activeSessionId !== sessionId && !sessionList.isOpeningTranscript(sessionId))) return;
-      addMessageRaw(sessionId, { role: data.role, type: data.record_type, seq: data.seq, body_state: "inline" });
+      addMessageRaw(sessionId, { role: data.role, type: data.record_type, seq: data.seq, body_state: "inline",
+        runtime_metadata: data.runtime_metadata });
       break;
     }
     case "browser_unavailable":
@@ -143,9 +148,11 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
         content: data.message, root_text: data.root_text,
         body_state: data.detail_ref ? "preview" : undefined, detail_ref: data.detail_ref });
       break;
+    case "pong":
+    case "reader_busy":
     case "submission":
     case "command_receipt":
-      // Pending command ownership belongs to this hook's captured socket.
+      // Only the captured socket can settle a probe or a pending operation.
       break;
     case "attempt_started": {
       const state = getState();
@@ -565,16 +572,82 @@ export function useWebSocket() {
     const pendingSubmissions = submissions.current;
     const pendingControls = controls.current;
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    let probeTimer: ReturnType<typeof setTimeout> | undefined;
+    let probeId = 0;
+    let lastInboundAt = 0;
+
+    function currentAccount() {
+      return getState().accountGeneration === accountGeneration && getState().token === token;
+    }
+
+    function cancelProbe() {
+      clearTimeout(probeTimer);
+      probeTimer = undefined;
+    }
+
+    function disconnect(ws: WebSocket) {
+      cancelProbe();
+      wsRef.current = null;
+      const source = { socket: ws, accountGeneration };
+      applications.disconnect(source);
+      schedules.disconnect(source);
+      sessionList.disconnect(source);
+      for (const pending of pendingSubmissions.values()) {
+        pending.finish({ accepted: false, state: "unknown", message: "Admission was not confirmed. Retry confirmation with the same submission identity." });
+      }
+      pendingSubmissions.clear();
+      for (const pending of pendingControls.values()) {
+        pending.finish({ accepted: false, state: "unknown", message: "Command delivery is unknown after disconnect. Refresh the conversation before trying again." });
+      }
+      pendingControls.clear();
+      if (currentAccount()) getState().setConnected(false);
+    }
 
     function retry() {
       if (reconnectTimer === undefined) return;
       clearTimeout(reconnectTimer);
       reconnectTimer = undefined;
-      if (getState().accountGeneration === accountGeneration && getState().token === token) connect();
+      if (currentAccount()) connect();
     }
 
     function resume() {
-      if (document.visibilityState === "visible") retry();
+      if (document.visibilityState !== "visible") return cancelProbe();
+      if (!currentAccount() || probeTimer !== undefined) return;
+      const ws = wsRef.current;
+      if (!ws) return retry();
+      const id = ++probeId;
+      const replace = () => {
+        if (wsRef.current !== ws || !currentAccount() || id !== probeId) return;
+        if (document.visibilityState !== "visible") return cancelProbe();
+        // The closing handshake can itself stall on a half-open connection.
+        disconnect(ws);
+        ws.close();
+        connect();
+      };
+      // Inbound traffic rules out silence but cannot confirm the round trip.
+      // Bound this observation so a later foreground event can try again.
+      lastInboundAt = performance.now();
+      const deadline = lastInboundAt + RESUME_PROBE_LIMIT_MS;
+      const checkProbe = () => {
+        const now = performance.now();
+        const silenceDeadline = lastInboundAt + RESUME_SILENCE_MS;
+        if (now >= silenceDeadline) return replace();
+        if (now >= deadline) {
+          cancelProbe();
+          console.info("WebSocket round trip unconfirmed after foreground probe");
+          return;
+        }
+        probeTimer = setTimeout(checkProbe, Math.min(silenceDeadline, deadline) - now);
+      };
+      probeTimer = setTimeout(checkProbe, RESUME_SILENCE_MS);
+      // A pending handshake can confirm liveness with its own open event.
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: "ping", probe_id: id }));
+        } catch {
+          replace();
+        }
+      }
     }
 
     function connect() {
@@ -585,7 +658,8 @@ export function useWebSocket() {
       wsRef.current = ws;
 
       ws.onopen = () => {
-        if (wsRef.current !== ws || getState().accountGeneration !== accountGeneration || getState().token !== token) return;
+        if (wsRef.current !== ws || !currentAccount()) return;
+        cancelProbe();
         getState().setConnected(true);
         applications.connect({ socket: ws, accountGeneration });
         schedules.connect({ socket: ws, accountGeneration });
@@ -605,23 +679,12 @@ export function useWebSocket() {
       };
 
       ws.onclose = (event) => {
-        if (wsRef.current !== ws || getState().accountGeneration !== accountGeneration || getState().token !== token) return;
-        applications.disconnect({ socket: ws, accountGeneration });
-        schedules.disconnect({ socket: ws, accountGeneration });
-        sessionList.disconnect({ socket: ws, accountGeneration });
-        for (const pending of submissions.current.values()) {
-          pending.finish({ accepted: false, state: "unknown", message: "Admission was not confirmed. Retry confirmation with the same submission identity." });
-        }
-        submissions.current.clear();
-        for (const pending of controls.current.values()) {
-          pending.finish({ accepted: false, state: "unknown", message: "Command delivery is unknown after disconnect. Refresh the conversation before trying again." });
-        }
-        controls.current.clear();
-        getState().setConnected(false);
+        if (wsRef.current !== ws || !currentAccount()) return;
+        disconnect(ws);
         // A revoked or disabled account must authenticate again; reconnecting
         // with the same rejected bearer cannot recover this connection.
         if (event.code === 4001) {
-          getState().setToken("");
+          void invalidateBrowserLogin();
           return;
         }
         reconnectTimer = setTimeout(retry, 3000);
@@ -632,11 +695,17 @@ export function useWebSocket() {
       };
 
       ws.onmessage = (e) => {
-        if (wsRef.current !== ws || getState().accountGeneration !== accountGeneration || getState().token !== token) return;
+        if (wsRef.current !== ws || !currentAccount()) return;
         try {
           const value: unknown = JSON.parse(e.data);
           const data = readWsEvent(value);
           if (!data) return;
+          if (data.type === "pong") {
+            if (data.probe_id === probeId) cancelProbe();
+            return;
+          }
+          if (probeTimer !== undefined) lastInboundAt = performance.now();
+          if (data.type === "reader_busy") return;
           if (data.type === "submission") {
             const pending = submissions.current.get(data.client_request_id);
             if (pending && pending.sessionId === data.session_id) {
@@ -671,19 +740,11 @@ export function useWebSocket() {
       document.removeEventListener("visibilitychange", resume);
       window.removeEventListener("online", resume);
       clearTimeout(reconnectTimer);
-      for (const pending of pendingSubmissions.values()) {
-        pending.finish({ accepted: false, state: "unknown", message: "Admission was not confirmed. Retry confirmation with the same submission identity." });
+      const ws = wsRef.current;
+      if (ws) {
+        disconnect(ws);
+        ws.close();
       }
-      pendingSubmissions.clear();
-      for (const pending of pendingControls.values()) {
-        pending.finish({ accepted: false, state: "unknown", message: "Command delivery was not confirmed. Refresh the conversation before trying again." });
-      }
-      pendingControls.clear();
-      if (wsRef.current) applications.disconnect({ socket: wsRef.current, accountGeneration });
-      if (wsRef.current) schedules.disconnect({ socket: wsRef.current, accountGeneration });
-      if (wsRef.current) sessionList.disconnect({ socket: wsRef.current, accountGeneration });
-      wsRef.current?.close();
-      wsRef.current = null;
     };
   }, [token, accountGeneration]);
 

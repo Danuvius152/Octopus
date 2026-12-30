@@ -45,7 +45,7 @@ def _group(jobs, delivery):
             raise WikiError("Wiki registration changed before result return", 409)
         if any((task.user_id, task.session_id, task.request_id) ==
                (jobs.user_id, delivery["target"], delivery["request_id"])
-               for task in tuple(tasks.active.values())):
+               for task in tasks.running()):
             return None
         current = db.execute("SELECT j.status,v.attempt,v.dispatch_generation=s.dispatch_generation AS current_dispatch "
                              "FROM jobs j JOIN wiki_job_state v ON v.job_id=j.id "

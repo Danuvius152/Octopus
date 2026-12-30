@@ -1,8 +1,8 @@
 """Operation-specific intent fields are checked before any recovery effect."""
 
 import json
+import os
 import uuid
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -119,7 +119,7 @@ def test_unconfirmed_legacy_app_effect_is_not_attributed(history, reason):
 def substitute_once(monkeypatch, target, other):
     """Return a foreign open handle while putting the original back at its path."""
     parked = other.with_name("parked")
-    original_open = Path.open
+    original_open = os.open
 
     def substitute_handle(path, *args, **kwargs):
         if path != target or not other.exists():
@@ -131,7 +131,7 @@ def substitute_once(monkeypatch, target, other):
         finally:
             parked.replace(target)
 
-    monkeypatch.setattr(Path, "open", substitute_handle)
+    monkeypatch.setattr(os, "open", substitute_handle)
 
 
 @pytest.mark.parametrize("name", ["file", "info.json"])

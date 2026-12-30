@@ -32,7 +32,7 @@ _HTTP_METHODS = {"get", "post", "put", "patch", "delete", "websocket"}
 # strings in some routers and as objects in others, so both spellings appear.
 SCOPE_MARKERS = (
     "ScopeUser",
-    "AccountId",
+    "HeaderAccountId",
     "scope_user_id",
     "CurrentUser",
     "current_user",
@@ -283,7 +283,7 @@ def _endpoints_declaring_a_scope():
             declares = any(
                 a.arg == "user_id"
                 and a.annotation is not None
-                and ast.unparse(a.annotation) in {"ScopeUser", "AccountId"}
+                and ast.unparse(a.annotation) in {"ScopeUser", "HeaderAccountId"}
                 for a in args
             )
             if declares:

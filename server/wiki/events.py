@@ -114,6 +114,7 @@ class VaultEvents:
         self._moves: dict[int, tuple[FileEvent, float]] = {}
         self._changes = FileChanges()
         self.queued = FileChanges()
+        self.applying = FileChanges()
         self._references = 0
         self._closed = False
         self._release_error: BaseException | None = None
@@ -215,6 +216,7 @@ class VaultEvents:
             self.drop_watches(moving.difference(watches))
             self._moves.clear()
             self.queued = FileChanges()
+            self.applying = FileChanges()
             self._changes = FileChanges()
 
     def check_recovery_tail(self, pending: list["PendingBatch"]) -> None:
@@ -225,10 +227,27 @@ class VaultEvents:
                            for row, _ in pending)):
                 raise WikiError("Filesystem recovery observation changed; replan required", 409)
 
-    def reconcile_applied(self) -> None:
-        if self.journal is not None and self.journal.applied(self.queued.receipts):
-            self.journal.acknowledge(self.queued.receipts)
+    def take_batch(self, changes: FileChanges) -> FileChanges:
+        """The exclusive vault writer owns this prefix until commit and ack.
+
+        On retry, distinguish a lost ack from rollback before appending newer
+        events. Even changes to the same path must survive a successful ack.
+        """
+        with self._lock:
+            self.queued.merge(changes)
+            if self.journal is not None and self.journal.applied(self.applying.receipts):
+                self.acknowledge_batch()
+            self.applying.merge(self.queued)
             self.queued = FileChanges()
+            if changes.pending_moves:
+                raise WikiError("A filesystem move awaits its matching notification", 503)
+            return self.applying
+
+    def acknowledge_batch(self) -> None:
+        with self._lock:
+            if self.journal is not None:
+                self.journal.acknowledge(self.applying.receipts)
+            self.applying = FileChanges()
 
     def persist(self, records: list[dict[str, Any]], *, armed: bool = False) -> None:
         if self.journal is not None:
@@ -369,6 +388,9 @@ class VaultEvents:
                 or self.queued.paths
                 or self.queued.lifecycle
                 or self.queued.receipts
+                or self.applying.paths
+                or self.applying.lifecycle
+                or self.applying.receipts
             ):
                 return True
             try:
@@ -447,6 +469,7 @@ class VaultEvents:
             self._moves.clear()
             self._changes = FileChanges()
             self.queued = FileChanges()
+            self.applying = FileChanges()
             if self._owner is not None:
                 self._owner.close()
                 self._owner = None

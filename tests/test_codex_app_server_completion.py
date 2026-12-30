@@ -10,6 +10,7 @@ import pytest
 
 from server.config import settings
 from server.database import Database
+from server.db.base import DatabaseBusy
 from server.mcp_identity import McpScope, scope_is_live
 from server.routers.sessions import get_session
 from server.service_health import ServiceHealth
@@ -228,7 +229,7 @@ async def test_collection_problem_preserves_original_native_cause(native_runtime
 
 @pytest.mark.parametrize("tail", [False, True])
 async def test_summary_requires_its_own_saved_final_after_the_bounded_tail(native_runtime, tmp_path, tail):
-    manager, database, session, _, _, _ = native_runtime
+    manager, database, session, _, starts, _ = native_runtime
     receipt = await start_output(native_runtime)
     final = item(ROOT, "turn-1", "new", "New final")
     end = terminal()
@@ -244,6 +245,7 @@ async def test_summary_requires_its_own_saved_final_after_the_bounded_tail(nativ
     assert saved.fragments == (("Old final", "New final") if tail else ())
     assert saved.missing == ("answer_reference_missing" if not tail else None)
     assert bool(saved.outcome.recording_issues.get("native_final_missing")) == (not tail)
+    assert len(starts) == 1 and not any(saved.outcome.recovery.values())
 
 
 @pytest.mark.parametrize("observation,required", [
@@ -632,13 +634,13 @@ async def test_late_root_terminal_cannot_erase_idle_expiry_while_owner_storage_w
     from server.harness import run as run_module
     from server.sessions import owner_runtime, runtime_types
 
-    manager, database, session, _, _, events = native_runtime
+    manager, database, session, mode, starts, events = native_runtime
     offset = 0.0
     clock = SimpleNamespace(monotonic=lambda: time.monotonic() + offset, time=time.time)
     for module in (codex_app_server, run_module, owner_runtime, runtime_types):
         monkeypatch.setattr(module, "time", clock)
     monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 10)
-    monkeypatch.setattr(settings, "turn_idle_max_retries", 0)
+    monkeypatch.setattr(settings, "turn_idle_max_retries", 2)
     entered, release = asyncio.Event(), asyncio.Event()
     append = database.append_message
 
@@ -650,6 +652,7 @@ async def test_late_root_terminal_cannot_erase_idle_expiry_while_owner_storage_w
 
     monkeypatch.setattr(database, "append_message", hold_progress)
     receipt = await start_output(native_runtime)
+    mode[0] = "normal"
     progress = item(ROOT, "turn-1", "progress", "Progress")
     progress["params"]["item"]["phase"] = "commentary"
     try:
@@ -666,11 +669,15 @@ async def test_late_root_terminal_cannot_erase_idle_expiry_while_owner_storage_w
         release.set()
     await wait_dispatch_idle(manager, session.id)
     result = await database.read_session_result(session.id, receipt["request_id"])
+    submission = await database.get_submission_for_request(session.id, receipt["request_id"])
+    assert len(starts) == 1
+    assert [entry["state"] for entry in submission["native_inputs"]] == ["accepted"]
+    assert result.outcome.native_status == native_status
+    assert not any(result.outcome.recovery.values())
     assert result.outcome.status == "failed" and result.outcome.code == "turn_timeout"
     assert result.outcome.watchdog.native_cancel_observed is False
     assert result.outcome.watchdog.cancel_requested is False
     if native_status == "interrupted":
-        assert result.outcome.native_status == "interrupted"
         live = next(event["content"] for event in events if event.get("terminal") and event["request_id"] == receipt["request_id"])
         assert live["message"] == result.outcome.message
         assert "Any output saved from this attempt remains in the transcript." in live["message"]
@@ -790,6 +797,78 @@ async def test_overall_deadline_prevents_spawn_after_slow_authority_check(native
     await asyncio.wait_for(update, 2)
     completion = await asyncio.wait_for(receipt.wait(), 3)
     assert completion.outcome.code == "turn_timeout" and spawned == []
+
+
+@pytest.mark.parametrize("stop", [False, True])
+async def test_busy_input_history_does_not_end_the_original_turn(native_runtime, tmp_path, monkeypatch, stop):
+    manager, database, session, mode, starts, _ = native_runtime
+    read = database.session_input_history
+    attempts = []
+    available = asyncio.Event()
+    refreshed = asyncio.Event()
+
+    async def busy_until_released(sid, request_id, *, check_replay=True):
+        if not check_replay:
+            attempts.append((request_id, time.monotonic()))
+            if not available.is_set():
+                raise DatabaseBusy("projection read could not acquire the connection")
+            refreshed.set()
+        return await read(sid, request_id, check_replay=check_replay)
+
+    monkeypatch.setattr(database, "session_input_history", busy_until_released)
+    try:
+        receipt = await start_output(native_runtime)
+        await until(lambda: len(attempts) >= 2)
+        assert attempts[1][1] - attempts[0][1] >= .03
+        assert not manager.session_owner_failed(session.id)
+        if stop:
+            await manager.interrupt(session.id)
+            await wait_dispatch_idle(manager, session.id)
+        else:
+            inject(tmp_path, item(ROOT, "turn-1", "answer", "Still working"), terminal())
+    finally:
+        available.set()
+    if not stop:
+        await asyncio.wait_for(refreshed.wait(), 2)
+        await wait_dispatch_idle(manager, session.id)
+    result = await database.read_session_result(session.id, receipt["request_id"])
+    assert result.outcome.status == ("interrupted" if stop else "success")
+    assert len(starts) == 1
+    mode[0] = "normal"
+    follow = await manager.start_message(session.id, "Next input")
+    assert (await asyncio.wait_for(follow.wait(), 4)).outcome.status == "success"
+    assert session.claude_session_id == ROOT
+    assert session.claude_session_id == (await read(session.id, follow.request_id))[0]
+
+
+async def test_stop_discards_old_history_before_the_next_input(native_runtime, monkeypatch):
+    manager, database, session, mode, starts, _ = native_runtime
+    read = database.session_input_history
+    captured, release = asyncio.Event(), asyncio.Event()
+    observed = []
+
+    async def stale_snapshot(sid, request_id, *, check_replay=True):
+        observed.append(session.claude_session_id)
+        if not check_replay and not captured.is_set():
+            captured.set()
+            await release.wait()
+            return "obsolete", True, None
+        return await read(sid, request_id, check_replay=check_replay)
+
+    monkeypatch.setattr(database, "session_input_history", stale_snapshot)
+    try:
+        receipt = await start_output(native_runtime)
+        await asyncio.wait_for(captured.wait(), 2)
+        await manager.interrupt(session.id)
+        mode[0] = "normal"
+        follow = await manager.start_message(session.id, "Next input")
+        assert follow.accepted and len(starts) == 1
+    finally:
+        release.set()
+    assert (await asyncio.wait_for(follow.wait(), 4)).outcome.status == "success"
+    assert (await database.read_session_result(session.id, receipt["request_id"])).outcome.status == "interrupted"
+    assert "obsolete" not in observed
+    assert session.claude_session_id == ROOT and not session.fork_needs_replay
 
 
 @pytest.mark.parametrize("detector", ["owner", "harness"])
@@ -977,3 +1056,24 @@ async def test_provider_failure_remains_readable_across_business_outcome_selecti
     assert result.fragments == ("Saved final partial",)
     assert diagnostic.runtime_metadata.attempt_id == result.attempt_id
     assert len(starts) == 1
+
+
+@pytest.mark.parametrize("declared", ["\ud800", "\udfff", "�"])
+async def test_summary_compares_wire_text_before_checking_saved_projection(native_runtime, tmp_path, declared):
+    manager, database, session, _, _, _ = native_runtime
+    receipt = await start_output(native_runtime)
+    final = item(ROOT, "turn-1", "final\udfff", "text\ud800")
+    end = terminal()
+    end["params"]["turn"].update(itemsView="summary", items=[
+        {**final["params"]["item"], "text": "text" + declared, "completedAtMs": 100}])
+    inject(tmp_path, end, final)
+    await wait_dispatch_idle(manager, session.id)
+    saved = await database.read_session_result(session.id, receipt["request_id"])
+    if declared == "\ud800":
+        assert saved.outcome.status == "success" and saved.fragments == ("text�",)
+        detail = await get_session(manager, session.id, user_id=session.user_id, view="browser")
+        row, = [m for m in detail.messages if m.content == "text�"]
+        identifier = row.runtime_metadata.record.source.item_id
+        assert identifier and identifier.encode() and row.tool_input["native_item"]["id"] == identifier
+    else:
+        assert saved.outcome.status == "failed" and saved.outcome.recording_issues.get("native_final_missing")

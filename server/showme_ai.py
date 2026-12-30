@@ -18,6 +18,8 @@ from .models import (
     InvalidFilePosition,
 )
 from .native_output import recorded_context_file_paths
+from .session_operations import is_utf8_text
+from .unicode_text import display_text
 
 logger = logging.getLogger(__name__)
 
@@ -171,9 +173,6 @@ def _format_messages(messages: list[dict[str, Any]], limit: int = 12) -> str:
         elif typ in {"tool_use", "tool_progress", "tool_result", "tool_patch"}:
             tool = msg.get("tool_name") or ""
             paths = recorded_context_file_paths(msg)
-            tool_input = msg.get("tool_input")
-            if not paths and typ == "tool_use" and isinstance(tool_input, dict):
-                paths = [path for key in ("path", "file_path") if isinstance(path := tool_input.get(key), str) and path]
             lines.extend(f"Assistant used {tool} with path={path!r}" for path in dict.fromkeys(paths))
     return "\n".join(lines)
 
@@ -232,6 +231,7 @@ async def resolve_showme_reference(
         reasoning_effort=reasoning_effort,
         service_tier=service_tier,
         accepted_isolations=PARSER_TEXT,
+        output_mode="verbatim",
     )
     out = await (runner or harness.run_oneshot)(ctx)
 
@@ -239,13 +239,13 @@ async def resolve_showme_reference(
     if obj is not None:
         path = obj.get("path")
         message = obj.get("message")
-        if isinstance(path, str) and path.strip():
+        if isinstance(path, str) and path.strip() and is_utf8_text(path):
             return ShowMeResolution(path=path)
         if isinstance(message, str) and message.strip():
-            return ShowMeResolution(path=None, message=message.strip())
+            return ShowMeResolution(path=None, message=display_text(message.strip()))
 
     # The model can reply with a bare path instead of the requested JSON.
-    bare = _bare_path_fallback(out)
+    bare = _bare_path_fallback(out) if obj is None else None
     if bare is not None:
         return ShowMeResolution(path=bare)
 
@@ -253,7 +253,7 @@ async def resolve_showme_reference(
         "showme: couldn't parse model output (text=%r, len=%d): %r",
         text,
         len(out or ""),
-        (out or "")[:400],
+        display_text((out or "")[:400]),
     )
     return ShowMeResolution(
         path=None,

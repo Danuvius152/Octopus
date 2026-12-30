@@ -1,5 +1,9 @@
 """Function-scoped authenticated Wiki HTTP runtime; no case-module dependencies."""
 
+import asyncio
+import sqlite3
+import threading
+
 import pytest
 from httpx import ASGITransport, AsyncClient
 
@@ -54,3 +58,36 @@ async def configure(client, vault):
     )
     assert response.status_code == 200, response.text
     return response.json()
+
+
+def hold_wiki_sql(monkeypatch, predicate, *, committed=False):
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    connect = sqlite3.connect
+
+    def hold():
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5), "Original Wiki transaction was not released"
+
+    class HeldConnection(sqlite3.Connection):
+        effect_seen = False
+
+        def execute(self, statement, *args, **kwargs):
+            cursor = super().execute(statement, *args, **kwargs)
+            if predicate(statement):
+                self.effect_seen = True
+                if not committed:
+                    hold()
+            return cursor
+
+        def commit(self):
+            result = super().commit()
+            if committed and self.effect_seen:
+                hold()
+            return result
+
+    def connection(*args, **kwargs):
+        return connect(*args, **(kwargs | {"factory": HeldConnection}))
+
+    monkeypatch.setattr(sqlite3, "connect", connection)
+    return entered, release

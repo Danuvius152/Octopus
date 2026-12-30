@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from .db.base import DatabaseBusy
+from .db.forks import RewindBinding
 from .fork_git import (
     GitResult,
     GitRetirementCancelled,
@@ -42,6 +43,8 @@ from .fork_git import run_git as _git
 from .knowledge import decode_context
 from .models import MessageContent, MessageRole
 from .native_output import (
+    CLAUDE_EDIT_TOOLS,
+    claude_edit_path_key,
     recorded_file_change_paths,
     recorded_paired_file_paths,
     recorded_tool_effect_reader,
@@ -68,11 +71,12 @@ logger = logging.getLogger(__name__)
 type GitCall = Callable[..., Awaitable[GitResult]]
 
 def consumed_fork_metadata(metadata: str | None) -> str | None:
-    """Installation retires composer hints, preserving copied-directory identity."""
+    """Installation retires composer hints, preserving directory and App roles."""
     if not metadata:
         return None
     meta = json.loads(metadata)
-    durable = {key: meta[key] for key in ("full_copy", "duplicated_from", "acp_history_unverified") if key in meta}
+    durable = {key: meta[key] for key in ("full_copy", "duplicated_from", "acp_history_unverified")
+               if key in meta}
     return json.dumps(durable) if durable else None
 
 
@@ -88,7 +92,7 @@ def recorded_handoff_evidence(
     unpaired = []
     for index, row in enumerate(rows):
         if row["type"] == "tool_result":
-            files.extend((absolute, row["seq"]) for path in recorded_file_change_paths(row, successful_only=True)
+            files.extend((absolute, row["seq"]) for path in recorded_file_change_paths(row, purpose="evidence")
                          if (absolute := _absolute_file_effect_path(path)) is not None)
         if not is_tool_opening(row["type"], row["content"]):
             continue
@@ -112,10 +116,10 @@ def recorded_handoff_evidence(
 
 
 def _paired_file_write_paths(backend: str | None, opening: dict[str, Any], result: dict[str, Any]) -> set[str | None]:
-    if backend in (None, "claude-code") and opening["tool_name"] in ("Edit", "Write", "NotebookEdit", "MultiEdit"):
+    if backend in (None, "claude-code") and opening["tool_name"] in CLAUDE_EDIT_TOOLS:
         fields = opening["tool_input"] or {}
-        if isinstance(fields, dict) and not result.get("is_error"):
-            if path := _absolute_file_effect_path(fields.get("file_path") or fields.get("notebook_path") or fields.get("path")):
+        if isinstance(fields, dict) and not fields.get("_octopus_lossy_path") and not result.get("is_error"):
+            if path := _absolute_file_effect_path(fields.get(claude_edit_path_key(fields))):
                 return {path}
     return recorded_paired_file_paths(backend, opening, result)
 
@@ -231,7 +235,7 @@ async def _index_observable(top: str, git: GitCall) -> bool:
 
 async def capture_git_anchor(
     working_dir: str, *, db: Database | None = None, session_id: str | None = None,
-    fork_metadata: str | None = None,
+    rewind_binding: RewindBinding | None = None,
     authorize_worktree: GitWorktreeAuthorizer | None = None,
 ) -> tuple[str | None, bool | None, str | None]:
     """One matching status observation owns clean and historical ignored paths.
@@ -249,7 +253,7 @@ async def capture_git_anchor(
     if authorize_worktree is None:
         try:
             worktree = worktree_for(working_dir)
-            require_rewind_worktree(working_dir, fork_metadata, worktree=worktree)
+            require_rewind_worktree(working_dir, rewind_binding, worktree=worktree)
         except WorktreeChanged:
             return (None, None, None)
     else:
@@ -409,12 +413,12 @@ async def classify_side_effects(db, parent_id: str, from_seq: int, *, backend: s
                 if None not in verified:
                     touched_paths.update(path for path in verified if path is not None)
             continue
-        native_paths = recorded_file_change_paths(m)
+        native_paths = recorded_file_change_paths(m, purpose="disclosure")
         if native_paths:
             seq = rows[starts.get(index, index)]["seq"]
             for native_path in native_paths:
                 file_turns.setdefault(native_path, set()).add(seq)
-            for raw_path in recorded_file_change_paths(m, successful_only=True):
+            for raw_path in recorded_file_change_paths(m, purpose="evidence"):
                 if (absolute := _absolute_file_effect_path(raw_path)) is not None:
                     touched_paths.add(absolute)
             continue
@@ -430,9 +434,9 @@ async def classify_side_effects(db, parent_id: str, from_seq: int, *, backend: s
                     file_turns.setdefault(guessed_path, set()).add(seq)
             elif name and call_id not in calls_with_progress:
                 other_counts[name] = other_counts.get(name, 0) + 1
-        elif name in ("Edit", "Write", "NotebookEdit", "MultiEdit"):
-            path = ti.get("file_path") or ti.get("notebook_path") or ti.get("path")
-            if path:
+        elif name in CLAUDE_EDIT_TOOLS:
+            path = ti.get(claude_edit_path_key(ti)) if isinstance(ti, dict) else None
+            if isinstance(path, str) and path:
                 file_turns.setdefault(path, set()).add(seq)
                 result = paired_result(index)
                 if result is not None:

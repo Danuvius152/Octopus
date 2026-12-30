@@ -1,4 +1,4 @@
-"""A private CLI settings input owned by one subprocess invocation."""
+"""Private CLI settings inputs owned by one subprocess invocation."""
 
 from __future__ import annotations
 
@@ -27,8 +27,8 @@ class PrivateLaunchSettings(Protocol):
 
 @dataclass
 class PrivateSettings:
-    argument_index: int
-    values: dict[str, Any] = field(repr=False)
+    # Keep exact positions. Arbitrary user arguments can equal flags or placeholders.
+    files: dict[int, dict[str, Any]] = field(repr=False)
     _directory: Path | None = field(default=None, init=False, repr=False)
 
     async def prepare(self, *, deadline: float | None,
@@ -43,13 +43,14 @@ class PrivateSettings:
                     executable: PreparedExecutable | None = None) -> list[str]:
         """Called only after spawn authorization; rendering remains pure."""
         directory = self._directory = Path(tempfile.mkdtemp(prefix="octopus-cli-settings-"))
-        path = directory / "settings.json"
         try:
-            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                json.dump(self.values, stream)
             result = list(argv)
-            result[self.argument_index] = str(path)
+            for number, (index, values) in enumerate(self.files.items()):
+                path = directory / f"settings-{number}.json"
+                descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                    json.dump(values, stream)
+                result[index] = str(path)
             return result
         except BaseException:
             self.close()

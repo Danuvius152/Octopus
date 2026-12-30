@@ -23,7 +23,7 @@ from urllib.parse import quote, unquote_to_bytes, urlencode
 
 import anyio
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import (
     Response,
     StreamingResponse,
@@ -48,8 +48,8 @@ from ..applications import (
     is_app_scope_token,
     resolve_static_path,
 )
-from ..auth import verify_token
-from ..deps import AccountId, SessionMgr
+from ..deps import APP_TOKEN_COOKIE as APP_TOKEN_COOKIE
+from ..deps import HeaderAccountId, SessionMgr
 from ..models import (
     AppAgentInfo,
     AppAgentReply,
@@ -69,9 +69,6 @@ from .file_response import CheckedFileResponse
 router = APIRouter(prefix="/api/applications", tags=["applications"])
 static_router = APIRouter(tags=["applications"])
 
-# The cookie the SPA sets before mounting an application's iframe. Scoped to
-# /apps so it never rides along with API or SPA requests.
-APP_TOKEN_COOKIE = "octopus_app_token"
 APP_AGENT_CHAT_PATH = "/apps/{app_id}/agent/chat"
 APP_BACKEND_PROXY_PATH = "/apps/{app_id}/api/{path:path}"
 APP_BACKEND_RESPONSE_STATE = "app_backend_response"
@@ -93,20 +90,29 @@ def _get_manager() -> ApplicationManager:
     return _manager
 
 
-def _read(row: dict) -> ApplicationRead:
-    """One application row as the API shape, with its live backend state.
+async def _read_rows(rows: list[dict]) -> list[ApplicationRead]:
+    """Inspect files in one worker, then merge the live state on the loop."""
+    manager = _get_manager()
+    unstarted = {row["id"] for row in rows if backend_supervisor.get(row["id"]) is None}
 
-    The backend isn't a column — it's a running process the supervisor knows
-    about — so every response has to merge it in. A helper rather than five
-    copies of the same merge, because the one that gets forgotten is the one
-    the UI reads.
-    """
-    return ApplicationRead(
-        **_get_manager().presentation(row),
-        backend=ApplicationBackend(
-            **backend_supervisor.describe(row["id"], row["app_dir"])
-        ),
-    )
+    def inspect_files() -> list[tuple[dict, dict | None]]:
+        return [
+            (manager.presentation(row),
+             backend_supervisor.describe_unstarted(row["id"], row["app_dir"]) if row["id"] in unstarted else None)
+            for row in rows
+        ]
+
+    result = []
+    for row, fallback in await asyncio.to_thread(inspect_files):
+        live = backend_supervisor.get(row["id"])
+        backend = live.public() if live is not None else fallback
+        assert backend is not None
+        result.append(ApplicationRead(**row, backend=ApplicationBackend(**backend)))
+    return result
+
+
+async def _read(row: dict) -> ApplicationRead:
+    return (await _read_rows([row]))[0]
 
 
 def _http_error(e: ApplicationError) -> HTTPException:
@@ -119,23 +125,21 @@ def _http_error(e: ApplicationError) -> HTTPException:
 @router.get("", response_model=list[ApplicationRead])
 async def list_applications(
     archived: bool = False,
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ):
     """Live applications by default; `?archived=true` returns only the
     archived ones (the Applications page's Archived section)."""
     rows = await _get_manager().list_applications(
         only_archived=archived, user_id=user_id, include_latest_build=True,
     )
-    return [_read(a) for a in rows]
+    return await _read_rows(rows)
 
 
 @router.post("", response_model=ApplicationRead, status_code=status.HTTP_201_CREATED)
 async def create_application(
     req: ApplicationCreate,
     session_manager: SessionMgr,
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ):
     # The owner comes from the agent, so the agent has to be the caller's — the
     # same rule a session follows, and for the same reason.
@@ -150,12 +154,12 @@ async def create_application(
         }) from e
     except ApplicationError as e:
         raise _http_error(e)
-    return _read(app_row)
+    return await _read(app_row)
 
 
 @router.put("/pin-order", response_model=list[ApplicationRead])
 async def reorder_application_pins(
-    req: PinOrderRequest, user_id: AccountId = None, _: str = Depends(verify_token)
+    req: PinOrderRequest, user_id: HeaderAccountId = None
 ):
     """The sidebar order of the pinned applications (sidebar-pins.md).
     Returns every live application, so the caller replaces its list."""
@@ -163,15 +167,15 @@ async def reorder_application_pins(
         rows = await _get_manager().reorder_pins(req.ids, user_id)
     except ApplicationError as e:
         raise _http_error(e)
-    return [_read(a) for a in rows]
+    return await _read_rows(rows)
 
 
 @router.get("/{app_id}", response_model=ApplicationRead)
 async def get_application(
-    app_id: str, user_id: AccountId = None, _: str = Depends(verify_token)
+    app_id: str, user_id: HeaderAccountId = None
 ):
     try:
-        return _read(await _get_manager().get_application(app_id, user_id, include_latest_build=True))
+        return await _read(await _get_manager().get_application(app_id, user_id, include_latest_build=True))
     except ApplicationError as e:
         raise _http_error(e)
 
@@ -180,8 +184,7 @@ async def get_application(
 async def update_application(
     app_id: str,
     req: ApplicationUpdate,
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ):
     # exclude_unset so omitting a field leaves it untouched while explicitly
     # passing null clears a nullable one (icon).
@@ -191,62 +194,61 @@ async def update_application(
         )
     except ApplicationError as e:
         raise _http_error(e)
-    return _read(row)
+    return await _read(row)
 
 
 @router.post("/{app_id}/build", response_model=ApplicationRead)
 async def build_application(
     app_id: str,
     req: ApplicationBuildRequest,
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ):
     """Run another build turn in the application's build session."""
     try:
         row = await _get_manager().request_build(app_id, req.prompt, user_id)
     except ApplicationError as e:
         raise _http_error(e)
-    return _read(row)
+    return await _read(row)
 
 
 @router.post("/{app_id}/archive", response_model=ApplicationRead)
 async def archive_application(
-    app_id: str, user_id: AccountId = None, _: str = Depends(verify_token)
+    app_id: str, user_id: HeaderAccountId = None
 ):
     try:
-        return _read(await _get_manager().set_archived(app_id, True, user_id))
+        return await _read(await _get_manager().set_archived(app_id, True, user_id))
     except ApplicationError as e:
         raise _http_error(e)
 
 
 @router.post("/{app_id}/unarchive", response_model=ApplicationRead)
 async def unarchive_application(
-    app_id: str, user_id: AccountId = None, _: str = Depends(verify_token)
+    app_id: str, user_id: HeaderAccountId = None
 ):
     try:
-        return _read(await _get_manager().set_archived(app_id, False, user_id))
+        return await _read(await _get_manager().set_archived(app_id, False, user_id))
     except ApplicationError as e:
         raise _http_error(e)
 
 
 @router.post("/{app_id}/pin", response_model=ApplicationRead)
 async def pin_application(
-    app_id: str, user_id: AccountId = None, _: str = Depends(verify_token)
+    app_id: str, user_id: HeaderAccountId = None
 ):
     """Put the application in the sidebar, at the bottom of the pinned ones."""
     try:
-        return _read(await _get_manager().set_pinned(app_id, True, user_id))
+        return await _read(await _get_manager().set_pinned(app_id, True, user_id))
     except ApplicationError as e:
         raise _http_error(e)
 
 
 @router.post("/{app_id}/unpin", response_model=ApplicationRead)
 async def unpin_application(
-    app_id: str, user_id: AccountId = None, _: str = Depends(verify_token)
+    app_id: str, user_id: HeaderAccountId = None
 ):
     """Take the application out of the sidebar. It keeps serving."""
     try:
-        return _read(await _get_manager().set_pinned(app_id, False, user_id))
+        return await _read(await _get_manager().set_pinned(app_id, False, user_id))
     except ApplicationError as e:
         raise _http_error(e)
 
@@ -255,8 +257,7 @@ async def unpin_application(
 async def delete_application(
     app_id: str,
     keep_files: bool = False,
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ):
     try:
         await _get_manager().delete_application(
@@ -274,7 +275,7 @@ def _presented_token(request: Request) -> str:
     return deps.presented_token(request)
 
 
-async def _application_for_request(request: Request, app_id: str, *, query: bool = False) -> dict:
+async def _application_for_request(request: Request, app_id: str, *, query: bool = False, capture_owner: bool = False) -> dict:
     """The authorized application, after checking its owner's current state.
 
     Resolve the application's own capability or an account bearer.
@@ -297,7 +298,12 @@ async def _application_for_request(request: Request, app_id: str, *, query: bool
         row = await manager.get_application(app_id, user_id)
     except ApplicationError as error:
         raise _http_error(error)
-    if not await owner_is_available(manager._require_db(), row.get("user_id")):
+    if capture_owner and is_app_scope_token(app_id, scoped):
+        request.state.app_owner_access = await manager._require_db().capture_account_access(row.get("user_id"), None)
+        available = request.state.app_owner_access is not None
+    else:
+        available = await owner_is_available(manager._require_db(), row.get("user_id"))
+    if not available:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token")
     if row.get("deletion") is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, "Application deletion is unfinished; retry deletion")
@@ -370,29 +376,48 @@ async def _serve(request: Request, app_id: str, path: str) -> Response:
 # Methods a backend may see. Everything a web app needs; nothing that would
 # let a request method itself be a surprise.
 _PROXY_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+MAX_PROXY_REQUEST_BYTES = 32 * 1024 * 1024
+
+
+async def _proxy_body(request: Request) -> bytes:
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_PROXY_REQUEST_BYTES:
+            raise HTTPException(413, "Application request body too large")
+        body.extend(chunk)
+    return bytes(body)
+
 
 # Hop-by-hop headers belong to one connection and must not be forwarded, plus
 # the ones we set ourselves.
-_SKIP_REQUEST_HEADERS = {
-    "host", "connection", "keep-alive", "transfer-encoding", "upgrade",
-    "proxy-authorization", "proxy-connection", "te", "trailer",
-    # The app cookie authenticates the request to US. A backend has no use for
-    # it, and forwarding it hands the Octopus token to app code.
-    "cookie", "authorization",
-}
-_SKIP_RESPONSE_HEADERS = {
+_HOP_HEADERS = {
     b"connection", b"keep-alive", b"transfer-encoding", b"upgrade", b"trailer",
-    b"content-length",
+    b"proxy-authenticate", b"proxy-authorization", b"proxy-connection", b"te", b"content-length",
 }
+
+
+def _proxy_headers(raw: list[tuple[bytes, bytes]], *, inbound: bool) -> list[tuple[bytes, bytes]]:
+    skip = _HOP_HEADERS | {
+        field.strip().lower() for name, value in raw if name.lower() == b"connection"
+        for field in value.split(b",")
+    }
+    if inbound:
+        skip.update({b"host", b"cookie", b"authorization", b"x-octopus-app-token"})
+    headers = []
+    for name, value in raw:
+        name = name.lower()
+        if name in skip:
+            continue
+        if not inbound and name == b"set-cookie":
+            cookie = value.partition(b"=")[0].strip(b" \t").lower()
+            if cookie == APP_TOKEN_COOKIE.encode("ascii").lower():
+                continue
+        headers.append((name, value))
+    return headers
 
 
 def _prepare_proxy_response(request: Request, upstream: httpx.Response, response: Response) -> None:
-    headers = []
-    for name, value in upstream.headers.raw:
-        name = name.lower()
-        if name not in _SKIP_RESPONSE_HEADERS:
-            headers.append((name, value))
-    response.raw_headers[:0] = headers
+    response.raw_headers[:0] = _proxy_headers(upstream.headers.raw, inbound=False)
     request.scope.setdefault("state", {})[APP_BACKEND_RESPONSE_STATE] = True
 
 
@@ -441,10 +466,6 @@ async def proxy_application_api(request: Request, app_id: str, path: str):
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
     except BackendCapacityError as exc:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
-    headers = {
-        k: v for k, v in request.headers.items()
-        if k.lower() not in _SKIP_REQUEST_HEADERS
-    }
     # A long read timeout because a backend may legitimately be slow (a clone,
     # a build); a short connect timeout because a backend we just confirmed is
     # listening should answer the socket immediately.
@@ -452,7 +473,8 @@ async def proxy_application_api(request: Request, app_id: str, path: str):
 
     try:
         url = httpx.URL(scheme="http", host="127.0.0.1", port=use.target.port, raw_path=raw_path)
-        request_body = await request.body()
+        headers = _proxy_headers(request.headers.raw, inbound=True)
+        request_body = await _proxy_body(request)
         # Preserve pair order; the query token belongs only to Octopus.
         query = urlencode([(key, value) for key, value in request.query_params.multi_items() if key != "token"]).encode("ascii")
         upstream = httpx.Request(request.method, url.copy_with(query=query or None), headers=headers, content=request_body)

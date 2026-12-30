@@ -482,12 +482,14 @@ previewTest("bare showme browses sources and opens the selected filename without
     await expect(matches).toHaveCount(2);
     await expect(dialog.getByText(/Some entries were skipped/)).toBeVisible();
     await expect(matches.filter({ hasText: "archive" })).toContainText(report);
+    const diagramRead = page.waitForRequest(req => new URL(req.url()).searchParams.get("path") === "../diagram.svg");
     await matches.filter({ hasText: "team" }).click();
     await expect(dialog.getByRole("heading", { name: "Team report" })).toBeVisible();
     await expect(dialog.getByText(path.join(team, report), { exact: true })).toBeVisible();
     const image = dialog.getByRole("img", { name: "Team diagram" });
     await expect.poll(() => image.evaluate(node => (node as HTMLImageElement).naturalWidth)).toBe(16);
-    expect(new URL(await image.getAttribute("src") ?? "", page.url()).searchParams.get("source")).toBe(repo);
+    expect(new URL((await diagramRead).url()).searchParams.get("source")).toBe(repo);
+    await expect(image).toHaveAttribute("src", /^data:image\/svg\+xml;/);
     expect(resolutions).toHaveLength(0);
     await close();
 
@@ -525,7 +527,7 @@ previewTest("ten historical file links open from a saved reply and preserve the 
     await setExtraRoots([repository]);
     const encodePath = (filename: string) => filename.split("/").map(encodeURIComponent).join("/");
     const report = path.join(previewDirectory, "原始 报告 %23#:.md");
-    writeFileSync(report, "# Historical report\n");
+    writeFileSync(report, "# Historical report\n\n[Reference](https://example.test/guide.md) [Blocked](javascript:bad)\n");
     const fixtures = [
       ["账户夹具", "web/e2e/test.ts", 10, "absolute"],
       ["帧等待", "web/e2e/chat-follow-output.spec.ts", 155, "file"],
@@ -561,6 +563,7 @@ previewTest("ten historical file links open from a saved reply and preserve the 
       "",
       "[普通网页](./health) [页内片段](#details)",
       "[Malformed URI](bad%FF.md#L4) [External website](https://example.test/guide.md)",
+      "[Blocked](javascript:bad)",
       "",
       ...Array.from({ length: 28 }, (_, index) => `Later paragraph ${index + 1}.\n`),
     ].join("\n");
@@ -662,6 +665,27 @@ previewTest("ten historical file links open from a saved reply and preserve the 
     expect(submissions).toEqual([]);
     expect(before).toHaveLength(1);
     expect(await readHistory()).toEqual(before);
+    const input = page.locator(".chat-input-bar textarea");
+    await input.fill("Unsent notes");
+    await page.context().route("https://example.test/guide.md", route => route.fulfill({ body: "Reference page" }));
+    for (const viewer of [false, true]) {
+      if (viewer) await first.click();
+      const blocked = (viewer ? dialog : reply).getByText("Blocked", { exact: true });
+      await expect(blocked).not.toHaveAttribute("href");
+      await blocked.click();
+      expect(page.context().pages()).toHaveLength(1);
+      const link = viewer ? dialog.getByRole("link", { name: "Reference" }) : reply.getByRole("link", { name: "External website" });
+      const opened = page.context().waitForEvent("page");
+      await link.click();
+      const tab = await opened;
+      await expect(tab.locator("body")).toContainText("Reference page");
+      expect(await tab.evaluate(() => [window.opener, document.referrer])).toEqual([null, ""]);
+      await tab.close();
+      if (viewer) await close();
+      await expect(input).toHaveValue("Unsent notes");
+      expect(page.url()).toBe(originalUrl);
+    }
+    await input.fill("");
     const website = reply.getByRole("link", { name: "普通网页" });
     await expect(website).toHaveAttribute("href", "./health");
     const siteResponse = page.waitForResponse(res => new URL(res.url()).pathname === "/health" && res.request().isNavigationRequest());
@@ -702,12 +726,13 @@ previewTest("opens an archived report and its image while keeping the foreground
   const field = viewer.getByRole("textbox", { name: "File path" });
   await expect(field).toBeFocused();
   await field.fill("report.md");
+  const archivedImage = page.waitForRequest(req => new URL(req.url()).searchParams.get("path") === "diagram.png");
   await viewer.getByRole("button", { name: "Open file", exact: true }).click();
   const report = page.getByRole("dialog", { name: "report.md" });
   await expect(report.getByRole("heading", { name: "Archived source" })).toBeVisible();
   const image = report.getByRole("img", { name: "Archived diagram" });
   await expect.poll(() => image.evaluate(element => (element as HTMLImageElement).naturalWidth)).toBe(1);
-  expect(new URL((await image.getAttribute("src"))!).pathname).toBe(`/api/sessions/${archiveId}/files`);
+  expect(new URL((await archivedImage).url()).pathname).toBe(`/api/sessions/${archiveId}/files`);
   await expect(foreground).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(report).toHaveCount(0);
@@ -1622,13 +1647,15 @@ previewTest("Markdown assets and anchors follow the authorized source after its 
   const otherId = await createSession(request, other, "Markdown other");
   await openPreview(page);
   await openSession(page, "Markdown other");
+  const nextDiagram = () => page.waitForRequest(req => new URL(req.url()).searchParams.get("path") === "jump/../diagram.png");
+  const otherRead = nextDiagram();
   await showAlias(page);
   const dialog = page.getByRole("dialog");
   const article = dialog.getByRole("article");
   await expect(article.getByRole("heading", { name: "Source document" })).toBeVisible();
   const otherDiagram = article.getByRole("img", { name: "Diagram" });
   await expect.poll(() => otherDiagram.evaluate((node) => (node as HTMLImageElement).naturalWidth)).toBe(1);
-  expect(new URL((await otherDiagram.getAttribute("src"))!).pathname).toBe(`/api/sessions/${otherId}/files`);
+  expect(new URL((await otherRead).url()).pathname).toBe(`/api/sessions/${otherId}/files`);
   await article.getByRole("button", { name: /^Open file: Open appendix/ }).click();
   await expect(article.getByRole("heading", { name: "Other appendix" })).toBeVisible();
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
@@ -1646,16 +1673,18 @@ previewTest("Markdown assets and anchors follow the authorized source after its 
       expect(archived.status()).toBe(204);
       await route.fulfill({ response: meta });
     }, { times: 1 });
+  const sourceRead = nextDiagram();
   await showAlias(page);
   await expect(article.getByRole("heading", { name: "Source document" })).toBeVisible();
 
   const diagram = article.getByRole("img", { name: "Diagram" });
   await expect.poll(() => diagram.evaluate((node) => (node as HTMLImageElement).naturalWidth)).toBe(1);
-  const diagramUrl = new URL((await diagram.getAttribute("src"))!);
+  await expect(diagram).toHaveAttribute("src", /^blob:/);
+  const diagramUrl = new URL((await sourceRead).url());
   expect(diagramUrl.pathname).toBe(sourceFiles);
   expect(diagramUrl.searchParams.get("path")).toBe("jump/../diagram.png");
   expect(diagramUrl.searchParams.get("source_directory")).toBe("docs");
-  expect(diagramUrl.searchParams.getAll("token")).toHaveLength(1);
+  expect(diagramUrl.searchParams.getAll("token")).toHaveLength(0);
 
   const headings = article.getByRole("heading", { name: "检查结果" });
   await expect(headings.nth(1)).not.toBeInViewport();
@@ -2351,6 +2380,7 @@ cacheTest("an open Markdown preview keeps relative resources tied to its documen
   await createSession(request, directory, "Relative resources");
   await openPreview(page, viewerCache.origin);
   await openSession(page, "Relative resources");
+  const imageRead = page.waitForRequest(req => new URL(req.url()).searchParams.get("path") === "diagram.svg");
   await showAlias(page);
 
   const dialog = page.getByRole("dialog");
@@ -2358,18 +2388,18 @@ cacheTest("an open Markdown preview keeps relative resources tied to its documen
   await expect(article.getByRole("heading", { name: "Original document" })).toBeVisible();
   const diagram = article.getByRole("img", { name: "Diagram" });
   await expect.poll(() => diagram.evaluate((node) => (node as HTMLImageElement).naturalWidth)).toBe(12);
-  const originalImage = new URL((await diagram.getAttribute("src"))!);
+  const originalImage = new URL((await imageRead).url());
   const legacyImage = new URL(originalImage);
   expect(legacyImage.searchParams.get("viewer")).toBe("1");
   legacyImage.searchParams.delete("viewer");
-  await primeViewerCache(page, viewerCache, legacyImage, readFileSync(path.join(original, "diagram.svg")));
+  await primeViewerCache(page, viewerCache, legacyImage, readFileSync(path.join(original, "diagram.svg")), accountToken());
 
   renameSync(original, path.join(directory, "retired"));
   symlinkSync(replacement, original);
   await article.getByRole("button", { name: /^Open file: Open appendix/ }).click();
   await expect(dialog.getByText(/document directory changed/i)).toBeVisible();
   const beforeRead = viewerCache.networkReads(originalImage);
-  expect(await page.evaluate(async (url) => (await fetch(url)).status, originalImage.href)).toBe(409);
+  expect((await browserFile(page, originalImage, "default", accountToken())).status).toBe(409);
   expect(viewerCache.networkReads(originalImage)).toBeGreaterThan(beforeRead);
 
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
@@ -2490,8 +2520,8 @@ previewTest("picker selection, reload and download recheck revoked access while 
     const reader = page.getByRole("dialog");
     const snapshot = reader.getByRole("heading", { name: "Previously authorized report" });
     await expect(snapshot).toBeVisible();
-    const download = await reader.getByRole("link", { name: "Download file" }).getAttribute("href");
-    expect(download).toBeTruthy();
+    const download = reader.getByRole("button", { name: "Download file" });
+    await expect(download).toBeVisible();
     await reader.getByRole("button", { name: "Open file picker" }).click();
     const report = reader.getByRole("button", { name: "report.md" });
     await expect(report).toBeVisible();
@@ -2499,7 +2529,10 @@ previewTest("picker selection, reload and download recheck revoked access while 
     await report.click();
     await expect(reader.getByRole("alert")).toContainText(/don't have access/i);
     await expect(snapshot).toBeVisible();
-    expect((await request.get(new URL(download!, page.url()).href)).status()).toBe(403);
+    const denied = page.waitForResponse(response => new URL(response.url()).pathname.endsWith("/files"));
+    await download.click();
+    expect((await denied).status()).toBe(403);
+    await expect(reader.getByText(/HTTP 403/)).toBeVisible();
 
     await reader.getByRole("button", { name: "Open file picker" }).click();
     await expect(reader.getByRole("alert")).toContainText(/source is no longer available/i);
@@ -2508,7 +2541,7 @@ previewTest("picker selection, reload and download recheck revoked access while 
     await reader.getByRole("button", { name: "Reload file", exact: true }).click();
     await expect(reader.locator(".file-viewer-body").getByRole("alert")).toContainText(/don't have access/i);
     await expect(snapshot).toHaveCount(0);
-    await expect(reader.getByRole("link", { name: "Download file" })).toHaveCount(0);
+    await expect(download).toHaveCount(0);
     await expect(reader.getByRole("tab", { name: "report.md" })).toHaveAttribute("aria-selected", "true");
 
     await setExtraRoots([overlapping, grant]);

@@ -13,10 +13,16 @@ logger = logging.getLogger(__name__)
 _active = 0
 
 
-def drain_blockers() -> tuple[str, ...]:
-    """Read original ACK obligations, including polling and failure gaps."""
+def active_blockers() -> tuple[str, ...]:
     if _active:
         return ("notification receive, return or ACK",)
+    return ()
+
+
+def drain_blockers() -> tuple[str, ...]:
+    """Read original ACK obligations, including polling and failure gaps."""
+    if busy := active_blockers():
+        return busy
     for _user_id, state in registry.states(include_blocked=True):
         if not (state / "config.json").is_file():
             continue
@@ -70,7 +76,7 @@ async def _dispatch(jobs, manager):
     """
     if not hasattr(manager, "_wiki_notice_cursors"):
         manager._wiki_notice_cursors = {}
-    key = (jobs.user_id, jobs.registration["vault_id"], str(jobs.store.state.resolve()))
+    key = (jobs.user_id, jobs.registration["vault_id"], str(jobs.store.state))
     deliveries, through = await _io(_pending, jobs, manager._wiki_notice_cursors.get(key))
     failure = None
     for delivery in deliveries:
@@ -101,9 +107,7 @@ async def run(manager):
     from .jobs import WikiJobs
 
     while True:
-        for user_id, state in registry.states():
-            if not (state / "config.json").is_file():
-                continue
+        for user_id in await _io(registry.configured_users):
             try:
                 jobs = await _io(WikiJobs, user_id)
                 await dispatch(jobs, manager)

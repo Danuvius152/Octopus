@@ -84,7 +84,10 @@ it("opens a historical table link for the message session and preserves the sele
 it("keeps website, fragment and unsafe URLs on the Markdown URL pipeline", () => {
   const anchors = {
     Website: "https://example.org/report.md",
+    "HTTP website": "http://example.org/report.md",
     "Protocol-relative website": "//example.org/report.md",
+    "Same origin": location.origin + "/api/health",
+    Email: "mailto:someone@example.org",
     Endpoint: "/api/sessions",
     App: "/apps/app/assets/report.md",
     Asset: "/assets/app.js",
@@ -113,7 +116,14 @@ it("keeps website, fragment and unsafe URLs on the Markdown URL pipeline", () =>
   for (const [name, href] of Object.entries(anchors)) {
     const anchor = screen.getByText(name);
     expect(anchor.tagName).toBe("A");
-    expect(anchor).toHaveAttribute("href", name === "Unsafe" ? "" : href);
+    if (name === "Unsafe") expect(anchor).not.toHaveAttribute("href");
+    else expect(anchor).toHaveAttribute("href", href);
+    if (["Website", "HTTP website", "Protocol-relative website"].includes(name)) {
+      expect(anchor).toHaveAttribute("target", "_blank");
+      expect(anchor).toHaveAttribute("rel", "noopener noreferrer");
+    } else {
+      expect(anchor).not.toHaveAttribute("target");
+    }
   }
   expect(screen.getByAltText("Unsafe image")).not.toHaveAttribute("src", "file:///tmp/image.png");
   for (const [name, path, position] of [

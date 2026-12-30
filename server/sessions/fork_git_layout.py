@@ -11,6 +11,8 @@ from collections import deque
 from collections.abc import Iterator
 from pathlib import Path
 
+from ..process_groups import child_environment
+
 
 class GitLayoutError(Exception):
     """Git administration could not be confirmed to stay in the copy."""
@@ -398,7 +400,7 @@ def _is_head_ref(path: Path) -> bool:
 
 
 def _run_git(cwd: Path, *args: str, implicit_worktree: bool = True) -> subprocess.CompletedProcess[bytes]:
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env = {key: value for key, value in child_environment(os.environ).items() if not key.startswith("GIT_")}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, LC_ALL="C")
     if not implicit_worktree:
         env["GIT_IMPLICIT_WORK_TREE"] = "0"

@@ -299,6 +299,16 @@ async def _confirm_acp_history_members(
         )
 
 
+def _decode_input_fields(
+    payload: str | None, receipt: str | None, native_inputs: str,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, list[NativeInputEvidence]]:
+    """Decode the shared ledger columns for receipts and execution members."""
+    fields = decode_payload(json.loads(payload)) if payload is not None else None
+    accepted = json.loads(receipt) if receipt is not None else None
+    entries = [decode_native_input(item) for item in json.loads(native_inputs)]
+    return fields, accepted, entries
+
+
 def _submission(row) -> dict[str, Any]:
     boundary = len(_COLUMNS) + 1
     result = dict(zip((*_COLUMNS, "recovered_by"), row[:boundary], strict=True))
@@ -306,11 +316,9 @@ def _submission(row) -> dict[str, Any]:
     result["terminal"] = saved_terminal_outcome(terminal, row[-2]) if terminal[0] is not None else None
     result["terminal_created_at"] = row[-1] if result["terminal"] is not None else None
     raw_payload = result["payload"]
-    for key in ("payload", "receipt", "native_inputs"):
-        result[key] = json.loads(result[key]) if result[key] is not None else None
-    if result["payload"] is not None:
-        result["payload"] = decode_payload(result["payload"])
-    entries = [decode_native_input(item) for item in result["native_inputs"]]
+    result["payload"], result["receipt"], entries = _decode_input_fields(
+        raw_payload, result["receipt"], result["native_inputs"],
+    )
     if raw_payload is not None and "acp_history_installation" in result["payload"]:
         try:
             read_acp_history_installation(raw_payload, entries)
@@ -334,12 +342,12 @@ def _only_quiet_delivery(row: dict[str, Any], quiet: set[tuple[str, str]]) -> bo
 
 
 def _input_with_message(row) -> dict[str, Any]:
+    payload, receipt, entries = _decode_input_fields(row[1], row[2], row[7])
     return {
-        "request_id": row[0], "payload": decode_payload(json.loads(row[1])) if row[1] is not None else None,
-        "receipt": json.loads(row[2]) if row[2] is not None else None, "delivery_state": row[3],
+        "request_id": row[0], "payload": payload, "receipt": receipt, "delivery_state": row[3],
         "seq": row[4], "content": json.loads(row[5]) if row[5] is not None else None,
         "tool_input": json.loads(row[6]) if row[6] is not None else None,
-        "native_inputs": [decode_native_input(item).model_dump() for item in json.loads(row[7])],
+        "native_inputs": [item.model_dump() for item in entries],
     }
 
 
@@ -970,7 +978,8 @@ class ClientSubmissionsMixin(DatabaseBase):
                     await tx.execute("UPDATE client_submissions SET payload=json_set(payload,'$.fresh_native_id',?) "
                                      "WHERE session_id=? AND request_id=?", (native_id, session_id, request_id))
                 elif row[5]:
-                    await tx.execute("UPDATE sessions SET claude_session_id=?,fork_needs_replay=0,fork_metadata=? WHERE id=?",
+                    await tx.execute("UPDATE sessions SET claude_session_id=?,fork_needs_replay=0,fork_metadata=?, "
+                                     "rewind_device=NULL,rewind_inode=NULL,app_device=NULL,app_inode=NULL WHERE id=?",
                         (native_id, consumed_fork_metadata(row[6]), session_id))
             delivery = "confirmed" if native_id else "unknown" if may_have_run else "none"
             await tx.execute(
@@ -1437,7 +1446,10 @@ class ClientSubmissionsMixin(DatabaseBase):
             if schedule is not None:
                 if owner_task is not None and owner_task.cancelling():
                     raise ScheduleAdmissionInterrupted("Schedule admission was interrupted before commit")
-                schedule.validate_admission()
+                # An existing receipt is evidence of a previous admission.
+                # Only a new input needs the current target and token lifetime.
+                if existing is None:
+                    schedule.validate_admission()
 
         guard = validate_commit if schedule is not None or require_live is not None else None
         async with self.transaction(
@@ -1570,22 +1582,44 @@ class ClientSubmissionsMixin(DatabaseBase):
             raise ScheduleChangedError("The original one-shot time is not due")
 
         agent_id = snapshot["agent_id"]
-        agent = await tx.fetch_one("SELECT user_id,archived,deletion_pending,backend FROM agents WHERE id=?", (agent_id,))
-        if agent is None:
+        database = cast("Database", self)
+        agent_row = await tx.fetch_one(f"SELECT {self._AGENT_COLS} FROM agents a WHERE a.id=?", (agent_id,))
+        if agent_row is None:
             raise ScheduleChangedError("The schedule's Agent admission closed")
-        user_id, archived, deletion_pending, backend = agent
-        if archived or deletion_pending or not await owner_is_available(tx, user_id):
+        agent = database._row_to_agent(agent_row)
+        user_id = agent["user_id"]
+        if agent["archived"] or agent["deletion_pending"] or not await owner_is_available(tx, user_id):
             raise ScheduleChangedError("The schedule's Agent or account admission closed")
-        origin = await tx.fetch_one("SELECT agent_id,user_id,archived FROM sessions WHERE id=?", (origin_id,))
+        origin = await tx.fetch_one(
+            "SELECT agent_id,user_id,archived,backend,defaults_source,credential_id FROM sessions WHERE id=?", (origin_id,),
+        )
         if origin is not None and origin[:2] != (agent_id, user_id):
             raise ScheduleOriginChanged("The schedule origin changed ownership")
         live_origin = origin is not None and not origin[2]
         existing_target = new_session is None and live_origin and session_id == origin_id
         temporary_target = (new_session is not None and not live_origin
                             and (new_session["agent_id"], new_session["user_id"], new_session["backend"])
-                            == (agent_id, user_id, backend))
+                            == (agent_id, user_id, agent["backend"]))
         if not (existing_target or temporary_target):
             raise ScheduleChangedError("The schedule's prepared destination is unavailable")
+
+        # A known binding refusal must precede consumption of the date. Actual
+        # launch still resolves the credential and checks its current authority.
+        from ..credential_bindings import CredentialBindingError
+        from ..harness.model_settings import effective_settings
+
+        if new_session is None:
+            assert origin is not None
+            target = dict(zip(("backend", "defaults_source", "credential_id"), origin[3:], strict=True))
+        else:
+            target = new_session
+        credential_id = effective_settings(target, agent)["credential_id"]
+        if credential_id != admission.credential_id:
+            raise CredentialBindingError("The schedule's credential binding changed during admission")
+        try:
+            await database._require_active_credential(tx, user_id, credential_id, target["backend"], use=admission.credential_use)
+        except ValueError as error:
+            raise CredentialBindingError(str(error)) from error
 
     async def claim_client_submission(self, session_id: str, request_id: str, owner: str, generation: str) -> bool:
         """Reserve the original input identity; this is not a runtime ACK."""

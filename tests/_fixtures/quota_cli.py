@@ -10,6 +10,7 @@ home = Path(os.environ.get("CODEX_HOME", os.environ["HOME"]))
 if sys.argv[1:] != ["app-server"]:
     assert os.getcwd() == "/"
     assert not {"OPENAI_API_KEY", "AGY_SERVER", "GOOGLE_API_KEY"} & os.environ.keys()
+    assert not {"ANTHROPIC_AUTH_TOKEN", "OCTOPUS_AUTH_TOKEN", "OCTOPUS_GITHUB_OAUTH_CLIENT_SECRET"} & os.environ.keys()
 
 
 def reply():
@@ -49,6 +50,10 @@ else:
             response = reply()
             data = response["account"]
         else:
+            if (home / "hold-limits").exists():
+                (home / "limits-requested").touch()
+                while (home / "hold-limits").exists():
+                    time.sleep(.01)
             notification = json.dumps({"method": "account/rateLimits/updated", "params": {
                 "rateLimits": {"limitId": "codex", "primary": {"usedPercent": 20}}}})
             print(notification, flush=True)

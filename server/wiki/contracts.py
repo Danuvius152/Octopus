@@ -4,6 +4,14 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+IMAGE_MEDIA_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
 GuideModule = Literal["query", "retrieval", "entry", "worker", "maintenance", "article", "writing"]
 ReadView = Literal["full", "compact"]
 QueryKind = Literal["original", "source", "concept", "topic", "submission", "asset"]

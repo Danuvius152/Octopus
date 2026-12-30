@@ -36,9 +36,10 @@ from ..context_models import (
     ContextReading,
     ContextSource,
 )
-from ..diagnostics import header_secrets
+from ..process_groups import CLAUDE_AUTH, child_environment
 from ..runtime_records import ClaudeRecordSource
 from ..session_operations import CompactResult, NativeCompactCommand
+from ..unicode_text import display_identifier, evidence_bytes
 from .claude_usage import ClaudeUsage
 from .driver import InputDispatch, InputTarget, SteerNotAccepted, StreamJsonDriver
 from .driver_host import DriverHost, HostConnection, ObservationBinding
@@ -143,10 +144,7 @@ formatted text string you can read like a tool result.
 Do not use it as a substitute for ExitPlanMode."""
 
 
-_AUTH_TOKENS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
-
-
-def _apply_env_credential(argv: list[str], env: dict[str, str], credential: HarnessCredential | None) -> PrivateSettings | None:
+def _launch_options(argv: list[str], ctx: TurnContext | OneShotContext) -> dict[str, Any]:
     """Select one auth source for this invocation, including settings.env.
 
     Claude reloads settings after spawn, so environment injection alone cannot
@@ -154,16 +152,29 @@ def _apply_env_credential(argv: list[str], env: dict[str, str], credential: Harn
     sources in both places; no credential keeps the host's default behavior.
     The engine owns the private settings file; its secret never enters argv.
     """
-    if credential is None:
-        return None
-    selected = {"api_key": "ANTHROPIC_API_KEY", "oauth": "CLAUDE_CODE_OAUTH_TOKEN"}[credential.auth_type]
-    auth = {name: credential.secret if name == selected else "" for name in (
-        *_AUTH_TOKENS,
-        "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", "ANTHROPIC_CUSTOM_HEADERS",
-    )}
-    env.update(auth)
-    argv += ["--settings", "<private-settings>"]
-    return PrivateSettings(len(argv) - 1, {"env": auth, "apiKeyHelper": ""})
+    credential = ctx.credential
+    env = child_environment(os.environ, backend="claude-code" if credential is None else None)
+    options: dict[str, Any] = {"cwd": ctx.working_dir or os.getcwd(), "env": env}
+    files: dict[int, dict[str, Any]] = {}
+    if credential is not None:
+        selected = {"api_key": "ANTHROPIC_API_KEY", "oauth": "CLAUDE_CODE_OAUTH_TOKEN"}[credential.auth_type]
+        auth = {name: credential.secret if name == selected else "" for name in CLAUDE_AUTH}
+        env.update(auth)
+        argv += ["--settings", "<private-settings>"]
+        files[len(argv) - 1] = {"env": auth, "apiKeyHelper": ""}
+    _apply_effort(argv, env, ctx.reasoning_effort)
+    if isinstance(ctx, TurnContext):
+        argv += ["--mcp-config", "<private-mcp-config>"]
+        files[len(argv) - 1] = {"mcpServers": {e.key: _mcp_entry(e) for e in ctx.mcp_servers}}
+        if ctx.memory_dir:
+            # Keep CLAUDE_CONFIG_DIR and its login and resume transcripts intact.
+            env["CLAUDE_COWORK_MEMORY_PATH_OVERRIDE"] = ctx.memory_dir
+    else:
+        argv += ["--", ctx.prompt]
+    if files:
+        # A launcher may prefix the command with an interpreter.
+        options["private_settings"] = PrivateSettings({i - len(argv): body for i, body in files.items()})
+    return options
 
 
 # Where the prompt goes, and therefore what stdin is for. Referenced by both
@@ -263,11 +274,6 @@ class ClaudeDriver(StreamJsonDriver):
         self._compact_host: DriverHost | None = None
         self._slash_commands: set[str] | None = None
         self._compact_binding_rejected = False
-
-    def bind_launch(self, context: TurnContext, env: dict[str, str]) -> tuple[str, ...]:
-        values = [env[name] for name in _AUTH_TOKENS if env.get(name)]
-        values.extend(header_secrets(env.get("ANTHROPIC_CUSTOM_HEADERS", "")))
-        return (*context.mcp_diagnostic_secrets(), *values)
 
     def begin_turn(self) -> None:
         super().begin_turn()
@@ -577,7 +583,7 @@ class ClaudeDriver(StreamJsonDriver):
 
     @staticmethod
     def _as_observation(out: ParseOutput, binding: ObservationBinding) -> ParseOutput:
-        return ParseOutput(events=out.events, activity=False,
+        return ParseOutput(events=out.events, activity=False, protocol_issue=out.protocol_issue,
                            observations=dict.fromkeys(range(len(out.events)), binding))
 
     def _tool_results(
@@ -683,6 +689,7 @@ class ClaudeDriver(StreamJsonDriver):
         self._last_message_id = mid
         if self._compacting:
             return []
+        mid = display_identifier(mid)
         previous = self._sample
         if previous is not None and previous.actual_model != model:
             self._sample = None
@@ -730,19 +737,22 @@ class ClaudeDriver(StreamJsonDriver):
         if subtype == "status" and obj.get("status") == "compacting" and not self._compacting:
             self._sample = None
             self._compacting = True
-            return [self._context_event(None, None, obj.get("uuid"), kind="compaction_started", raw=obj)]
+            sample = obj.get("uuid")
+            return [self._context_event(None, None, display_identifier(sample) if isinstance(sample, str) else None,
+                                        kind="compaction_started", raw=obj)]
         if subtype == "compact_boundary":
             identifier, metadata = obj.get("uuid"), obj.get("compact_metadata")
             if (not isinstance(identifier, str) or not identifier or identifier in self._boundaries
                     or not isinstance(metadata, dict) or metadata.get("trigger") not in {"auto", "manual"}):
                 return []
             self._boundaries.append(identifier)
+            recorded = display_identifier(identifier)
             if self._compact_command is not None and self._compact_started and metadata["trigger"] == "manual":
-                self._compact_items.append(identifier)
+                self._compact_items.append(recorded)
             self._sample = None
             self._last_message_id = None
             self._compacting = False
-            return [self._context_event(None, None, identifier, kind="compacted", raw=obj)]
+            return [self._context_event(None, None, recorded, kind="compacted", raw=obj)]
         return []
 
     def _finish_context(self) -> list[HarnessEvent]:
@@ -911,7 +921,7 @@ class ClaudeDriver(StreamJsonDriver):
             if preview.type == "text_delta":
                 identifier = obj.get("api_message_id")
                 preview.answer_source = ClaudeRecordSource(kind="claude", session_id=self._session_id,
-                    message_id=identifier if isinstance(identifier, str) and identifier else None)
+                    message_id=display_identifier(identifier) if isinstance(identifier, str) and identifier else None)
 
     def _answer_text(self, obj: dict[str, Any], out: ParseOutput, *, bound: bool, historical: bool = False) -> None:
         if self._session_id is None or obj.get("session_id") != self._session_id:
@@ -921,8 +931,8 @@ class ClaudeDriver(StreamJsonDriver):
         message_id = identifier if isinstance(identifier, str) and identifier else None
         child = bool(obj.get("parent_tool_use_id"))
         agent_id = obj.get("agent_id")
-        source = ClaudeRecordSource(kind="claude", session_id=self._session_id, message_id=message_id,
-            agent_id=agent_id if child and isinstance(agent_id, str) and agent_id else None)
+        source = ClaudeRecordSource(kind="claude", session_id=self._session_id, message_id=display_identifier(message_id),
+            agent_id=display_identifier(agent_id) if child and isinstance(agent_id, str) and agent_id else None)
         if not child and not historical:
             if message_id is None or message_id != self._answer_message_id:
                 self._answer_group += 1
@@ -942,7 +952,7 @@ class ClaudeDriver(StreamJsonDriver):
                 assert event.content is not None
                 if self._answer_has_text:
                     self._answer_digest.update(b"\n\n")
-                self._answer_digest.update(event.content.encode())
+                self._answer_digest.update(evidence_bytes(event.content))
                 self._answer_has_text = True
                 event.answer_group = self._answer_group
 
@@ -960,12 +970,12 @@ class ClaudeDriver(StreamJsonDriver):
             complete_stream = message_id is not None and self._answer_stream == message_id and self._answer_stream_closed
             if (bound and not event.is_error and obj.get("subtype") == "success" and isinstance(body, str)
                     and (not self._answer_needs_stream or complete_stream) and not self._answer_has_tool
-                    and hashlib.sha256(body.encode()).digest() == self._answer_digest.digest()):
+                    and hashlib.sha256(evidence_bytes(body)).digest() == self._answer_digest.digest()):
                 event.answer_group = self._answer_group
                 if message_id is not None and self._observation is not None:
                     self._remember_source(("message", "", message_id), self._observation)
             event.answer_source = ClaudeRecordSource(kind="claude", session_id=self._session_id,
-                message_id=message_id if event.answer_group is not None else None)
+                message_id=display_identifier(message_id) if event.answer_group is not None else None)
 
     def receive(self, obj: dict[str, Any], *, connection: HostConnection | None = None) -> ParseOutput:
         return self._receive(obj, self._supplied_inputs(obj), connection=connection)
@@ -1131,11 +1141,10 @@ def build_turn_argv(ctx: TurnContext) -> tuple[list[str], dict[str, Any]]:
     Flags: `--print` one-shot mode; `--output-format=stream-json` + `--verbose`
     for parseable events; `--dangerously-skip-permissions` (the host is the
     only thing spawning this); `--disallowedTools AskUserQuestion` (force the
-    `mcp__ask__user` replacement) plus any agent denies; `--mcp-config` JSON
-    for the in-process servers; `--append-system-prompt`; optional
-    `--model`/`--resume`; `--` then the prompt. Auto-approval flags do not
+    `mcp__ask__user` replacement) plus any agent denies; a private JSON file
+    for `--mcp-config`; `--append-system-prompt`; optional
+    `--model`/`--resume`; prompt on stdin. Auto-approval flags do not
     enforce an allow list; unsupported policies are refused by the harness."""
-    mcp_config = json.dumps({"mcpServers": {e.key: _mcp_entry(e) for e in ctx.mcp_servers}})
     disallowed = ["AskUserQuestion", *(ctx.tool_deny or [])]
 
     argv = [
@@ -1150,9 +1159,7 @@ def build_turn_argv(ctx: TurnContext) -> tuple[list[str], dict[str, Any]]:
         "--dangerously-skip-permissions",
         "--disallowedTools",
         _DISALLOWED_TOOLS_SEPARATOR.join(disallowed),
-        "--mcp-config",
-        mcp_config,
-        # …and ONLY those. Without this the CLI also loads whatever MCP servers
+        # Load only the supplied config. Otherwise the CLI also loads whatever MCP servers
         # the host has configured for itself — on this box that meant three
         # remote `claude.ai` servers in every agent's startup, none of which
         # Octopus knows about. Two costs, both real: the per-agent MCP toggles
@@ -1176,21 +1183,7 @@ def build_turn_argv(ctx: TurnContext) -> tuple[list[str], dict[str, Any]]:
     # The driver writes the first frame as soon as the process is ready.
     argv += ["--input-format", "stream-json"]
 
-    env = os.environ.copy()
-    private_settings = _apply_env_credential(argv, env, ctx.credential)
-    _apply_effort(argv, env, ctx.reasoning_effort)
-    # Per-agent memory (docs/implemented/memory.md §3): point Claude's auto-memory
-    # dir at the agent's canonical store via the dedicated override. We do NOT
-    # touch CLAUDE_CONFIG_DIR — that's the root of Claude's *session transcript*
-    # store, so moving it would orphan every session's `--resume` data. The
-    # override relocates only the memory dir; transcripts and auth stay in the
-    # host config dir untouched.
-    if ctx.memory_dir:
-        env["CLAUDE_COWORK_MEMORY_PATH_OVERRIDE"] = ctx.memory_dir
-    kwargs: dict[str, Any] = {"cwd": ctx.working_dir, "env": env}
-    if private_settings is not None:
-        kwargs["private_settings"] = private_settings
-    return argv, kwargs
+    return argv, _launch_options(argv, ctx)
 
 
 # ------------------------------------------------------------------ event parsing
@@ -1295,11 +1288,14 @@ class ClaudeEventParser(EventParser):
         if kind in ("rate_limit_event", "control_response", "control_request"):
             return ParseOutput()
 
-        if kind == "assistant":
-            return ParseOutput(events=self._assistant_blocks(obj.get("message", {})))
-
-        if kind == "user":
-            return ParseOutput(events=self._user_blocks(obj.get("message", {})))
+        if kind in ("assistant", "user"):
+            message = obj.get("message")
+            blocks = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(blocks, list):
+                return ParseOutput()
+            parse = self._assistant_blocks if kind == "assistant" else self._user_blocks
+            malformed = any(not isinstance(block, dict) for block in blocks)
+            return ParseOutput(events=parse(blocks), protocol_issue="malformed_content_block" if malformed else None)
 
         if kind == "result":
             return ParseOutput(events=[self._result(obj)], end_of_stream=True)
@@ -1324,14 +1320,14 @@ class ClaudeEventParser(EventParser):
         never broadcast (`_event_to_ws_message`), so streaming it would put text
         on screen that the completed turn then hides.
         """
-        event = obj.get("event") or {}
-        if event.get("type") != "content_block_delta":
+        event = obj.get("event")
+        if not isinstance(event, dict) or event.get("type") != "content_block_delta":
             return ParseOutput()
-        delta = event.get("delta") or {}
-        if delta.get("type") != "text_delta":
+        delta = event.get("delta")
+        if not isinstance(delta, dict) or delta.get("type") != "text_delta":
             return ParseOutput()
         text = delta.get("text")
-        if not text:
+        if not isinstance(text, str) or not text:
             return ParseOutput()
         return ParseOutput(events=[HarnessEvent(type="text_delta", content=text)])
 
@@ -1655,13 +1651,15 @@ class ClaudeEventParser(EventParser):
             end_of_stream=True,
         )
 
-    def _assistant_blocks(self, message: dict[str, Any]) -> list[HarnessEvent]:
+    def _assistant_blocks(self, content: list[Any]) -> list[HarnessEvent]:
         out: list[HarnessEvent] = []
-        for block in message.get("content", []):
+        for block in content:
+            if not isinstance(block, dict):
+                continue
             btype = block.get("type")
             if btype == "text":
                 text = block.get("text", "")
-                if not text.strip():
+                if not isinstance(text, str) or not text.strip():
                     continue
                 out.append(HarnessEvent(type="text", content=text, raw=block))
             elif btype == "thinking":
@@ -1682,10 +1680,7 @@ class ClaudeEventParser(EventParser):
                 )
         return out
 
-    def _user_blocks(self, message: dict[str, Any]) -> list[HarnessEvent]:
-        content = message.get("content", [])
-        if not isinstance(content, list):
-            return []
+    def _user_blocks(self, content: list[Any]) -> list[HarnessEvent]:
         out: list[HarnessEvent] = []
         for block in content:
             if isinstance(block, dict) and block.get("type") == "tool_result":
@@ -1731,14 +1726,7 @@ def build_oneshot_argv(ctx: OneShotContext) -> tuple[list[str], dict[str, Any]]:
     argv = ["claude", "--print", "--output-format=json", "--safe-mode", "--tools", ""]
     if ctx.model:
         argv += ["--model", ctx.model]
-    env = os.environ.copy()
-    private_settings = _apply_env_credential(argv, env, ctx.credential)
-    _apply_effort(argv, env, ctx.reasoning_effort)
-    argv += ["--", ctx.prompt]
-    kwargs: dict[str, Any] = {"cwd": ctx.working_dir or os.getcwd(), "env": env}
-    if private_settings is not None:
-        kwargs["private_settings"] = private_settings
-    return argv, kwargs
+    return argv, _launch_options(argv, ctx)
 
 
 def parse_oneshot_stdout(stdout: str) -> str:
@@ -1748,6 +1736,8 @@ def parse_oneshot_stdout(stdout: str) -> str:
     try:
         data = json.loads(stdout)
     except json.JSONDecodeError:
+        raise HarnessOneshotError("bad_output", "unexpected one-shot response")
+    if not isinstance(data, dict):
         raise HarnessOneshotError("bad_output", "unexpected one-shot response")
     text = data.get("result")
     return text if isinstance(text, str) else ""

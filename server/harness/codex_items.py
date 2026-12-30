@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..runtime_output_capture import capture_bounded_text
+from ..unicode_text import display_identifier, evidence_bytes, record_path
 from .codex import _mcp_result_text
 from .events import HarnessEvent
 from .profile import ParseOutput
@@ -50,6 +51,8 @@ class ItemObservation:
     receivers: frozenset[str] = frozenset()
     diagnosed: bool = False
     complete: str | None = None
+    # Only lossy final text needs distinct native and saved checksums.
+    projected_final: tuple[str, str] | None = None
     spawn_call_id: str | None = None
     commentary: bool = False
     progress_reported: bool = False
@@ -113,15 +116,17 @@ def observation_frame(obj: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError(f"Native generated image exceeds {IMAGE_BYTES} byte decoded budget")
             projected["inlineImage"] = {"bytes": len(decoded), "sha256": hashlib.sha256(decoded).hexdigest()}
         obj = {**obj, "params": {**params, "item": projected}}
-    if len(json.dumps(obj, ensure_ascii=False).encode()) > TEXT_FRAME_BYTES:
+    if len(evidence_bytes(json.dumps(obj, ensure_ascii=False))) > TEXT_FRAME_BYTES:
         raise ValueError(f"Native non-media frame exceeds {TEXT_FRAME_BYTES} byte budget")
     return obj
 
 
 def diagnostic_frame(obj: dict[str, Any]) -> dict[str, Any]:
-    params = obj.get("params") or {}
-    item = params.get("item") or {}
-    if item.get("type") != "imageGeneration" or "result" not in item:
+    params = obj.get("params")
+    if not isinstance(params, dict):
+        return obj
+    item = params.get("item")
+    if not isinstance(item, dict) or item.get("type") != "imageGeneration" or "result" not in item:
         return obj
     return {**obj, "params": {**params, "item": {**item, "result": "<inline media omitted>"}}}
 
@@ -291,10 +296,26 @@ def item_events(method: str, params: dict[str, Any]) -> ParseOutput:
     return validated_item_events(method, params)
 
 
+def _record_change(change: dict[str, Any]) -> dict[str, Any]:
+    # Each side of a rename has independent path evidence.
+    saved = record_path(change, "path")
+    kind = record_path(change["kind"], "move_path")
+    return saved if kind is change["kind"] else {**saved, "kind": kind}
+
+
 def validated_item_events(method: str, params: dict[str, Any]) -> ParseOutput:
     """Convert a structurally checked frame without repeating payload traversal."""
     item = params["item"]
     kind, identifier = item.get("type"), item["id"]
+    # Persist payload IDs in the same namespace as NativeSource. Tool identity
+    # tracking still consumes the original identifier, including for results.
+    recorded = display_identifier(identifier)
+    if recorded != identifier:
+        item = {**item, "id": recorded}
+    if kind == "fileChange":
+        item = {**item, "changes": [_record_change(change) for change in item["changes"]]}
+    if item is not params["item"]:
+        params = {**params, "item": item}
     started = method == "item/started"
     if kind == "userMessage":
         return ParseOutput(activity=False)  # Original submission owns the input.

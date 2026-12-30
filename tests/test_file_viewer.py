@@ -2173,6 +2173,35 @@ async def test_showme_rechecks_the_original_run_at_admission(
     assert response.json()["detail"].startswith(detail)
 
 
+@pytest.mark.parametrize("backend, key", [("claude-code", "ANTHROPIC_API_KEY"), ("codex", "OPENAI_API_KEY")])
+async def test_showme_spawn_failure_masks_the_original_login(
+    client, session_with_files, monkeypatch, caplog, backend, key,
+):
+    from server.harness import get_harness
+
+    sid, _ = session_with_files
+    login = 'fixture-"viewer-login'
+    monkeypatch.setenv(key, login)
+    monkeypatch.setattr(files, "get_harness", lambda _: get_harness(backend))
+    monkeypatch.setattr("server.harness.spawn.which_with_fallback", lambda _: sys.executable)
+
+    async def refuse(*args, **kwargs):
+        inherited = kwargs["env"][key]
+        monkeypatch.setenv(key, "rotated")
+        try:
+            raise ValueError(f"west {json.dumps(inherited)}")
+        except ValueError as error:
+            raise OSError(f"spawn refused {inherited} region west") from error
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", refuse)
+    response = await client.post(f"/api/sessions/{sid}/showme/resolve", json={"text": "the requested report"})
+    assert response.status_code == 502
+    assert response.json()["description"] == "the requested report"
+    assert "viewer-login" not in caplog.text + response.text
+    assert "OSError: spawn refused [redacted] region west" in caplog.text
+    assert 'ValueError: west "[redacted]"' in caplog.text
+
+
 async def test_showme_resolve_no_credential_passes_none(
     client, session_with_files, monkeypatch
 ):

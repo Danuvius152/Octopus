@@ -38,6 +38,7 @@ async def test_archived_deletion_retries_after_a_postcommit_hook_fails(work_runt
         parent_id=parent.id, backend=parent.backend, user_id=parent.user_id, agent_id=parent.agent_id,
         credential_id=None, resume_id=None, fork_after_seq=0,
     )
+    await manager.db.finish_rewind_fork("retainedfork", require_current_directory=lambda: None)
     await manager.archive_session(parent.id, replace=False)
     calls, owner_events, other_events = [], [], []
 

@@ -60,6 +60,10 @@ def test_text_request_contains_only_user_input_and_no_tools():
     {"type": "response.failed"},
     {"type": "response.incomplete"},
     {"type": "error"},
+    {"type": []},
+    {"type": "response.output_item.added", "item": None},
+    {"type": "response.output_item.done", "item": {"type": []}},
+    {"type": "response.completed", "response": {"status": "completed"}},
     {"type": "response.completed", "response": {"status": "failed", "output": []}},
     {"type": "response.output_item.done", "item": {"type": "function_call", "name": "exec_command", "arguments": "ignored"}},
 ])
@@ -70,6 +74,40 @@ def test_partial_text_or_tool_requests_cannot_become_success(terminal):
     with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, content=data))) as client:
         with pytest.raises(ValueError):
             codex_text.complete(client, token="synthetic", account="synthetic", prompt="x", model="synthetic")
+
+
+@pytest.mark.parametrize("output", [
+    None, {}, [], [None], [{"type": []}], [{"type": "function_call"}],
+    [{"type": "message", "content": []}],
+    *[[{"type": "message", "role": "assistant", "content": content}] for content in (
+        None, {}, [], [None], [{}], [{"type": "output_text"}], [{"type": "output_text", "text": 42}],
+        [{"type": "output_text", "text": "private-response"}, {"type": "refusal"}],
+    )],
+])
+def test_complete_rejects_malformed_output_as_a_whole(output):
+    data = stream({"type": "response.completed", "response": {"status": "completed", "output": output}})
+    with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, content=data))) as client:
+        with pytest.raises(ValueError) as error:
+            codex_text.complete(client, token="synthetic-token", account=None, prompt="x", model="synthetic")
+    assert "private-response" not in str(error.value)
+
+
+def test_complete_joins_all_assistant_fragments_and_skips_reasoning():
+    data = stream({"type": "response.completed", "response": {"status": "completed", "output": [
+        {"type": "reasoning", "summary": []},
+        {"type": "message", "role": "assistant", "content": [
+            {"type": "output_text", "text": "one"}, {"type": "output_text", "text": "二"}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "three"}]},
+    ]}})
+    with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, content=data))) as client:
+        assert codex_text.complete(client, token="synthetic", account=None, prompt="x", model="m") == "one\n二\nthree"
+
+
+def test_excessively_nested_terminal_fails_like_other_invalid_json():
+    data = b'data: {"type":"response.completed","response":' + b'[' * 100_000 + b']' * 100_000 + b'}\n\n'
+    with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, content=data))) as client:
+        with pytest.raises(ValueError):
+            codex_text.complete(client, token="synthetic", account=None, prompt="x", model="m")
 
 
 def test_stream_without_completed_response_rejects_partial_text():
@@ -83,6 +121,20 @@ def test_text_completion_accepts_multiline_sse_data_and_heartbeats():
     data = b': heartbeat\r\nevent: response.completed\r\ndata:{"type":"response.completed",\r\ndata: "response":{"status":"completed","output":[{"type":"message","role":"assistant",\r\ndata: "content":[{"type":"output_text","text":"complete"}]}]}}\r\n\r\n'
     with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, content=data))) as client:
         assert codex_text.complete(client, token="synthetic", account=None, prompt="x", model="synthetic") == "complete"
+
+
+@pytest.mark.parametrize("newline", [b"\r", b"\n", b"\r\n"])
+def test_text_completion_tolerates_split_sse_delimiters_and_unicode(newline):
+    text = "文�\u2028end"
+    payload = json.dumps({"status": "completed", "output": [{"type": "message", "role": "assistant",
+        "content": [{"type": "output_text", "text": text}]}]}, ensure_ascii=False).encode()
+    wire = newline.join([b": ping", b'data: {"type":"response.completed",', b'data: "response":' + payload + b"}", b"", b""])
+
+    def respond(request):
+        return httpx.Response(200, content=(bytes([byte]) for byte in wire))
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        assert codex_text.complete(client, token="synthetic", account=None, prompt="x", model="synthetic") == text
 
 
 def test_native_opaque_subscription_token_does_not_invent_an_account_header(tmp_path, monkeypatch):
@@ -511,21 +563,14 @@ def test_control_session_repeated_cancel_during_final_wait_reaps_before_rmdir(tm
         proc = await real_create(*args, **kwargs)
         created_procs.append(proc)
         real_wait = proc.wait
-        real_kill = proc.kill
-        killed = False
-
-        def mark_kill():
-            nonlocal killed
-            killed = True
-            return real_kill()
 
         async def gated_wait():
-            if killed:
+            result = await real_wait()
+            if result < 0:
                 final_wait_entered.set()
                 await allow_final_wait.wait()
-            return await real_wait()
+            return result
 
-        proc.kill = mark_kill
         proc.wait = gated_wait
         return proc
 
@@ -564,3 +609,187 @@ def test_control_session_repeated_cancel_during_final_wait_reaps_before_rmdir(tm
         _assert_pid_reaped(pid)
 
     asyncio.run(scenario())
+
+
+async def test_control_session_retires_inherited_pipe_after_leader_exit(tmp_path):
+    import os
+    import signal
+
+    from server.process_groups import group_has_live_members_after_kill
+
+    control = tmp_path / "helper"
+    record = tmp_path / "pids"
+    control.write_text(
+        f"#!{sys.executable}\n"
+        "import os,sys,subprocess,pathlib\n"
+        "sys.stdin.readline()\n"
+        "child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'])\n"
+        f"pathlib.Path({str(record)!r}).write_text(f'{{os.getpid()}} {{os.getpgrp()}} {{child.pid}}')\n"
+        "print('{\"id\":1,\"result\":{}}',flush=True)\n"
+        "sys.stdin.read()\n"
+    )
+    control.chmod(0o700)
+    try:
+        async with codex_text.control_session(str(control), tmp_path):
+            pid, group, child = map(int, record.read_text().split())
+        assert pid == group
+        assert not group_has_live_members_after_kill(group)
+    finally:
+        if record.exists():
+            try:
+                os.kill(int(record.read_text().split()[-1]), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+async def test_control_wait_errors_do_not_skip_group_or_pipe_cleanup(monkeypatch):
+    import asyncio
+    import os
+    import signal
+
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(60)",
+        stdout=asyncio.subprocess.PIPE, start_new_session=True,
+    )
+    wait = proc.wait
+
+    async def failed_wait():
+        raise OSError("lost receipt")
+
+    try:
+        assert await asyncio.wait_for(proc.stdout.readexactly(1), 2) == b"r"
+        monkeypatch.setattr(proc, "wait", failed_wait)
+        with pytest.raises(OSError, match="lost receipt"):
+            await codex_text._reap_control_process(proc)
+        assert proc.returncode is not None and proc.stdout.at_eof()
+    finally:
+        if proc.returncode is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+        await wait()
+
+
+async def test_control_session_signal_denial_survives_drain_timeout(tmp_path, monkeypatch):
+    import asyncio
+    import os
+    import signal
+
+    from server.harness import get_harness
+
+    control = tmp_path / "denied"
+    control.write_text(
+        f"#!{sys.executable}\n"
+        "import os,sys,time\n"
+        "sys.stdin.readline()\n"
+        "print('{\"id\":1,\"result\":{}}',flush=True)\n"
+        "print('{\"id\":2,\"result\":{\"pid\":%s}}' % os.getpid(),flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    control.chmod(0o700)
+    original = os.killpg
+    attempts = []
+
+    def deny(group, sig):
+        if group == pid:
+            attempts.append(sig)
+        if group == pid and sig:
+            raise PermissionError("control refused")
+        return original(group, sig)
+
+    monkeypatch.setattr(codex_text, "PIPE_DRAIN_TIMEOUT", .05)
+    pid = None
+    try:
+        with pytest.raises(PermissionError, match="control refused"):
+            async with codex_text.control_session(str(control), tmp_path) as request:
+                pid = (await request("config/read", {}))["pid"]
+                monkeypatch.setattr(os, "killpg", deny)
+        assert 0 in attempts[attempts.index(signal.SIGTERM) + 1:]
+        assert os.getpgid(pid) == pid
+        owner = get_harness("codex")
+        assert owner.drain_blockers()
+        with pytest.raises(PermissionError, match="control refused"):
+            await owner.shutdown()
+    finally:
+        if pid is not None:
+            original(pid, signal.SIGKILL)
+            async with asyncio.timeout(2):
+                while os.path.exists(f"/proc/{pid}"):
+                    await asyncio.sleep(.01)
+
+
+@pytest.mark.parametrize("delay", ["brief", "lost_wait", "late_spawn"])
+async def test_cancelled_direct_control_owns_late_handle_and_bounds_wait(tmp_path, monkeypatch, delay):
+    import asyncio
+    from pathlib import Path
+
+    from server.harness import get_harness, harness
+
+    control = tmp_path / "late"
+    control.write_text(f"#!{sys.executable}\nimport sys\nsys.stdin.read()\n")
+    control.chmod(0o700)
+    create = asyncio.create_subprocess_exec
+    created = asyncio.get_running_loop().create_future()
+    deliver = asyncio.Event()
+    monkeypatch.setattr(codex_text, "PIPE_DRAIN_TIMEOUT", .1)
+    if delay == "late_spawn":
+        monkeypatch.setattr(harness, "BACKEND_RETIRE_TIMEOUT", .1)
+
+    async def delayed(*args, **kwargs):
+        proc = await create(*args, **kwargs)
+        if delay == "lost_wait":
+            async def wait():
+                await asyncio.Event().wait()
+            proc.wait = wait
+        created.set_result((proc, Path(kwargs["cwd"])))
+        await deliver.wait()
+        return proc
+
+    async def run():
+        async with codex_text.control_session(str(control), tmp_path):
+            pytest.fail("cancelled startup admitted a request")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed)
+    task = asyncio.create_task(run())
+    proc, cwd = await asyncio.wait_for(created, 2)
+    task.cancel()
+    await asyncio.sleep(0)
+    task.cancel()
+    owner = get_harness("codex")
+    try:
+        if delay == "late_spawn":
+            done, _ = await asyncio.wait({task}, timeout=1)
+            assert done and task.cancelled() and cwd.exists()
+            with pytest.raises(RuntimeError, match="unconfirmed"):
+                await owner.shutdown(timeout=.05)
+            assert owner.drain_blockers()
+    finally:
+        deliver.set()
+        if delay == "late_spawn":
+            await owner.shutdown()
+    done, _ = await asyncio.wait({task}, timeout=2)
+    assert done and proc.returncode is not None and not cwd.exists()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    if delay == "lost_wait":
+        assert owner.drain_blockers()
+        with pytest.raises(TimeoutError):
+            await owner.shutdown()
+    else:
+        assert not owner.drain_blockers()
+
+
+@pytest.mark.parametrize("bad", [{"id": True}, {"id": 1.0}, {"id": 1, "method": "unknown"}])
+async def test_control_never_accepts_an_alias_for_its_response(bad):
+    import asyncio
+
+    class Sink:
+        def write(self, data):
+            pass
+
+        async def drain(self):
+            pass
+
+    reader = asyncio.StreamReader()
+    reader.feed_data(json.dumps({**bad, "result": {"wrong": True}}).encode() + b"\n")
+    reader.feed_eof()
+    with pytest.raises(ValueError):
+        await codex_text.control_request(codex_text.ControlStreams(Sink(), reader), 1, "initialize", {})

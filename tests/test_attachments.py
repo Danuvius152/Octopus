@@ -280,7 +280,7 @@ async def test_upload_and_download_roundtrip(client, account_user_id):
     assert dn.status_code == 200
     assert dn.content == b"world"
 
-    # Query-token download (the path <img src> takes)
+    # Explicit query-token downloads remain supported for external clients.
     dn_q = await client.get(
         f"/api/sessions/{sid}/attachments/{aid}",
         params={"token": client.headers["Authorization"].removeprefix("Bearer ")},
@@ -301,6 +301,12 @@ async def test_upload_requires_auth(client, account_user_id):
     files = {"file": ("x.txt", b"x", "text/plain")}
     resp = await client.post(f"/api/sessions/{sid}/attachments", files=files, headers={"Authorization": ""})
     assert resp.status_code in (401, 403)
+    token = client.headers["Authorization"].removeprefix("Bearer ")
+    resp = await client.post(
+        f"/api/sessions/{sid}/attachments", files=files, params={"token": token},
+        headers={"Authorization": "", "Cookie": f"octopus_app_token={token}"},
+    )
+    assert resp.status_code == 401
 
 
 @pytest.fixture

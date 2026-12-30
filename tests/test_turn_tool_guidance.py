@@ -1,7 +1,6 @@
 """Selected tool instructions at each native launch boundary."""
 
 import asyncio
-import json
 import re
 from types import SimpleNamespace
 
@@ -21,6 +20,7 @@ from tests.agy_acp_support import acp_installation as acp_installation
 from tests.agy_acp_support import acp_peer as acp_peer
 from tests.claude_runtime import claude_runtime as claude_runtime
 from tests.claude_runtime import inputs
+from tests.harness_profiles import claude_config
 from tests.native_app_server import native_runtime as native_runtime
 from tests.native_app_server import wire_frames
 from tests.session_runtime import wait_dispatch_idle
@@ -34,11 +34,11 @@ def render(backend, ctx):
     if backend == "antigravity-cli":
         params = _session_params(ctx, ctx.working_dir)
         return [s["name"] for s in params["mcpServers"]], params["_meta"]["antigravity"]["systemPrompt"]["append"]
-    argv, _ = get_harness(backend).profile.build_turn_argv(ctx)
+    argv, options = get_harness(backend).profile.build_turn_argv(ctx)
     if backend == "codex":
         mounts = [a.split(".")[1] for a in argv if a.startswith("mcp_servers.") and ".url=" in a]
         return mounts, thread_start_params(ctx, None, None, "default")["developerInstructions"]
-    mounts = list(json.loads(argv[argv.index("--mcp-config") + 1])["mcpServers"])
+    mounts = list(claude_config(argv, options)["mcpServers"])
     return mounts, argv[argv.index("--append-system-prompt") + 1]
 
 
@@ -259,7 +259,7 @@ async def test_claude_rechecks_policy_and_revokes_previous_route(claude_runtime,
         await wait_dispatch_idle(manager, session.id)
         frame = (await inputs(tmp_path, index))[-1]
         argv = frame["argv"]
-        mounts = json.loads(argv[argv.index("--mcp-config") + 1])["mcpServers"]
+        mounts = frame["mcpServers"]
         prompt = argv[argv.index("--append-system-prompt") + 1]
         assert list(mounts) == (keys if index < 4 else [*keys, "gmail_123456"])
         assert ("send_draft" in prompt) == (index == 5)

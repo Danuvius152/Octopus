@@ -1,6 +1,7 @@
 """Scoped session CLI stand-ins retain the pure native configuration renderer."""
 
 import asyncio
+import json
 import sys
 from collections import Counter
 from collections.abc import Callable
@@ -13,6 +14,15 @@ from server.harness.profile import OneshotAdapter, RuntimeProfile, TurnContext
 from server.process_groups import group_exists
 from server.submission_models import NativeInputEvidence
 from tests.codex_jsonl import CODEX_JSONL, CodexEventParser, JsonlDriver
+
+
+def claude_config(argv, options, flag="--mcp-config"):
+    private = options["private_settings"]
+    try:
+        actual = private.materialize(argv)
+        return json.loads(Path(actual[actual.index(flag) + 1]).read_text())
+    finally:
+        private.close()
 
 
 class JsonlProcessDriver(ClaudeDriver):

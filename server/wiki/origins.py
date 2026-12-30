@@ -10,24 +10,39 @@ import json
 from .store import WikiError
 
 UNCHANGED = object()
+TRANSFER = "transferred-creation-v1"
 
 
 def get(db, doc_id):
+    # The local file observation is never a material claim or a historical
+    # preimage. A newly published page normally has no material proof at all.
+    return current(db, doc_id)[0]
+
+
+def current(db, doc_id):
+    """Read the material claim and the independent local creation observation."""
     row = db.execute(
         "SELECT state FROM material_origins WHERE doc_id=?", (doc_id,)
     ).fetchone()
     if row is None:
-        return None
+        return None, None
     try:
         state = json.loads(row[0])
         if not isinstance(state, dict):
             raise ValueError("expected an object")
-        return state
+        if state.get("format") == TRANSFER:
+            if (set(state) != {"format", "origin", "identity"} or not isinstance(state["identity"], dict)
+                    or state["origin"] is not None and not isinstance(state["origin"], dict)):
+                raise ValueError("invalid transferred creation")
+            return state["origin"], state["identity"]
+        return state, None
     except (ValueError, TypeError) as exc:
         raise WikiError("Invalid material-origin state; durable record retained", 503) from exc
 
 
-def put(db, doc_id, state):
+def put(db, doc_id, state, *, local_creation=None):
+    if local_creation is not None:
+        state = {"format": TRANSFER, "origin": state, "identity": local_creation}
     if state is None:
         db.execute("DELETE FROM material_origins WHERE doc_id=?", (doc_id,))
     else:
@@ -104,9 +119,9 @@ def change_state(db, change_id, side):
     return json.loads(row[0]) if row and row[0] is not None else None
 
 
-def apply(db, change_id):
+def apply(db, change_id, *, unchanged_stamp=None):
     row = db.execute(
-        """SELECT c.path,c.after_hash,r.document_id,i.path AS current_path
+        """SELECT c.path,c.before_hash,c.after_hash,r.document_id,i.path AS current_path
         FROM changes c JOIN change_retention r ON r.change_id=c.id
         LEFT JOIN document_identities i ON i.id=r.document_id
         WHERE c.id=? AND EXISTS(
@@ -116,8 +131,18 @@ def apply(db, change_id):
     if row is None or row["current_path"] not in {row["path"], None}:
         # The deletion half of a move must not revoke the new path's claim.
         return
-    following = change_state(db, change_id, "after")
-    put(db, row["document_id"], bound(following, row["document_id"], row["after_hash"]))
+    doc_id = row["document_id"]
+    following = bound(change_state(db, change_id, "after"), doc_id, row["after_hash"])
+    # A verified no-op save or restore may change history without changing
+    # the file. Carry the exact observation forward, never issue a new one.
+    retained = None
+    if (unchanged_stamp is not None and row["current_path"] == row["path"]
+            and row["before_hash"] == row["after_hash"]):
+        _, identity = current(db, doc_id)
+        if (identity is not None and identity.get("revision") == row["after_hash"]
+                and identity.get("local") == list(unchanged_stamp)):
+            retained = identity
+    put(db, doc_id, following, local_creation=retained)
 
 
 def observe(db, doc_id, digest):

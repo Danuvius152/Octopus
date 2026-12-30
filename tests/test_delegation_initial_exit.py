@@ -33,24 +33,6 @@ async def file_check(notification_runtime, monkeypatch):
     release = threading.Event()
     gate = SimpleNamespace(checking=checking, release=release, enabled=True)
     files = client_submissions._files
-    database = runtime.manager.db
-    close = database.close
-
-    async def close_after_reporting(*args, **kwargs):
-        try:
-            await close(*args, **kwargs)
-        except BaseException as error:
-            # The archive fault can leave teardown explicitly unconfirmed.
-            # Release the test's isolated connection after observing that fact.
-            if database._conn is not None:
-                await database._conn.close()
-            if isinstance(error, asyncio.CancelledError) and runtime.observed_archive_failure(error):
-                return
-            assert isinstance(error, RuntimeError) and str(error) == "Database teardown remains unconfirmed; connection kept open"
-            cause = error.__cause__
-            while cause is not None and not runtime.observed_archive_failure(cause):
-                cause = cause.__cause__
-            assert cause is not None
 
     def hold_files(session_id, identifiers, *, user_id):
         if gate.enabled and session_id != runtime.parent.id:
@@ -59,7 +41,6 @@ async def file_check(notification_runtime, monkeypatch):
         return files(session_id, identifiers, user_id=user_id)
 
     monkeypatch.setattr(client_submissions, "_files", hold_files)
-    monkeypatch.setattr(database, "close", close_after_reporting)
     try:
         yield gate
     finally:
@@ -160,6 +141,43 @@ async def test_unadmitted_cleanup_preserves_a_reopened_child(notification_runtim
             assert runtime.delegations.get_delegation(child_id) is previous
         assert runtime.manager.get_session(child_id) is reopened
         assert not (await runtime.manager.db.get_session_binding(child_id))["archived"]
+    finally:
+        file_check.release.set()
+        await asyncio.gather(starting, return_exceptions=True)
+
+
+async def test_refused_archive_leaves_independent_delegation_close_blocked(notification_runtime, file_check, monkeypatch):
+    runtime = notification_runtime
+    manager = runtime.manager
+    starting = asyncio.create_task(runtime.delegations.start_delegation(
+        parent_session_id=runtime.parent.id, agent_name="Notification worker", request="No initial admission",
+    ))
+    try:
+        child_id = await asyncio.wait_for(file_check.checking.get(), 2)
+        child = runtime.delegations.get_delegation(child_id)
+        close_work(child.work_id)
+        update = manager.db.update_session_field
+        refusal = ValueError("Initial archive refused before SQL")
+
+        async def refuse(session_id, **fields):
+            if session_id == child_id and fields.get("archived"):
+                raise refusal
+            return await update(session_id, **fields)
+
+        monkeypatch.setattr(manager.db, "update_session_field", refuse)
+        file_check.release.set()
+        with pytest.raises(ValueError) as caught:
+            await asyncio.wait_for(starting, 2)
+        assert caught.value is refusal
+        runtime.controls.command_error = refusal
+        await manager.drain_turns()
+        assert manager.session_owner_failed(child_id) and not manager.drain_blockers()
+        assert runtime.delegations.drain_blockers()
+        with pytest.raises(RuntimeError, match="Database teardown remains unconfirmed") as blocked:
+            await manager.db.close()
+        assert str(blocked.value.__cause__) == "Delegation command cleanup failed"
+        assert blocked.value.__cause__.__cause__ is refusal
+        assert not (await manager.db.get_session_binding(child_id))["archived"]
     finally:
         file_check.release.set()
         await asyncio.gather(starting, return_exceptions=True)
@@ -304,16 +322,12 @@ async def test_unadmitted_initial_descendant_releases_the_successful_outer_once(
         if archive_fault == "write":
             with pytest.raises(sqlite3.IntegrityError, match="Original archive write failed") as archive_failed:
                 await asyncio.wait_for(starting, 2)
-            runtime.controls.archive_error = archive_failed.value
+            runtime.controls.session_error = archive_failed.value
             runtime.controls.command_error = archive_failed.value
         elif archive_fault is not None:
             with pytest.raises((Exception, asyncio.CancelledError)) as failed:
                 await asyncio.wait_for(starting, 2)
             error = failed.value
-            if archive_fault == "notice" or archive_fault in return_faults:
-                runtime.controls.archive_error = archive_notice_failed
-            else:
-                runtime.controls.archive_error = error
             if not isinstance(error, DelegationError):
                 runtime.controls.command_error = error
             if archive_fault == "notice":
@@ -384,7 +398,7 @@ async def test_unadmitted_initial_descendant_releases_the_successful_outer_once(
         queued = runtime.manager.dispatch_snapshot(runtime.parent.id)["items"]
         assert len(queued) == 1 and f"Original body from {outer.delegation_id}" in queued[0]["summary"]
         await runtime.confirm_recording()
-        assert bool(runtime.delegations.drain_blockers()) is (runtime.controls.archive_error is not None)
+        assert bool(runtime.delegations.drain_blockers()) is (archive_fault is not None)
     finally:
         gate.release.set()
         runtime.manager.remove_broadcast("refuse-initial-leaf-archive")

@@ -2,9 +2,9 @@
 
 import asyncio
 import fcntl
+import os
 import threading
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 import pytest
 
@@ -42,15 +42,26 @@ async def test_prior_attempt_detail_retains_complete_job_error_after_retry(jobs,
         assert response.json()["items"] == []
 
 
-async def test_restart_preserves_original_diagnostic_when_verification_continues_same_attempt(jobs, client):
+@pytest.mark.parametrize("prepared", [False, True])
+async def test_restart_preserves_original_diagnostic_when_verification_continues_same_attempt(jobs, client, prepared):
     from tests.test_wiki_job_events import enqueue
+    from tests.test_wiki_job_execution import prepare
 
-    job = jobs.update(enqueue(jobs)["id"], status="running")
+    job = enqueue(jobs)
+    if prepared:
+        job, _ = prepare(jobs, job)
+    else:
+        assert jobs.next_queued() == job["id"]
+        job = jobs.get(job["id"])
     diagnostic = "Original interrupted execution detail\n" * 2000
     jobs.update(job["id"], status="interrupted", error=diagnostic)
     jobs.recover_jobs(previous_writers_retired=True)
-    assert jobs.get(job["id"])["error"] == diagnostic
-    assert jobs.next_queued() == job["id"]
+    classified = jobs.get(job["id"])
+    assert classified["error"] == diagnostic
+    assert jobs.next_queued() == (job["id"] if prepared else None)
+    if not prepared:
+        assert classified["items"][0]["status"] == "unknown"
+        assert jobs.get(job["id"]) == classified
     response = await client.get(f"/api/wiki/jobs/{job['id']}/details", headers=client.headers,
                                 params={"attempt": job["attempt"]})
     assert response.status_code == 200, response.text
@@ -142,14 +153,14 @@ async def test_historical_output_and_real_gc_share_original_byte_lifetime(jobs, 
     opening, gc_probed = asyncio.Event(), asyncio.Event()
     release = threading.Event()
     loop = asyncio.get_running_loop()
-    opened, flock = Path.open, fcntl.flock
+    opened, flock = os.open, fcntl.flock
     gc_blocked = False
 
-    def pause_open(path, mode="r", *args, **kwargs):
-        if path == blob and mode == "rb":
+    def pause_open(path, flags, *args, **kwargs):
+        if path == blob:
             loop.call_soon_threadsafe(opening.set)
             assert release.wait(5), "Release the original output read"
-        return opened(path, mode, *args, **kwargs)
+        return opened(path, flags, *args, **kwargs)
 
     def observe_gc_lock(handle, flags):
         nonlocal gc_blocked
@@ -161,7 +172,7 @@ async def test_historical_output_and_real_gc_share_original_byte_lifetime(jobs, 
             loop.call_soon_threadsafe(gc_probed.set)
         return flock(handle, flags)
 
-    monkeypatch.setattr(Path, "open", pause_open)
+    monkeypatch.setattr(os, "open", pause_open)
     reading = asyncio.create_task(client.get(endpoint, headers=client.headers, params={"attempt": done["attempt"]}))
     cleanup = None
     try:
@@ -200,14 +211,14 @@ async def test_historical_output_distinguishes_unavailable_corrupt_and_storage_f
     elif failure == "corrupt":
         blob.write_bytes(b"Corrupted historical bytes")
     else:
-        opened = Path.open
+        opened = os.open
 
-        def refuse_open(path, mode="r", *args, **kwargs):
-            if path == blob and mode == "rb":
+        def refuse_open(path, flags, *args, **kwargs):
+            if path == blob:
                 raise PermissionError("Original history storage permission denied")
-            return opened(path, mode, *args, **kwargs)
+            return opened(path, flags, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "open", refuse_open)
+        monkeypatch.setattr(os, "open", refuse_open)
     endpoint = f"/api/wiki/jobs/{job['id']}/outputs/{receipt['id']}"
     if failure == "permission":
         with pytest.raises(PermissionError, match="permission denied"):

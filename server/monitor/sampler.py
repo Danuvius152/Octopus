@@ -135,9 +135,8 @@ def collect() -> list[Sample]:
             continue
         if not argv:
             continue
-        # argv-structural, never a substring search: an engine process carries
-        # the whole --mcp-config JSON on its command line, and that JSON names
-        # server.mcp_servers, so a naive match counts engines as sidecars.
+        # Only the module argument identifies a sidecar. Engine instructions
+        # and configuration arguments can also mention server.mcp_servers.
         if len(argv) >= 3 and argv[1] == "-m" and argv[2].startswith("server.mcp_servers"):
             owned = _is_descendant(entry.name, own)
             if owned is None:

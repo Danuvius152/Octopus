@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from .crypto import encrypt
 from .database import Database
 from .db.users import owner_is_available
+from .service_health import file_effect
 from .users import UserManager
 
 if TYPE_CHECKING:
@@ -51,8 +52,11 @@ class CodexCredentials:
                     created_home = True
                 if destination.exists():
                     old = destination.read_bytes()
-                os.replace(source, destination)
-                published = destination.stat()
+                # SQLite rollback cannot undo a replacement whose identity
+                # we failed to capture for compensation.
+                with file_effect(self.db.health):
+                    os.replace(source, destination)
+                    published = destination.stat()
                 if login._reauth:
                     # Label and other unrelated edits belong to their writers.
                     await self.db._update_credential(tx, login.credential_id, auth_type="oauth",

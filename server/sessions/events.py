@@ -8,24 +8,59 @@ so no call site moved.
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
-from ..browser_messages import hidden_record
+from ..browser_messages import hidden_record, message_view
 from ..harness import HarnessEvent
 from ..models import MessageContent, MessageRole, RuntimeMetadata
+from ..native_output import record_tool_paths
 from ..runtime_records import RuntimeRecord
+from ..unicode_text import display_identifier, display_json, display_text
 from .base import (
     _MAX_SUBAGENTS_PER_SESSION,
     Session,
     SessionManagerBase,
 )
 
+logger = logging.getLogger(__name__)
+
 
 def hidden_record_frame(session_id: str, seq: int | None, message: MessageContent) -> dict[str, Any] | None:
-    if seq is None or not hidden_record(message):
+    if seq is None:
         return None
-    return {"type": "hidden_record", "session_id": session_id, "seq": seq,
-            "record_type": message.type, "role": message.role.value}
+    frame: dict[str, Any] = {"type": "hidden_record", "session_id": session_id, "seq": seq,
+                             "record_type": message.type, "role": message.role.value}
+    if hidden_record(message):
+        return frame
+    # A child item may be the only anchor for its saved log in this window.
+    # Keep the work identity on the socket, and the body in native_view.
+    metadata = message.runtime_metadata
+    if (message.type != "thinking" or (message.tool_input or {}).get("provider") == "antigravity-cli"
+            or not metadata or not metadata.request_id or not metadata.attempt_id):
+        return None
+    source = metadata.native
+    if (source and source.thread_id != source.root_thread_id
+            and source.thread_id and source.turn_id and source.root_thread_id and source.root_turn_id):
+        # Test the committed row before dropping the item ID. A history notice
+        # breaks command groups even when the smaller card identity would fit.
+        try:
+            view = message_view(session_id, message.model_copy(update={"seq": seq}))
+            if view.identity_unavailable:
+                frame["detail_ref"] = view.detail_ref
+            else:
+                frame["runtime_metadata"] = metadata.model_dump(exclude_none=True, include={
+                    "request_id": True, "attempt_id": True,
+                    "native": {"thread_id", "turn_id", "root_thread_id", "root_turn_id", "parent_thread_id"},
+                })
+        except Exception as error:
+            # The row is committed. A failed browser projection cannot prove
+            # continuity or prevent the Owner from settling the original turn.
+            logger.warning("Skipped child thinking position session=%s seq=%s error=%s",
+                           session_id, seq, type(error).__name__)
+            return None
+        return frame
+    return None
 
 
 def _invocation_display(event: HarnessEvent) -> dict[str, Any]:
@@ -44,6 +79,25 @@ def unbound_answer_text(event: HarnessEvent, *, source_required: bool) -> bool:
 
 def prepare_stream_observation(event: HarnessEvent, request_id: str | None, attempt_id: str | None) -> bool:
     """Bind an observation to its original request and attempt before recording."""
+    if isinstance(event.content, str):
+        event.content = display_text(event.content)
+    if event.tool_name:
+        event.tool_name = display_text(event.tool_name)
+    event.tool_use_id = display_identifier(event.tool_use_id)
+    if event.type == "tool_use" and isinstance(event.tool_input, dict):
+        event.tool_input = record_tool_paths(event.tool_name, event.tool_input)
+    event.tool_input = display_json(event.tool_input)
+    event.tool_patch = display_json(event.tool_patch)
+    if (update := event.subagent) is not None:
+        update.tool_use_id = display_identifier(update.tool_use_id)
+        update.task_id = display_identifier(update.task_id)
+        update.name = display_text(update.name)
+        update.description = display_text(update.description)
+        update.prompt = display_text(update.prompt)
+        update.summary = display_text(update.summary)
+        update.steps = display_json(update.steps)
+        update.agent_path = display_json(update.agent_path)
+        update.stop_reason = display_json(update.stop_reason)
     if event.observation_source is None or not request_id or not attempt_id:
         if event.subagent is not None:
             observed_metadata = event.runtime_metadata or event.subagent.runtime_metadata

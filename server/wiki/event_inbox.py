@@ -107,7 +107,7 @@ class EventInbox:
 
         state = self.state(db)
         recovery_state.access(db, self.root, self.vault_id, self.recovery, health=self.health)
-        if state["uncertain"] and not (self.recovery is not None and self.recovery.intake):
+        if state["uncertain"] and not (self.recovery is not None and self.recovery.allows_uncertainty(state["uncertain"])):
             raise WikiError("Filesystem history is uncertain; inspect the durable inbox before reopening writes: " + state["uncertain"], 503)
         if state["armed_epoch"] and not allow_armed:
             raise WikiError("Filesystem reception was interrupted before durable receipt; history is uncertain", 503)

@@ -13,7 +13,7 @@ from ..aio import drain_cancelled
 from ..auth import verify_token
 from ..backend_metadata import CredentialStyle
 from ..credential_bindings import CredentialBindingError
-from ..deps import AccountId, SessionMgr
+from ..deps import HeaderAccountId, SessionMgr
 from ..harness.events import HarnessOneshotError
 from ..harness.managed_process import ProbeExitError
 from ..harness.model_settings import (
@@ -74,15 +74,16 @@ async def _observe_catalog(request: Request, read: Coroutine[Any, Any, ModelSett
         closed.result()
         raise HTTPException(499, "Model lookup cancelled.")
     finally:
-        if not observer.done():
+        try:
             await drain_cancelled(observer, "model lookup")
-        await drain_cancelled(closed, "model lookup disconnect")
+        finally:
+            await drain_cancelled(closed, "model lookup disconnect")
 
 
 @router.get("/{backend}/models", response_model=ModelSettings, responses={503: {"model": ModelProbeUnavailable}})
 async def model_settings(
     request: Request, response: Response, session_manager: SessionMgr, backend: BackendKind,
-    credential_id: str | None = None, user_id: AccountId = None,
+    credential_id: str | None = None, user_id: HeaderAccountId = None,
     saved_model: Annotated[list[str] | None, Query(max_length=2)] = None,
     session_id: Annotated[str | None, Query(min_length=1)] = None,
     cwd: Annotated[str | None, Query(max_length=4096, pattern=r"^[^\x00]*$")] = None,

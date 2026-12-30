@@ -1107,6 +1107,9 @@ async def test_acp_late_raw_input_preserves_type_after_masked_key_collision():
         assert type(opening.tool_input["password=[redacted]"]) is int
         patch, = update("root", "tool_call_update", toolCallId="a", rawInput=dict(reversed(args.items()))).events
         assert patch.tool_patch["raw_input"]["password=[redacted]"] is True
+        for fields in (opening.tool_input, patch.tool_patch["raw_input"]):
+            assert {type(value) for key, value in fields.items() if key.startswith("password=[redacted]")} == {bool, int}
+            assert not args.keys() & fields.keys()
     finally:
         await run.stop()
 

@@ -171,8 +171,10 @@ class AgentsMixin(DatabaseBase):
                 if installation is None or installation[0] != user_id:
                     raise ValueError("connector installation not found")
             await tx.execute("DELETE FROM agent_connectors WHERE agent_id = ?", (agent_id,))
-            for iid in target:
-                await tx.execute("INSERT INTO agent_connectors (agent_id, installation_id) VALUES (?, ?)", (agent_id, iid))
+            await tx.execute_many(
+                "INSERT INTO agent_connectors (agent_id, installation_id) VALUES (?, ?)",
+                [(agent_id, iid) for iid in target],
+            )
         return target
 
     async def get_enabled_connectors_for_agent(

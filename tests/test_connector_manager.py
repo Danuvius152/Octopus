@@ -622,6 +622,52 @@ async def test_refresh_failure_marks_needs_reconnect(mgr, provider, owner):
 
 
 @pytest.mark.asyncio
+async def test_installation_locks_retire_after_refresh_and_waiting_mutations(mgr, provider, owner, monkeypatch):
+    import gc
+    import weakref
+
+    user = owner["id"]
+    inst = await mgr.complete_install(kind="fakekind", token_set=_token_set(1), user_id=user)
+    iid = inst["id"]
+    entered, release = asyncio.Event(), asyncio.Event()
+    refresh = provider.refresh
+
+    async def delayed(**kwargs):
+        entered.set()
+        await release.wait()
+        return await refresh(**kwargs)
+
+    monkeypatch.setattr(provider, "refresh", delayed)
+    token = asyncio.create_task(mgr.get_access_token(iid, user))
+    mutations = []
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        lock = weakref.ref(mgr._locks[iid])
+        for label in ("first", "second"):
+            mutations.append(asyncio.create_task(mgr.update_installation(iid, user, label=label)))
+        await asyncio.sleep(0)
+        token.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await token
+        mutations[0].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await mutations[0]
+        gc.collect()
+        assert lock() is mgr._locks[iid]
+        assert not mutations[1].done()
+    finally:
+        release.set()
+        results = await asyncio.gather(token, *mutations, return_exceptions=True)
+    assert (await mgr.get_access_token(iid, user))["access_token"] == ROTATED_TOKEN
+    assert provider.refresh_calls == 1
+    assert (await mgr.get_installation(iid, user))["label"] == "second"
+    del results, mutations, token
+    await asyncio.sleep(0)
+    gc.collect()
+    assert not mgr._locks
+
+
+@pytest.mark.asyncio
 async def test_concurrent_token_refreshes_once(mgr, provider, owner):
     provider.refresh_delay = 0.05
     inst = await mgr.complete_install(kind="fakekind", token_set=_token_set(10), user_id=owner["id"])
@@ -691,14 +737,15 @@ async def test_replace_rolls_back_every_member_when_storage_rejects_a_later_inse
     import sqlite3
 
     await _agent(db, user_id=owner["id"])
-    await _installations(db, owner, ["first", "second"])
+    await _installations(db, owner, ["original", "first", "second"])
+    await mgr.replace_agent_connectors("a-1", ["original"], owner["id"])
     async with db.transaction(write=True) as tx:
         await tx.execute("CREATE TRIGGER fail_second BEFORE INSERT ON agent_connectors "
                          "WHEN (SELECT COUNT(*) FROM agent_connectors) > 0 "
                          "BEGIN SELECT RAISE(ABORT, 'injected insert failure'); END")
     with pytest.raises(sqlite3.IntegrityError, match="injected insert failure"):
         await mgr.replace_agent_connectors("a-1", ["first", "second"], owner["id"])
-    assert await mgr.get_agent_connector_bindings("a-1", owner["id"]) == ([], {})
+    assert await mgr.get_agent_connector_bindings("a-1", owner["id"]) == (["original"], {})
 
 
 async def test_concurrent_replacements_commit_one_complete_target(mgr, db, owner):

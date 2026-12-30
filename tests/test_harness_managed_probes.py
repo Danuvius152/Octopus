@@ -40,7 +40,7 @@ async def _probe_catalog(credential, working_dir, model, run_probe, authorize):
 
 
 def discovery_harness(*, shared=False):
-    identity = (lambda _, *, executable=None: "fixture-runtime") if shared else None
+    identity = (lambda _, *, executable=None, env=None: "fixture-runtime") if shared else None
     return Harness(replace(get_harness("codex").profile, discover_model_settings=_probe_catalog,
                            model_discovery_identity=identity))
 
@@ -154,7 +154,7 @@ async def test_antigravity_complete_refusal_supersedes_earlier_acp_launch_even_w
         return None
 
     profile = replace(get_harness("antigravity-cli").profile, discover_model_settings=discover,
-                      model_discovery_identity=lambda _, *, executable=None: "host-revision")
+                      model_discovery_identity=lambda _, *, executable=None, env=None: "host-revision")
     harness = Harness(profile)
     query = {"scope": "workspace", "model": "target"}
     pending = asyncio.create_task(harness.discover_model_settings(
@@ -718,7 +718,7 @@ async def test_headless_recipe_is_checked_at_final_spawn_and_classified_after_re
     def build(ctx, prepared):
         assert prepared is not None
         options = {
-            "cwd": ctx.working_dir, "private_settings": PrivateSettings(3, {"synthetic": True}),
+            "cwd": ctx.working_dir, "private_settings": PrivateSettings({3: {"synthetic": True}}),
             "env": {"PATH": "/bin", "RECIPE": "drift" if outcome == "premise_drift" else "approved"},
         }
         if outcome == "executable_override":

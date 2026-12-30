@@ -309,6 +309,35 @@ def test_fatal_restarts_are_bounded_without_entering_ordinary_cleanup(tmp_path):
         assert not (project / "cleanup").exists()
 
 
+def test_multithreaded_service_receives_one_shot_confirmation_and_git_scope(tmp_path):
+    from server.service_installation import (
+        read_service_profile,
+        start_with_confirmation,
+    )
+
+    program = """
+from pathlib import Path
+from threading import Event, Thread
+from server.config import settings
+from server.service_installation import InstallationOwner
+
+Thread(target=Event().wait, daemon=True).start()
+owner = InstallationOwner(settings)
+owner.acquire()
+assert owner.git_writer_scope is not None
+apps = owner.startup_confirmation()
+Path("observed-" + ("confirmed" if apps else "initial")).write_text(",".join(sorted(apps)))
+owner.finish_confirmation(ready=True)
+Event().wait()
+"""
+    with isolated_unit(tmp_path, program=program) as (unit, config, project):
+        wait_for(lambda: (project / "observed-initial").exists())
+        systemctl("stop", unit)
+        profile = read_service_profile(config)
+        start_with_confirmation(config, profile, ["systemctl", "--user", "start", "--", unit], frozenset({"alpha"}))
+        assert (project / "observed-confirmed").read_text() == "alpha"
+
+
 def test_prestart_refuses_other_live_tasks_and_never_dispatches_main(tmp_path):
     precheck = (
         "import subprocess,sys\nfrom pathlib import Path\n"

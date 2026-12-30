@@ -15,6 +15,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from ..process_groups import stdio_mcp_command
 from ._agy_mcp_config import (
     EXECUTABLE_CHANGED,
     LAUNCH_MOUNTED,
@@ -151,9 +152,11 @@ class AntigravityAskSettings:
                 })
                 # AGY can start the relay long after launch. Bind the exact
                 # bytes in the verified MCP entry without exposing the bearer.
-                entry = {"command": sys.executable,
-                         "args": [str(Path(__file__).with_name("_agy_ask_stdio.py")), str(bridge_config),
-                                  hashlib.sha256(route).hexdigest()]}
+                command, args = stdio_mcp_command(sys.executable, [
+                    str(Path(__file__).with_name("_agy_ask_stdio.py")), str(bridge_config),
+                    hashlib.sha256(route).hexdigest(),
+                ])
+                entry = {"command": command, "args": args}
             else:
                 entry = {"serverUrl": self.entry.url, "headers": {"Authorization": f"Bearer {self.entry.credential}"}}
             config["mcpServers"][self.entry.key] = dict(entry, timeoutSeconds=self._timeout)

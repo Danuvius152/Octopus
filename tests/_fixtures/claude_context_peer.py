@@ -70,7 +70,9 @@ while True:
         line, pending = pending.split(b"\n", 1)
         current = json.loads(line)
         with (root / "claude-inputs.jsonl").open("a") as handle:
-            handle.write(json.dumps({"input": current, "pid": os.getpid(), "argv": sys.argv[2:]}) + "\n")
+            config = Path(sys.argv[sys.argv.index("--mcp-config") + 1])
+            handle.write(json.dumps({"input": current, "pid": os.getpid(), "argv": sys.argv[2:],
+                                     "mcpServers": json.loads(config.read_text())["mcpServers"]}) + "\n")
         plan_path = root / "claude-plan.json"
         plan = json.loads(plan_path.read_text()) if plan_path.exists() else {}
         init = {"type": "system", "subtype": "init", "session_id": plan.get("init_session_id", sid),

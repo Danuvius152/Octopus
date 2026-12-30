@@ -127,7 +127,7 @@ git diff --check
 
 # Standalone development with isolated state and provider homes
 # Prepare the environment described in docs/local-wsl.md first.
-.venv/bin/uvicorn server.main:app
+.venv/bin/uvicorn server.main:app --no-proxy-headers
 (cd web && bun run build)
 (cd web && bun dev)
 ```

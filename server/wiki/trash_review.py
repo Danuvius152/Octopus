@@ -5,7 +5,7 @@ import hashlib
 import json
 import os
 import stat
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 from ..config import settings
@@ -101,11 +101,12 @@ def reconcile(user_id: str, receipt: Path | None = None) -> dict:
         except BaseException:
             os.close(descriptor)
             raise
-        with lock_handle as handle, registry.registration_lock(user_id):
+        with lock_handle as handle, ExitStack() as locks:
             try:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as exc:
                 raise WikiError("Original Wiki lock is unavailable", 409) from exc
+            locks.enter_context(registry.registration_lock(user_id))
             config, root, trash = _registration(database, user_id, state)
             journal = state / "external-change.json"
             guard = state / "external-withdrawal.json"

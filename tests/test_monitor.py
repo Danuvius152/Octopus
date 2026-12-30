@@ -86,10 +86,24 @@ class TestPersistence:
                              "time_basis TEXT NOT NULL,UNIQUE(session_id,request_id)) STRICT")
             await db.execute("INSERT INTO request_outcomes VALUES ('s','old',NULL,?,'failure',NULL,'selected')",
                              (time.time(),))
+            await db.execute("INSERT INTO request_outcomes VALUES ('s','expired',NULL,0,'failure',NULL,'selected')")
+            await db.execute("CREATE TRIGGER block_sweep BEFORE DELETE ON request_outcomes "
+                             "BEGIN SELECT RAISE(ABORT, 'sweep failed'); END")
             await db.commit()
         store = MetricsStore(str(path))
-        await store.initialize()
         try:
+            with pytest.raises(aiosqlite.IntegrityError, match="sweep failed"):
+                await store.initialize()
+            async with aiosqlite.connect(path) as db:
+                assert not await db.execute_fetchall(
+                    "SELECT name FROM sqlite_schema WHERE name IN ('store_meta', 'idx_outcomes_failure_time')"
+                )
+                assert len(await db.execute_fetchall("SELECT request_id FROM request_outcomes")) == 2
+                await db.execute("DROP TRIGGER block_sweep")
+            await store.initialize()
+            assert await store.conn.execute_fetchall(
+                "SELECT 1 FROM sqlite_schema WHERE name='idx_outcomes_failure_time'"
+            )
             store.record(RequestOutcome(session_id="s", request_id="new", backend="codex", completed_at=time.time(),
                                         outcome="failure", failure_kind="timeout"))
             store.record(Event(kind="turn", backend="codex"))
@@ -173,6 +187,18 @@ class TestPersistence:
         assert list(await conn.execute_fetchall("SELECT kind FROM events")) == (
             [("first",)] if fault == "commit" else []
         )
+
+    async def test_metadata_read_failure_is_not_silenced_as_clock_skew(self, store, monkeypatch):
+        async def failed_read(*args, **kwargs):
+            raise ValueError("Connection closed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store.conn, "execute_fetchall", failed_read)
+            with pytest.raises(ValueError, match="Connection closed"):
+                await store.prune()
+        assert not store.conn.in_transaction
+        store.sample(Sample("next", 1))
+        assert await store.drain() == 1
 
     async def test_failed_prune_preserves_events_and_cutoff_on_next_commit(self, store, conn):
         before = list(await conn.execute_fetchall("SELECT pruned_before FROM store_meta"))
@@ -564,7 +590,7 @@ class TestReports:
                        for sql in statements for kind in ("codex_run", "codex_native_usage", "codex_steer"))
         for report in diagnostics:
             assert len(await query.REPORTS[report](conn, "1h")) == 1
-        assert await query.codex_runs(conn, "0m") == []
+        assert len(await query.codex_runs(conn, "0m")) == 1  # Invalid windows fall back to 24h.
 
     @pytest.mark.parametrize("window,expected_hours", [("30m", 0.5), ("24h", 24), ("7d", 168)])
     def test_window_parsing(self, window, expected_hours):
@@ -763,6 +789,134 @@ async def administrator_token():
         await database.close()
 
 
+@pytest.mark.parametrize("days", [0, -1])
+async def test_invalid_retention_fails_before_opening_a_store(tmp_path, monkeypatch, days):
+    from server.config import Settings
+    from server.monitor import read_snapshot
+
+    path = str(tmp_path / "absent.db")
+    monkeypatch.setenv("OCTOPUS_METRICS_RETENTION_DAYS", str(days))
+    with pytest.raises(ValueError, match="metrics_retention_days"):
+        Settings(_env_file=None)
+    with pytest.raises(ValueError, match="retention"):
+        MetricsStore(path, days)
+    with pytest.raises(ValueError, match="retention"):
+        async with read_snapshot(path, days):
+            pytest.fail("invalid retention opened a snapshot")
+    assert not Path(path).exists()
+
+
+@pytest.mark.parametrize("boundary", ["pruned_before", "enabled_at"])
+@pytest.mark.parametrize("bad", [float("inf"), float("-inf")])
+async def test_nonfinite_boundary_suspends_pruning_and_history(store, boundary, bad, caplog):
+    from server.monitor import read_snapshot
+
+    await store.conn.execute(f"UPDATE store_meta SET {boundary}=?", (bad,))
+    await store.conn.commit()
+    statements = []
+    await store.conn.set_trace_callback(statements.append)
+    assert await store.prune() == 0
+    assert not any(sql.startswith(("UPDATE", "DELETE")) for sql in statements)
+    assert boundary in caplog.text
+    async with aiosqlite.connect(store._db_path) as conn:
+        assert list(await conn.execute_fetchall(f"SELECT {boundary} FROM store_meta")) == [(bad,)]
+    with pytest.raises(ValueError, match=boundary):
+        async with read_snapshot(store._db_path, 30):
+            pytest.fail("nonfinite coverage admitted")
+
+
+@pytest.mark.parametrize("boundary", ["pruned_before", "enabled_at"])
+async def test_future_boundary_preserves_writes_until_clock_recovers(
+    tmp_path, monkeypatch, administrator_token, boundary, caplog,
+):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from server import deps, monitor
+    from server.cli import do_monitor
+    from server.config import settings
+    from server.monitor import store as storage
+    from server.routers import usage
+    from server.routers.monitor import router
+    from server.service_health import ServiceHealth
+
+    app = FastAPI()
+    app.include_router(router)
+    app.include_router(usage.router)
+    app.state.service_health = ServiceHealth()
+    app.state.service_health.open_admission()
+    owner = await deps.get_user_manager().resolve_token(administrator_token)
+    path = str(tmp_path / "metrics.db")
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "main.db"))
+    monkeypatch.setattr(settings, "metrics_db_path", path)
+    now = time.time()
+    clock = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr(storage, "time", clock)
+    old = MetricsStore(path)
+    await old.initialize()
+    try:
+        old.sample(Sample("probe", 1, ts=now - 1))
+        await old.drain()
+        if boundary == "pruned_before":
+            # Old negative retention wrote a future cutoff.
+            await old.conn.execute("UPDATE store_meta SET pruned_before=?", (now + 86400,))
+            await old.conn.commit()
+            limit = now + 86400
+        else:
+            clock.time = lambda: now - 3600
+            limit = now
+        for offset, total in ((-1, 99), (0, 42)):
+            old.record(monitor.UsageObservation(
+                source_identity=str(offset), user_id=owner["id"], agent_id=None,
+                session_id="s", request_id="r", attempt_id="a", backend="codex",
+                unit="response", completed_at=limit + offset, total_tokens=total,
+            ))
+        assert await old.drain() == 2
+        metadata = await old.conn.execute_fetchall("SELECT * FROM store_meta")
+    finally:
+        await old.stop()
+
+    for n in (2, 3):
+        current = MetricsStore(path, retention_days=1)
+        monkeypatch.setattr(monitor, "monitor", current)
+        await current.initialize()
+        try:
+            current.sample(Sample("probe", n, ts=clock.time()))
+            assert await current.drain() == 1
+            assert await current.prune() == 0
+            assert await current.conn.execute_fetchall("SELECT * FROM store_meta") == metadata
+            rows = await current.conn.execute_fetchall("SELECT value FROM samples ORDER BY value")
+            assert list(rows) == [(i,) for i in range(1, n + 1)]
+            assert list(await current.conn.execute_fetchall(
+                "SELECT total_tokens FROM usage_observations ORDER BY completed_at"
+            )) == [(99,), (42,)]
+            assert boundary in caplog.text
+            if n == 2:
+                continue
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test",
+                                   headers={"Authorization": "Bearer " + administrator_token}) as client:
+                for url in ("usage/summary?tz=UTC", "monitor/overview", "monitor/turns"):
+                    assert (await client.get("/api/" + url)).status_code == 503
+                health = (await client.get("/api/monitor/health")).json()
+                assert health["status"] == "unavailable" and health["available_from"] is None
+                assert health["admission"] == "ready" and health["collecting"] and health["dispatch"]
+                with pytest.raises(SystemExit) as result:
+                    await asyncio.to_thread(do_monitor, SimpleNamespace(report="overview", since="0d"))
+                assert result.value.code == 1
+
+                clock.time = lambda: limit + 60
+                summary = (await client.get("/api/usage/summary?tz=UTC")).json()
+                assert summary["start_utc"] == limit and summary["overview"][0]["total_tokens"] == 42
+                assert summary["truncated_by"] == ("retention" if boundary == "pruned_before" else "enabled")
+                health = (await client.get("/api/monitor/health")).json()
+                assert health["status"] == "partial" and health["available_from"] == limit
+                assert (await client.get("/api/monitor/overview")).status_code == 200
+                assert await current.prune() == (4 if boundary == "pruned_before" else 0)
+                assert (await client.get("/api/usage/summary?tz=UTC")).json()["overview"][0]["total_tokens"] == 42
+        finally:
+            await current.stop()
+
+
 @pytest.mark.parametrize("setting", ["db_path", "metrics_db_path"])
 def test_missing_database_files_allow_parent_alias_but_require_filenames(tmp_path, monkeypatch, setting):
     from server.config import settings
@@ -783,6 +937,7 @@ def test_missing_database_files_allow_parent_alias_but_require_filenames(tmp_pat
 @pytest.mark.parametrize("reader", ["cli", "http"])
 @pytest.mark.parametrize("conflict", [
     "application", "Wiki registration", "unreadable main database", "looping-app", "db_path", "metrics_db_path",
+    "current storage format",
 ])
 async def test_reports_refuse_unsafe_metrics_layout(
     store, tmp_path, monkeypatch, administrator_token, reader, capsys, conflict,
@@ -792,12 +947,15 @@ async def test_reports_refuse_unsafe_metrics_layout(
 
     from server.cli import do_monitor
     from server.config import settings
+    from server.db.schema import CURRENT_VERSION
     from server.routers.monitor import router
 
     monkeypatch.setattr(settings, "db_path", str(tmp_path / "main.db"))
     monkeypatch.setattr(settings, "metrics_db_path", store._db_path)
     async with aiosqlite.connect(settings.db_path) as conn:
         await conn.execute("CREATE TABLE applications(app_dir TEXT)")
+        if conflict != "current storage format":
+            await conn.execute(f"PRAGMA user_version={CURRENT_VERSION}")
         if conflict == "application":
             await conn.execute("INSERT INTO applications VALUES (?)", (str(tmp_path),))
         elif conflict == "looping-app":
@@ -860,6 +1018,10 @@ async def test_health_reads_only_requested_metrics_and_survives_missing_store(st
     for i, ms in enumerate((1000, 2000, 3000, 10000, None)):
         store.record(monitor.RequestOutcome(session_id="private2", request_id=str(i), backend="claude-code",
                      completed_at=now, outcome="success", duration_ms=ms))
+    for i, (result, ms) in enumerate((("success", 0), ("success", 10), ("success", 10), ("success", 30),
+                                     ("failure", 200), ("interrupted", 300))):
+        store.record(monitor.RequestOutcome(session_id="unknown", request_id=str(i), backend=None,
+                     completed_at=now, outcome=result, duration_ms=ms))
     for i, (name, unit, ok) in enumerate((("one", True, True), ("one", True, False),
                                            ("one", False, False), ("old", False, False))):
         store.record(Event(kind="connector_call", ts=now - 5 + i, ok=ok, duration_ms=5 if unit else 999,
@@ -900,12 +1062,18 @@ async def test_health_reads_only_requested_metrics_and_survives_missing_store(st
         assert (first["decided"], first["failed"], first["failure_pct"], first["interrupted"],
                 first["unconfirmed"]) == (2, 1, 50, 1, 1)
         assert (second["success"], second["timed"], second["p50_ms"], second["p95_ms"]) == (5, 4, 2000, 10000)
+        assert first["timed"] == 0 and first["p50_ms"] is first["p95_ms"] is None
+        unknown = rows[None]
+        assert (unknown["decided"], unknown["failure_pct"], unknown["timed"],
+                unknown["p50_ms"], unknown["p95_ms"]) == (5, 20, 4, 10, 30)
         gauges = body["resources"]
         assert gauges["server_pss_mb"]["status"] == "stale"
         assert gauges["engine_pss_mb"]["value"] is None
         assert "db_size_mb" not in gauges
         details = (await client.get(url + "?failures=true&connectors=true&resources=true")).json()
-        assert details["failures"][0]["kind"] == "preparation"
+        assert {(f["backend"], f["kind"]) for f in details["failures"]} == {
+            ("codex", "preparation"), (None, "unclassified"),
+        }
         mixed, old = details["connectors"]
         assert (mixed["n"], mixed["success_pct"], mixed["avg_ms"], mixed["last_seen"]) == (2, 50, 5, now - 4)
         assert old["legacy_failure_samples"] == 1 and old["success_pct"] is old["avg_ms"] is old["last_seen"] is None
@@ -1004,6 +1172,60 @@ async def test_codex_http_report_weights_response_time_and_exposes_missing_sampl
         assert overview["codex"] == response.json()["rows"]
         week = (await client.get("/api/monitor/codex?window=7d")).json()
         assert {row["model"] for row in week["rows"]} == {"old", "missing", "gpt-test"}
+
+
+def test_monitor_window_preserves_help_and_missing_argument_errors(capsys):
+    from server.cli import build_parser
+
+    parser = build_parser()
+    for option in ("-h", "--help"):
+        with pytest.raises(SystemExit) as result:
+            parser.parse_args(["monitor", option])
+        assert result.value.code == 0
+        assert "--since" in capsys.readouterr().out
+    for suffix in ([], ["-h"], ["--help"], ["--since", "1h"]):
+        with pytest.raises(SystemExit) as result:
+            parser.parse_args(["monitor", "--since", *suffix])
+        assert result.value.code == 2
+        assert "--since" in capsys.readouterr().err
+
+
+async def test_operator_windows_show_the_actual_period(store, administrator_token, monkeypatch, capsys):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from server.cli import build_parser, do_monitor
+    from server.config import settings
+    from server.routers.monitor import router
+
+    app = FastAPI()
+    app.include_router(router)
+    monkeypatch.setattr(settings, "db_path", str(Path(store._db_path).with_name("main.db")))
+    monkeypatch.setattr(settings, "metrics_db_path", store._db_path)
+    for backend, age in (("recent", 60), ("today", 3600), ("earlier", 2 * 86400)):
+        store.record(Event(kind="turn", backend=backend, duration_ms=5, ts=time.time() - age))
+    await store.drain()
+    expected = {"30m": {"recent"}, "24h": {"recent", "today"}, "7d": {"recent", "today", "earlier"}}
+    parser = build_parser()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test",
+                           headers={"Authorization": "Bearer " + administrator_token}) as client:
+        for window in ("0d", "-5d", "-.5d", "-garbage", "9" * 400 + "d", "bad", "30m", None):
+            for report in ("overview", "turns"):
+                params = {"window": window} if window else {}
+                data = (await client.get("/api/monitor/" + report, params=params)).json()
+                actual = "30m" if window == "30m" else "7d" if window is None and report == "turns" else "24h"
+                assert data["window"] == actual
+                rows = data["turns" if report == "overview" else "rows"]
+                assert {row["backend"] for row in rows} == expected[actual]
+                args = parser.parse_args(["monitor", report] + (["--since", window] if window else []))
+                with pytest.raises(SystemExit) as result:
+                    await asyncio.to_thread(do_monitor, args)
+                assert result.value.code == 0
+                output = capsys.readouterr().out
+                period = "7d" if window is None else actual
+                assert output.splitlines()[0].endswith("last " + period)
+                assert set(output.split()) & expected["7d"] == expected[period]
+        assert (await client.get("/api/monitor/health?window=0d")).status_code == 422
 
 
 async def test_cli_keeps_native_diagnostics_on_demand(store, monkeypatch, capsys):

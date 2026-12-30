@@ -43,6 +43,12 @@ async def test_fork_candidate_is_unavailable_until_its_original_artifacts_are_pr
         assert listed.status_code == 200
         assert [row["id"] for row in listed.json()] == [parent_id]
         assert (await client.get(f"/api/sessions/{child_id}")).status_code == 404
+        for route in ("message-export", "transcript-export", "messages/0", "messages/0/tool-context",
+                      "native-details/0"):
+            response = await client.get(f"/api/sessions/{child_id}/{route}")
+            assert response.status_code == 404, route
+        assert (await client.delete(f"/api/sessions/{child_id}?archived_only=true")).status_code == 404
+        assert (await client.get(f"/api/sessions/{parent_id}/message-export")).status_code == 200
         assert await manager.retain_result_notice(child_id, "too-early", "Never admitted.") is False
         assert (directory / "original.txt").read_text() == "Source bytes remain unchanged.\n"
 
@@ -58,6 +64,9 @@ async def test_fork_candidate_is_unavailable_until_its_original_artifacts_are_pr
         expected = (["Original request.", "Confirmed after installation."]
                     if full_copy else ["Confirmed after installation."])
         assert [row["content"] for row in detail.json()["messages"]] == expected
+        exported = await client.get(f"/api/sessions/{child_id}/message-export")
+        assert exported.status_code == 200
+        assert [row["content"] for row in exported.json()["messages"]] == expected
         archived = await client.get(f"/api/sessions/{parent_id}")
         assert archived.status_code == 200 and archived.json()["archived"] is not full_copy
         assert [row["content"] for row in archived.json()["messages"]] == ["Original request."]

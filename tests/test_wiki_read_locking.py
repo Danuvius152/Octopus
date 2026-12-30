@@ -1,6 +1,7 @@
 """Live reads must not apply filesystem events under a shared vault lock."""
 
 import fcntl
+import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -23,6 +24,63 @@ def test_shared_lock_cannot_silently_satisfy_exclusive_request(store):
         with pytest.raises(RuntimeError, match="exclusive"):
             with history.locked():
                 pytest.fail("A shared lock authorized a writer")
+
+
+def test_history_lists_share_the_vault_without_consuming_replacements(store):
+    original = note(store)
+    history = WikiHistory(store)
+    path = store.path(original["path"])
+    history.write(original["path"], b"# Before\n", original["revision"], "human", "edit")
+    with path.open("rb"):
+        path.unlink()
+        path.write_bytes(b"# Recreated\n")
+    with ThreadPoolExecutor(2) as pool, history.locked(shared=True):
+        changes = pool.submit(history.history, original["path"])
+        snapshots = pool.submit(history.snapshots)
+        assert changes.result(timeout=2)["items"][0]["reason"] == "edit"
+        assert snapshots.result(timeout=2)["items"] == []
+        with store.connect() as db:
+            assert db.execute("SELECT id FROM documents WHERE path=?", (original["path"],)).fetchone()[0] == original["id"]
+        with pytest.raises(RuntimeError, match="exclusive"):
+            store.read_snapshot(original["id"])
+    assert store.read(original["path"])["id"] != original["id"]
+    retired(store, original)
+
+
+def test_history_readers_overlap_and_exclude_snapshot_retirement(store, monkeypatch):
+    history = WikiHistory(store)
+    identifier = "a" * 32
+    folder = history.state / "snapshots"
+    folder.mkdir()
+    manifest = folder / f"{identifier}.json"
+    manifest.write_text(json.dumps({"id": identifier, "reason": "old", "created_at": "then"}))
+    readers = threading.Barrier(3, timeout=4)
+    release, writing = threading.Event(), threading.Event()
+    flock = fcntl.flock
+
+    def observe(fd, mode):
+        if mode == fcntl.LOCK_EX:
+            writing.set()
+        result = flock(fd, mode)
+        if mode == fcntl.LOCK_SH:
+            readers.wait()
+            assert release.wait(5)
+        return result
+
+    monkeypatch.setattr(fcntl, "flock", observe)
+    with ThreadPoolExecutor(3) as pool:
+        changes = pool.submit(history.history, "Library/note.md")
+        snapshots = pool.submit(history.snapshots)
+        readers.wait()
+        retirement = pool.submit(history.retire_snapshot, identifier, "retired")
+        try:
+            assert writing.wait(3)
+            assert not retirement.done() and manifest.exists()
+        finally:
+            release.set()
+        assert changes.result()["items"] == []
+        assert snapshots.result()["items"][0]["recoverable"]
+        assert not retirement.result()["recoverable"] and not manifest.exists()
 
 
 def test_exclusive_shared_exclusive_reentry_keeps_exclusive_lock(store):

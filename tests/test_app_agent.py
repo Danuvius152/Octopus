@@ -16,7 +16,6 @@ import asyncio
 import contextlib
 import gc
 import json
-import logging
 import os
 import sqlite3
 from dataclasses import replace
@@ -45,6 +44,7 @@ from server.applications import (
 )
 from server.config import settings
 from server.database import Database
+from server.db.base import DatabaseBusy
 from server.main import app
 from server.models import MessageContent
 from server.routers import agents as agents_mod
@@ -53,6 +53,12 @@ from server.runtime_record_reads import RuntimeRecordError
 from server.runtime_records import ClaudeAnswerSource
 from server.session_manager import SessionManager, session_manager
 from server.sessions.client_submissions import input_digest
+from server.sessions.observation import RequestObservation
+from server.sessions.runtime_types import (
+    QuotaExceeded,
+    SessionAdmissionBusy,
+    SessionMailboxFull,
+)
 from server.users import UserManager
 from tests.accounts import create_account
 from tests.app_sse import app_sse_event
@@ -116,6 +122,13 @@ async def aam(mgr, db, am):
     m.shutdown()
 
 
+def _finished_receipt(request_id):
+    receipt = accepted_receipt(request_id)
+    driver = asyncio.get_running_loop().create_future()
+    driver.set_result(None)
+    return replace(receipt, execution=RequestObservation(receipt.request_id, None, driver))
+
+
 class FakeTurns:
     """Stands in for the harness: records prompts and plays back the events a
     turn would broadcast. `script` is what the agent "says"."""
@@ -128,9 +141,13 @@ class FakeTurns:
         self.emit = True
         self.receipts = {}
 
+    async def complete(self, turn):
+        self.receipts[turn.request_id]._completion.set_result(accepted_receipt(turn.request_id).completion)
+        await turn.observer
+
     async def start_message(self, session_id, prompt, attachment_ids=None, **kw):
         self.prompts.append((session_id, prompt))
-        receipt = accepted_receipt(kw.get("request_id"))
+        receipt = _finished_receipt(kw.get("request_id"))
         if not self.emit:
             receipt = replace(receipt, _completion=asyncio.get_running_loop().create_future())
         self.receipts[receipt.request_id] = receipt
@@ -187,6 +204,87 @@ async def test_closed_admission_refuses_app_turn_without_leaving_a_waiter(aam, a
     assert exc.value.status_code == 409
     assert "closed" in exc.value.message.lower()
     assert not aam._turns
+
+
+@pytest.mark.parametrize("reason", [DatabaseBusy, QuotaExceeded, SessionAdmissionBusy, SessionMailboxFull])
+async def test_repeated_refusal_reclaims_only_new_empty_conversations(
+    aam, am, db, mgr, turns, monkeypatch, reason,
+):
+    row = await _make_app(am, db)
+    existing = (await aam.ask(row, message="first"))["conversation_id"]
+    monkeypatch.setattr(app_agent_mod, "MAX_CONVERSATIONS_PER_APP", 2)
+
+    async def refuse(*args, **kwargs):
+        raise reason("controlled refusal")
+
+    with monkeypatch.context() as patch:
+        if reason is DatabaseBusy:
+            # A busy BEGIN must reach the caller without killing the Owner
+            # needed to serialize conditional deletion.
+            patch.setattr(mgr, "start_message", SessionManager.start_message.__get__(mgr))
+            patch.setattr(db, "admit_client_submission", refuse)
+        else:
+            patch.setattr(mgr, "start_message", refuse)
+        for target in (existing, None, None):
+            with pytest.raises(AppAgentError, match="controlled refusal|storage") as error:
+                await aam.begin_turn(row, conversation_id=target, message="refused")
+            assert error.value.status_code == (429 if reason is QuotaExceeded else 409)
+            assert [item["id"] for item in aam.list_conversations(row["id"])] == [existing]
+            assert list(await db.application_conversation_ids(row["id"])) == [existing]
+            assert not aam.drain_blockers()
+    assert (await aam.ask(row, message="accepted"))["conversation_id"] != existing
+
+
+@pytest.mark.parametrize("competing_input", [False, True])
+async def test_first_refusal_retains_cleanup_across_busy_proof_and_delete(
+    aam, am, db, mgr, monkeypatch, competing_input,
+):
+    runs = capture_model_runs(mgr, monkeypatch)
+    row = await _make_app(am, db)
+    await mgr.await_session_execution(row["session_id"], timeout=3)
+    admit, proof, delete = db.admit_client_submission, db.session_has_inputs, db.delete_session_and_unbind_applications
+    refused = []
+    busy = asyncio.Event()
+    attempts = []
+
+    async def refuse_first(session_id, *args, **kwargs):
+        if not refused:
+            refused.append(session_id)
+            raise DatabaseBusy("first admission busy")
+        return await admit(session_id, *args, **kwargs)
+
+    async def busy_proof(session_id):
+        if refused == [session_id] and not busy.is_set():
+            busy.set()
+            raise DatabaseBusy("still busy during empty check")
+        return await proof(session_id)
+
+    async def busy_delete(session_id, **kwargs):
+        attempts.append(session_id)
+        if len(attempts) == 1:
+            raise DatabaseBusy("still busy during delete")
+        return await delete(session_id, **kwargs)
+
+    monkeypatch.setattr(db, "admit_client_submission", refuse_first)
+    monkeypatch.setattr(db, "session_has_inputs", busy_proof)
+    monkeypatch.setattr(db, "delete_session_and_unbind_applications", busy_delete)
+    turn = asyncio.create_task(aam.begin_turn(row, message="first"))
+    try:
+        await asyncio.wait_for(busy.wait(), 3)
+        if competing_input:
+            other = await mgr.start_message(refused[0], "Keep this human input")
+            await asyncio.wait_for(other.wait(), 3)
+        with pytest.raises(AppAgentError) as error:
+            await asyncio.wait_for(turn, 3)
+        assert error.value.status_code == 409
+        expected = refused if competing_input else []
+        assert list(await db.application_conversation_ids(row["id"])) == expected
+        assert [item["id"] for item in aam.list_conversations(row["id"])] == expected
+        assert attempts == ([] if competing_input else refused * 2)
+        assert [run.session_id for run in runs if run.session_id in refused] == expected
+        assert not aam.drain_blockers()
+    finally:
+        await asyncio.gather(turn, return_exceptions=True)
 
 
 def test_scope_token_is_per_app_and_not_the_master_token():
@@ -649,7 +747,7 @@ async def test_a_turn_still_unwinding_is_waited_out_not_refused(
         await mgr._broadcast(
             {"type": "result", "session_id": session_id, "is_error": False}
         )
-        return accepted_receipt()
+        return _finished_receipt(kw["request_id"])
 
     monkeypatch.setattr(mgr, "start_message", start)
     first = await aam.ask(row, message="one")
@@ -682,7 +780,7 @@ async def test_a_conversation_busy_with_someone_elses_turn_is_refused(
         await mgr._broadcast(
             {"type": "result", "session_id": session_id, "is_error": False}
         )
-        return accepted_receipt()
+        return _finished_receipt(kw["request_id"])
 
     monkeypatch.setattr(mgr, "start_message", start)
     first = await aam.ask(row, message="one")
@@ -778,7 +876,7 @@ async def test_request_status_recovers_only_the_original_completed_attempt(aam, 
     row = await _make_app(am, db)
     turns.emit = False
     turn = await aam.begin_turn(row, message="request to recover")
-    aam._release_turn(turn)
+    await turns.complete(turn)
     for seq, (attempt, text) in enumerate([("failed", "obsolete"), ("completed", "one"), ("completed", "two")]):
         await db.append_message(session_id=turn.session_id, seq=seq, role="assistant", type="text", content=text,
             tool_input={"attempt_context": {"request_id": turn.request_id, "attempt_id": attempt}})
@@ -908,7 +1006,7 @@ async def test_request_status_reports_an_unavailable_saved_reply(aam, am, db, tu
     row = await _make_app(am, db)
     turns.emit = False
     turn = await aam.begin_turn(row, message="saved request")
-    aam._release_turn(turn)
+    await turns.complete(turn)
     request = turn.request_id
     backend = await db.conn.execute_fetchall("SELECT backend FROM sessions WHERE id=?", (turn.session_id,))
     assert backend[0][0] == "claude-code"
@@ -943,7 +1041,7 @@ async def test_request_status_legacy_answer_requires_legacy_body(aam, am, db, tu
     row = await _make_app(am, db)
     turns.emit = False
     turn = await aam.begin_turn(row, message="saved request")
-    aam._release_turn(turn)
+    await turns.complete(turn)
     request = turn.request_id
     attempt = {"request_id": request, "attempt_id": "completed"}
     native = {"thread_id": "root", "root_thread_id": "root", "turn_id": "turn", "root_turn_id": "turn",
@@ -977,7 +1075,7 @@ async def test_request_status_can_read_legacy_outcome_when_only_reference_cannot
     row = await _make_app(am, db)
     turns.emit = False
     turn = await aam.begin_turn(row, message="saved request")
-    aam._release_turn(turn)
+    await turns.complete(turn)
     request = turn.request_id
     attempt = {"request_id": request, "attempt_id": "completed"}
     raw = json.dumps({"kind": "outcome", "request_id": request, "status": "success", "final_answer": []})
@@ -1006,7 +1104,7 @@ async def test_request_status_waits_for_the_terminal_transaction_acknowledgment(
     row = await _make_app(am, db)
     turns.emit = False
     turn = await aam.begin_turn(row, message="request to recover")
-    aam._release_turn(turn)
+    await turns.complete(turn)
     commit = db.conn.commit
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -1101,7 +1199,7 @@ async def test_a_question_reaches_the_app(aam, am, db, mgr, turns, monkeypatch):
         await mgr._broadcast(
             {"type": "result", "session_id": session_id, "is_error": False}
         )
-        return accepted_receipt()
+        return _finished_receipt(kw["request_id"])
 
     monkeypatch.setattr(mgr, "start_message", ask_then_question)
     turn = await aam.begin_turn(row, message="hi", observe_stream=True)
@@ -1540,26 +1638,100 @@ async def test_begin_turn_rechecks_state_after_idle_wait(db, apps_root, mgr, am,
     aam._turns.clear()
 
 
-@pytest.mark.asyncio
-async def test_turn_observer_exception_is_logged_and_retains_turn(db, apps_root, mgr, am, aam, monkeypatch, caplog):
+async def test_cancelled_first_conversation_joins_creation_and_reclaims_its_empty_row(
+    aam, am, mgr, db, turns, monkeypatch,
+):
     row = await _make_app(am, db)
-    receipt = accepted_receipt("obs-err-req")
+    saved, resume = asyncio.Event(), asyncio.Event()
+    create = mgr.create_session
 
-    async def boom_observe(turn, _receipt):
-        raise RuntimeError("observer boom")
+    async def delayed_create(*args, **kwargs):
+        session = await create(*args, **kwargs)
+        saved.set()
+        await resume.wait()
+        return session
 
-    monkeypatch.setattr(mgr, "start_message", lambda *a, **kw: asyncio.sleep(0, result=receipt))
-    monkeypatch.setattr(aam, "_observe_completion", boom_observe)
+    monkeypatch.setattr(mgr, "create_session", delayed_create)
+    caller = asyncio.create_task(aam.ask(row, message="withdraw before admission"))
+    await asyncio.wait_for(saved.wait(), 3)
+    caller.cancel()
+    await asyncio.sleep(0)
+    caller.cancel()
+    resume.set()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    assert not await db.application_conversation_ids(row["id"])
+    assert not aam.list_conversations(row["id"]) and not aam.drain_blockers()
 
-    with caplog.at_level(logging.ERROR, logger="server.app_agent"):
-        turn = await aam.begin_turn(row, message="trigger observer error")
-        assert turn.observer is not None
-        with pytest.raises(RuntimeError, match="observer boom"):
-            await asyncio.wait_for(asyncio.shield(turn.observer), 2.0)
-        await asyncio.sleep(0)
 
-    assert any("App reply observer failed" in rec.message for rec in caplog.records)
-    assert aam._turns.get(turn.session_id) is turn
+@pytest.mark.parametrize("failure", ["receipt", "cancel", "before_start", "driver_wait", "delete"])
+async def test_failed_response_observer_keeps_only_the_original_driver_counted(
+    db, mgr, am, aam, monkeypatch, caplog, failure, turns,
+):
+    row = await _make_app(am, db)
+    monkeypatch.setattr(app_agent_mod, "MAX_ACTIVE_TURNS_PER_APP", 1)
+    driver = asyncio.get_running_loop().create_future()
+    response = asyncio.get_running_loop().create_future()
+
+    async def start(session_id, prompt, **kw):
+        request = kw["request_id"]
+        return replace(accepted_receipt(request), _completion=response,
+                       execution=RequestObservation(request, None, driver))
+
+    monkeypatch.setattr(mgr, "start_message", start)
+    if failure == "before_start":
+        create_task = asyncio.create_task
+
+        def cancel_observer(coro, **kwargs):
+            task = create_task(coro, **kwargs)
+            if task.get_name().startswith("app-reply-"):
+                task.cancel()
+            return task
+
+        monkeypatch.setattr(asyncio, "create_task", cancel_observer)
+    turn = await aam.begin_turn(row, message="original", observe_stream=True)
+    if failure == "before_start":
+        monkeypatch.setattr(asyncio, "create_task", create_task)
+    observer = turn.observer
+    assert observer is not None
+    if failure == "receipt":
+        response.set_exception(RuntimeError("observer boom"))
+    elif failure == "delete":
+        await aam.delete_conversation(row["id"], turn.session_id)
+    else:
+        if failure == "driver_wait":
+            response.set_result(accepted_receipt(turn.request_id).completion)
+            await asyncio.wait_for(turn.done.wait(), 2)
+        observer.cancel()
+        observer.cancel()
+    await asyncio.gather(observer, return_exceptions=True)
+    if failure == "receipt":
+        assert any("App reply observer failed" in rec.message for rec in caplog.records)
+    assert turn.done.is_set()
+    events = [app_sse_event(frame) async for frame in aam.stream_turn(turn)]
+    assert events[-1]["type"] == ("done" if failure == "driver_wait" else "error")
+    if failure not in {"driver_wait", "delete"}:
+        assert events[-1]["status_url"].endswith(turn.request_id)
+    if failure != "delete":
+        assert aam.list_conversations(row["id"])[0]["running"]
+    with pytest.raises(AppAgentError) as refused:
+        await aam.begin_turn(row, message="still occupied")
+    assert refused.value.status_code == 429
+    assert not driver.done()
+    driver.set_result(None)
+    async with asyncio.timeout(2):
+        while aam.drain_blockers():
+            await asyncio.sleep(0)
+    monkeypatch.setattr(mgr, "start_message", turns.start_message)
+    turns.emit = False
+    next_turn = await aam.begin_turn(row, message="next", conversation_id=None if failure == "delete" else turn.session_id)
+    if not response.done():
+        response.set_result(accepted_receipt(turn.request_id).completion)
+    await asyncio.sleep(0)
+    assert aam.list_conversations(row["id"])[0]["running"]
+    assert not next_turn.done.is_set()
+    await turns.complete(next_turn)
+    assert not aam.drain_blockers()
 
 
 @pytest.mark.asyncio

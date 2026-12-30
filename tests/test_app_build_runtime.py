@@ -22,7 +22,7 @@ from server import (
 from server.agent_manager import AgentManager
 from server.applications import ApplicationManager
 from server.config import settings
-from server.deps import account_id, get_session_manager, get_user_manager
+from server.deps import get_session_manager, get_user_manager, header_account_id
 from server.harness import get_harness
 from server.knowledge import capture, derive
 from server.mcp_identity import McpScope
@@ -34,7 +34,7 @@ from server.sessions.submission import ReturnRefused
 from tests.app_proxy import write_backend
 from tests.claude_runtime import SID, inject, inputs
 from tests.claude_runtime import claude_runtime as claude_runtime
-from tests.session_fork_support import run_git
+from tests.session_fork_support import run_git, shared_writer
 from tests.session_runtime import wait_dispatch_idle
 
 
@@ -93,6 +93,44 @@ async def test_deleted_application_history_accepts_ordinary_input(build, tmp_pat
     assert len(await inputs(tmp_path, 2)) == 2
 
 
+@pytest.mark.parametrize("archive", [False, True])
+async def test_shared_data_rewind_survives_archived_chat_deletion(build, live_backend, tmp_path, monkeypatch, archive):
+    from server.routers.sessions import delete_session
+
+    apps, manager, row, supervisor = build
+    client, ping, directory = live_backend
+    data = applications.data_dir_for(str(directory))
+    chat = await manager.create_session(
+        agent_id=row["agent_id"], name="App chat", working_dir=data, origin="app",
+        app_id=row["id"], backend="claude-code",
+    )
+    await manager.db.append_message(session_id=chat.id, seq=0, role="user", type="text", content="Check data")
+    chat.restore_message_state(1, 1, 0)
+    shared = await manager.fork_session(chat.id, 0)
+    assert "app_data_id" not in json.loads(shared.fork_metadata)
+    await delete_session(manager, chat.id, user_id=row["user_id"], archived_only=True)
+    assert await manager.db.get_session_binding(chat.id) is None
+    assert await apps.resolve_writable_app_id(shared) is None
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-home"))
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"save_input_history": True}))
+    receipt = await manager.start_message(shared.id, "Read data again")
+    assert (await asyncio.wait_for(receipt.wait(), 4)).outcome.status == "success"
+    await wait_dispatch_idle(manager, shared.id)
+    assert not shared.fork_needs_replay
+    if archive:
+        await manager.archive_session(shared.id, replace=False)
+        shared = await manager.unarchive_session(shared.id, row["user_id"])
+    [stored] = await manager.db.load_sessions(session_id=shared.id)
+    assert stored["app_role"] == "data" and stored["rewind_binding"] is None
+    assert await apps.resolve_writable_app_id(shared) is None
+    successor = await manager.fork_session(shared.id, 0, revert_files=True)
+    assert successor.working_dir == data
+    assert await apps.resolve_writable_app_id(successor) is None
+    assert not supervisor.is_build_paused(row["id"])
+    assert (await client.get(ping)).content == b"ok"
+    assert (directory / "starts").read_text().splitlines() == ["started"]
+
+
 async def test_delete_during_build_joins_writer_even_when_terminal_publication_is_pending(build, tmp_path):
     apps, manager, row, _ = build
     publishing, release = asyncio.Event(), asyncio.Event()
@@ -130,8 +168,7 @@ def finish(root, input_id):
 
 async def test_background_writer_outlives_parent_and_serializes_http_and_chat(build, tmp_path):
     apps, manager, row, supervisor = build
-    other = await manager.create_session(agent_id=row["agent_id"], name="Shared writer", origin="fork",
-                                         app_id=row["id"], working_dir=row["app_dir"], backend="claude-code")
+    other = await shared_writer(manager, row)
     parent, token, scope = await open_turn(manager, row, tmp_path)
     session = manager.get_session(row["session_id"])
     command = "while [ ! -e release ]; do sleep .02; done; touch written"
@@ -153,8 +190,7 @@ async def test_background_writer_outlives_parent_and_serializes_http_and_chat(bu
 
     app = FastAPI()
     app.include_router(route.router)
-    app.dependency_overrides[account_id] = lambda: row["user_id"]
-    app.dependency_overrides[route.verify_token] = lambda: "test"
+    app.dependency_overrides[header_account_id] = lambda: row["user_id"]
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         async with asyncio.timeout(2):
             direct = await manager.start_message(other.id, "Independent edit")
@@ -184,7 +220,7 @@ async def test_background_writer_outlives_parent_and_serializes_http_and_chat(bu
         assert not supervisor.is_build_paused(row["id"])
 
 
-@pytest.mark.parametrize("case", ["completed", "cancel_running", "cancel_queued"])
+@pytest.mark.parametrize("case", ["completed", "cancel_running", "cancel_queued", "cancel_with_bg_return"])
 async def test_child_writes_share_parent_until_retired(build, tmp_path, monkeypatch, case):
     _, manager, row, supervisor = build
     dm = delegations.delegation_manager
@@ -201,6 +237,13 @@ async def test_child_writes_share_parent_until_retired(build, tmp_path, monkeypa
         return [*args[:3], str(child_root), *args[4:]], options
 
     check_quota = manager._check_turn_quota
+    returning, resume = asyncio.Event(), asyncio.Event()
+    cancellation = None
+
+    async def hold_return(record):
+        returning.set()
+        await resume.wait()
+        return await manager.deliver_bg_result(record)
 
     def queue_child(session):
         if session.origin == "delegation" and session._pending_queue:
@@ -217,6 +260,16 @@ async def test_child_writes_share_parent_until_retired(build, tmp_path, monkeypa
             assert manager.dispatch_snapshot(child.delegation_id)["items"]
         else:
             child_id = (await inputs(child_root, 1))[0]["input"]["uuid"]
+        if case == "cancel_with_bg_return":
+            session = manager.get_session(child.delegation_id)
+            child_scope = McpScope(session.id, user_id=session.user_id, work_id=child.work_id,
+                                   run_lease_id=session._run.backend.run_lease_id, wiki_task_id=session._run.wiki_task_id)
+            command = "exec sleep 30"
+            monkeypatch.setattr(bg_tasks.bg_task_manager, "_deliver_cb", hold_return)
+            task = await bg_tasks.bg_task_manager.start_task(
+                session_id=session.id, command=command, working_dir=row["app_dir"], scope=child_scope,
+                owned_context=derive(capture(session, child_scope, prompt=command), command),
+            )
         (tmp_path / "claude-plan.json").write_text("{}")
         finish(tmp_path, token)
         assert (await asyncio.wait_for(parent.wait(), 3)).outcome.status == "success"
@@ -225,9 +278,21 @@ async def test_child_writes_share_parent_until_retired(build, tmp_path, monkeypa
         assert manager.dispatch_snapshot(scope.session_id)["items"]
         if case == "completed":
             finish(child_root, child_id)
+        elif case == "cancel_with_bg_return":
+            cancellation = asyncio.create_task(dm.cancel_delegation(child.delegation_id))
         else:
             await asyncio.wait_for(dm.cancel_delegation(child.delegation_id), 4)
-    assert (await asyncio.wait_for(successor.wait(), 5)).outcome.status == "success"
+    try:
+        if cancellation is not None:
+            await asyncio.wait_for(returning.wait(), 4)
+        assert (await asyncio.wait_for(successor.wait(), 5)).outcome.status == "success"
+        if cancellation is not None:
+            assert not cancellation.done()
+            assert (await bg_tasks.bg_task_manager.get_task(task.id)).status == "cancelled"
+    finally:
+        resume.set()
+        if cancellation is not None:
+            await asyncio.wait_for(cancellation, 4)
     await dm.confirm_recording()
     assert child.state == ("completed" if case == "completed" else "cancelled")
     await wait_dispatch_idle(manager, scope.session_id)
@@ -291,7 +356,7 @@ async def test_interrupted_rewind_requires_git_exit_proof_before_reopening(build
     client, ping, directory = live_backend
     run_git(directory, "init", "-q")
     db = manager.db
-    git, retire, update = fork_helpers._git, fork_git._retire_git_process, db.update_session_field
+    git, retire, observe = fork_helpers._git, fork_git._retire_git_process, db.observe_fork_revert
     resume = asyncio.Event()
     retiring = asyncio.get_running_loop().create_future()
 
@@ -305,17 +370,16 @@ async def test_interrupted_rewind_requires_git_exit_proof_before_reopening(build
             raise RuntimeError("lost Git exit proof")
         return result
 
-    async def observe_retirement(session_id, **fields):
-        if set(fields) == {"fork_revert_record"}:
-            retiring.set_result(asyncio.current_task())
-            if failure == "partial_record":
-                raise OSError("partial record unavailable")
-        await update(session_id, **fields)
+    async def observe_retirement(state, observation):
+        retiring.set_result(asyncio.current_task())
+        if failure == "partial_record":
+            raise OSError("partial record unavailable")
+        return await observe(state, observation)
 
     monkeypatch.setattr(fork_git, "_retire_git_process", hold_result)
     monkeypatch.setattr(fork_git, "_RETIRE_TIMEOUT", .1)
     monkeypatch.setattr(fork_helpers, "_git", short_lookup)
-    monkeypatch.setattr(db, "update_session_field", observe_retirement)
+    monkeypatch.setattr(db, "observe_fork_revert", observe_retirement)
     try:
         with pytest.raises(ForkError) as rejected:
             await manager.fork_session(row["session_id"], 0, revert_files=True)
@@ -335,6 +399,98 @@ async def test_interrupted_rewind_requires_git_exit_proof_before_reopening(build
         assert "Git execution" not in manager.drain_blockers()
         assert (await client.get(ping)).content == b"ok"
         assert (directory / "starts").read_text().splitlines() == ["started"] * 2
+
+
+async def test_cancelled_rewind_cleanup_releases_parent_and_app(build, monkeypatch):
+    _, manager, row, supervisor = build
+    sid = row["session_id"]
+    scanning, resume = threading.Event(), threading.Event()
+    operation = asyncio.get_running_loop().create_future()
+
+    def scan(path):
+        scanning.set()
+        assert resume.wait(5)
+        return None
+
+    def reject(*args, **kwargs):
+        operation.set_result(asyncio.current_task())
+        monkeypatch.setattr(applications, "_dependency_snapshot", scan)
+        raise ValueError("Replay too large")
+
+    monkeypatch.setattr(get_harness("claude-code"), "validate_replay", reject)
+    rewind = asyncio.create_task(manager.fork_session(sid, 0, revert_files=True))
+    try:
+        command = await asyncio.wait_for(operation, 3)
+        assert await asyncio.to_thread(scanning.wait, 2)
+        command.cancel()
+        await asyncio.sleep(0)
+        command.cancel()
+    finally:
+        resume.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(rewind, 3)
+    assert not supervisor.is_build_paused(row["id"])
+    followup = await manager.start_message(sid, "Continue after failed rewind")
+    assert (await asyncio.wait_for(followup.wait(), 4)).outcome.status == "success"
+
+
+async def test_background_writer_releases_app_before_busy_return(build, live_backend, monkeypatch):
+    _, manager, row, _ = build
+    client, ping, directory = live_backend
+    background = bg_tasks.bg_task_manager
+    retrying, finish_return = asyncio.Event(), asyncio.Event()
+    attempts, events = [], []
+
+    async def busy(record):
+        attempts.append(record.id)
+        if len(attempts) == 1:
+            return ReturnRefused("busy")
+        retrying.set()
+        await finish_return.wait()
+        return ReturnRefused("source_withdrawn")
+
+    async def observe(event):
+        if event["type"] in ("bg_started", "bg_completed"):
+            events.append(event["type"])
+
+    manager.on_broadcast("observe-bg", observe)
+    monkeypatch.setattr(background, "_deliver_cb", busy)
+    monkeypatch.setattr(bg_tasks, "_TERM_GRACE_SECONDS", 1)
+    sid = row["session_id"]
+    # Only the redirected child can observe TERM after the shell exits.
+    command = """
+        (trap 'touch writing' TERM
+         touch ready
+         while [ ! -e release ]; do sleep .02; done
+         touch written) >/dev/null 2>&1 &
+        while [ ! -e ready ]; do sleep .02; done
+        echo done
+    """
+    try:
+        record = await background.start_task(session_id=sid, command=command, working_dir=str(directory))
+        async with asyncio.timeout(3):
+            while not (directory / "writing").exists():
+                await asyncio.sleep(.01)
+        assert (await client.get(ping)).status_code == 503
+        assert not attempts
+        (directory / "release").touch()
+        await asyncio.wait_for(retrying.wait(), 4)
+        assert (directory / "written").exists()
+        assert events == ["bg_started", "bg_completed"]
+        assert (await background.get_task(record.id)).stdout == "done\n"
+        edit = await manager.start_message(sid, "Next edit")
+        assert (await asyncio.wait_for(edit.wait(), 3)).outcome.status == "success"
+        assert (await client.get(ping)).content == b"ok"
+        stopping = asyncio.create_task(background.shutdown())
+        await asyncio.sleep(0)
+        assert not stopping.done()
+    finally:
+        (directory / "release").touch()
+        finish_return.set()
+        manager.remove_broadcast("observe-bg")
+    await asyncio.wait_for(stopping, 3)
+    assert attempts == [record.id, record.id]
+    assert (await background.get_task(record.id)).delivery_disposition == "stopped"
 
 
 async def test_account_background_and_build_exclude_each_other(build, live_backend, tmp_path):
@@ -468,12 +624,10 @@ async def test_last_background_exit_hands_pause_to_accepted_input_before_claim(
         assert (await asyncio.wait_for(parent.wait(), 4)).outcome.status == "success"
         await wait_dispatch_idle(manager, session.id)
     if case == "shared":
-        session = await manager.create_session(agent_id=row["agent_id"], name="Shared writer", origin="fork",
-                                               app_id=app_id, working_dir=row["app_dir"], backend="claude-code")
+        session = await shared_writer(manager, row)
     elif case in {"delegation", "archived_parent"}:
         if case == "archived_parent":
-            session = await manager.create_session(agent_id=row["agent_id"], name="Previous writer", origin="fork",
-                                                   app_id=app_id, working_dir=row["app_dir"], backend="claude-code")
+            session = await shared_writer(manager, row)
         session = await manager.create_session(agent_id=row["agent_id"], name="Child writer", origin="delegation",
                                                parent_session_id=session.id, working_dir=row["app_dir"], backend="claude-code")
         if case == "archived_parent":
@@ -546,8 +700,7 @@ async def test_successor_arriving_during_final_scan_keeps_proxy_closed(build, li
     client, ping, directory = live_backend
     other = manager.get_session(row["session_id"])
     if source == "shared":
-        other = await manager.create_session(agent_id=row["agent_id"], name="Shared writer", origin="fork",
-                                             app_id=row["id"], working_dir=row["app_dir"], backend="claude-code")
+        other = await shared_writer(manager, row)
     first, token, _ = await open_turn(manager, row, tmp_path)
     pause = supervisor._build_paused[row["id"]]
     snapshot = applications._dependency_snapshot
@@ -618,8 +771,7 @@ async def test_withdrawal_scan_keeps_pause_for_accepted_replacement(
     shared_session = case in {"shared", "back_to_builder"}
     withdraw_again = case == "withdraw_again"
     if shared_session:
-        other = await manager.create_session(agent_id=row["agent_id"], name="Shared writer", origin="fork",
-                                             app_id=row["id"], working_dir=row["app_dir"], backend="claude-code")
+        other = await shared_writer(manager, row)
         sid = other.id
     queued = await manager.start_message(sid, "Withdraw this edit")
     if shared_session:
@@ -725,8 +877,7 @@ async def test_shared_writer_invalidates_old_entry_observation(build, live_backe
     url = f"/api/applications/{row['id']}"
     before = (await client.get(url)).json()
     assert before["status"] == "ready"
-    other = await manager.create_session(agent_id=row["agent_id"], name="Shared writer", origin="fork",
-                                         app_id=row["id"], working_dir=row["app_dir"], backend="claude-code")
+    other = await shared_writer(manager, row)
     entered, resume = asyncio.Event(), asyncio.Event()
     store = manager.db.recheck_application_entry
     notices = []
@@ -830,20 +981,22 @@ async def test_incomplete_source_scan_reinstalls_on_next_start(build, live_backe
     manifest = deps / "requirements.txt"
     manifest.write_text("example==1\n")
     scandir = os.scandir
+    denied = threading.Event()
 
     def restricted(path):
         # Known files remain accessible even when the directory cannot be listed.
-        if path == str(deps):
+        if isinstance(path, str) and os.path.realpath(path) == str(deps):
+            denied.set()
             raise PermissionError(path)
         return scandir(path)
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "scandir", restricted)
         receipt, token, _ = await open_turn(manager, row, tmp_path)
-        manifest.write_text("example==2\n")
         finish(tmp_path, token)
         assert (await asyncio.wait_for(receipt.wait(), 4)).outcome.status == "success"
         await wait_dispatch_idle(manager, row["session_id"])
+    assert denied.is_set()
     assert (await client.get(ping)).content == b"ok"
     assert (directory / "install.count").read_text().splitlines() == ["installed"] * 2
 

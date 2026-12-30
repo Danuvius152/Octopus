@@ -8,6 +8,7 @@ from pydantic import Field
 
 from ..mcp_result import TEXT_RESULT_MAX_BYTES, bound_tool_handler, model_result_bytes
 from ..wiki.contracts import (
+    IMAGE_MEDIA_TYPES,
     CreationRequest,
     GuideModule,
     QueryKind,
@@ -88,8 +89,10 @@ def call(method: str, path: str, *, params=None, body=None) -> dict:
         note_call_effect("unknown")
         return _UNCONFIRMED | {"status": response.status_code, "error": "Write response unavailable or unconfirmed"}
     if response.is_error:
-        return {"error": result.get("detail", result), "status": response.status_code,
-                **{key: result[key] for key in ("code", "hint", "response_limit_bytes", "existing_job") if key in result}}
+        if isinstance(result, dict):
+            return {"error": result.get("detail", result), "status": response.status_code,
+                    **{key: result[key] for key in ("code", "hint", "response_limit_bytes", "existing_job") if key in result}}
+        return {"error": result, "status": response.status_code}
     return result
 
 
@@ -259,17 +262,28 @@ def graph(doc: str, offset: int = 0, limit: int = 100, cursor: str | None = None
 @mcp.tool()
 def inspect_image(path: str):
     """Inspect an explicitly selected associated image, preserving its bytes; PDF excluded."""
-    response = httpx.get(
-        f"{_host.api_base()}/api/wiki/image",
-        headers=_host.headers(),
-        params={"path": path},
-        timeout=30,
-    )
-    if response.is_error:
-        return {"error": response.json().get("detail"), "status": response.status_code}
-    return Image(
-        data=response.content, format=response.headers["content-type"].split("/")[1]
-    )
+    try:
+        response = httpx.get(
+            f"{_host.api_base()}/api/wiki/image",
+            headers=_host.headers(),
+            params={"path": path},
+            timeout=30,
+        )
+    except httpx.HTTPError:
+        return {"error": "Image request failed", "status": 503}
+    if not response.is_success:
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+        detail = payload.get("detail") if isinstance(payload, dict) else None
+        if not isinstance(detail, str) or not detail.strip():
+            detail = response.text.strip() or "Image request failed"
+        return {"error": detail[:512], "status": response.status_code}
+    media_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media_type not in IMAGE_MEDIA_TYPES.values():
+        return {"error": "Unsupported image content type", "status": 502}
+    return Image(data=response.content, format=media_type.split("/", 1)[1])
 
 
 @mcp.tool()

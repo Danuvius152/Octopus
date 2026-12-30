@@ -16,10 +16,10 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict
 
-from ..auth import session_tool, verify_token
+from ..auth import session_tool
 from ..bg_tasks import BgTaskError, BgTaskLimits, BgTaskRecord, bg_task_manager
-from ..deps import AccountId, ScopeUser, SessionMgr
-from ..knowledge import capture, derive
+from ..deps import HeaderAccountId, ScopeUser, SessionMgr
+from ..knowledge import capture_entry, derive
 from ..mcp_identity import permits_session_tool, verify
 from ..sessions import SessionManager
 from ..sessions.configuration import SessionConfigurationError
@@ -89,7 +89,7 @@ async def start_bg_task(
     try:
         session_manager.require_independent_session_admission(session)
         scope = verify(_)
-        parent = capture(session, scope, prompt=req.command)
+        parent = await capture_entry(session, scope, prompt=req.command)
         owned = derive(parent, req.command)
         rec = await bg_task_manager.start_task(
             session_id=session_id,
@@ -115,8 +115,7 @@ async def start_bg_task(
 async def list_bg_tasks(
     session_manager: SessionMgr,
     session_id: str,
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ) -> list[BgTaskRecord]:
     """All bg tasks for a session, most-recent first. Used by the
     sidebar / chip popover. Includes finished tasks so users can scroll
@@ -134,8 +133,7 @@ async def get_bg_task(
     session_manager: SessionMgr,
     session_id: str,
     task_id: str,
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ) -> BgTaskRecord:
     rec = await bg_task_manager.get_task(task_id)
     if (
@@ -164,8 +162,7 @@ async def get_bg_task_summary(
     session_manager: SessionMgr,
     session_id: str,
     task_id: str,
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ) -> dict[str, Any]:
     return await _require_task_summary(session_manager, session_id, task_id, user_id)
 

@@ -13,6 +13,7 @@ Tests are split:
 
 from __future__ import annotations
 
+import asyncio
 import time
 
 import pytest
@@ -291,6 +292,32 @@ async def test_complete_wrong_state_rejected(monkeypatch, writer):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["exchange", "mint"])
+async def test_login_reports_stage_without_provider_secrets(monkeypatch, writer, stage):
+    import traceback
+
+    from tests.oauth_provider import patch_provider
+
+    manager = OAuthLoginManager()
+    session = await manager.start()
+    provider = patch_provider(monkeypatch)
+    secrets = (session._state, "paste-123", "private-token")
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError(" ".join(secrets))
+
+    monkeypatch.setattr(provider, "exchange_code" if stage == "exchange" else "mint_api_key", fail)
+    request = OAuthCompletion(None, session.id, secrets[1], "Personal")
+    for _ in range(2):
+        with pytest.raises(ol.OAuthLoginError, match="token exchange" if stage == "exchange" else "API key creation") as caught:
+            await manager.complete(request, writer)
+        assert (await manager.cancel(session.id)).status == "already_failed"
+        assert session.state == LoginState.error and session.message == str(caught.value)
+        diagnostic = repr(session) + "".join(traceback.format_exception(caught.value))
+        assert all(value not in diagnostic for value in secrets)
+
+
+@pytest.mark.asyncio
 async def test_complete_token_endpoint_failure(monkeypatch, writer):
     mgr = OAuthLoginManager()
     session = await mgr.start()
@@ -353,6 +380,86 @@ async def test_complete_wrong_state_raises_on_completed_session(monkeypatch, wri
 # ---------------------------------------------------------------------------
 # cancel + shutdown
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [TimeoutError("commit deadline"), ol.OAuthLoginError("credential not found")])
+@pytest.mark.parametrize("shutdown", [False, True])
+async def test_commit_failure_is_replayed_only_to_complete(monkeypatch, writer, failure, shutdown):
+    from tests.oauth_provider import patch_provider
+
+    patch_provider(monkeypatch)
+    manager = OAuthLoginManager()
+    session = await manager.start()
+    request = OAuthCompletion(None, session.id, "code", "Personal")
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def commit(request, material):
+        entered.set()
+        await release.wait()
+        raise failure
+
+    writer.commit = commit
+    completion = asyncio.create_task(manager.complete(request, writer))
+    await asyncio.wait_for(entered.wait(), 2)
+    cancelling = asyncio.create_task(manager.cancel(session.id))
+    stopping = asyncio.create_task(manager.shutdown()) if shutdown else None
+    await asyncio.sleep(0)
+    assert not cancelling.done()
+    release.set()
+    with pytest.raises(type(failure), match=str(failure)):
+        await completion
+    assert (await cancelling).status == "already_failed"
+    if stopping is not None:
+        await stopping
+    else:
+        with pytest.raises(type(failure), match=str(failure)):
+            await manager.complete(request, writer)
+    assert session.state == LoginState.error and session.message == str(failure)
+    assert not manager.drain_blockers()
+
+
+@pytest.mark.asyncio
+async def test_provider_cancellation_does_not_cancel_the_observer(monkeypatch, writer):
+    async def cancelled(**kwargs):
+        raise asyncio.CancelledError()
+
+    _patch_claude_provider(monkeypatch, exchange=cancelled)
+    manager = OAuthLoginManager()
+    session = await manager.start()
+    request = OAuthCompletion(None, session.id, "code", "Personal")
+    with pytest.raises(ol.OAuthLoginError, match="interrupted"):
+        await manager.complete(request, writer)
+    assert session.state == LoginState.error
+    assert (await manager.cancel(session.id)).status == "already_failed"
+    assert not manager.drain_blockers()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_caller", [False, True])
+async def test_cancel_before_login_starts_respects_new_caller_cancellation(writer, cancel_caller):
+    manager = OAuthLoginManager()
+    session = await manager.start()
+    request = OAuthCompletion(None, session.id, "code", "Personal")
+
+    async def caller():
+        # Cleanup can already be running under a caught cancellation.
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            return await manager.complete(request, writer)
+
+    waiter = asyncio.create_task(caller())
+    await asyncio.sleep(0)
+    waiter.cancel()
+    await asyncio.sleep(0)
+    # Cancel the owned task before its coroutine first runs, then cancel
+    # its observer in the same turn that the owned task retires.
+    if cancel_caller:
+        asyncio.get_running_loop().call_soon(waiter.cancel)
+    assert (await manager.cancel(session.id)).status == "cancelled"
+    with pytest.raises(asyncio.CancelledError if cancel_caller else ol.OAuthCancelled):
+        await waiter
 
 
 @pytest.mark.asyncio
@@ -444,6 +551,25 @@ async def test_exchange_returns_token_set(monkeypatch):
     assert ts.scopes == ["org:create_api_key", "user:profile"]
     # expires_at_epoch is wall-clock-based; check it lands in a sane window.
     assert time.time() + 1500 < ts.expires_at_epoch < time.time() + 1900
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint,status", [("token", 400), ("api-key", 403), ("api-key", 500)])
+async def test_provider_error_only_exposes_endpoint_status_and_scope(monkeypatch, endpoint, status):
+    provider = op.get_provider("claude-code")
+
+    async def handler(url, **kwargs):
+        return _StubResponse(status, text_body="org:create_api_key private-code private-token private-state")
+
+    _install_stub_client(monkeypatch, handler)
+    with pytest.raises(ScopeMissingError if status == 403 else RuntimeError,
+                       match=f"{endpoint} endpoint returned {status}") as caught:
+        if endpoint == "token":
+            await provider.exchange_code(code="c", code_verifier="v", state="s")
+        else:
+            await provider.mint_api_key("T")
+    assert "private-" not in str(caught.value)
+    assert "private-" not in repr(_fresh_token_set("private-access", "private-refresh"))
 
 
 @pytest.mark.asyncio
@@ -626,3 +752,16 @@ def test_module_level_back_compat_constants_match_provider():
     assert ol.CLIENT_ID == provider.CLIENT_ID  # type: ignore[attr-defined]
     assert ol.AUTHORIZE_URL == provider.AUTHORIZE_URL  # type: ignore[attr-defined]
     assert ol.SCOPES == list(provider.SCOPES)  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_start_does_not_log_state_or_code_challenge(caplog):
+    import logging
+
+    mgr = OAuthLoginManager()
+    with caplog.at_level(logging.INFO, logger=ol.__name__):
+        session = await mgr.start()
+    assert session.id in caplog.text
+    assert "state=" not in caplog.text
+    assert "code_challenge=" not in caplog.text
+    assert session._state not in caplog.text

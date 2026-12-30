@@ -330,3 +330,66 @@ async def test_legacy_snapshot_after_tool_result_cannot_invalidate_next_response
     await observer.drain_observations()
     responses = [event for event in events if event.raw.get("kind") == "codex_response"]
     assert [(event.raw["output_tokens"], event.duration_ms) for event in responses] == [(60, 4000), (80, 4000)]
+
+
+@pytest.mark.parametrize("timestamp", [
+    {}, {"timestamp": None}, {"timestamp": "invalid"}, {"timestamp": "2026-10-14T07:56:18"},
+    {"timestamp": "2026-10-14T07:59:33Z"}, {"timestamp": "2099-01-01T00:00:00Z"},
+])
+async def test_bad_timestamp_discards_pending_tool_boundary_but_keeps_counts(native_source, timestamp):
+    path, observer, events = native_source
+
+    def usage(t, name):
+        return row(t, "token_usage_record", {"response_id": name, "usage": {"output_tokens": t}})
+
+    append_rows(path, [
+        row(0, "event_msg", {"type": "task_started", "turn_id": TURN}),
+        row(1, "response_item", {"type": "function_call"}),
+        usage(2, "before"),
+        row(3, "response_item", {"type": "function_call_output"}),
+        row(4, "response_item", {"type": "function_call"}),
+        row(5, "response_item", {"type": "function_call_output"}),
+        usage(6, "late"),
+        {**timestamp, "type": "response_item", "payload": {"type": "reasoning"}},
+        row(8, "response_item", {"type": "reasoning"}),
+        usage(9, "after"),
+        row(10, "response_item", {"type": "message", "role": "user"}),
+    ])
+    await observer.drain_observations()
+    assert [(e.raw["response_id"], e.duration_ms) for e in events] == [
+        ("before", 1000), ("late", None), ("after", None),
+    ]
+    append_rows(path, [
+        row(12, "response_item", {"type": "message", "role": "assistant"}),
+        {"timestamp": None, "type": "response_item", "payload": {"type": "reasoning", "turn_id": "other"}},
+        usage(13, "next"),
+        row(14, "event_msg", {"type": "task_complete", "turn_id": TURN}),
+    ])
+    await observer.drain_observations()
+    assert observer.metrics_status == "verified"
+    assert [(e.measurement.output_tokens, e.measurement.response_ms) for e in events] == [
+        (2, 1000), (6, None), (9, None), (13, 2000),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_null_timestamp_row_does_not_drop_batch_or_disable_observer(native_source):
+    path, observer, events = native_source
+    append_rows(path, [
+        row(0, "event_msg", {"type": "task_started", "turn_id": TURN}),
+        row(1, "token_usage_record", {"response_id": "r1", "usage": {"output_tokens": 11}}),
+        {"timestamp": None, "type": "response_item", "payload": {"type": "reasoning"}},
+        row(2, "token_usage_record", {"response_id": "r2", "usage": {"output_tokens": 22}}),
+    ])
+    await observer.drain_observations()
+    assert observer.metrics_status == "verified"
+    assert [(event.raw["response_id"], event.raw["output_tokens"]) for event in events] == [("r1", 11)]
+    append_rows(path, [
+        row(3, "token_usage_record", {"response_id": "r3", "usage": {"output_tokens": 33}}),
+        row(4, "event_msg", {"type": "task_complete", "turn_id": TURN}),
+    ])
+    await observer.drain_observations()
+    assert observer.metrics_status == "verified"
+    assert [(event.raw["response_id"], event.raw["output_tokens"]) for event in events] == [
+        ("r1", 11), ("r2", 22), ("r3", 33),
+    ]

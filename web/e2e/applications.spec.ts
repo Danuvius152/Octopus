@@ -99,6 +99,7 @@ test.describe("Applications UI", () => {
       id: `draft-${id}`, name: `Draft App ${id.toUpperCase()}`, description: "", icon: "📝",
       agent_id: "draft-agent", session_id: null, app_dir: `/tmp/draft-${id}`, entrypoint: "index.html",
       status: "ready", error: null, archived: false, pinned: true, pin_order: index,
+      writer_exit_unconfirmed: false, latest_build: { state: "unknown", request_id: null, error: null },
       created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z", last_built_at: null,
     }));
     await page.route(/\/api\/applications(?:\?.*)?$/, route => route.fulfill({ json: rows }));
@@ -129,6 +130,24 @@ test.describe("Applications UI", () => {
     await page.reload();
     await expect(await openDraft(page, "B")).toHaveValue("");
     expect(builds).toBe(0);
+  });
+
+  test("refresh after an invalid App receipt restores the text without resubmitting", async ({ page }) => {
+    await draftApps(page);
+    let builds = 0;
+    await page.route("**/api/applications/draft-a/build", route => {
+      builds++;
+      return route.fulfill({ status: 200, contentType: "application/json", body: "null" });
+    });
+    await login(page);
+    const draft = await openDraft(page, "A");
+    await draft.fill("check the original session first");
+    await page.getByLabel("Send the change request").click();
+    await expect(page.locator(".application-compose-error")).toContainText("original build session");
+    await expect(draft).toHaveValue("check the original session first");
+    await page.reload();
+    await expect(await openDraft(page, "A")).toHaveValue("check the original session first");
+    expect(builds).toBe(1);
   });
 
   test("refresh after an unacknowledged App submission does not restore or resubmit the sent version", async ({ page }) => {

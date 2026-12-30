@@ -1,10 +1,9 @@
 import { accountFetch as fetch } from "../lib/accountFetch";
 import { useCallback, useEffect, useId, useRef, useState, type SetStateAction } from "react";
 import { useSessionStore, type AttachmentMetadata } from "../stores/sessionStore";
-import { MAX_ATTACHMENTS_PER_MESSAGE } from "../lib/chatSnapshot";
+import { MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES } from "../lib/chatSnapshot";
 
 export { MAX_ATTACHMENTS_PER_MESSAGE };
-const MAX_FILE_BYTES = 25 * 1024 * 1024;
 
 export interface PendingAttachment {
   uid: string;
@@ -19,7 +18,7 @@ export interface PendingAttachment {
 interface RejectedFile { name: string; reason: string }
 
 function uploadState(file: File, ownerSessionId: string | null, generation: number) {
-  const error = file.size === 0 ? "The file is empty" : file.size > MAX_FILE_BYTES ? "The file exceeds 25 MB" : undefined;
+  const error = file.size === 0 ? "The file is empty" : file.size > MAX_ATTACHMENT_BYTES ? "The file exceeds 25 MB" : undefined;
   return { ownerSessionId, generation, status: error ? "error" as const : "uploading" as const, meta: undefined, error };
 }
 

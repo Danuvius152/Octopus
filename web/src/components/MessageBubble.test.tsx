@@ -916,14 +916,14 @@ const nativeRuntime = (item_id: string) => ({ request_id: "request", attempt_id:
 
 const fileChangeResult = {
   changes: [
-    { path: "a.py", diff: "+native patch", kind: "update", move_path: "moved.py" },
-    { path: "added.py", diff: "+added line", kind: "add" },
-    { path: "deleted.py", diff: "-deleted line", kind: "delete" },
+    { diff: "+native patch", kind: "update", move_path: "moved.py" },
+    { diff: "+added line", kind: "add" },
+    { diff: "-deleted line", kind: "delete" },
   ],
   status: "completed",
 };
 
-it("puts paths and diffs first in a live native file change without a tool name", async () => {
+it("starts native file change results at diff without a path field", async () => {
   const { handleWsMessage } = await import("../hooks/useWebSocket");
   const sessionId = "live-patch";
   useSessionStore.setState({ messages: {}, lastAppliedSeq: {} });
@@ -933,10 +933,35 @@ it("puts paths and diffs first in a live native file change without a tool name"
   const message = useSessionStore.getState().messages[sessionId][0];
   expect(message.tool_name).toBeUndefined();
   const view = render(<MessageBubble sessionId={sessionId} message={message} />);
-  expect(view.container.querySelector(".tool-preview")).toHaveTextContent('"path": "a.py", "diff": "+native patch"');
+  const preview = view.container.querySelector(".tool-preview")?.textContent;
+  expect(preview).toContain('"diff": "+native patch"');
+  expect(preview).not.toContain('"path":');
   fireEvent.click(view.getByRole("button", { expanded: false }));
   expect(view.container.querySelector(".tool-detail")?.textContent).toBe(JSON.stringify(fileChangeResult, null, 2));
   expect(message.content).toBe(JSON.stringify(fileChange));
+});
+
+function versionedFileChange(): Message {
+  const { native, ...attempt } = nativeRuntime(fileChange.item.id);
+  return {
+    seq: 5, role: "tool", type: "tool_result", tool_name: "fileChange",
+    runtime_metadata: { ...attempt, tool_call_id: "call", record: {
+      version: 1, source: { kind: "codex", ...native },
+    } },
+    content: JSON.stringify(fileChange),
+  };
+}
+
+it("shows the diff for a versioned Codex file change only on the matching turn", () => {
+  const message = versionedFileChange();
+  const view = render(<MessageBubble sessionId="versioned-patch" message={message} />);
+  expect(JSON.parse(view.container.querySelector(".tool-preview")!.textContent!)).toEqual({ diff: "+native patch" });
+  fireEvent.click(view.getByRole("button", { expanded: false }));
+  expect(view.container.querySelector(".tool-detail")?.textContent).toBe(JSON.stringify(fileChangeResult, null, 2));
+
+  const other = JSON.stringify({ ...fileChange, turnId: "other" });
+  view.rerender(<MessageBubble sessionId="versioned-patch" message={{ ...message, content: other }} />);
+  expect(view.container.querySelector(".tool-detail")?.textContent).toBe(other);
 });
 
 it("uses the same preview in live and saved results when the original item ID is large", async () => {
@@ -951,7 +976,7 @@ it("uses the same preview in live and saved results when the original item ID is
   const live = useSessionStore.getState().messages[sessionId][0];
   const view = render(<MessageBubble sessionId={sessionId} message={live} />);
   const preview = view.container.querySelector(".tool-preview")!.textContent;
-  expect(JSON.parse(preview!)).toEqual({ path: "a.py", diff: "+native patch" });
+  expect(JSON.parse(preview!)).toEqual({ diff: "+native patch" });
 
   view.rerender(<MessageBubble sessionId="saved-long-item-id" message={{ ...live, tool_name: "fileChange" }} />);
   expect(view.container.querySelector(".tool-preview")!.textContent).toBe(preview);
@@ -962,20 +987,83 @@ it("uses the same preview in live and saved results when the original item ID is
   expect(view.container.querySelector(".tool-preview")!.textContent).toContain('"turnId":"different-turn"');
 });
 
-it("keeps a readable diff beside a long absolute path in the collapsed file change", () => {
+it("keeps the same collapsed diff preview regardless of path length", () => {
+  const shortItem = { ...fileChange.item, changes: [{ ...fileChange.item.changes[0], path: "a.py" }] };
   const path = `/home/user/${'workspace"\\segment/'.repeat(6)}file.py`;
   const diff = "+native patch with a visible start".repeat(10);
-  const item = { ...fileChange.item, changes: [{ ...fileChange.item.changes[0], path, diff }] };
+  const longPathItem = { ...fileChange.item, changes: [{ ...fileChange.item.changes[0], path, diff }] };
+  const shortDiffItem = { ...shortItem, changes: [{ ...shortItem.changes[0], diff }] };
+  const shortView = render(<MessageBubble sessionId="short-path" message={{ role: "tool", type: "tool_result",
+    runtime_metadata: nativeRuntime(shortDiffItem.id), tool_input: { native_item: shortDiffItem },
+    content: JSON.stringify({ ...fileChange, item: shortDiffItem }),
+  }} />);
+  const shortPreview = shortView.container.querySelector(".tool-preview")!.textContent!;
+  shortView.unmount();
   const view = render(<MessageBubble sessionId="long-patch" message={{ role: "tool", type: "tool_result",
+    runtime_metadata: nativeRuntime(longPathItem.id), tool_input: { native_item: longPathItem },
+    content: JSON.stringify({ ...fileChange, item: longPathItem }),
+  }} />);
+  const preview = view.container.querySelector(".tool-preview")!.textContent!;
+  expect(preview).toBe(shortPreview);
+  expect(preview.length).toBeLessThanOrEqual(120);
+  const parsedPreview = JSON.parse(preview);
+  expect(parsedPreview).toEqual({ diff: expect.stringMatching(/^\+native patch.+…$/) });
+  expect("path" in parsedPreview).toBe(false);
+  fireEvent.click(view.getByRole("button", { expanded: false }));
+  const detailEntry = JSON.parse(view.container.querySelector(".tool-detail")!.textContent!).changes[0];
+  expect(detailEntry).toEqual({ diff, kind: "update", move_path: "moved.py" });
+  expect("path" in detailEntry).toBe(false);
+});
+
+it("preserves literal path fields inside diff content", () => {
+  const diff = '+"path": "inside-diff.py"\n-old';
+  const item = { ...fileChange.item, changes: [{ ...fileChange.item.changes[0], diff }] };
+  const view = render(<MessageBubble sessionId="diff-with-path" message={{ role: "tool", type: "tool_result",
+    runtime_metadata: nativeRuntime(item.id), tool_input: { native_item: item },
+    content: JSON.stringify({ ...fileChange, item }),
+  }} />);
+  const preview = view.container.querySelector(".tool-preview")!.textContent!;
+  expect(JSON.parse(preview)).toEqual({ diff });
+  fireEvent.click(view.getByRole("button", { expanded: false }));
+  const detail = JSON.parse(view.container.querySelector(".tool-detail")!.textContent!);
+  expect(detail.changes[0]).toEqual({ diff, kind: "update", move_path: "moved.py" });
+});
+
+it("formats empty file change lists without failing", () => {
+  const item = { ...fileChange.item, changes: [] };
+  const view = render(<MessageBubble sessionId="empty-patch" message={{ role: "tool", type: "tool_result",
+    runtime_metadata: nativeRuntime(item.id), tool_input: { native_item: item },
+    content: JSON.stringify({ ...fileChange, item }),
+  }} />);
+  const expected = JSON.stringify({ changes: [], status: item.status }, null, 2);
+  expect(view.container.querySelector(".tool-preview")!.textContent).toBe(expected);
+  fireEvent.click(view.getByRole("button", { expanded: false }));
+  expect(view.container.querySelector(".tool-detail")!.textContent).toBe(expected);
+});
+
+it("truncates non-BMP diffs on code-point boundaries within the preview budget", () => {
+  const diff = "+" + "a".repeat(100) + "🚀".repeat(10);
+  const item = { ...fileChange.item, changes: [{ ...fileChange.item.changes[0], diff }] };
+  const view = render(<MessageBubble sessionId="emoji-patch" message={{ role: "tool", type: "tool_result",
     runtime_metadata: nativeRuntime(item.id), tool_input: { native_item: item },
     content: JSON.stringify({ ...fileChange, item }),
   }} />);
   const preview = view.container.querySelector(".tool-preview")!.textContent!;
   expect(preview.length).toBeLessThanOrEqual(120);
-  expect(JSON.parse(preview)).toMatchObject({ path: expect.stringMatching(/^\/home\/user\/.+…$/),
-    diff: expect.stringMatching(/^\+native patch.+…$/) });
+  const parsed = JSON.parse(preview);
+  expect(parsed.diff.endsWith("…")).toBe(true);
+  expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(parsed.diff)).toBe(false);
+});
+
+it("falls back to raw content when a later file change entry is malformed", () => {
+  const item = { ...fileChange.item, changes: [fileChange.item.changes[0], { path: "bad.py", kind: { type: "update" } }] };
+  const content = JSON.stringify({ ...fileChange, item });
+  const view = render(<MessageBubble sessionId="malformed-second" message={{ role: "tool", type: "tool_result",
+    runtime_metadata: nativeRuntime(item.id), tool_input: { native_item: item }, content,
+  }} />);
+  expect(view.container.querySelector(".tool-preview")!.textContent).toBe(content.slice(0, 120));
   fireEvent.click(view.getByRole("button", { expanded: false }));
-  expect(JSON.parse(view.container.querySelector(".tool-detail")!.textContent!).changes[0]).toMatchObject({ path, diff });
+  expect(view.container.querySelector(".tool-detail")!.textContent).toBe(content);
 });
 
 it.each(["failed", "declined"])("shows %s from a saved file-change body with matching native identity", (status) => {
@@ -1191,6 +1279,24 @@ describe("saved message previews", () => {
     fireEvent.click(view.container.querySelector<HTMLButtonElement>(".tool-header")!);
     fireEvent.click(view.container.querySelector<HTMLButtonElement>(".tool-header")!);
     expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it("formats a versioned Codex file change after fetching its full body on expansion", async () => {
+    useSessionStore.setState({ token: "tool-reader", activeSessionId: "original", mainView: "chat" });
+    const item = { ...fileChange.item, changes: [{ ...fileChange.item.changes[0], path: "x".repeat(25000) }] };
+    const full = { ...versionedFileChange(), seq: preview.seq, content: JSON.stringify({ ...fileChange, item }) };
+    const row = { ...preview, ...full, content: full.content.slice(0, 120) };
+    const fetcher = vi.fn().mockResolvedValue(Response.json(full));
+    vi.stubGlobal("fetch", fetcher);
+    const view = render(<MessageBubble sessionId="original" message={row} />);
+    expect(view.container.querySelector(".tool-preview")?.textContent).toBe(row.content);
+    expect(fetcher).not.toHaveBeenCalled();
+    fireEvent.click(view.getByRole("button", { expanded: false }));
+    await waitFor(() => expect(view.container.querySelector(".tool-detail")?.textContent).toBe(
+      JSON.stringify({ changes: [fileChangeResult.changes[0]], status: "completed" }, null, 2)));
+    fireEvent.click(view.getByRole("button", { expanded: true }));
+    expect(JSON.parse(view.container.querySelector(".tool-preview")!.textContent!)).toEqual({ diff: "+native patch" });
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([`${preview.detail_ref}?view=browser`]);
   });
 
   it("renders the complete saved card record after expansion without replacing live card state", async () => {

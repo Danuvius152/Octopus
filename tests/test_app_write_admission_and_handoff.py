@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import stat
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,6 +14,7 @@ import pytest
 from server.agent_manager import AgentManager
 from server.app_backends import (
     ABSENT,
+    FAILED,
     RUNNING,
     STOPPED,
     BackendPauseError,
@@ -111,15 +113,17 @@ async def test_resolve_writable_app_id_rules(am, db, mgr, sent):
     assert await am.resolve_writable_app_id(app_conv) is None
 
     # Shared-dir rewind fork inherits app_id; copy-dir fork does not.
-    shared_fork = SimpleNamespace(
-        id="sf1", origin="fork", app_id=app_id, user_id=row["user_id"], parent_session_id=builder.id,
-        working_dir=row["app_dir"],
-    )
+    from tests.session_fork_support import shared_writer
+
+    shared_fork = await shared_writer(mgr, row)
     copy_fork = SimpleNamespace(
         id="cf1", origin="fork", app_id=None, user_id=row["user_id"], parent_session_id=builder.id,
     )
     assert await am.resolve_writable_app_id(shared_fork) == app_id
     assert await am.resolve_writable_app_id(copy_fork) is None
+    replacement = await mgr.archive_session(shared_fork.id)
+    assert replacement is not None and replacement.fork_status is None
+    assert await am.resolve_writable_app_id(replacement) == app_id
 
     # Delegation chains inherit their root App, while delegations from origin="app" do not.
     child_from_builder = SimpleNamespace(
@@ -220,7 +224,7 @@ async def test_same_round_delegation_and_bg_task_prevent_premature_release(am, d
         assert reopens == []
 
         # Simulate active bg_task under work-child.
-        bg_task_manager._running["bg1"] = SimpleNamespace(record=SimpleNamespace(work_id="work-child"))
+        bg_task_manager._running["bg1"] = SimpleNamespace(record=SimpleNamespace(work_id="work-child"), writer_retired=False)
         child_rec.state = "completed"
         delegation_manager._notify_work_retired("work-child")
         await asyncio.sleep(0)
@@ -228,7 +232,7 @@ async def test_same_round_delegation_and_bg_task_prevent_premature_release(am, d
         assert reopens == []
 
         # Retiring bg_task finally releases lease and reopens backend once.
-        bg_task_manager._running.pop("bg1", None)
+        bg_task_manager._running["bg1"].writer_retired = True
         bg_task_manager._notify_work_retired("work-child")
         async with asyncio.timeout(2):
             while row["id"] in am._write_leases:
@@ -509,6 +513,19 @@ def test_dependency_snapshot_ignores_git_and_hashes_manifests(tmp_path):
     assert _dependency_snapshot(str(app_dir)) != snap1
 
 
+async def test_backend_reopen_resets_failed_diagnostic_only_on_invalidation(tmp_path):
+    sup = BackendSupervisor()
+    _write_exec(tmp_path / "start.sh", "#!/bin/sh\nexit 7\n")
+    state = await sup.ensure_running("broken", str(tmp_path))
+    assert state.state == FAILED and state.error
+    token = await sup.pause_for_build("broken", str(tmp_path))
+    sup.reopen_after_build("broken", str(tmp_path), token=token, invalidate_install=False)
+    assert state.state == FAILED and state.error
+    token = await sup.pause_for_build("broken", str(tmp_path))
+    sup.reopen_after_build("broken", str(tmp_path), token=token, invalidate_install=True)
+    assert state.state == STOPPED and state.error is None and state.failed_at is None
+
+
 async def test_backend_reopen_updates_absent_when_start_script_removed(tmp_path):
     sup = BackendSupervisor()
     app_dir = tmp_path / "app"
@@ -570,6 +587,190 @@ async def test_cancelled_consecutive_queued_turn_reopens_orphaned_handoff(am, db
         sup._build_paused.pop(row["id"], None)
         am._pending_handoffs.pop(row["id"], None)
         am._write_waiters.pop(row["id"], None)
+
+
+@pytest.mark.parametrize("orphan", [False, True])
+@pytest.mark.parametrize("fault", ["cancel", "error", "successor", "delete"])
+async def test_release_scan_keeps_pause_ownership(am, db, mgr, sent, monkeypatch, orphan, fault):
+    from server import app_backends, applications
+
+    row = await _make_app(am, db, sent=sent)
+    app_id = row["id"]
+    builder = mgr.get_session(row["session_id"])
+    sup = app_backends.backend_supervisor
+    state = BackendState(app_id=app_id, app_dir=row["app_dir"], state=STOPPED, installed=True)
+    monkeypatch.setitem(sup._backends, app_id, state)
+    holder = am.try_claim_write_turn(app_id, builder, "edit", None)
+    await am.prepare_write_lease(holder)
+    scanning, resume, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def scan(path):
+        scanning.set()
+        try:
+            assert resume.wait(5)
+            if fault == "error":
+                raise RuntimeError("scan unavailable")
+            return holder.lease.dep_fingerprint
+        finally:
+            finished.set()
+
+    original = applications._dependency_snapshot
+    monkeypatch.setattr(applications, "_dependency_snapshot", scan)
+    if orphan:
+        builder._pending_queue.append(SimpleNamespace(request_id="next", operation="message", source="human", work_id=None))
+        await am.release_write_holder(holder)
+        builder._pending_queue.clear()
+        am.cancel_write_waiter_for_session(builder.id, request_id="next", session=builder)
+        task, = [t for t in mgr._owned_tasks if t.get_name() == f"app-handoff-reopen-{app_id}"]
+    else:
+        task = asyncio.create_task(am.release_write_holder(holder))
+    try:
+        assert await asyncio.to_thread(scanning.wait, 2)
+        if fault == "delete":
+            reached, stopped = asyncio.Event(), asyncio.Event()
+            close, stop = sup.close_application, sup.stop
+
+            def seal(identifier):
+                close(identifier)
+                reached.set()
+
+            async def stopping(identifier):
+                stopped.set()
+                assert task.done()
+                await stop(identifier)
+
+            monkeypatch.setattr(sup, "close_application", seal)
+            monkeypatch.setattr(sup, "stop", stopping)
+            deleting = asyncio.create_task(am.delete_application(app_id))
+            await asyncio.wait_for(reached.wait(), 3)
+            deleting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await deleting
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(stopped.wait(), .1)
+            assert Path(row["app_dir"]).exists()
+            assert (await db.get_application(app_id))["deletion"]["phase"] == "retiring"
+            resume.set()
+            await task
+            await asyncio.wait_for(stopped.wait(), 3)
+            async with asyncio.timeout(3):
+                while await db.get_application(app_id) is not None:
+                    await asyncio.sleep(.01)
+            assert not Path(row["app_dir"]).exists()
+            assert not sup.is_build_paused(app_id)
+            assert app_id not in am._pending_handoffs
+            with pytest.raises(BackendPauseError, match="deleting"):
+                await sup.pause_for_build(app_id, row["app_dir"])
+            return
+        if fault == "successor":
+            builder._pending_queue.append(SimpleNamespace(
+                request_id="replacement", operation="message", source="human", work_id=None,
+            ))
+        if fault != "error":
+            task.cancel()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            resume.set()
+            await task
+        if fault == "successor":
+            assert sup.is_build_paused(app_id)
+            assert not am._pending_handoffs[app_id].reopening
+        else:
+            assert not sup.is_build_paused(app_id)
+            assert not state.installed
+        next_edit = am.try_claim_write_turn(app_id, builder, "replacement", None)
+        builder._pending_queue.clear()
+        if fault == "successor":
+            assert next_edit.lease.pause_token is holder.lease.pause_token
+        monkeypatch.setattr(applications, "_dependency_snapshot", original)
+        await am.prepare_write_lease(next_edit)
+        resume.set()
+        assert await asyncio.to_thread(finished.wait, 2)
+        assert sup.is_build_paused(app_id)
+        await am.release_write_holder(next_edit)
+        assert not state.installed
+        assert not sup.is_build_paused(app_id)
+    finally:
+        resume.set()
+        assert await asyncio.to_thread(finished.wait, 2)
+        sup._build_paused.pop(app_id, None)
+
+
+@pytest.mark.parametrize("orphan", [False, True])
+@pytest.mark.parametrize("switch", ["after_scan", "during_walk"])
+async def test_reopen_rechecks_alias_after_scan(am, db, mgr, sent, monkeypatch, orphan, switch):
+    import shutil
+
+    from server import app_backends, applications
+    from tests.app_proxy import application
+
+    row = await _make_app(am, db, sent=sent)
+    app_id = row["id"]
+    builder = mgr.get_session(row["session_id"])
+    alias = Path(row["app_dir"])
+    first = application(alias.parent, "first")
+    _write_exec(first / "install.sh", "#!/bin/sh\necho installed >> install.count\n")
+    (alias / "index.html").rename(first / "index.html")
+    alias.rmdir()
+    alias.symlink_to(first)
+    sup = BackendSupervisor()
+    monkeypatch.setattr(app_backends, "backend_supervisor", sup)
+    scanned, resume = threading.Event(), threading.Event()
+    walk = os.walk
+
+    def delayed_walk(*args, **kwargs):
+        scanned.set()
+        assert resume.wait(5)
+        try:
+            yield from walk(*args, **kwargs)
+        finally:
+            alias.unlink()
+            alias.symlink_to(first)
+
+    def late_result(path):
+        result = _dependency_snapshot(path)
+        scanned.set()
+        assert resume.wait(5)
+        return result
+
+    try:
+        assert (await sup.ensure_running(app_id, str(alias))).state == RUNNING
+        holder = am.try_claim_write_turn(app_id, builder, "edit", None)
+        await am.prepare_write_lease(holder)
+        second = shutil.copytree(first, alias.with_name("second"))
+        if switch == "during_walk":
+            _write_exec(first / "install.sh", "#!/bin/sh\necho changed >> install.count\n")
+            monkeypatch.setattr(os, "walk", delayed_walk)
+        else:
+            monkeypatch.setattr(applications, "_dependency_snapshot", late_result)
+        if orphan:
+            builder._pending_queue.append(SimpleNamespace(request_id="next", operation="message", source="human", work_id=None))
+            await am.release_write_holder(holder)
+            builder._pending_queue.clear()
+            am.cancel_write_waiter_for_session(builder.id, request_id="next", session=builder)
+        else:
+            release = asyncio.create_task(am.release_write_holder(holder))
+        assert await asyncio.to_thread(scanned.wait, 2)
+        alias.unlink()
+        alias.symlink_to(second)
+        resume.set()
+        if not orphan:
+            await release
+        async with asyncio.timeout(3):
+            while sup.is_build_paused(app_id):
+                await asyncio.sleep(.01)
+        assert (await sup.ensure_running(app_id, str(alias))).state == RUNNING
+        if switch == "during_walk":
+            assert (first / "install.count").read_text().splitlines() == ["installed", "changed"]
+            assert (second / "install.count").read_text().splitlines() == ["installed"]
+        else:
+            assert (first / "install.count").read_text().splitlines() == ["installed"]
+            assert (second / "install.count").read_text().splitlines() == ["installed"] * 2
+    finally:
+        resume.set()
+        await sup.shutdown()
 
 
 async def test_real_pause_aborts_sse_proxy_and_keeps_protected_use_alive(tmp_path, monkeypatch):
@@ -679,10 +880,9 @@ http.server.ThreadingHTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler)
         await sup.shutdown()
 
 
-async def test_fork_revert_files_acquires_write_lease_and_rechecks_entry(am, db, mgr, sent, monkeypatch):
+@pytest.fixture
+async def rewind_app(am, db, mgr, sent):
     import subprocess
-
-    from server import app_backends, fork_helpers
 
     row = await _make_app(am, db, "Revert Lease", sent=sent)
     app_dir = Path(row["app_dir"])
@@ -710,6 +910,218 @@ async def test_fork_revert_files_acquires_write_lease_and_rechecks_entry(am, db,
         git_status_clean=True,
     )
     builder.restore_message_state(target_seq + 1, target_seq + 1, 0)
+    return row, builder, target_seq
+
+
+@pytest.mark.parametrize("change", [
+    "none", "redirect", "legacy_redirect", "legacy_data_alias", "replace_subdirectory",
+    "data_chat", "legacy_data_chat", "data_redirect",
+])
+async def test_rewind_restart_rechecks_original_app_directory(rewind_app, db, mgr, monkeypatch, tmp_path, change):
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    from server import fork_helpers
+    from server.crypto import master_key
+    from server.db.portability import snapshot_account, verify_account_archive_rows
+    from server.service_scope import GitWriterScope
+    from server.storage_verification import verify_main
+
+    row, builder, seq = rewind_app
+    root = Path(row["app_dir"])
+    alias = root.with_name("alias")
+    alias.symlink_to(root)
+    if change in {"data_chat", "legacy_data_chat", "data_redirect"}:
+        data = root.with_name("chat-data")
+        data.mkdir()
+        Path(str(alias) + ".data").symlink_to(data)
+        builder = await mgr.create_session(
+            agent_id=row["agent_id"], name="Data chat", working_dir=str(data), origin="app", app_id=row["id"],
+        )
+        seq = 0
+        await db.append_message(session_id=builder.id, seq=seq, role="user", type="text", content="Check data")
+        builder.restore_message_state(1, 1, 0)
+    if change == "replace_subdirectory":
+        # A replaced App can still have the original Git root.
+        (root / ".git").rename(root.parent / ".git")
+    async with db.transaction(write=True) as tx:
+        await tx.execute("UPDATE applications SET app_dir=? WHERE id=?", (str(alias), row["id"]))
+    mgr._git_writer_scope = GitWriterScope("installation", "before")
+    backup = tmp_path / "before-publication.db"
+    finish = db.finish_fork_revert
+
+    async def capture(*args, **kwargs):
+        with closing(sqlite3.connect(backup)) as target:
+            await db.conn.backup(target)
+        return await finish(*args, **kwargs)
+
+    monkeypatch.setattr(db, "finish_fork_revert", capture)
+    fork = await mgr.fork_session(builder.id, seq, revert_files=True)
+    if change == "none":
+        archive = tmp_path / "account.db"
+        with closing(sqlite3.connect(backup)) as source:
+            verify_main(source)
+            source.row_factory = sqlite3.Row
+            snapshot_account(source, archive, row["user_id"], key=master_key())
+        with closing(sqlite3.connect(archive)) as exported:
+            verify_account_archive_rows(exported, row["user_id"])
+    other = root.with_name("other")
+    if change.startswith("legacy_"):
+        with closing(sqlite3.connect(backup)) as old, old:
+            old.execute("UPDATE sessions SET app_device=NULL, app_inode=NULL WHERE id=?", (fork.id,))
+    if change in {"redirect", "legacy_redirect", "legacy_data_alias"}:
+        other.mkdir()
+        alias.unlink()
+        alias.symlink_to(other)
+        if change == "legacy_data_alias":
+            Path(str(alias) + ".data").symlink_to(root)
+    elif change == "data_redirect":
+        other.mkdir()
+        data_link = Path(str(alias) + ".data")
+        data_link.unlink()
+        data_link.symlink_to(other)
+    elif change == "replace_subdirectory":
+        root.rename(other)
+        root.mkdir()
+
+    async def no_git(*args, **kwargs):
+        pytest.fail("Recovery must not replay Git")
+
+    monkeypatch.setattr(fork_helpers, "_git", no_git)
+    reopened = Database(str(backup))
+    await reopened.initialize()
+    try:
+        current = GitWriterScope("installation", "after")
+        [saved] = await reopened.load_incomplete_forks()
+        if not change.startswith("legacy_"):
+            assert saved["app_device"] is not None and saved["app_inode"] is not None
+            assert saved["revert_installation"] == "installation"
+        restarted = SessionManager()
+        await restarted.initialize(reopened, git_writer_scope=current)
+        assert restarted.get_session(builder.id) is not None
+        if change in {"none", "data_chat", "legacy_data_chat"}:
+            recovered = restarted.get_session(fork.id)
+            assert recovered is not None
+            assert "revert_writer" not in json.loads(recovered.fork_metadata)
+            assert json.loads(recovered.fork_revert_record)["status"] == "unknown_post_crash"
+        else:
+            assert restarted.get_session(fork.id) is None
+            assert await reopened.get_session_binding(fork.id) is None
+            [retained] = await reopened.load_incomplete_forks()
+            assert retained["id"] == fork.id
+            assert retained["fork_status"] == "refused"
+            assert json.loads(retained["fork_revert_record"])["status"] == "unknown_post_crash"
+    finally:
+        await reopened.close()
+
+
+@pytest.mark.parametrize("data", [False, True])
+@pytest.mark.parametrize("redirect", ["none", "before_rewind", "before_stash"])
+async def test_rewind_verifies_app_alias_at_git_write(rewind_app, db, mgr, monkeypatch, redirect, data):
+    import json
+
+    from server import app_backends, fork_git
+    from server.session_manager import ForkError
+
+    row, builder, seq = rewind_app
+    root = Path(row["app_dir"])
+    code = root.with_name("alias")
+    alias = Path(str(code) + ".data") if data else code
+    other = root.with_name("replacement")
+    alias.symlink_to(root)
+    other.mkdir()
+    (other / "index.html").write_text("replacement")
+    async with db.transaction(write=True) as tx:
+        await tx.execute("UPDATE applications SET app_dir=? WHERE id=?", (str(code), row["id"]))
+    if data:
+        code.mkdir()
+        anchor = (await db.load_messages(builder.id))[seq]["git_head"]
+        chat = await mgr.create_session(
+            agent_id=row["agent_id"], name="Data", working_dir=str(alias), origin="app", app_id=row["id"],
+        )
+        await db.append_message(session_id=chat.id, seq=0, role="user", type="text", content="Original")
+        chat.restore_message_state(1, 1, 0)
+        builder = await mgr.fork_session(chat.id, 0)
+        seq = 0
+        await db.append_message(session_id=builder.id, seq=seq, role="user", type="text", content="Edit",
+                                git_head=anchor, git_status_clean=True)
+    metadata = {"request_id": "r", "attempt_id": "a", "tool_call_id": "edit"}
+    await db.append_message(
+        session_id=builder.id, seq=seq + 1, role="assistant", type="tool_use", tool_name="Edit",
+        tool_input={"file_path": str(root / "index.html")}, tool_use_id="e1", runtime_metadata=metadata,
+    )
+    await db.append_message(
+        session_id=builder.id, seq=seq + 2, role="tool", type="tool_result", content="edited",
+        tool_use_id="e1", is_error=False, runtime_metadata=metadata,
+    )
+    builder.restore_message_state(seq + 3, seq + 3, 0)
+    (root / "index.html").write_text("edited")
+    spawn = fork_git._spawn_git
+    attempted = False
+
+    async def before_spawn(args, **kwargs):
+        nonlocal attempted
+        if "stash" in args and "push" in args:
+            assert app_backends.backend_supervisor.is_build_paused(row["id"]) == (not data)
+            attempted = True
+            if redirect == "before_stash":
+                alias.unlink()
+                alias.symlink_to(other)
+        return await spawn(args, **kwargs)
+
+    monkeypatch.setattr(fork_git, "_spawn_git", before_spawn)
+    if redirect == "before_rewind":
+        alias.unlink()
+        alias.symlink_to(other)
+    if redirect != "none":
+        with pytest.raises(ForkError) as rejected:
+            await mgr.fork_session(builder.id, seq, revert_files=True)
+        assert rejected.value.reason == ("application_busy" if redirect == "before_rewind" else "fork_worktree_changed")
+        assert (root / "index.html").read_text() == "edited"
+        assert not (root / ".git/refs/stash").exists()
+        assert mgr.get_session(builder.id) is builder
+    else:
+        fork = await mgr.fork_session(builder.id, seq, revert_files=True)
+        assert json.loads(fork.fork_revert_record)["status"] == "completed"
+        assert (root / "index.html").read_text() == "<h1>v1</h1>"
+    assert attempted == (redirect != "before_rewind")
+    assert (other / "index.html").read_text() == "replacement"
+    assert not app_backends.backend_supervisor.is_build_paused(row["id"])
+    if redirect != "none":
+        alias.unlink()
+        alias.symlink_to(root)
+        monkeypatch.setattr(fork_git, "_spawn_git", spawn)
+        retry = await mgr.fork_session(builder.id, seq, revert_files=True)
+        assert json.loads(retry.fork_revert_record)["status"] == "completed"
+
+
+async def test_shared_rewind_after_app_deletion_keeps_files_without_a_lease(rewind_app, db, mgr, am, monkeypatch):
+    row, builder, seq = rewind_app
+    await db.append_message(session_id=builder.id, seq=seq + 1, role="user", type="text", content="Continue")
+    builder.restore_message_state(seq + 2, seq + 2, 0)
+    shared = await mgr.fork_session(builder.id, seq + 1)
+    assert await am.resolve_writable_app_id(shared) == row["id"]
+    await am.delete_application(row["id"], keep_files=True, user_id=row["user_id"])
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("A deleted App cannot grant a write lease")
+
+    monkeypatch.setattr(am, "acquire_rewind_write_lease", forbidden)
+    assert await am.resolve_writable_app_id(shared) is None
+    await mgr.resume_dispatch(shared.id)
+    fork = await mgr.fork_session(shared.id, seq, revert_files=True, user_id=row["user_id"])
+    assert fork.fork_status == "ready"
+    assert await am.resolve_writable_app_id(fork) is None
+    async with db.transaction(write=False) as tx:
+        assert await tx.fetch_one("SELECT app_id,app_role FROM sessions WHERE id=?", (shared.id,)) == (row["id"], "code")
+        assert await tx.fetch_one("SELECT app_id,app_role FROM sessions WHERE id=?", (fork.id,)) == (None, None)
+
+
+async def test_fork_revert_files_acquires_write_lease_and_rechecks_entry(rewind_app, db, mgr, monkeypatch):
+    from server import app_backends, fork_helpers
+
+    row, builder, target_seq = rewind_app
 
     pauses = []
     reopens = []
@@ -730,7 +1142,7 @@ async def test_fork_revert_files_acquires_write_lease_and_rechecks_entry(am, db,
         # Simulate revert removing index.html.
         (Path(working_dir) / "index.html").unlink()
         progress["ran"] = True
-        return {"ran": True, "status": "reverted"}
+        return {"ran": True, "status": "completed"}
 
     monkeypatch.setattr(sup, "pause_for_build", track_pause)
     monkeypatch.setattr(sup, "reopen_after_build", track_reopen)
@@ -769,6 +1181,113 @@ async def test_fork_revert_files_acquires_write_lease_and_rechecks_entry(am, db,
     assert updated["last_built_at"] == "2026-01-01T00:00:00Z"
 
 
+@pytest.mark.parametrize("reason", ["blocked", "deleting", "redirected"])
+async def test_rewind_refuses_unwritable_project_before_backend_pause(am, db, mgr, sent, monkeypatch, reason):
+    from server import app_backends
+    from server.session_manager import ForkError
+
+    row = await _make_app(am, db, sent=sent)
+    app_id, sid = row["id"], row["session_id"]
+    builder = mgr.get_session(sid)
+    seq = await db.next_message_sequence(sid)
+    await db.append_message(session_id=sid, seq=seq, role="user", type="text", content="Edit")
+    builder.restore_message_state(seq + 1, seq + 1, 0)
+    if reason == "blocked":
+        db.blocked_app_writers.add(app_id)
+    elif reason == "deleting":
+        await db.set_application_deletion(app_id, {"phase": "retiring", "keep_files": True, "error": None})
+    else:
+        other = Path(row["app_dir"]).with_name("other")
+        other.mkdir()
+        async with db.transaction(write=True) as tx:
+            await tx.execute("UPDATE applications SET app_dir=? WHERE id=?", (str(other), app_id))
+
+    async def unexpected_pause(*args, **kwargs):
+        pytest.fail("Rejected rewind interrupted the backend")
+
+    monkeypatch.setattr(app_backends.backend_supervisor, "pause_for_build", unexpected_pause)
+    with pytest.raises(ForkError) as rejected:
+        await mgr.fork_session(sid, seq, revert_files=True, user_id=row["user_id"])
+    assert rejected.value.reason == "application_busy"
+    assert mgr.get_session(sid) is builder
+
+
+async def test_rewind_cannot_start_after_deletion_takes_over_pause(am, db, mgr, sent, monkeypatch):
+    from server import app_backends, applications
+
+    row = await _make_app(am, db, sent=sent)
+    app_id = row["id"]
+    builder = mgr.get_session(row["session_id"])
+    scanning, resume = threading.Event(), threading.Event()
+
+    def scan(path):
+        scanning.set()
+        assert resume.wait(5)
+        return _dependency_snapshot(path)
+
+    monkeypatch.setattr(applications, "_dependency_snapshot", scan)
+    rewind = asyncio.create_task(am.acquire_rewind_write_lease(app_id, builder.working_dir, builder))
+    try:
+        assert await asyncio.to_thread(scanning.wait, 2)
+        with pytest.raises(ApplicationError, match="active writer"):
+            await asyncio.wait_for(am.delete_application(app_id), 3)
+    finally:
+        resume.set()
+    with pytest.raises(ApplicationError, match="delet"):
+        await rewind
+    await am.delete_application(app_id)
+    assert not app_backends.backend_supervisor.is_build_paused(app_id)
+
+
+@pytest.mark.parametrize("change", ["none", "manifest", "target", "during_pause"])
+async def test_rewind_uses_registered_alias_for_install_cache(am, db, mgr, sent, monkeypatch, change):
+    import shutil
+
+    from server import app_backends
+
+    row = await _make_app(am, db, sent=sent)
+    app_id = row["id"]
+    builder = mgr.get_session(row["session_id"])
+    root = Path(row["app_dir"])
+    alias = root.with_name("alias")
+    alias.symlink_to(root)
+    _write_exec(root / "install.sh", "#!/bin/sh\nexit 0\n")
+    async with db.transaction(write=True) as tx:
+        await tx.execute("UPDATE applications SET app_dir=? WHERE id=?", (str(alias), app_id))
+    sup = app_backends.backend_supervisor
+    state = BackendState(app_id=app_id, app_dir=str(alias), state=STOPPED, installed=True)
+    monkeypatch.setitem(sup._backends, app_id, state)
+    if change == "during_pause":
+        original_pause = sup.pause_for_build
+
+        async def redirect(app_id, app_dir):
+            token = await original_pause(app_id, app_dir)
+            other = root.with_name("replacement")
+            shutil.copytree(root, other)
+            alias.unlink()
+            alias.symlink_to(other)
+            return token
+
+        monkeypatch.setattr(sup, "pause_for_build", redirect)
+        with pytest.raises(ApplicationError, match="directory changed"):
+            await am.acquire_rewind_write_lease(app_id, builder.working_dir, builder)
+        assert not sup.is_build_paused(app_id)
+        assert not state.installed
+        return
+    holder = await am.acquire_rewind_write_lease(app_id, builder.working_dir, builder)
+    assert sup.is_build_paused(app_id)
+    if change == "manifest":
+        (root / "install.sh").write_text("#!/bin/sh\nexit 1\n")
+    elif change == "target":
+        other = root.with_name("replacement")
+        shutil.copytree(root, other)
+        alias.unlink()
+        alias.symlink_to(other)
+    await am.release_write_holder(holder)
+    assert not sup.is_build_paused(app_id)
+    assert state.installed == (change == "none")
+
+
 async def test_acquire_rewind_write_lease_reopens_on_snapshot_failure(am, db, mgr, sent, monkeypatch):
     from server import app_backends
     from server import applications as apps_mod
@@ -777,8 +1296,14 @@ async def test_acquire_rewind_write_lease_reopens_on_snapshot_failure(am, db, mg
     builder = mgr.get_session(row["session_id"])
     assert builder is not None
     sup = app_backends.backend_supervisor
+    state = BackendState(app_id=row["id"], app_dir=row["app_dir"], state=STOPPED, installed=True)
+    monkeypatch.setitem(sup._backends, row["id"], state)
+
+    release = None
 
     def boom(_app_dir):
+        nonlocal release
+        release = am._write_leases[row["id"]].released
         raise RuntimeError("snapshot exploded")
 
     monkeypatch.setattr(apps_mod, "_dependency_snapshot", boom)
@@ -787,6 +1312,8 @@ async def test_acquire_rewind_write_lease_reopens_on_snapshot_failure(am, db, mg
 
     assert not sup.is_build_paused(row["id"])
     assert row["id"] not in am._write_leases
+    assert release is not None and release.is_set()
+    assert not state.installed
 
 
 async def test_child_delegation_rollback_notifies_parent_and_releases_lease(am, db, mgr, sent, monkeypatch):
@@ -856,8 +1383,13 @@ async def test_orphan_delegation_retains_its_write_role_before_and_after_reload(
     builder = mgr.get_session(row["session_id"])
     directory = row["app_dir"] + (".data" if conversation else "")
     Path(directory).mkdir(exist_ok=True)
-    parent = await mgr.create_session(agent_id=row["agent_id"], name="old", origin="app" if conversation else "fork",
-                                      working_dir=directory, app_id=app_id)
+    if conversation:
+        parent = await mgr.create_session(agent_id=row["agent_id"], name="old", origin="app",
+                                          working_dir=directory, app_id=app_id)
+    else:
+        from tests.session_fork_support import shared_writer
+
+        parent = await shared_writer(mgr, row)
     child = await mgr.create_session(agent_id=row["agent_id"], name="delegated", origin="delegation",
                                      working_dir=directory, parent_session_id=parent.id)
     assert await mgr.delete_session(parent.id)
@@ -868,7 +1400,9 @@ async def test_orphan_delegation_retains_its_write_role_before_and_after_reload(
         from server.sessions.base import _session_from_row
 
         [stored] = await db.load_sessions(session_id=child.id)
-        for session in (child, _session_from_row(stored)):
+        fresh = await mgr.archive_session(child.id)
+        assert fresh is not None and fresh.app_id == app_id
+        for session in (child, _session_from_row(stored), fresh):
             writable = await am.resolve_writable_app_id(session)
             assert writable == (None if conversation else app_id)
             if writable:

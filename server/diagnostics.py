@@ -11,6 +11,8 @@ from heapq import merge
 from itertools import accumulate
 from typing import Any, Literal
 
+from .unicode_text import display_text, unique_display_label
+
 SENSITIVE_NAMES = (
     "api key", "authorization", "proxy authorization", "cookie", "set cookie",
     "access token", "refresh token", "id token", "auth token", "bearer token",
@@ -491,6 +493,9 @@ class DiagnosticStream:
         return _merge_stream_spans(spans), pending_scheme, view
 
     def feed(self, text: str, *, final: bool = False) -> list[str]:
+        return [display_text(part) for part in self._feed(text, final=final)]
+
+    def _feed(self, text: str, *, final: bool) -> list[str]:
         output: list[str] = []
         # Hold back at most 5 trailing bytes if the read ends mid-escape or on a lone quote.
         text, self._pending_delimiter = self._pending_delimiter + text, ""
@@ -571,7 +576,7 @@ class DiagnosticStream:
 
 def diagnostic_text(text: str, *, secrets: tuple[str, ...] = ()) -> str:
     """Mask credential values without shortening or flattening local detail."""
-    return _diagnostic_text(text, secrets, "value")
+    return display_text(_diagnostic_text(text, secrets, "value"))
 
 
 def _mask_delimited_fields(text: str, initial: JsonStringState) -> str:
@@ -624,8 +629,19 @@ def diagnostic_data(value: Any, *, secrets: tuple[str, ...], omit: str | None = 
                 isinstance(name, str) and sensitive_name(name)
                 for name in (item.get("name"), item.get("key"))
             )
+            # Preserve literal names first. For keys that all need masking,
+            # keep the last value under the original display name (ACP updates).
+            used = set(item)
+            renamed = {}
+            for index, key in enumerate(reversed(item)):
+                if key == omit:
+                    continue
+                masked = diagnostic_text(key, secrets=secrets)
+                if key != masked:
+                    renamed[key] = unique_display_label(key, index, used, projected=masked)
+                    used.add(renamed[key])
             return {
-                diagnostic_text(key, secrets=secrets): (
+                renamed.get(key, key): (
                     "[redacted]" if sensitive_name(key) or (header and key == "value") else copy(child)
                 )
                 for key, child in item.items() if key != omit
@@ -635,13 +651,26 @@ def diagnostic_data(value: Any, *, secrets: tuple[str, ...], omit: str | None = 
     return copy(value)
 
 
+def diagnostic_command(command: dict[str, Any], *, secrets: tuple[str, ...] = ()) -> dict[str, Any]:
+    """Project opaque native diagnostics while retaining the submitted command identity."""
+    return {**command, **{
+        key: diagnostic_data(command[key], secrets=secrets)
+        for key in ("local_command_run", "local_command_outcome") if key in command
+    }}
+
+
 def diagnostic_content(data: dict[str, Any]) -> dict[str, Any]:
     """Project saved diagnostics for both transcript reads and submission receipts."""
     fields = ("message", "code", "provider_code", "error_details", "error")
     safe = {**data, **{key: diagnostic_data(data[key], secrets=()) for key in fields if key in data}}
     compact = data.get("compact")
-    if isinstance(compact, dict) and isinstance(compact.get("reason"), str):
-        safe["compact"] = {**compact, "reason": diagnostic_text(compact["reason"])}
+    if isinstance(compact, dict):
+        saved = compact.copy()
+        if isinstance(compact.get("reason"), str):
+            saved["reason"] = diagnostic_text(compact["reason"])
+        if isinstance(command := compact.get("native_command"), dict):
+            saved["native_command"] = diagnostic_command(command)
+        safe["compact"] = saved
     return safe
 
 

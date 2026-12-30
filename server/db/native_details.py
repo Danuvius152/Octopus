@@ -35,6 +35,7 @@ from ..runtime_record_reads import (
     history_message,
 )
 from ..runtime_records import CodexRecordSource, child_key
+from .forks import published_session
 from .projection import RecordProjection
 from .sessions import (
     _MESSAGE_COLUMNS,
@@ -171,7 +172,9 @@ async def read_native_details(
     *, after_seq: int | None, limit: int, tool_context: SavedToolContext | None = None,
     audit_through_seq: int | None = None,
 ) -> NativeDetailPage:
-    if await tx.fetch_one("SELECT id FROM sessions WHERE id=? AND user_id IS ?", (session_id, user_id)) is None:
+    if await tx.fetch_one(
+        f"SELECT id FROM sessions WHERE id=? AND user_id IS ? AND {published_session()}", (session_id, user_id),
+    ) is None:
         raise NativeDetailError("not_found")
     if await has_duplicate_message_sequences(tx, session_id):
         raise NativeDetailError("duplicate_message_sequences")

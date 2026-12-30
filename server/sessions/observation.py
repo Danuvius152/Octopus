@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
@@ -53,6 +54,10 @@ class RequestObservation:
 
     async def wait_driver(self) -> None:
         await asyncio.shield(self._driver)
+
+    def on_driver_done(self, callback: Callable[[], None]) -> None:
+        """Keep a retirement observer through cancellation of its waiting task."""
+        self._driver.add_done_callback(lambda _: callback())
 
     @property
     def schedule_withdrawal_confirmed(self) -> bool:

@@ -117,7 +117,9 @@ async def test_parent_delete_keeps_retryable_source_until_all_forks_have_files(m
             user_id=parent.user_id, agent_id=parent.agent_id, credential_id=None,
             resume_id=None, fork_after_seq=0,
         )
-        await manager.db.update_session_field(child_id, fork_status="ready", archived=True)
+        async with manager.db.transaction() as tx:
+            await tx.execute("UPDATE sessions SET fork_status='ready' WHERE id=?", (child_id,))
+        await manager.db.update_session_field(child_id, archived=True)
     child_messages = {sid: await manager.db.load_messages(sid) for sid in ("forkchild001", "forkgrand001")}
     source = account / "attachments" / parent.id / f"{identifier}__retained.txt"
     copy = attachment_files.shutil.copy2

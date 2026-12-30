@@ -135,6 +135,30 @@ def verify_restored(store, identity, tag):
         assert source_bindings.current(db, identity)["source_doc"] == identity
 
 
+async def test_import_refuses_redirect_inside_staged_trash(installation, tmp_path, monkeypatch):
+    home, row, history = installation
+    item = await delete(row, history, A)
+    registry.close()
+    package = tmp_path / "account.zip"
+    export_account(settings, row["user_id"], package, home=home)
+    snapshot = app_trash.snapshot
+    redirected = False
+
+    def redirect(root, tid, **kwargs):
+        nonlocal redirected
+        original = root / tid
+        assert original.resolve() != item and original.is_dir()
+        original.rename(root / "moved")
+        original.symlink_to("moved")
+        redirected = True
+        return snapshot(root, tid, **kwargs)
+
+    monkeypatch.setattr(app_trash, "snapshot", redirect)
+    with pytest.raises(ValueError, match="trash binding"):
+        import_account(package, home=tmp_path / "target")
+    assert redirected and not (tmp_path / "target").exists()
+
+
 async def test_offline_legacy_review_and_account_transfer(installation, tmp_path, monkeypatch, capsys, auditor):
     from server import cli
 

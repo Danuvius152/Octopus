@@ -70,14 +70,37 @@ def verify_account_archive_rows(db: sqlite3.Connection, user_id: str) -> None:
         raise ValueError("Archive contains invalid OAuth credential state")
 
 
-def read_account(source: sqlite3.Connection, user_id: str, *, key: str) -> dict[str, list[dict]]:
-    """Validate and select current owned facts without creating any storage."""
-    verify_main_layout_and_facts(source)
+def _verify_account_source(source: sqlite3.Connection, user_id: str, *, archive: bool) -> None:
+    verify_main_layout_and_facts(
+        source, after_layout=(lambda db: verify_account_archive_rows(db, user_id)) if archive else None,
+    )
     verify_acp_history_installations(source)
     tables = {row[0] for row in source.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'")}
     if tables != _ACCOUNT_FILTERS.keys() | EXCLUDED:
         raise ValueError("Account migration classification must be updated for the current storage tables")
     verify_agent_configurations(source, user_id=user_id)
+
+
+def read_archive_paths(source: sqlite3.Connection, user_id: str, *, key: str) -> tuple[str, list[dict], list[str]]:
+    """Check the whole archive before rebinding, retaining only its path inputs."""
+    _verify_account_source(source, user_id, archive=True)
+    user = source.execute("SELECT extra_roots, dek_wrapped FROM users WHERE id=?", (user_id,)).fetchone()
+    if user is None or not user[1]:
+        raise ValueError("The selected account or its data key is missing")
+    dek = decrypt(user[1], key)
+    for table in ("credential_secrets", "connector_installation_secrets"):
+        for (secret,) in source.execute(f'SELECT secret_encrypted FROM "{table}"'):
+            decrypt(secret, dek)
+    for (secret,) in source.execute("SELECT client_secret_encrypted FROM connector_oauth_clients"):
+        decrypt(secret, key)
+    apps = [dict(row) for row in source.execute("SELECT id, app_dir, deletion FROM applications")]
+    pending = [row[0] for row in source.execute("SELECT id FROM agents WHERE deletion_pending")]
+    return user[0] or "[]", apps, pending
+
+
+def read_account(source: sqlite3.Connection, user_id: str, *, key: str) -> dict[str, list[dict]]:
+    """Validate and select current owned facts without creating any storage."""
+    _verify_account_source(source, user_id, archive=False)
     rows = {table: [dict(row) for row in source.execute(f'SELECT * FROM "{table}" WHERE {where}', (user_id,))]
             for table, where in _ACCOUNT_FILTERS.items()}
     if len(rows["users"]) != 1 or not rows["users"][0]["dek_wrapped"]:

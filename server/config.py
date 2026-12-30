@@ -4,6 +4,7 @@ import stat
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from io import FileIO
+from ipaddress import IPv4Network, IPv6Network
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from weakref import finalize
@@ -115,6 +116,7 @@ class Settings(BaseSettings):
 
     # Setup proof only. An unconfigured installation keeps setup closed.
     auth_token: str = ""
+    trusted_proxies: tuple[IPv4Network | IPv6Network, ...] = ()
     # Retain the saved display setting when strictly parsing existing dotenv
     # files. Business identity never reads it or treats it as an account.
     user_label: str = "octopus"
@@ -138,9 +140,9 @@ class Settings(BaseSettings):
     # OOM that a *single* user managed; with several, an unbounded box is a
     # question of when. 0 disables the cap, which is what a single-user
     # install has always effectively had.
-    max_concurrent_turns_per_user: int = 4
+    max_concurrent_turns_per_user: int = Field(default=4, ge=0)
     host: str = "0.0.0.0"
-    port: int = 8000
+    port: int = Field(default=8000, ge=1, le=65535)
     default_working_dir: str = "."
     cors_origins: list[str] = ["http://localhost:5173", "http://localhost:8000"]
     db_path: str = "octopus.db"
@@ -151,7 +153,7 @@ class Settings(BaseSettings):
     # anything a user would miss.
     metrics_db_path: str = "octopus-metrics.db"
     # How long an event or gauge reading is kept.
-    metrics_retention_days: int = 30
+    metrics_retention_days: int = Field(default=30, gt=0)
 
     # User-uploaded attachments live here, one subdir per session_id.
     # `~` is expanded at use time (not config load time) so tests that

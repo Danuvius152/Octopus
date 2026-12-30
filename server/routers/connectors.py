@@ -15,11 +15,11 @@ import logging
 from html import escape
 from uuid import UUID
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from ..auth import verify_token
 from ..config import settings
 from ..connector_manager import (
     ConnectorBindingOperationsFull,
@@ -29,7 +29,7 @@ from ..connector_manager import (
 )
 from ..connectors.errors import ConnectorTokenError
 from ..connectors.oauth import ConnectorLoginError, ConnectorLoginManager
-from ..deps import AccountId, AdminUser, CurrentUser
+from ..deps import AdminUser, HeaderAccountId
 from ..mcp_identity import ConnectorCallback, verify_connector
 from ..models import (
     AgentConnectorBindingsResponse,
@@ -157,7 +157,7 @@ def _callback_page(title: str, body: str) -> HTMLResponse:
 
 
 @router.get("/catalog", response_model=list[ConnectorCatalogEntry])
-async def list_catalog(_account: CurrentUser, _: str = Depends(verify_token)):
+async def list_catalog(_account: HeaderAccountId):
     """What this install can connect to — the kinds and whether each one has an
     OAuth client registered. Install-level and the same for everybody, which is
     why it carries no account scope: you cannot decide whether to connect GitHub
@@ -167,7 +167,7 @@ async def list_catalog(_account: CurrentUser, _: str = Depends(verify_token)):
 
 @router.get("/{kind}/oauth-client", response_model=ConnectorOAuthClientInfo)
 async def get_oauth_client(
-    kind: str, request: Request, _account: CurrentUser, _: str = Depends(verify_token)
+    kind: str, request: Request, _account: HeaderAccountId
 ):
     # Readable by any account: you cannot decide whether to connect GitHub
     # without knowing whether this install has a GitHub app registered. The
@@ -239,7 +239,7 @@ async def delete_custom_connector(kind: str, _operator: AdminUser):
 
 @router.get("", response_model=list[ConnectorInstallationInfo])
 async def list_installations(
-    user_id: AccountId = None, _: str = Depends(verify_token)
+    user_id: HeaderAccountId = None
 ):
     rows = await _require_manager().list_installations(user_id)
     return [_to_info(r) for r in rows]
@@ -256,8 +256,7 @@ async def list_installations(
 async def oauth_start(
     req: ConnectorOAuthStartRequest,
     request: Request,
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ):
     mgr = _require_manager()
     connector = await mgr.get(req.kind)
@@ -291,6 +290,26 @@ async def oauth_start(
     return ConnectorOAuthStartResponse(login_id=pl.login_id, authorize_url=pl.authorize_url)
 
 
+def _callback_failure(error: Exception) -> str:
+    if isinstance(error, httpx.HTTPStatusError):
+        return f"Provider returned HTTP {error.response.status_code}"
+    if isinstance(error, ConnectorTokenError):
+        if error.code == "bad_verification_code":
+            return "Authorization code invalid or expired. Start a new connection."
+        if error.code == "invalid_response":
+            return "Incomplete token response from the provider."
+        return f"Provider token request failed ({error.kind})"
+    # Domain errors can wrap an arbitrary provider or storage exception.
+    if isinstance(error, ConnectorError) and str(error) in {
+        "Account is unavailable",
+        "connector installation not found",
+        "Custom connector definition was deleted; start a new connection",
+        "Custom connector definition no longer exists",
+    }:
+        return str(error)
+    return "Could not complete sign-in."
+
+
 @router.get("/oauth/callback")
 async def oauth_callback(
     code: str | None = Query(default=None),
@@ -307,11 +326,11 @@ async def oauth_callback(
         )
         return _callback_page(title, str(e))
 
-    if error:
-        if pl.connector.kind == "github":
-            error = "GitHub authorization was not completed"
-        _login_mgr.mark_error(pl.login_id, error)
-        return _callback_page("Connection cancelled", f"Provider returned: {error}")
+    if error is not None:
+        provider = "GitHub" if pl.connector.kind == "github" else "Provider"
+        message = f"{provider} authorization was not completed"
+        _login_mgr.mark_error(pl.login_id, message)
+        return _callback_page("Connection cancelled", message)
     if not code:
         _login_mgr.mark_error(pl.login_id, "no authorization code")
         return _callback_page("Connection failed", "No authorization code returned.")
@@ -343,9 +362,10 @@ async def oauth_callback(
         _login_mgr.mark_error(pl.login_id, "Connection interrupted; start a new connection")
         raise
     except Exception as e:  # exchange / identity / persistence failure
-        logger.warning("connector oauth callback failed: %s", e)
+        message = _callback_failure(e)
+        logger.warning("connector oauth callback failed: %s (%s)", message, type(e).__name__)
         _require_manager().db.health.require_healthy()
-        _login_mgr.mark_error(pl.login_id, str(e))
+        _login_mgr.mark_error(pl.login_id, message)
         if pl.status.value == "cancelled":
             return _callback_page("Connection cancelled", pl.message or "Local connection cancelled")
         return _callback_page("Connection failed", "Could not complete sign-in.")
@@ -359,7 +379,7 @@ async def oauth_callback(
     "/oauth/status/{login_id}", response_model=ConnectorOAuthStatusResponse
 )
 async def oauth_status(
-    login_id: str, user_id: AccountId = None, _: str = Depends(verify_token)
+    login_id: str, user_id: HeaderAccountId = None
 ):
     pl = _login_mgr.get(login_id)
     # Scoped as well as unguessable: an id nobody can guess is a reason this has
@@ -376,8 +396,7 @@ async def oauth_status(
 @router.post("/oauth/cancel", response_model=ConnectorOAuthStatusResponse)
 async def oauth_cancel(
     req: ConnectorOAuthCancelRequest,
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ):
     pl = _login_mgr.get(req.login_id)
     if pl is None or pl.user_id != user_id:
@@ -394,8 +413,7 @@ async def oauth_cancel(
 async def update_installation(
     installation_id: str,
     req: UpdateConnectorRequest,
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ):
     fields = req.model_dump(exclude_unset=True)
     try:
@@ -409,7 +427,7 @@ async def update_installation(
 
 @router.delete("/{installation_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_installation(
-    installation_id: str, user_id: AccountId = None, _: str = Depends(verify_token)
+    installation_id: str, user_id: HeaderAccountId = None
 ):
     try:
         await _require_manager().delete_installation(installation_id, user_id)
@@ -479,8 +497,7 @@ async def mark_needs_reconnect(
 )
 async def list_agent_connectors(
     agent_id: str,
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ):
     try:
         ids, pending = await _require_manager().get_agent_connector_bindings(agent_id, user_id)
@@ -495,8 +512,7 @@ async def list_agent_connectors(
 async def set_agent_connectors(
     agent_id: str,
     req: SetAgentConnectorsRequest,
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ):
     try:
         ids = await _require_manager().replace_agent_connectors(
@@ -515,8 +531,7 @@ async def toggle_agent_connector(
     agent_id: str,
     installation_id: str,
     req: ToggleAgentConnectorRequest | ApplyAgentConnectorRequest,
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ):
     mgr = _require_manager()
     try:
@@ -539,8 +554,7 @@ async def reserve_agent_connector(
     agent_id: str,
     installation_id: str,
     req: ReserveAgentConnectorRequest,
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ):
     try:
         operation_id, disposition, enabled = await _require_manager().reserve_agent_connector(
@@ -567,8 +581,7 @@ async def settle_agent_connector(
     agent_id: str,
     installation_id: str,
     operation_id: UUID,
-    user_id: AccountId = None,
-    _: str = Depends(verify_token),
+    user_id: HeaderAccountId = None,
 ):
     try:
         disposition, enabled = await _require_manager().settle_agent_connector(

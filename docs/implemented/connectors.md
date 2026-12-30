@@ -152,6 +152,12 @@ redirects.
 
 ## OAuth and lifecycle
 
+Custom exchange and refresh validate UTF-8 JSON and Bearer token fields
+before binding. An omitted expiry has no deadline. Supplied lifetimes must
+represent a positive integral number of seconds. Only an omitted refresh token
+inherits the old one during refresh. Keep provider secrets out of callback
+pages, logs and operation observations.
+
 Pending OAuth login is bounded and in memory. The fifteen-minute TTL bounds
 callback admission; after a callback is claimed, its network operations have
 their own deadlines. Cancellation and local binding coordinate on the same login
@@ -478,6 +484,12 @@ semantics; an arbitrary custom 4xx or redirect is still uncertain. Custom 401
 also keeps the original authorization receipt, and no provider redirect is
 followed. A missing Gmail draft alone does not prove that mail was delivered.
 There is no automatic replay queue or new persistent operation state.
+
+Encode and bound the JSON request before token acquisition and resource
+accounting. Bound streamed responses at each decompression layer. A malformed
+or oversized reply after a write can leave its effect unknown. Close the
+response before backoff. Installation locks remain owned through waiting,
+refresh and cleanup and can be reclaimed after their last user retires.
 
 Each provider resource HTTP call has one 30-second budget, including network
 I/O, response-body reads, every attempt and all backoff. Async tools use the

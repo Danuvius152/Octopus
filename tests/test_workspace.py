@@ -30,7 +30,8 @@ class TestPaths:
         a, b = paths_for("u1"), paths_for("u2")
         assert a.workspace != b.workspace
         assert not str(a.workspace).startswith(str(b.workspace))
-        for name in ("agents", "applications", "attachments", "codex_home"):
+        assert not (a.workspace.parent / "codex").exists()
+        for name in ("agents", "applications", "attachments", "large_prompts"):
             assert getattr(a, name) != getattr(b, name)
 
     def test_controlled_inspection_can_locate_historical_roots(self):

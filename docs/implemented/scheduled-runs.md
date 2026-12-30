@@ -207,10 +207,23 @@ Runner observes the original receipt and joins any still-pending submission for
 that source. Under its registration lock it verifies that the original
 registration still owns the enabled date, the source is unconsumed, no successor
 job is armed and scheduling remains open. It then registers the later of the
-original time and a five-second cooldown. The next callback prepares from the
+original time and a cooldown of 5, 10, 20, 40, 80, 160, then 300 seconds
+for each subsequent retry. Restart or explicit registration rebuilds the
+original date without carrying the delay. The next callback prepares from the
 current definition. A confirmed missing definition ends the callback. Loss of
 storage trust stops recovery through the service health boundary.
-See [input reliability](input-reliability.md) for the shared input contract.
+Admission checks the effective target configuration and credential binding
+again before commit. Codex login file reads stay outside the transaction.
+An OAuth credential entering its refresh window without refresh material
+blocks the entire admission, including a new target, date consumption or
+periodic slot. After commit, dispatch owns refresh and settlement follows the
+original input. See [input reliability](input-reliability.md).
+
+One-shot dates allow late admission. Periodic and maintenance jobs coalesce
+missed times to the latest tick and allow one second of lateness. A missed
+tick beyond that window is skipped. Reconciliation runs every five seconds.
+A failed settlement can resume on that path without repeating the fire.
+Overlapping daily metrics cleanup skips the busy run.
 
 <a id="3-a-scheduled-turn-says-it-is-one"></a>
 ## A scheduled turn says it is one

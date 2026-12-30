@@ -22,7 +22,7 @@ const auditDir = process.env.OCTOPUS_E2E_AUDIT_DIR;
 if (offline && !mock && !auditDir) throw new Error("Offline E2E requires a fresh runner audit directory");
 const sharedVite = offline && scope === "main" && process.env.OCTOPUS_E2E_SHARED_VITE === "1";
 const backendApp = offline ? "tests.e2e_backend:app" : "server.main:app";
-const backendLoop = offline ? " --loop asyncio" : "";
+const backendOptions = "--no-proxy-headers" + (offline ? " --loop asyncio" : "");
 const leasedService = "cd .. && .venv/bin/python -m scripts.targeted_check serve-playwright";
 
 // Isolate the e2e backend's per-agent state (canonical memory/ + claude-home/)
@@ -123,7 +123,7 @@ export default defineConfig({
   }] : [ ...(scope === "accounts" ? [] : [
     {
       command:
-        `${leasedService} . -- .venv/bin/uvicorn ${backendApp}${backendLoop} --host 127.0.0.1 --port 8765`,
+        `${leasedService} . -- .venv/bin/uvicorn ${backendApp} ${backendOptions} --host 127.0.0.1 --port 8765`,
       port: 8765,
       reuseExistingServer: false,
       timeout: 10_000,
@@ -181,7 +181,7 @@ export default defineConfig({
   ]), ...(scope !== "accounts" ? [] : [
     {
       command:
-        `${leasedService} . -- .venv/bin/uvicorn ${backendApp}${backendLoop} --host 127.0.0.1 --port ` +
+        `${leasedService} . -- .venv/bin/uvicorn ${backendApp} ${backendOptions} --host 127.0.0.1 --port ` +
         `${E2E_ACCOUNTS_PORT}`,
       port: E2E_ACCOUNTS_PORT,
       reuseExistingServer: false,

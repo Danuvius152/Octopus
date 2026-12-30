@@ -7,8 +7,11 @@ import hashlib
 import json
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
+
+from .rpc_frames import valid_response
 
 # Reserve native identity metadata inside HarnessRun's 4 MiB JSONL budget.
 FRAME_LIMIT_BYTES = 4 * 1024 * 1024 - 4096
@@ -20,6 +23,23 @@ RPC_ID_PLACEHOLDER = "octopus:" + "0" * 32
 
 class NativeProtocolError(RuntimeError):
     pass
+
+
+@asynccontextmanager
+async def rpc_budget() -> AsyncIterator[Callable[[], None]]:
+    """One clock for lock, write, drain and acknowledgement."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + RPC_TIMEOUT
+
+    def check() -> None:
+        # An uncontended lock or a synchronous guard need not yield to timers.
+        if loop.time() >= deadline:
+            raise TimeoutError("Codex RPC deadline expired")
+
+    async with asyncio.timeout_at(deadline):
+        check()
+        yield check
+        check()
 
 
 async def list_models(request: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]) -> AsyncIterator[dict[str, Any]]:
@@ -47,9 +67,10 @@ class NativeRpcError(NativeProtocolError):
     """Retain the exact RPC error alongside its typed provider facts."""
 
     def __init__(self, error: dict[str, Any], *, diagnostic: dict[str, Any]) -> None:
-        self.error = error
-        details = error.get("data")
-        self.provider_error = {**(details if isinstance(details, dict) else {}), "message": error.get("message")}
+        safe_error = error if isinstance(error, dict) else {}
+        self.error = safe_error
+        details = safe_error.get("data")
+        self.provider_error = {**(details if isinstance(details, dict) else {}), "message": safe_error.get("message")}
         super().__init__(json.dumps(diagnostic))
 
 
@@ -58,7 +79,8 @@ def frame_fingerprint(frame: dict[str, Any]) -> str:
 
 
 def encode_frame(identifier: str, method: str, params: dict[str, Any]) -> bytes:
-    data = (json.dumps({"id": identifier, "method": method, "params": params}, ensure_ascii=False) + "\n").encode()
+    line = json.dumps({"id": identifier, "method": method, "params": params}, ensure_ascii=False)
+    data = (line + "\n").encode(errors="backslashreplace")
     if len(data) > FRAME_LIMIT_BYTES:
         advice = ". Shorten the new input before retrying." if method == "turn/start" else ""
         raise ValueError(f"Codex JSONL {method} uses {len(data)} bytes; limit is {FRAME_LIMIT_BYTES} bytes{advice}")
@@ -114,15 +136,16 @@ class RpcConnection:
 
     def receive(self, frame: dict[str, Any], *, format_error: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
         identifier = frame.get("id")
-        if identifier not in self._pending:
+        if not isinstance(identifier, str) or identifier not in self._pending:
             return
-        if "error" in frame:
+        if not valid_response(frame):
+            kind = "error" if "error" in frame else "response"
+            self.reject(identifier, NativeProtocolError(f"Malformed native RPC {kind}"))
+        elif "error" in frame:
             error = frame["error"]
             self.reject(identifier, NativeRpcError(error, diagnostic=format_error(error)))
-        elif isinstance(frame.get("result"), dict):
-            self.resolve(identifier, frame["result"])
         else:
-            raise NativeProtocolError("Malformed native RPC response")
+            self.resolve(identifier, frame["result"])
 
     def reject_all(self, error: BaseException, *, exclude: set[str] | None = None) -> None:
         for identifier in self._pending:

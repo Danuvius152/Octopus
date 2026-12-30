@@ -23,7 +23,9 @@ async def test_parent_delete_retry_confirms_an_already_published_copy(managed_fi
         parent_id=parent.id, backend=parent.backend, user_id=parent.user_id, agent_id=parent.agent_id,
         credential_id=None, resume_id=None, fork_after_seq=0,
     )
-    await manager.db.update_session_field(child, fork_status="ready", archived=True)
+    async with manager.db.transaction() as tx:
+        await tx.execute("UPDATE sessions SET fork_status='ready' WHERE id=?", (child,))
+    await manager.db.update_session_field(child, archived=True)
     root = account / "attachments"
     directory = root / child
     source = root / parent.id / f"{metadata['id']}__durable.txt"

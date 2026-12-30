@@ -167,6 +167,18 @@ def decode_creation(receipt):
         raise protocols.unavailable() from None
 
 
+def creation_stamp(receipt, original, identity):
+    """Only a verified account transfer can replace the local observation."""
+    if identity is None:
+        return original
+    if (not isinstance(identity, dict) or identity.get("change_id") != receipt["change_id"]
+            or identity.get("original") != original or not _stamp(identity.get("local"))
+            or identity.get("receipt_id") != receipt["receipt_id"] or receipt["status"] != "applied"
+            or identity.get("revision") != receipt["output_revision"]):
+        return None
+    return identity["local"]
+
+
 def require_ordinary_save(receipt):
     try:
         details = json.loads(receipt["details"])

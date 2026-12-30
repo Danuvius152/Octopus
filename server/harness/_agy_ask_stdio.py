@@ -11,12 +11,18 @@ import stat
 import sys
 from collections.abc import AsyncIterator
 from contextlib import suppress
+from typing import TYPE_CHECKING
 
 import httpx
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from mcp import types
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.message import SessionMessage
+
+if TYPE_CHECKING or __package__:
+    from .rpc_frames import valid_method, valid_response
+else:  # AGY starts this file directly.
+    from rpc_frames import valid_method, valid_response
 
 
 class _AskResponseStream(httpx.AsyncByteStream):
@@ -75,7 +81,27 @@ async def _relay(
     async def from_agy() -> None:
         try:
             while line := await reader.readline():
-                message = types.JSONRPCMessage.model_validate_json(line)
+                raw = json.loads(line)
+                # The SDK can parse a request with an invalid id as a notification.
+                if not isinstance(raw, dict) or not (valid_method(raw) or valid_response(raw)):
+                    raise ValueError("Malformed AGY ask frame")
+                request = "method" in raw and "id" in raw
+                if request:
+                    previous = deadlines.pop(raw["id"], None)
+                    if previous is not None:
+                        previous.cancel()
+                try:
+                    # Python object validation accepts lone surrogates which
+                    # the SDK's UTF-8 HTTP transport cannot subsequently send.
+                    message = types.JSONRPCMessage.model_validate_json(line)
+                except ValueError:
+                    if not request:
+                        raise ValueError("Malformed AGY ask frame") from None
+                    error = {"jsonrpc": "2.0", "id": raw["id"],
+                             "error": {"code": -32600, "message": "Invalid Request"}}
+                    writer.write(json.dumps(error).encode() + b"\n")
+                    await writer.drain()
+                    continue
                 frame = message.root
                 if isinstance(frame, types.JSONRPCRequest):
                     if frame.method == "server/discover":

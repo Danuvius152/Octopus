@@ -16,14 +16,25 @@ import logging
 import os
 import secrets
 import time
-from collections.abc import Awaitable, Callable, Coroutine, Hashable, Iterable
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Hashable,
+    Iterable,
+    Mapping,
+)
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
 from weakref import WeakValueDictionary
 
 from ..config import settings
-from ..diagnostics import diagnostic_text
+from ..diagnostics import credential_literals, diagnostic_text
+from ..process_groups import BACKEND_RETIRE_TIMEOUT, child_environment
+from ..unicode_text import display_text
 from .assembly import assemble_turn
 from .events import (
     FailureClassification,
@@ -39,6 +50,7 @@ from .managed_process import (
     ManagedExecutionTimeout,
     ManagedOperation,
     ManagedProcesses,
+    ProbeLaunchCheck,
     RetirementUnconfirmed,
     execution_budget,
     probe_exit_error,
@@ -58,14 +70,15 @@ from .profile import (
     RuntimeProfile,
     SpawnAuthorizer,
 )
-from .quota import LIMIT, Login, Reading
+from .quota import LIMIT, Login, Reading, Unverified
 from .run import HarnessRun, RunConfig
-from .spawn import which_with_fallback
+from .spawn import launch_environment, launch_secrets, which_with_fallback
 
 logger = logging.getLogger(__name__)
 
 _MODEL_CACHE_TTL = 60.0
 _MODEL_CACHE_SIZE = 128
+_ONESHOT_PIPE_BYTES = 4 * 1024 * 1024
 type _ModelKey = tuple[Hashable, str | None, Hashable, str | None]
 type _NativeModelScope = tuple[Hashable, Hashable]
 
@@ -245,22 +258,51 @@ class Harness:
         if self._model_discoveries:
             await asyncio.gather(*(flight.task for flight in self._model_discoveries.values()), return_exceptions=True)
 
+    @asynccontextmanager
+    async def own_control_session(self, retire: Callable[[], Coroutine[Any, Any, None]]) -> AsyncIterator[None]:
+        """Track a direct native session through graceful shutdown and escalation."""
+        with self._processes.admit(None) as operation:
+            operation.children += 1
+            cancellation = None
+            try:
+                yield
+            except asyncio.CancelledError as error:
+                cancellation = error
+                raise
+            finally:
+                try:
+                    await self._processes.retire_child(operation, retire(), cancellation, timeout=BACKEND_RETIRE_TIMEOUT)
+                except RetirementUnconfirmed as failure:
+                    failure.propagate_cancellation(operation)
+                    if operation.retirement_error is not None:
+                        raise operation.retirement_error
+                    raise
+
     def require_quota_available(self, login: Login) -> None:
         """Check abandoned native writers before consuming a quota slot."""
         self._processes.require_probe_available(login.probe_resource)
 
     async def read_quota(
         self, login: Login, timeout: float, authorize: SpawnAuthorizer,
-        track: Callable[[asyncio.Future[None]], None],
+        track: Callable[[asyncio.Future[None]], None], on_unverified: Callable[[], None],
     ) -> Reading:
         if login.backend != self.backend:
             raise ValueError("Incorrect quota backend")
+
+        async def collect(process: asyncio.subprocess.Process) -> Reading:
+            try:
+                return await login.read(process)
+            except Unverified:
+                # Retirement may outlast the probe or mask the protocol error.
+                on_unverified()
+                raise
+
         with self._processes.admit(timeout, probe_resource=login.probe_resource) as operation:
             track(operation.retired)
             argv, options = login.command()
             return await self._processes.run(
-                operation, argv, options, login.read, authorize=authorize, interactive=self.backend == "codex",
-                diagnostic_secrets=(str(login.home),), discard_stderr=True, stream_limit=LIMIT,
+                operation, argv, options, collect, authorize=authorize, interactive=self.backend == "codex",
+                diagnostic_secrets=(str(login.home),), discard_stderr=True, stream_limit=LIMIT, offload_preparation=True,
             )
 
     def validate_resume_id(self, resume_id: str | None) -> None:
@@ -298,7 +340,7 @@ class Harness:
         if not cached_only and not candidates_only:
             self._processes.require_probe_available(probe_resource)
 
-        async def collect(before_spawn: Callable[[str], None] | None = None) -> ModelSettings:
+        async def collect(before_spawn: ProbeLaunchCheck | None = None) -> ModelSettings:
             try:
                 with self._processes.admit(timeout, probe_resource=probe_resource) as operation:
                     if track_retirement is not None:
@@ -339,12 +381,12 @@ class Harness:
         requested_target = native.target(model) if model else None
         expected = os.fstat(directory_fd) if directory_fd is not None else None
 
-        def verify_revision(executable: str | None = None) -> None:
+        def verify_revision(executable: str | None = None, env: Mapping[str, str] | None = None) -> None:
             try:
                 if expected is not None and (working_dir is None or not os.path.samestat(os.stat(working_dir), expected)):
                     raise OSError("Model discovery directory identity changed")
                 if identity(working_dir) != revision or (
-                    executable is not None and identity(working_dir, executable=executable) != revision
+                    executable is not None and identity(working_dir, executable=executable, env=env) != revision
                 ):
                     raise OSError("Runtime settings changed")
             except OSError as error:
@@ -423,9 +465,11 @@ class Harness:
             launched_at = time.monotonic()
             execution = None
 
-            def capture_probe_launch(executable: str) -> None:
+            def capture_probe_launch(executable: str, env: Mapping[str, str], interactive: bool) -> None:
                 nonlocal launched_at, execution
-                verify_revision(executable)
+                verify_revision(executable, env)
+                if not interactive:
+                    return  # CLI candidates carry no execution defaults.
                 if working_dir is not None and (capture := self.profile.capture_execution_binding):
                     try:
                         binding = capture(working_dir, executable)
@@ -433,6 +477,7 @@ class Harness:
                         # Directory display and settings validation still use the stat revision.
                         pass
                     else:
+                        binding.verify_environment(env)
                         execution = self._execution_model_state(scope, binding.identity)
                 launched_at = time.monotonic()
 
@@ -601,7 +646,7 @@ class Harness:
 
     async def _discover_execution_defaults(
         self, scope: Hashable, working_dir: str, binding: ExecutionBinding,
-        collect: Callable[[Callable[[str], None]], Awaitable[ModelSettings]],
+        collect: Callable[[ProbeLaunchCheck], Awaitable[ModelSettings]],
         *, flight_authority: Hashable, directory_fd: int | None,
     ) -> ModelSettings:
         if self._processes.closing:
@@ -624,9 +669,10 @@ class Harness:
         async def publish(_: _ModelDiscoveryState) -> ModelSettings:
             launched_at = time.monotonic()
 
-            def bind_probe(executable: str) -> None:
+            def bind_probe(executable: str, env: Mapping[str, str], interactive: bool) -> None:
                 nonlocal launched_at
                 binding.verify(working_dir, executable)
+                binding.verify_environment(env)
                 launched_at = time.monotonic()
 
             catalog = await collect(bind_probe)
@@ -699,22 +745,27 @@ class Harness:
 
     def _probe_runner(self, operation: ManagedOperation, authorize: SpawnAuthorizer | None,
                       working_dir: str | None, credential: HarnessCredential | None, *,
-                      before_spawn: Callable[[str], None] | None = None) -> ManagedProbeRunner:
+                      before_spawn: ProbeLaunchCheck | None = None) -> ManagedProbeRunner:
         async def probe[T](
             argv: list[str], options: dict[str, Any], collect: Callable[[asyncio.subprocess.Process], Awaitable[T]],
             /, *, interactive: bool = False, stream_limit: int = DEFAULT_STREAM_LIMIT, discard_stderr: bool = False,
         ) -> T:
             if authorize is None:
                 raise HarnessOneshotError("unauthorized", "A subprocess probe requires a captured launch authorization")
+            source = options.get("env")
+            env = (child_environment(os.environ, backend=self.backend)
+                   if source is None else launch_environment(source))
             if self.backend == "codex" and operation.probe_resource is not None:
                 # The catalog process must use the home admitted before the
                 # authorization await, even if a configured alias moves.
-                env = options.get("env") or os.environ
-                options = {**options, "env": {**env, "CODEX_HOME": operation.probe_resource}}
+                env["CODEX_HOME"] = str(operation.probe_resource)
+            options = {**options, "env": env}
+            secrets = credential_literals(settings.auth_token, credential.secret if credential else "",
+                                          *launch_secrets(env))
             return await self._processes.run(operation, argv, self._bind_working_dir(options, working_dir), collect,
-                authorize=authorize, diagnostic_secrets=(settings.auth_token, credential.secret if credential else ""),
+                authorize=authorize, diagnostic_secrets=secrets,
                 interactive=interactive, stream_limit=stream_limit, require_cwd_authorization=True,
-                before_spawn=before_spawn if interactive else None, discard_stderr=discard_stderr)
+                before_spawn=before_spawn, discard_stderr=discard_stderr)
 
         return probe
 
@@ -921,17 +972,34 @@ class Harness:
 
         binary, backend = self.profile.binary, self.profile.backend
         started_at = time.monotonic()
-        diagnostic_secrets = (settings.auth_token, ctx.credential.secret if ctx.credential else "")
+
+        async def read_pipe(stream: asyncio.StreamReader, name: str) -> str:
+            try:
+                await stream.readexactly(_ONESHOT_PIPE_BYTES + 1)
+            except asyncio.IncompleteReadError as eof:
+                # Preserve undecodable bytes through the provider's JSON envelope
+                # so a parser can distinguish them from a literal U+FFFD.
+                preserve = name == "stdout" and ctx.output_mode == "verbatim"
+                return eof.partial.decode(errors="surrogateescape" if preserve else "replace")
+            raise HarnessOneshotError("bad_output", f"one-shot {name} exceeded {_ONESHOT_PIPE_BYTES} bytes")
 
         async def collect(process: asyncio.subprocess.Process) -> tuple[int, str, str]:
-            out, err = await process.communicate()
-            assert process.returncode is not None
-            return process.returncode, out.decode(errors="replace"), err.decode(errors="replace")
+            assert process.stdout is not None and process.stderr is not None
+            # Join both readers before managed retirement takes over the pipes.
+            try:
+                async with asyncio.TaskGroup() as readers:
+                    out = readers.create_task(read_pipe(process.stdout, "stdout"))
+                    err = readers.create_task(read_pipe(process.stderr, "stderr"))
+            except* HarnessOneshotError as errors:
+                detail = ", ".join(map(str, errors.exceptions))
+                logger.warning("Harness one-shot failed provider=%s reason=%s", backend, detail)
+                raise HarnessOneshotError("bad_output", detail) from errors
+            return await process.wait(), out.result(), err.result()
 
         try:
-            # Existing adapters without preparation budget their output wait.
-            # Prepared adapters share one deadline from admission through output.
-            with self._processes.admit(timeout if adapter.prepare is not None else None) as operation:
+            # Single unprepared commands budget their output wait. Preparation
+            # and multi-process launches share one deadline through output.
+            with self._processes.admit(timeout if adapter.prepare is not None else None, oneshot=True) as operation:
                 prepared = None
                 if adapter.prepare is not None:
                     probe = self._probe_runner(operation, ctx.authorize_spawn, ctx.working_dir, ctx.credential)
@@ -941,23 +1009,34 @@ class Harness:
                         raise HarnessOneshotError("isolation_unavailable", "Text preparation returned no launch recipe")
                 operation.check_launch()
                 argv, options = adapter.build_argv(ctx, prepared)
+                env = launch_environment(options.get("env"))
+                options = {**options, "env": env}
+                diagnostic_secrets = credential_literals(
+                    settings.auth_token, ctx.credential.secret if ctx.credential else "", *launch_secrets(env),
+                )
+                control_argv = None
                 if prepared is not None:
                     options = self._bind_working_dir(options, ctx.working_dir)
+                elif "control_argv" in options:
+                    options = dict(options)
+                    control_argv = options.pop("control_argv")
+                    operation.deadline = asyncio.get_running_loop().time() + timeout
                 returncode, stdout, stderr = await self._processes.run(
                     operation, argv, options, collect, authorize=ctx.authorize_spawn,
+                    control_argv=control_argv,
                     diagnostic_secrets=diagnostic_secrets, prepared=prepared,
-                    collection_timeout=timeout if adapter.prepare is None else None,
+                    collection_timeout=timeout if operation.deadline is None else None,
                     require_cwd_authorization=prepared is not None,
                 )
-        except FileNotFoundError as error:
-            raise HarnessOneshotError("not_found", f"{binary} CLI not found") from error
+        except FileNotFoundError:
+            raise HarnessOneshotError("not_found", f"{binary} CLI not found") from None
         except LaunchConfigurationError as error:
             raise HarnessOneshotError("configuration", str(error)) from error
         except RetirementUnconfirmed as error:
             error.propagate_cancellation(operation)
             raise HarnessOneshotError(
                 "exit_unconfirmed", "Could not confirm that the text helper stopped.",
-            ) from error
+            ) from None
         except ManagedExecutionTimeout as error:
             raise HarnessOneshotError("timeout", "one-shot call timed out") from error
 
@@ -975,4 +1054,4 @@ class Harness:
         result = adapter.parse_stdout(stdout)
         if not result or not result.strip():
             raise HarnessOneshotError("empty", "one-shot returned an empty response")
-        return result
+        return result if ctx.output_mode == "verbatim" else display_text(result)

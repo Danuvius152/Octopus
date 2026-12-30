@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import sys
 import threading
 from contextlib import asynccontextmanager
@@ -20,17 +21,20 @@ from server.applications import ApplicationManager
 from server.bg_tasks import BgTaskManager
 from server.config import settings
 from server.database import Database
+from server.db.base import ConfigurationGuard, DatabaseBusy
 from server.delegations import DelegationManager
 from server.harness import get_harness
 from server.harness.claude_code import ClaudeDriver
 from server.mcp_http import build_servers, mount_all
 from server.mcp_http import lifespan as mcp_lifespan
 from server.sessions import SessionManager
+from server.sessions.owner import SessionOwnerUnavailable
 from server.wiki import jobs as wiki_jobs
 from server.wiki.registry import registry
 from server.wiki.store import WikiError
 from tests.accounts import create_account
 from tests.harness_profiles import process_profile, session_turn_argv
+from tests.schedule_support import save_schedule, schedule_job
 
 
 @pytest.fixture
@@ -86,6 +90,128 @@ async def service(tmp_path, monkeypatch):
     await registry.stop()
     if manager.db is not None:
         await manager.db.close()
+
+
+@pytest.mark.parametrize("external", [False, True], ids=["transaction-lock", "sqlite-begin"])
+async def test_lifespan_first_shutdown_after_archive_lock_refusal(service, tmp_path, monkeypatch, external):
+    async with main.app.router.lifespan_context(main.app):
+        db = service.db
+        await create_account(db, extra_roots=[tmp_path])
+        session = await service.create_session((await db.get_system_agent())["id"], origin="schedule")
+        update = db.update_session_field
+
+        async def contend(session_id, **fields):
+            if session_id != session.id or not fields.get("archived"):
+                return await update(session_id, **fields)
+            if external:
+                peer = await asyncio.create_subprocess_exec(
+                    sys.executable, "-c",
+                    "import sqlite3,sys\n"
+                    "conn = sqlite3.connect(sys.argv[1])\n"
+                    "conn.execute('BEGIN IMMEDIATE')\n"
+                    "print('locked', flush=True)\n"
+                    "sys.stdin.read()\n",
+                    settings.db_path, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                )
+                try:
+                    assert await asyncio.wait_for(peer.stdout.readline(), 2) == b"locked\n"
+                    guard = ConfigurationGuard(lambda: None, lock_deadline=asyncio.get_running_loop().time() + .15)
+                    return await update(session_id, verify_configuration=guard, **fields)
+                finally:
+                    peer.stdin.close()
+                    assert await asyncio.wait_for(peer.wait(), 2) == 0
+            async with db.transaction():
+                guard = ConfigurationGuard(lambda: None, lock_deadline=asyncio.get_running_loop().time() + .05)
+                await asyncio.create_task(update(session_id, verify_configuration=guard, **fields))
+
+        monkeypatch.setattr(db, "update_session_field", contend)
+        with pytest.raises(DatabaseBusy) as caught:
+            await service.auto_archive_scheduled_session(session.id)
+        if external:
+            assert caught.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        else:
+            assert "transaction lock" in str(caught.value)
+        owner = service._session_owners[id(session)]
+        await asyncio.gather(owner.task, return_exceptions=True)
+        assert owner.task.exception() is caught.value
+        assert not (await db.get_session_binding(session.id))["archived"]
+    assert db._conn is None and owner.failed and owner.cleanup.exception() is None
+
+
+async def test_lifespan_restarts_suspended_schedule_after_archive_recovery_backoff(service, monkeypatch):
+    async with main.app.router.lifespan_context(main.app):
+        db = service.db
+        user, _ = await create_account(db)
+        agent = await AgentManager(db).create_agent(name="Scheduler", backend="codex", user_id=user["id"])
+        session = await service.create_session(agent["id"])
+        runner = main.app.state.schedule_runner
+        await save_schedule(db, schedule_id="preserved", agent_id=agent["id"], name="Reminder",
+                            prompt="Check", interval_seconds=600, created_at="2026-01-01T00:00:00+00:00")
+        await runner.reconcile("preserved")
+        assert schedule_job(runner, "preserved") is not None
+        read = db.get_schedule_definition
+        busy = asyncio.Event()
+
+        async def busy_during_recovery(schedule_id, **kwargs):
+            if schedule_id == "preserved" and schedule_job(runner, schedule_id) is None:
+                busy.set()
+                raise DatabaseBusy("restoring suspended trigger")
+            return await read(schedule_id, **kwargs)
+
+        monkeypatch.setattr(db, "get_schedule_definition", busy_during_recovery)
+        async with service._session_lifecycle_lock(session.id):
+            archive = asyncio.create_task(service.archive_agent(agent["id"], user_id=user["id"]))
+            await asyncio.wait_for(busy.wait(), 3)
+            assert not archive.done()
+    assert db._conn is None and archive.done()
+    with pytest.raises(ValueError, match="changing"):
+        await archive
+
+    reopened = Database(settings.db_path)
+    await reopened.initialize()
+    manager = SessionManager()
+    restarted = main.ScheduleRunner(manager, reopened)
+    try:
+        await manager.initialize(reopened)
+        await restarted.initialize(paused=True)
+        assert schedule_job(restarted, "preserved").trigger.interval.total_seconds() == 600
+        assert (await reopened.get_schedule_definition("preserved"))["enabled"]
+        assert manager.get_session(session.id) is not None
+    finally:
+        await restarted.shutdown()
+        await reopened.close()
+
+
+async def test_lifespan_does_not_restart_the_delegation_budget_after_session_drain(service, monkeypatch):
+    monkeypatch.setattr("server.delegations._RECORDING_TIMEOUT", .2)
+    entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    retire = service.stop_all_held_processes
+
+    async def send():
+        entered.set()
+        await release.wait()
+        finished.set()
+
+    async def slow_exit():
+        result = await retire()
+        await asyncio.sleep(.25)
+        asyncio.get_running_loop().call_later(.1, release.set)
+        return result
+
+    try:
+        with pytest.raises(RuntimeError, match="delegation recording"):
+            async with main.app.router.lifespan_context(main.app):
+                monkeypatch.setattr(service, "stop_all_held_processes", slow_exit)
+                publications = main.delegation_manager._publications
+                scope = publications.create_scope("late-delegation")
+                scope.release()
+                await publications.publish(scope, send)
+                await asyncio.wait_for(entered.wait(), 2)
+        assert service.db._conn is not None
+    finally:
+        release.set()
+        await main.delegation_manager.confirm_recording()
+    assert finished.is_set()
 
 
 async def test_lifespan_samples_held_process_count_before_and_after_reaping(service, tmp_path, monkeypatch):
@@ -416,6 +542,33 @@ def synthetic_cli(monkeypatch, starts, code=None):
     ))
 
 
+async def test_lifespan_keeps_database_when_app_driver_evidence_fails(service, tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from server.sessions.observation import RequestObservation
+    from tests.submission import accepted_receipt
+
+    async def unconfirmed(*args, request_id, **kwargs):
+        driver = asyncio.get_running_loop().create_future()
+        driver.set_exception(RuntimeError("unconfirmed original driver"))
+        return replace(accepted_receipt(request_id), execution=RequestObservation(request_id, None, driver))
+
+    agents = main.app_agent_manager
+    with pytest.raises(RuntimeError, match="application agent"):
+        async with main.app.router.lifespan_context(main.app):
+            db = service.db
+            await create_account(db, extra_roots=[tmp_path])
+            agent = await db.get_system_agent()
+            now = datetime.now(UTC).isoformat()
+            await db.save_application(app_id="broken", name="Broken", app_dir=str(tmp_path / "broken"),
+                                      created_at=now, updated_at=now, user_id=agent["user_id"], agent_id=agent["id"])
+            monkeypatch.setattr(service, "start_message", unconfirmed)
+            turn = await agents.begin_turn(await db.get_application("broken"), message="test")
+            await asyncio.gather(turn.observer, return_exceptions=True)
+            assert agents.drain_blockers()
+    assert agents.drain_blockers() and db._conn is not None
+
+
 async def test_lifespan_seals_app_admission_before_draining_existing_turns(service, tmp_path, monkeypatch):
     starts = []
     synthetic_cli(monkeypatch, starts)
@@ -475,6 +628,74 @@ async def test_lifespan_seals_app_admission_before_draining_existing_turns(servi
 
 
 @pytest.mark.asyncio
+async def test_lifespan_retains_database_after_shutdown_command_write_failure(service, tmp_path, monkeypatch):
+    starts = []
+    synthetic_cli(monkeypatch, starts)
+    ready = asyncio.Event()
+    failure = OSError("Failed to record the shutdown result")
+
+    async def observe(event):
+        if event.get("type") == "assistant_text":
+            ready.set()
+
+    async def refuse_terminal(**kwargs):
+        raise failure
+
+    with pytest.raises(RuntimeError, match="session execution") as blocked:
+        async with main.app.router.lifespan_context(main.app):
+            db = service.db
+            await create_account(db, extra_roots=[tmp_path])
+            session = await service.create_session((await db.get_system_agent())["id"], backend="codex")
+            service.on_broadcast("shutdown-ready", observe)
+            receipt = await service.start_message(session.id, "wait for shutdown")
+            await asyncio.wait_for(ready.wait(), 3)
+            monkeypatch.setattr(db, "record_terminal", refuse_terminal)
+            owner = service._session_owners[id(session)]
+    assert blocked.value.__cause__ is failure and db._conn is not None
+    assert (await receipt.wait()).state == "unavailable"
+    assert owner.failed and owner.cleanup.done() and owner.cleanup.exception() is None
+    await db.close()
+    assert db._conn is None and starts == ["wait for shutdown"]
+
+
+async def test_lifespan_joins_owner_failure_while_waiting_for_shutdown_completion(service, tmp_path, monkeypatch):
+    starts = []
+    synthetic_cli(monkeypatch, starts)
+    ready = asyncio.Event()
+    async with main.app.router.lifespan_context(main.app):
+        db = service.db
+        await create_account(db, extra_roots=[tmp_path])
+        session = await service.create_session((await db.get_system_agent())["id"], backend="codex")
+
+        failure = OSError("Failed to read the notice during result publication")
+
+        async def observe(event):
+            if event.get("session_id") != session.id:
+                return
+            if event.get("type") == "assistant_text":
+                ready.set()
+            if event.get("type") == "result":
+                with pytest.raises(SessionOwnerUnavailable):
+                    await service.retain_result_notice(session.id, "during-result", "Original notice")
+
+        async def refuse_notice(*args):
+            raise failure
+
+        service.on_broadcast("shutdown-ready", observe)
+        receipt = await service.start_message(session.id, "wait for shutdown")
+        await asyncio.wait_for(ready.wait(), 3)
+        monkeypatch.setattr(db, "has_delivery_notice", refuse_notice)
+        owner = service._session_owners[id(session)]
+        execution = owner.runtime.current
+    assert owner.task.exception() is failure
+    assert isinstance(execution.completed.exception(), SessionOwnerUnavailable)
+    completion = await receipt.wait()
+    assert completion.state == "completed" and completion.recording_state == "committed"
+    assert completion.outcome.code == "service_shutdown"
+    assert owner.failed and owner.cleanup.done() and owner.cleanup.exception() is None
+    assert db._conn is None and starts == ["wait for shutdown"]
+
+
 async def test_lifespan_shutdown_rejects_terminal_followup_and_records_service_interruption(
     service, tmp_path, monkeypatch,
 ):

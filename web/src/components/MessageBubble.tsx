@@ -1,3 +1,5 @@
+import { PrivateImage } from "./PrivateImage";
+import { useFileTransfer } from "../hooks/useFileTransfer";
 import { AttemptActivityNote } from "./AttemptActivityNote";
 import { formatBytes } from "../lib/utils";
 import { memo, useMemo, useState, type ReactNode } from "react";
@@ -161,53 +163,36 @@ function AttachmentList({
   sessionId: string;
 }) {
   const token = useSessionStore((s) => s.token);
-  return (
-    <div className="msg-attachments mt-2 flex flex-wrap gap-2">
-      {attachments.map((a) => {
-        // Token is appended as a query param because <img src> and
-        // <a download> can't carry custom headers. Same auth value as the
-        // bearer header — the server accepts either.
-        const url = `${window.location.origin}/api/sessions/${encodeURIComponent(
-          sessionId
-        )}/attachments/${encodeURIComponent(a.id)}?token=${encodeURIComponent(token)}`;
-        const isImage = a.mime_type.startsWith("image/");
-        if (isImage) {
-          return (
-            <a
-              key={a.id}
-              href={url}
-              target="_blank"
-              rel="noreferrer"
-              className="attachment-thumb relative block aspect-[8/5] w-64 max-w-full shrink-0 overflow-hidden rounded-md border border-border bg-muted/40 transition-colors hover:border-primary/60"
-              title={`${a.filename} (${formatBytes(a.size)})`}
-            >
-              <img
-                src={url}
-                alt={a.filename}
-                className="absolute inset-0 size-full object-contain"
-              />
-            </a>
-          );
-        }
-        return (
-          <a
-            key={a.id}
-            href={url}
-            download={a.filename}
-            target="_blank"
-            rel="noreferrer"
-            className="attachment-chip inline-flex items-center gap-2 rounded-md border border-border bg-muted/40 px-2.5 py-1.5 text-xs text-foreground hover:border-primary/60 transition-colors"
-          >
-            <IconFile size={14} className="text-muted-foreground shrink-0" />
-            <span className="font-medium truncate max-w-[12rem]">{a.filename}</span>
-            <span className="text-muted-foreground">{formatBytes(a.size)}</span>
-          </a>
-        );
-      })}
-    </div>
-  );
+  const generation = useSessionStore((s) => s.accountGeneration);
+  return <div className="msg-attachments mt-2 flex flex-wrap gap-2">
+    {attachments.map((file) => <Attachment key={JSON.stringify([generation, sessionId, file.id])}
+      file={file} sessionId={sessionId} token={token} />)}
+  </div>;
 }
 
+function Attachment({ file, sessionId, token }: { file: AttachmentMetadata; sessionId: string; token: string }) {
+  const url = `${window.location.origin}/api/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(file.id)}`;
+  const target = { url, attachment: true };
+  const transfer = useFileTransfer(target, token, file.filename);
+  return <>
+    {file.mime_type.toLowerCase().startsWith("image/") ? (
+      <button type="button" onClick={() => void transfer.run("image")}
+        className="attachment-thumb relative block aspect-[8/5] w-64 max-w-full shrink-0 overflow-hidden rounded-md border border-border bg-muted/40 transition-colors hover:border-primary/60"
+        title={`${file.filename} (${formatBytes(file.size)})`}>
+        <PrivateImage {...target} token={token} filename={file.filename} alt={file.filename}
+          className="absolute inset-0 size-full object-contain" />
+      </button>
+    ) : (
+      <button type="button" onClick={() => void transfer.run("download")}
+        className="attachment-chip inline-flex items-center gap-2 rounded-md border border-border bg-muted/40 px-2.5 py-1.5 text-xs text-foreground hover:border-primary/60 transition-colors">
+        <IconFile size={14} className="text-muted-foreground shrink-0" />
+        <span className="font-medium truncate max-w-[12rem]">{file.filename}</span>
+        <span className="text-muted-foreground">{formatBytes(file.size)}</span>
+      </button>
+    )}
+    {transfer.error && <span role="alert">{transfer.error}</span>}
+  </>;
+}
 
 function AssistantActivity({ message, sessionId }: { message: Message; sessionId: string }) {
   const [open, setOpen] = useState(false);

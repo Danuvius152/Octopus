@@ -1,5 +1,6 @@
 """Unused creation paths can be released without losing uncertain outputs."""
 
+import asyncio
 import hashlib
 import json
 import os
@@ -233,6 +234,148 @@ print('operation returned',flush=True)
         assert hashlib.sha256(blob.read_bytes()).hexdigest() == evidence["proposal_digest"]
 
 
+async def test_verification_rejects_unrelated_reservation_release(client, tmp_path, monkeypatch):
+    from server.wiki import jobs as module
+    from server.wiki.store import WikiError
+
+    root = tmp_path / "vault"
+    root.mkdir()
+    job, config = await proposed(client, root, paths=["Library/done.md", "Library/later.md"])
+    jobs = WikiJobs((await wiki_api.session_manager.db.get_system_agent())["user_id"])
+    first, _ = job["items"]
+    async with assigned(job, config, client=client) as (headers, _):
+        assert (await publish(client, headers, first["path"], first["reservation_id"])).status_code == 200
+    jobs.update(job["id"], status="failed", session_id=None)
+    offload = module._io
+
+    async def release_before_commit(function, *args, **kwargs):
+        if function == jobs._commit_verification:
+            assert await offload(jobs.release_unused, job["id"]) == 1
+        return await offload(function, *args, **kwargs)
+
+    monkeypatch.setattr(module, "_io", release_before_commit)
+    with pytest.raises(WikiError, match="authority changed"):
+        await jobs.verify(job["id"], wiki_api.session_manager)
+    assert jobs.get(job["id"])["items"] == job["items"]
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+async def test_verify_unrecorded_creation_preserves_untouched_reservation(client, tmp_path, monkeypatch, prepared):
+    from server.wiki import grants
+
+    root = tmp_path / "vault"
+    root.mkdir()
+    job, config = await proposed(client, root, paths=["Library/created.md", "Library/unstarted.md"])
+    jobs = WikiJobs((await wiki_api.session_manager.db.get_system_agent())["user_id"])
+    first, second = job["items"]
+    async with assigned(job, config, client=client) as (headers, _):
+        with monkeypatch.context() as patch:
+            if prepared:
+                patch.setattr(grants, "settle_creation", lambda *args: None)
+            created = await publish(client, headers, first["path"], first["reservation_id"])
+            assert created.status_code == 200, created.text
+    failed = jobs.update(job["id"], status="failed", session_id=None)
+    assert reservations(jobs, job["id"])[first["reservation_id"]]["state"] == ("prepared" if prepared else "bound")
+    for _ in range(2):
+        checked = await jobs.verify(job["id"], wiki_api.session_manager)
+        done, pending = checked["items"]
+        assert done["status"] == "done" and done["index_complete"]
+        assert done["receipt_id"] == failed["receipts"][0]["id"]
+        assert pending == second and pending["status"] == "pending"
+        assert reservations(jobs, job["id"])[second["reservation_id"]]["state"] == "reserved"
+        assert checked["receipts"] == failed["receipts"]
+
+
+@pytest.mark.parametrize("changed", [False, "edited", "deleted-after-refresh", "edited-after-refresh",
+                                     "replaced-after-refresh", "deleted-before-stat", "deleted-before-open"])
+async def test_cold_creation_verifies_each_output_before_releasing_unused(client, tmp_path, monkeypatch, changed):
+    from server.wiki import grants
+    from server.wiki.registry import registry
+
+    root = tmp_path / "vault"
+    root.mkdir()
+    paths = ["Library/first.md", "Library/second.md", "Library/unstarted.md"]
+    job, config = await proposed(client, root, paths=paths)
+    owner = (await wiki_api.session_manager.db.get_system_agent())["user_id"]
+    async with assigned(job, config, client=client) as (headers, _):
+        with monkeypatch.context() as patch:
+            if changed:
+                patch.setattr(grants, "settle_creation", lambda *args: None)
+            for item in job["items"][:2]:
+                created = await publish(client, headers, item["path"], item["reservation_id"])
+                assert created.status_code == 200, created.text
+    receipts = WikiJobs(owner).get(job["id"])["receipts"]
+    if changed == "edited":
+        (root / paths[0]).write_text("# Later edit\nKeep my revision.\n")
+    for attempt in range(2):
+        registry.close()
+        registry._recovery_results.clear()
+        registry.resume_access()
+        jobs = WikiJobs(owner)
+        assert jobs.next_queued() is None
+        if changed and changed != "edited" and not attempt:
+            refresh = jobs.store.refresh
+            first = root / paths[0]
+
+            def refresh_then_change(refresh=refresh, first=first):
+                refresh()
+                if changed == "deleted-after-refresh":
+                    first.unlink()
+                elif changed == "replaced-after-refresh":
+                    with first.open("rb") as old:
+                        first.unlink()
+                        first.write_bytes(old.read())
+                        assert first.stat().st_ino != os.fstat(old.fileno()).st_ino
+                elif changed in {"deleted-before-stat", "deleted-before-open"}:
+                    is_file = Path.is_file
+                    open_file = os.open
+
+                    def remove_after_check(path):
+                        found = is_file(path)
+                        if found and path == first:
+                            first.unlink()
+                        return found
+
+                    def remove_before_open(path, *args, **kwargs):
+                        if path == first and first.exists():
+                            first.unlink()
+                        return open_file(path, *args, **kwargs)
+
+                    if changed == "deleted-before-stat":
+                        monkeypatch.setattr(Path, "is_file", remove_after_check)
+                    else:
+                        monkeypatch.setattr(os, "open", remove_before_open)
+                else:
+                    first.write_text("# Later edit\nKeep my revision.\n")
+
+            monkeypatch.setattr(jobs.store, "refresh", refresh_then_change)
+        checked = await jobs.verify(job["id"], wiki_api.session_manager)
+        assert checked["receipts"] == receipts
+        assert [i["status"] for i in checked["items"]] == ["unknown" if changed else "done", "done", "pending"]
+        assert checked["items"][2] == job["items"][2]
+        states = reservations(jobs, job["id"])
+        assert [states[i["reservation_id"]]["state"] for i in job["items"]] == [
+            "prepared" if changed else "bound", "bound", "reserved"]
+        if changed:
+            assert [d["doc_id"] for d in checked["grant"]["selected_documents"]] == [
+                states[job["items"][1]["reservation_id"]]["document_id"]]
+        if changed == "replaced-after-refresh":
+            assert jobs.store.read(paths[0])["id"] != states[job["items"][0]["reservation_id"]]["document_id"]
+    cancelled = await client.post(f"/api/wiki/jobs/{job['id']}/cancel", headers=client.headers)
+    assert cancelled.status_code == 200 and cancelled.json()["status"] == "cancelled"
+    await jobs.settle_cancelled(job["id"], wiki_api.session_manager)
+    stopped = jobs.get(job["id"])
+    assert stopped["receipts"] == receipts
+    if changed:
+        assert stopped["items"][0]["status"] == "unknown"
+    states = reservations(jobs, job["id"])
+    assert [states[i["reservation_id"]]["state"] for i in job["items"]] == [
+        "prepared" if changed else "bound", "bound", "released"]
+    next_job = jobs.maintain("reuse-unstarted", "", "Another page", [], None, [], "human",
+                             creation={"purpose": "requested_knowledge_page", "paths": paths[2:]})
+    assert next_job["items"][0]["reservation_id"] != job["items"][2]["reservation_id"]
+
+
 async def test_partial_completion_releases_only_unused_targets_and_keeps_bound_identity(client, tmp_path):
     root = tmp_path / "vault"
     root.mkdir()
@@ -295,7 +438,43 @@ async def test_cancel_before_assignment_keeps_the_reservation_until_worker_retir
     assert reservations(jobs, job["id"])[job["items"][0]["reservation_id"]]["state"] == "released"
 
 
-async def test_new_registration_readmission_reacquires_the_same_released_path(client, tmp_path):
+async def test_revocation_after_preparation_blocks_the_original_creation(client, tmp_path, monkeypatch):
+    from server.mcp_identity import verify
+    from server.wiki.registry import registry
+    from server.wiki.tasks import tasks
+
+    root = tmp_path / "vault"
+    root.mkdir()
+    job, config = await proposed(client, root, paths=["Library/new.md"])
+    item = job["items"][0]
+    async with assigned(job, config, client=client) as (headers, task):
+        jobs = WikiJobs(task.user_id)
+        entered, release = wiki_api.hold_wiki_sql(monkeypatch, lambda sql: sql.startswith("INSERT INTO changes"),
+                                                  committed=True)
+        pending = asyncio.create_task(publish(client, headers, item["path"], item["reservation_id"]))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            scope = verify(headers["Authorization"].removeprefix("Bearer "))
+            assert scope is not None
+            tasks.close(scope.wiki_task_id)
+        finally:
+            release.set()
+            result = await asyncio.wait_for(pending, 5)
+        assert result.status_code == 403, result.text
+        assert not (root / item["path"]).exists()
+        reserved = reservations(jobs, job["id"])[item["reservation_id"]]
+        assert reserved["state"] == "blocked"
+        receipt, = jobs.get(job["id"])["receipts"]
+        assert receipt["change_id"] == reserved["change_id"] and receipt["status"] == "rejected"
+    registry.close()
+    cold = WikiJobs(jobs.user_id)
+    assert reservations(cold, job["id"])[item["reservation_id"]] == reserved
+    assert cold.get(job["id"])["receipts"] == [receipt]
+    assert not (root / item["path"]).exists()
+
+
+@pytest.mark.parametrize("revoke", [False, True])
+async def test_new_registration_readmission_reacquires_the_same_released_path(client, tmp_path, monkeypatch, revoke):
     from server.wiki.registry import registry
 
     root = tmp_path / "vault"
@@ -307,8 +486,25 @@ async def test_new_registration_readmission_reacquires_the_same_released_path(cl
     old = reservations(jobs, job["id"])
     assert next(iter(old.values()))["state"] == "released"
     registry.configure((await wiki_api.session_manager.db.get_system_agent())["user_id"], root, "new-curator")
-    accepted = await client.post(f"/api/wiki/jobs/{job['id']}/readmit", headers=client.headers, json={
-        "creation": {"purpose": "requested_knowledge_page", "paths": ["Library/new.md"]}})
+    if revoke:
+        from server import deps
+
+        entered, release = wiki_api.hold_wiki_sql(monkeypatch, lambda sql: sql.startswith("INSERT INTO wiki_grant_readmissions"))
+    pending = asyncio.create_task(client.post(f"/api/wiki/jobs/{job['id']}/readmit", headers=client.headers, json={
+        "creation": {"purpose": "requested_knowledge_page", "paths": ["Library/new.md"]}}))
+    if revoke:
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            await deps.get_user_manager().revoke_token(client.headers["Authorization"].removeprefix("Bearer "))
+        finally:
+            release.set()
+            denied = await asyncio.wait_for(pending, 5)
+        assert denied.status_code == 403, denied.text
+        current = WikiJobs(jobs.user_id)
+        assert reservations(current, job["id"]) == old
+        assert current.get(job["id"])["status"] == "cancelled"
+        return
+    accepted = await pending
     assert accepted.status_code == 200, accepted.text
     assert accepted.json()["grant"]["allowed_new_paths"] == ["Library/new.md"]
     assert accepted.json()["items"][0]["reservation_id"] == next(iter(old))

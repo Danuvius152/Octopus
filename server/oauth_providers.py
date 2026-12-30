@@ -44,11 +44,19 @@ class OAuthTokenSet:
     requested — Pro/Max accounts drop `org:create_api_key`).
     """
 
-    access_token: str
-    refresh_token: str | None
+    access_token: str = field(repr=False)
+    refresh_token: str | None = field(repr=False)
     expires_at_epoch: float
     scopes: list[str] = field(default_factory=list)
     token_type: str = "Bearer"
+
+
+class ProviderHTTPError(RuntimeError):
+    """Only the endpoint and status may cross the provider boundary."""
+
+    def __init__(self, endpoint: str, status: int) -> None:
+        super().__init__(f"{endpoint} endpoint returned {status}")
+        self.status = status
 
 
 class OAuthProvider(Protocol):
@@ -148,9 +156,7 @@ class ClaudeCodeProvider:
         async with httpx.AsyncClient(timeout=self.TOKEN_EXCHANGE_TIMEOUT) as client:
             resp = await client.post(self.TOKEN_URL, json=payload)
         if resp.status_code != 200:
-            raise RuntimeError(
-                f"token endpoint returned {resp.status_code}: {resp.text[:300]}"
-            )
+            raise ProviderHTTPError("token", resp.status_code)
         return self._parse_token_response(resp.json())
 
     async def mint_api_key(self, access_token: str) -> str:
@@ -168,22 +174,18 @@ class ClaudeCodeProvider:
             # the OAuth-token-storage path instead.
             raise ScopeMissingError(
                 f"api-key endpoint returned 403 — token lacks "
-                f"{self._API_KEY_SCOPE} scope: {resp.text[:300]}",
+                f"{self._API_KEY_SCOPE} scope",
                 missing_scope=self._API_KEY_SCOPE,
             )
         if resp.status_code not in (200, 201):
-            raise RuntimeError(
-                f"api-key endpoint returned {resp.status_code}: {resp.text[:300]}"
-            )
+            raise ProviderHTTPError("api-key", resp.status_code)
         body = resp.json()
         # Be defensive about the exact field name in case Anthropic renames it.
         for key in ("raw_key", "api_key", "key", "value"):
             v = body.get(key)
             if isinstance(v, str) and v.startswith("sk-ant-"):
                 return v
-        raise RuntimeError(
-            f"api-key response didn't include a sk-ant- key; keys={list(body.keys())}"
-        )
+        raise RuntimeError("api-key response didn't include a sk-ant- key")
 
     async def refresh_access_token(self, refresh_token: str) -> OAuthTokenSet:
         payload = {
@@ -220,9 +222,7 @@ class ClaudeCodeProvider:
     def _parse_token_response(self, body: dict) -> OAuthTokenSet:
         access_token = body.get("access_token")
         if not isinstance(access_token, str) or not access_token:
-            raise RuntimeError(
-                f"token response missing access_token; keys={list(body.keys())}"
-            )
+            raise RuntimeError("token response missing access_token")
         expires_in = body.get("expires_in")
         # Default to a conservative 1 hour if the server omits expires_in
         # (refresh logic will then kick in earlier — safer than assuming

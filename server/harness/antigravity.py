@@ -7,6 +7,7 @@ from typing import Any
 
 from ..backend_metadata import BACKEND_CREDENTIAL_STYLES
 from ..config import settings
+from ..process_groups import child_environment
 from ..submission_models import (
     AcpNativeInputEvidence,
     decode_native_input,
@@ -38,6 +39,7 @@ def ordinary_binary() -> str:
 def build_argv(context: TurnContext) -> tuple[list[str], dict[str, Any]]:
     return [ordinary_binary(), *ACP_ARGS], {
         "cwd": context.working_dir,
+        "env": child_environment(os.environ, backend="antigravity-cli"),
     }
 
 
@@ -80,7 +82,8 @@ ANTIGRAVITY_CLI = RuntimeProfile(
     unavailable_oneshot_isolation="permission_denied_headless",
     model_settings=lambda _: ModelSettings(reasoning_effort_support="unknown"),
     discover_model_settings=discover_models,
-    model_discovery_identity=lambda cwd, *, executable=None: discovery_identity(executable or ordinary_binary(), cwd),
+    model_discovery_identity=lambda cwd, *, executable=None, env=None: discovery_identity(
+        executable or ordinary_binary(), cwd, env),
     capture_execution_binding=capture_execution_binding,
     native_input_transport="antigravity-acp",
     proves_unsent_input=_proves_unsent_input,

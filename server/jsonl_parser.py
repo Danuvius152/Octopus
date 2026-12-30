@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import json
+from collections import Counter, defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from pydantic import ConfigDict, JsonValue, TypeAdapter
+
+from .harness.fork import is_executable_native_session_id
 from .models import MessageContent, MessageRole
+from .native_output import record_tool_paths
 from .tool_pairs import pair_tool_records
+from .unicode_text import display_json, display_text
+
+_IMPORT_JSON = TypeAdapter(JsonValue, config=ConfigDict(strict=True, allow_inf_nan=False))
 
 
 @dataclass
@@ -25,138 +34,170 @@ class ParsedSession:
     messages: list[MessageContent] = field(default_factory=list)
 
 
+def _valid_block(block: object) -> bool:
+    if not isinstance(block, dict) or not isinstance(kind := block.get("type"), str) or not kind:
+        return False
+    if kind in ("text", "thinking"):
+        return isinstance(block.get(kind), str)
+    if kind == "redacted_thinking":
+        return isinstance(block.get("data"), str)
+    if kind in ("image", "document"):
+        source = block.get("source")
+        if not isinstance(source, dict):
+            return False
+        match source.get("type"):
+            case "url":
+                return isinstance(source.get("url"), str) and bool(source["url"])
+            case "file":
+                return isinstance(source.get("file_id"), str) and bool(source["file_id"])
+            case "base64":
+                if not isinstance(source.get("data"), str):
+                    return False
+                media = source.get("media_type")
+                if kind == "image":
+                    return media in ("image/jpeg", "image/png", "image/gif", "image/webp")
+                return media == "application/pdf"
+            case "text" if kind == "document":
+                return source.get("media_type") == "text/plain" and isinstance(source.get("data"), str)
+            case "content" if kind == "document":
+                # A document is a string or a list of text and image blocks.
+                # Reject the whole document if any member is malformed.
+                content = source.get("content")
+                return isinstance(content, str) or (
+                    isinstance(content, list) and all(
+                        isinstance(part, dict) and part.get("type") in ("text", "image") and _valid_block(part)
+                        for part in content
+                    )
+                )
+        return False
+    return kind in ("tool_use", "tool_result")
+
+
+def _valid_browser_change(change: object) -> bool:
+    match change:
+        case {"type": "tab_opened", "tab_id": str()}:
+            return True
+        case {"type": "download_started" | "download_completed" | "download_failed", "download_id": str(), "url": str()}:
+            return True
+    return False
+
+
+def _valid_result_part(part: object) -> bool:
+    """A result can contain references and data, but not another tool operation."""
+    if not isinstance(part, dict):
+        return False
+    match part.get("type"):
+        case "text" | "image" | "document":
+            return _valid_block(part)
+        case "tool_reference":
+            return isinstance(part.get("tool_name"), str) and bool(part["tool_name"])
+        case "search_result":
+            content = part.get("content")
+            return (
+                isinstance(part.get("title"), str) and isinstance(part.get("source"), str)
+                and isinstance(content, list) and all(
+                    isinstance(item, dict) and item.get("type") == "text" and _valid_block(item)
+                    for item in content
+                )
+            )
+        case "browser_state":
+            tabs, changes = part.get("tabs"), part.get("state_changes", [])
+            return (
+                isinstance(tabs, list) and all(
+                    isinstance(tab, dict) and all(isinstance(tab.get(k), str) for k in ("tab_id", "title", "url"))
+                    and isinstance(tab.get("active", False), bool) for tab in tabs
+                )
+                and isinstance(changes, list) and all(map(_valid_browser_change, changes))
+            )
+    return False
+
+
+def _convert_tool(data: dict[str, Any], block: dict[str, Any]) -> MessageContent | None:
+    # Check one block in its list envelope before it can claim a result.
+    # Import requires finite JSON and must serialize the entire message list.
+    _IMPORT_JSON.validate_python([block])
+    # Only a missing block field can inherit the row's identity. A broken
+    # runtime key must never be paired on the provider's reusable raw ID.
+    runtime = block.get("octopusRuntime", data.get("octopusRuntime"))
+    if "octopusRuntime" in block or "octopusRuntime" in data:
+        if (not isinstance(runtime, dict) or not all(runtime.get(k) for k in ("request_id", "attempt_id", "tool_call_id"))
+                or display_json(runtime) != runtime):
+            return None
+    is_result = block["type"] == "tool_result"
+    id_field, body_field = ("tool_use_id", "content") if is_result else ("id", "input")
+    raw_id = block.get(id_field)
+    if raw_id is None:
+        # Without a pairing key, only accept the writer's explicit ID and body fields.
+        if runtime is None and (id_field not in block or body_field not in block):
+            return None
+    elif not isinstance(raw_id, str) or not raw_id or display_text(raw_id) != raw_id:
+        return None
+    if is_result:
+        if data["type"] != "user" or not isinstance(block.get("is_error", False), bool):
+            return None
+        # Claude can omit an empty body. Our writer emits null for the same result.
+        body = block.get("content")
+        if body is not None and not isinstance(body, str) and not (
+            isinstance(body, list) and all(map(_valid_result_part, body))
+        ):
+            return None
+        return MessageContent(
+            role=MessageRole.tool, type="tool_result", content=display_json(body),
+            tool_use_id=raw_id, is_error=block.get("is_error") or None,
+            runtime_metadata=runtime,
+        )
+    name = block.get("name")
+    if data["type"] != "assistant" or not isinstance(name, str) or not name or display_text(name) != name:
+        return None
+    fields = None
+    if "input" in block:
+        if not isinstance(block["input"], dict):
+            return None
+        fields = display_json(record_tool_paths(name, block["input"]))
+    return MessageContent(
+        role=MessageRole.assistant, type="tool_use", tool_name=name,
+        tool_input=fields, tool_use_id=raw_id,
+        runtime_metadata=runtime,
+    )
+
+
 def _convert_line(data: dict[str, Any]) -> list[MessageContent] | None:
     """Convert a single JSONL line to Octopus MessageContent list.
 
-    Returns None for lines that should be skipped.
+    None rejects the record. Valid non-display blocks still identify their session.
     """
     line_type = data.get("type")
     message = data.get("message")
 
-    if line_type not in ("user", "assistant") or message is None:
+    if line_type not in ("user", "assistant") or not isinstance(message, dict) or message.get("role") != line_type:
         return None
-
-    role_str = message.get("role")
     content = message.get("content")
-
-    if role_str == "user":
-        if isinstance(content, str):
-            return [MessageContent(role=MessageRole.user, type="text", content=content)]
-        if isinstance(content, list):
-            results = []
-            for block in content:
-                if not isinstance(block, dict):
-                    continue
-                block_type = block.get("type")
-                if block_type == "text":
-                    results.append(
-                        MessageContent(
-                            role=MessageRole.user,
-                            type="text",
-                            content=block.get("text", ""),
-                        )
-                    )
-                elif block_type == "tool_result":
-                    results.append(
-                        MessageContent(
-                            role=MessageRole.tool,
-                            type="tool_result",
-                            content=block.get("content"),
-                            tool_use_id=block.get("tool_use_id"),
-                            runtime_metadata=block.get("octopusRuntime") or data.get("octopusRuntime"),
-                            is_error=block.get("is_error") or None,
-                        )
-                    )
-            return results if results else None
-
-    elif role_str == "assistant":
-        if isinstance(content, list):
-            results = []
-            for block in content:
-                if not isinstance(block, dict):
-                    continue
-                block_type = block.get("type")
-                if block_type == "text":
-                    results.append(
-                        MessageContent(
-                            role=MessageRole.assistant,
-                            type="text",
-                            content=block.get("text", ""),
-                        )
-                    )
-                elif block_type == "tool_use":
-                    results.append(
-                        MessageContent(
-                            role=MessageRole.assistant,
-                            type="tool_use",
-                            tool_name=block.get("name"),
-                            tool_input=block.get("input"),
-                            tool_use_id=block.get("id"),
-                            runtime_metadata=block.get("octopusRuntime") or data.get("octopusRuntime"),
-                        )
-                    )
-            return results if results else None
-
-    return None
-
-
-def _find_primary_session_id(
-    lines: list[dict[str, Any]], hint: str | None = None
-) -> str | None:
-    """Determine the primary session ID from JSONL lines.
-
-    JSONL files can contain stray messages from other sessions (e.g. resumed
-    sessions). Use the filename stem as a hint when available; otherwise fall
-    back to the session ID with the most messages.
-    """
-    from collections import Counter
-
-    counts: Counter[str] = Counter()
-    for data in lines:
-        sid = data.get("sessionId")
-        if sid and data.get("type") in ("user", "assistant"):
-            counts[sid] += 1
-
-    if not counts:
+    if line_type == "user" and isinstance(content, str):
+        return [MessageContent(role=MessageRole.user, type="text", content=display_text(content))]
+    if not isinstance(content, list) or not content:
         return None
 
-    # If the hint matches a known session ID, prefer it
-    if hint and hint in counts:
-        return hint
-
-    # Otherwise pick the session ID with the most messages
-    return counts.most_common(1)[0][0]
-
-
-def _extract_session_metadata(
-    lines: list[dict[str, Any]], session_id_hint: str | None = None
-) -> SessionMetadata:
-    """Extract session ID, cwd, and first user message from parsed JSONL lines."""
-    meta = SessionMetadata()
-    meta.session_id = _find_primary_session_id(lines, hint=session_id_hint)
-
-    for data in lines:
-        if data.get("type") not in ("user", "assistant"):
+    results = []
+    non_display = False
+    for block in content:
+        if not _valid_block(block):
             continue
-        if meta.session_id and data.get("sessionId") != meta.session_id:
-            continue
-        if meta.cwd is None and data.get("cwd"):
-            meta.cwd = data["cwd"]
-        if meta.timestamp is None and data.get("timestamp"):
-            meta.timestamp = data["timestamp"]
-        if meta.first_user_message is None and data.get("type") == "user":
-            message = data.get("message", {})
-            content = message.get("content")
-            if isinstance(content, str):
-                meta.first_user_message = content[:200]
-            elif isinstance(content, list):
-                for block in content:
-                    if isinstance(block, dict) and block.get("type") == "text":
-                        meta.first_user_message = block.get("text", "")[:200]
-                        break
-        if all([meta.cwd, meta.first_user_message, meta.timestamp]):
-            break
-    return meta
+        kind = block["type"]
+        if kind == "text":
+            results.append(MessageContent(role=MessageRole(line_type), type="text", content=display_text(block["text"])))
+        elif kind in ("tool_result", "tool_use"):
+            try:
+                tool = _convert_tool(data, block)
+            except (ValueError, RecursionError):
+                # Keep valid siblings, especially user text delimiting the next turn.
+                continue
+            if tool is not None:
+                results.append(tool)
+        elif line_type == "assistant" and kind in ("thinking", "redacted_thinking"):
+            non_display = True
+        elif kind in ("image", "document"):
+            non_display = True
+    return results if results or non_display else None
 
 
 def _consolidate_messages(messages: list[MessageContent]) -> list[MessageContent]:
@@ -220,44 +261,58 @@ def _consolidate_messages(messages: list[MessageContent]) -> list[MessageContent
 
 
 def parse_jsonl_lines(
-    lines: list[str], session_id_hint: str | None = None
+    lines: Iterable[str | bytes], session_id_hint: str | None = None
 ) -> ParsedSession:
-    """Parse JSONL string lines into a ParsedSession."""
-    parsed_data: list[dict[str, Any]] = []
+    """Decode each record independently so a damaged line cannot hide its neighbors."""
+    sessions: defaultdict[str | None, ParsedSession] = defaultdict(ParsedSession)
+    counts: Counter[str] = Counter()
     for line in lines:
-        line = line.strip()
-        if not line:
+        if not line.strip():
             continue
         try:
-            parsed_data.append(json.loads(line))
-        except json.JSONDecodeError:
+            data = json.loads(line.decode("utf-8") if isinstance(line, bytes) else line)
+            if not isinstance(data, dict):
+                continue
+            sid = data.get("sessionId")
+            if sid not in (None, "") and not is_executable_native_session_id(sid):
+                continue
+            converted = _convert_line(data)
+        except (ValueError, RecursionError):
+            continue
+        if converted is None:
             continue
 
-    metadata = _extract_session_metadata(parsed_data, session_id_hint=session_id_hint)
-    messages: list[MessageContent] = []
-    # Only include messages matching the primary session ID
-    for data in parsed_data:
-        if metadata.session_id and data.get("sessionId") != metadata.session_id:
-            continue
-        converted = _convert_line(data)
-        if converted:
-            # Each JSONL line carries when it happened. Kept, so an imported
-            # transcript hovers to the times it actually ran at rather than to
-            # the moment it was imported — the same reason rows older than the
-            # column show no time instead of a plausible one.
-            when = data.get("timestamp")
-            if isinstance(when, str) and when:
-                for msg in converted:
-                    msg.created_at = when
-            messages.extend(converted)
+        # Only accepted records can choose the session or supply its metadata.
+        if sid:
+            counts[sid] += 1
+        session = sessions[sid or None]
+        meta = session.metadata
+        cwd, when = data.get("cwd"), data.get("timestamp")
+        if not meta.cwd and isinstance(cwd, str) and cwd and display_text(cwd) == cwd:
+            meta.cwd = cwd
+        if isinstance(when, str) and when and display_text(when) == when:
+            meta.timestamp = meta.timestamp or when
+            for msg in converted:
+                msg.created_at = when
+        if meta.first_user_message is None:
+            for msg in converted:
+                if msg.role == MessageRole.user and msg.type == "text":
+                    meta.first_user_message = msg.content[:200]
+                    break
+        session.messages.extend(converted)
 
-    messages = _consolidate_messages(messages)
-    return ParsedSession(metadata=metadata, messages=messages)
+    # A resumed transcript can include records from other sessions.
+    primary = session_id_hint
+    if primary not in counts:
+        primary = counts.most_common(1)[0][0] if counts else None
+    result = sessions[primary]
+    result.metadata.session_id = primary
+    result.messages = _consolidate_messages(result.messages)
+    return result
 
 
 def parse_jsonl_file(path: Path | str) -> ParsedSession:
     """Read a JSONL file and parse it into a ParsedSession."""
     path = Path(path)
-    with path.open("r", encoding="utf-8") as f:
-        lines = f.readlines()
-    return parse_jsonl_lines(lines, session_id_hint=path.stem)
+    with path.open("rb") as f:
+        return parse_jsonl_lines(f, session_id_hint=path.stem)

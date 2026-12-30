@@ -269,8 +269,10 @@ def test_callback_env_has_session_id_when_present():
     env = assembly.build_callback_env("sess-123")
     assert env["OCTOPUS_SESSION_ID"] == "sess-123"
     assert env["OCTOPUS_API_BASE"].startswith("http://127.0.0.1:")
-    assert "OCTOPUS_AUTH_TOKEN" in env
-    assert "OCTOPUS_SESSION_ID" not in assembly.build_callback_env(None)
+    assert "OCTOPUS_AUTH_TOKEN" not in env
+    stdio = assembly.build_callback_env(None)
+    assert "OCTOPUS_SESSION_ID" not in stdio
+    assert "OCTOPUS_AUTH_TOKEN" not in stdio
 
 
 def test_select_mcp_servers_all_by_default():
@@ -842,6 +844,53 @@ def test_spawn_signature_is_stable_across_turns():
     assert a.spawn_signature("/tmp", None) == b.spawn_signature("/tmp", None)
 
 
+@pytest.mark.parametrize("reuse", [False, True])
+async def test_wiki_launch_and_configuration_comparison_do_not_read_on_loop(tmp_path, monkeypatch, reuse):
+    import threading
+    from types import SimpleNamespace
+
+    from server.wiki.registry import registry
+    from server.wiki.tasks import tasks
+
+    session = SimpleNamespace(id="wiki-boot", user_id="owner", agent_id="agent")
+    token = tasks.open(session, "auto")
+    config = RunConfig(session_id=session.id, user_id=session.user_id, wiki_task_id=token, wiki_mode="auto")
+    run = Harness(_sig_profile()).create_run(config)
+    loop = asyncio.get_running_loop()
+    on_loop = threading.get_ident()
+    entered, release = asyncio.Event(), threading.Event()
+    reads = []
+    original = registry.config
+
+    def slow_config(*args, **kwargs):
+        reads.append(threading.get_ident())
+        loop.call_soon_threadsafe(entered.set)
+        if reads[-1] != on_loop:
+            assert release.wait(3)
+        return original(*args, **kwargs)
+
+    async def launch():
+        if reuse:
+            await run.prepare_reuse_candidate(str(tmp_path), None)
+        await run.start("message", str(tmp_path))
+
+    monkeypatch.setattr(registry, "config", slow_config)
+    launching = asyncio.create_task(launch())
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        assert registry.drain_blockers()
+        release.set()
+        await launching
+        assert run.matches_configuration(config, str(tmp_path), None)
+        assert reads and on_loop not in reads
+        await asyncio.wait_for(_drain(run), 3)
+    finally:
+        release.set()
+        await asyncio.gather(launching, return_exceptions=True)
+        await run.stop()
+        tasks.close(token)
+
+
 def test_held_wiki_process_signature_is_independent_of_short_lived_task():
     profile = _sig_profile()
     a = Harness(profile).create_run(RunConfig(session_id="wiki-held", wiki_task_id="first", wiki_mode="read"))
@@ -917,8 +966,8 @@ def test_spawn_signature_follows_where_the_mcp_namespaces_are_served():
     """A held process bakes in the URL and bearer of every namespace.
 
     Since the namespaces moved in-process (polish-2026-09.md §4 B1), an entry's
-    URL carries the server's port and its credential is derived from the session
-    and the access token. The signature used to hold only the namespace *names*,
+    URL carries the server's port and its credential is signed for the session.
+    The signature used to hold only the namespace *names*,
     so a process spawned against one port was reused against another: it
     reported every namespace as unreachable and the model lost its tools
     mid-conversation, with nothing in the logs but the CLI's own complaint.
@@ -939,10 +988,14 @@ def test_spawn_signature_follows_where_the_mcp_namespaces_are_served():
         assert run.spawn_signature("/tmp", None) != ref, "the URL moved"
         settings.port = 45001
         assert run.spawn_signature("/tmp", None) == ref, "and back again"
-        # The bearer is derived from the access token, so rotating it invalidates
-        # every minted scope — a held process must not carry the old one.
+        # Session bearers are signed with the master key. Setup proof is
+        # neither an input to that signature nor a CLI argument.
+        from server.mcp_identity import mint, verify
+
+        bearer = mint("s1")
         settings.auth_token = original_token + "-rotated"
-        assert run.spawn_signature("/tmp", None) != ref, "the bearer changed"
+        assert verify(bearer).session_id == "s1"
+        assert run.spawn_signature("/tmp", None) == ref
     finally:
         settings.port = original_port
         settings.auth_token = original_token
@@ -1019,3 +1072,165 @@ async def test_pipe_drain_does_not_keep_cli_alive(tmp_path, short_process_shutdo
     finally:
         allow_close.set()
         await asyncio.wait_for(stopping, 2)
+
+
+def test_process_group_helpers_handle_permission_error(monkeypatch):
+    import os
+    import signal
+    from types import SimpleNamespace
+
+    from server import process_groups
+
+    def deny(_pid, _sig):
+        raise PermissionError("EPERM")
+
+    monkeypatch.setattr(os, "killpg", deny)
+    assert process_groups.group_exists(12345) is True
+    with pytest.raises(PermissionError):
+        process_groups.signal_process_group(SimpleNamespace(pid=12345), signal.SIGTERM)
+
+
+@pytest.mark.parametrize("stop_early", [True, False])
+async def test_claude_full_queue_at_eof_keeps_admitted_prefix(tmp_path, monkeypatch, stop_early):
+    from server.harness import run as run_module
+
+    monkeypatch.setattr(run_module, "_EVENT_BUFFER_COUNT", 1)
+    at_eof = asyncio.Event()
+    finished = asyncio.Event()
+
+    class FinalEvent(ClaudeDriver):
+        def connection_eof(self, io, *, clean):
+            at_eof.set()
+            return ParseOutput([HarnessEvent(type="result")])
+
+        async def finish_observations(self):
+            finished.set()
+
+    run = Harness(_stream_profile('{"type":"text"}', new_driver=FinalEvent)).create_run()
+    try:
+        await run.start("prompt", str(tmp_path))
+        await asyncio.wait_for(at_eof.wait(), 2)
+        if stop_early:
+            run.close_admission(stopped=True)
+            await asyncio.wait_for(finished.wait(), .5)
+        events = await asyncio.wait_for(_drain(run), 2)
+        assert [event.type for event in events] == (["text"] if stop_early else ["text", "result"])
+    finally:
+        await asyncio.wait_for(run.stop(), 3)
+
+
+async def test_stalled_reader_cannot_hold_stop_or_supply_exit_proof(tmp_path, monkeypatch):
+    from server.harness import run as run_module
+
+    monkeypatch.setattr(run_module, "_NATIVE_COLLECTION_GRACE", .05)
+    entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class StalledReader(ClaudeDriver):
+        async def finish_observations(self):
+            entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                await release.wait()
+            finished.set()
+
+    run = Harness(_stream_profile(new_driver=StalledReader)).create_run()
+    try:
+        await run.start("test", str(tmp_path))
+        await asyncio.wait_for(entered.wait(), 2)
+        with pytest.raises(TimeoutError, match="stdout reader"):
+            await asyncio.wait_for(run.stop(), 1)
+        assert run.retirement_state == "failed"
+        assert "pipe_drain" in [p["phase"] for p in run.retirement_phases]
+    finally:
+        release.set()
+        await asyncio.wait_for(finished.wait(), 2)
+        await asyncio.gather(run.stop(), return_exceptions=True)
+
+
+@pytest.mark.parametrize(("stdout", "stderr", "hang", "error"), [
+    (0, 0, False, None), (1, 0, True, "stdout"), (0, 1, True, "stderr"),
+    (1, 1, True, "both"), (0, 0, True, "timeout"),
+])
+async def test_oneshot_bounds_each_pipe_and_retires_the_group(tmp_path, monkeypatch, stdout, stderr, hang, error):
+    from server.process_groups import group_exists
+
+    pid = tmp_path / "pid"
+    limit = 4 * 1024 * 1024
+    script = f"""
+import os, sys, time
+from pathlib import Path
+Path(sys.argv[1]).write_text(str(os.getpid()))
+sys.stdout.buffer.write(b'x' * {limit})
+sys.stdout.flush()
+sys.stderr.buffer.write(b'y' * {limit})
+sys.stderr.flush()
+os.write(1, b'x' * {stdout})
+os.write(2, b'y' * {stderr})
+if {hang}:
+    time.sleep(30)
+"""
+
+    def launch(context):
+        return [sys.executable, "-c", script, str(pid)], {}
+
+    if error == "both":
+        # Deliver the two real over-limit reads together. Otherwise the first
+        # failure can legitimately cancel its sibling before it sees the byte.
+        barrier = asyncio.Barrier(2)
+        read = asyncio.StreamReader.readexactly
+
+        async def simultaneous(reader, size):
+            data = await read(reader, size)
+            if size == limit + 1:
+                await barrier.wait()
+            return data
+
+        monkeypatch.setattr(asyncio.StreamReader, "readexactly", simultaneous)
+
+    harness = Harness(replace(_stream_profile(), oneshot=OneshotAdapter.strict(launch, str)))
+    call = harness.run_oneshot(OneShotContext(prompt="x"), timeout=1)
+    if error is None:
+        assert len(await call) == limit
+    else:
+        with pytest.raises(HarnessOneshotError) as failure:
+            await call
+        if error == "timeout":
+            assert failure.value.code == error
+        elif error == "both":
+            assert failure.value.code == "bad_output"
+            assert "stdout" in str(failure.value) and "stderr" in str(failure.value)
+        else:
+            assert failure.value.code == "bad_output" and error in str(failure.value)
+    assert not group_exists(int(pid.read_text())) and not harness.drain_blockers()
+
+
+async def test_execution_reader_deadline_leaves_retirement_with_the_run(tmp_path):
+    import threading
+
+    from server.harness.events import HarnessDeadlineExceeded
+
+    release, started = threading.Event(), threading.Event()
+
+    def capture(directory, binary):
+        started.set()
+        release.wait(4)
+        raise OSError("late reader")
+
+    run = Harness(replace(_stream_profile(), capture_execution_binding=capture)).create_run()
+    run.bind_turn_deadline(asyncio.get_running_loop().time() + .25)
+    try:
+        with pytest.raises(HarnessDeadlineExceeded):
+            await asyncio.wait_for(run.start("hello", str(tmp_path)), 1)
+        assert started.is_set() and run.process_group_id is None
+        stopping = asyncio.create_task(run.stop())
+        assert not (await asyncio.wait({stopping}, timeout=.02))[0]
+    finally:
+        release.set()
+        await run.stop()
+    await stopping
+
+
+async def test_oneshot_normalizes_surrogates_after_json_decoding():
+    harness = Harness(_oneshot_profile('{"result":"中🙂\\ud800尾"}'))
+    assert await harness.run_oneshot(OneShotContext(prompt="x")) == "中🙂�尾"

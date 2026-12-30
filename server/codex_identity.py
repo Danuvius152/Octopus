@@ -3,12 +3,15 @@
 import base64
 import json
 
+from .process_groups import CODEX_TOKENS
+
 
 def select_home(env: dict[str, str], home: str) -> None:
     """An explicit login must not be shadowed by the service's ambient login."""
     env["CODEX_HOME"] = home
-    for key in ("CODEX_ACCESS_TOKEN", "OPENAI_ACCESS_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY"):
-        env.pop(key, None)
+    for key in tuple(env):
+        if key.upper() in CODEX_TOKENS:
+            del env[key]
 
 
 def login_identity(raw: bytes) -> tuple[str, ...] | None:

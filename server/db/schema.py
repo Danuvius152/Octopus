@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import sqlite3
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from pathlib import Path
 
 from ..account_baseline import persistent_database_file
 from ..message_relations import MESSAGE_RELATION_SCHEMA
 from ..sqlite_schema import statements
 from .transaction import Transaction
 
-CURRENT_VERSION = 19
+CURRENT_VERSION = 20
 _DEFAULT_MCP_SERVERS = ["ask", "bg", "ask_agent", "schedule"]
 AGENT_DELETION_COLUMN = """deletion_pending INTEGER NOT NULL DEFAULT 0 CHECK (
     deletion_pending = 0 OR
@@ -21,6 +23,62 @@ SESSION_CONFIGURATION_VERSION_COLUMN = """configuration_version INTEGER NOT NULL
 )"""
 
 
+MOVED_FORK_FIELDS = (
+    "revert_publication", "revert_git_retired", "revert_writer", "revert_worktree", "rewind_worktree_id", "app_data_id",
+)
+
+# Reuse the write constraints when inspecting retained rows, even if the
+# original writer had SQLite constraint enforcement disabled.
+FORK_CHECKS = (
+    # A fresh archive successor inherits origin, but has no fork boundary.
+    """CASE WHEN fork_status IS NOT NULL THEN
+         origin='fork' AND fork_status IN
+             ('initializing','reverting','retired','pending','refused','ready')
+         AND typeof(forked_from_session_id)='text' AND forked_from_session_id<>''
+         AND typeof(fork_after_seq)='integer' AND fork_after_seq>=-1
+       ELSE forked_from_session_id IS NULL AND fork_after_seq IS NULL
+         AND fork_needs_replay=0 AND fork_revert_record IS NULL
+         AND (origin<>'fork' OR fork_metadata IS NULL) END""",
+    """CASE
+       WHEN fork_revert_record IS NULL THEN
+           fork_status IS NULL OR fork_status IN ('initializing','reverting','ready')
+       WHEN typeof(fork_revert_record)<>'text' OR NOT json_valid(fork_revert_record) THEN 0
+       WHEN json_type(fork_revert_record)<>'object' THEN 0
+       WHEN fork_status='reverting' THEN json_type(fork_revert_record,'$.status') IS NULL
+       ELSE coalesce(fork_status IN ('retired','pending','refused','ready')
+           AND json_extract(fork_revert_record,'$.status') IN
+               ('completed','refused','failed','unknown_post_crash'), 0) END""",
+    """(revert_installation IS NULL AND revert_invocation IS NULL) OR
+        (fork_status IN ('reverting','retired') AND fork_status IS NOT NULL
+         AND typeof(revert_installation)='text' AND length(trim(revert_installation))>0
+         AND typeof(revert_invocation)='text' AND length(trim(revert_invocation))>0)""",
+    """revert_root IS NULL OR (fork_status IS NOT NULL
+        AND fork_status IN ('reverting','retired','pending','refused')
+        AND typeof(revert_root)='text' AND substr(revert_root,1,1)='/')""",
+    """(rewind_device IS NULL AND rewind_inode IS NULL) OR
+        (fork_status IS NOT NULL AND typeof(rewind_device)='integer' AND rewind_device>=0
+         AND typeof(rewind_inode)='integer' AND rewind_inode>0)""",
+    """(app_device IS NULL AND app_inode IS NULL) OR
+        (fork_status IS NOT NULL AND app_id IS NOT NULL AND app_id<>'' AND fork_status<>'initializing'
+         AND typeof(app_device)='integer' AND app_device>=0
+         AND typeof(app_inode)='integer' AND app_inode>0)""",
+    """CASE WHEN origin IN ('fork','delegation') AND app_id IS NOT NULL THEN
+        app_id<>'' AND app_role IS NOT NULL AND app_role IN ('code','data')
+        ELSE app_role IS NULL END""",
+    """CASE WHEN fork_metadata IS NULL THEN 1
+        WHEN typeof(fork_metadata)<>'text' OR NOT json_valid(fork_metadata) THEN 0
+        ELSE json_type(fork_metadata)='object' AND """
+    + " AND ".join(f"json_type(fork_metadata,'$.{key}') IS NULL" for key in MOVED_FORK_FIELDS) + " END",
+)
+# Identity columns deliberately have no affinity. SQLite must not turn
+# numeric strings into inode numbers, or integers into writer names.
+FORK_COLUMNS = """
+    revert_installation, revert_invocation, revert_root,
+    rewind_device, rewind_inode, app_device, app_inode,
+    app_role,
+""" + ",\n    ".join(f"CHECK (({rule}) IS TRUE)" for rule in FORK_CHECKS)
+
+
 class UnsupportedMainStorage(RuntimeError):
     """Storage does not match this program; publication must prepare it first."""
 
@@ -28,20 +86,24 @@ class UnsupportedMainStorage(RuntimeError):
 _NONEMPTY = "SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1"
 
 
-def require_current_main_format(db_path: str) -> None:
-    """Match the committed marker, including real WAL, before opening a writer."""
-    path = persistent_database_file(db_path)
-    if path is None:
-        return
+@contextmanager
+def current_main_reader(path: Path) -> Iterator[sqlite3.Connection]:
+    """Keep admission and layout-dependent queries on one committed snapshot."""
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version == CURRENT_VERSION:
-            return
-        if version == 0 and db.execute(_NONEMPTY).fetchone() is None:
-            return
-        raise UnsupportedMainStorage()
+        if version != CURRENT_VERSION and (version != 0 or db.execute(_NONEMPTY).fetchone() is not None):
+            raise UnsupportedMainStorage("Primary database does not match the current storage format")
+        yield db
+
+
+def require_current_main_format(db_path: str) -> None:
+    """Match the committed marker, including real WAL, before opening a writer."""
+    path = persistent_database_file(db_path)
+    if path is not None:
+        with current_main_reader(path):
+            pass
 
 
 async def initialize_main_storage(tx: Transaction) -> None:
@@ -431,12 +493,10 @@ CREATE TABLE sessions (
                                            -- result
     fork_revert_record TEXT,               -- DURABLE JSON safe-revert outcome;
                                            -- NEVER cleared
-    fork_status TEXT                       -- 'initializing'|'reverting'|'ready'
-                                           -- crash-recovery marker; NULL on
-                                           -- non-fork rows
+    fork_status TEXT
 , credential_id TEXT, reasoning_effort TEXT, service_tier TEXT, context_state TEXT,
   defaults_source TEXT NOT NULL DEFAULT 'agent' CHECK (defaults_source IN ('agent', 'backend')),
-  """ + SESSION_CONFIGURATION_VERSION_COLUMN + """);
+  """ + SESSION_CONFIGURATION_VERSION_COLUMN + "," + FORK_COLUMNS + """);
 
 CREATE TABLE users (
     id TEXT PRIMARY KEY,

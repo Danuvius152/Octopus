@@ -5,8 +5,11 @@ manager's create/delete."""
 from __future__ import annotations
 
 import datetime as dt
+import json
+import logging
 import time
 
+import httpx
 import pytest
 
 from server.connector_manager import ConnectorError, ConnectorManager
@@ -16,6 +19,7 @@ from server.connectors.custom import (
     GenericOAuthProvider,
     resolve_connector,
 )
+from server.connectors.errors import ConnectorTokenError
 from server.database import Database
 from server.oauth_providers import OAuthTokenSet
 from tests.accounts import create_account
@@ -43,32 +47,26 @@ def _row(**over):
     return base
 
 
-def _fake_client(body: dict, status: int = 200):
-    class FakeResp:
-        status_code = status
-        content = b"x"
+@pytest.fixture(params=["exchange", "refresh"])
+def grant(request):
+    return request.param
 
-        def json(self):
-            return body
 
-        def raise_for_status(self):
-            if status >= 400:
-                raise RuntimeError(f"HTTP {status}")
+@pytest.fixture
+def token_request(grant, monkeypatch):
+    client = httpx.AsyncClient
+    provider = CustomConnector(_row(token_url="https://provider.test/token?key=private-query")).oauth
 
-    class FakeClient:
-        def __init__(self, *a, **k):
-            pass
+    async def send(response):
+        transport = httpx.MockTransport(lambda req: response)
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(**kw, transport=transport))
+        if grant == "refresh":
+            return await provider.refresh(client_id="cid", client_secret="csec", refresh_token="old")
+        return await provider.exchange_code(
+            client_id="cid", client_secret="csec", code="c", redirect_uri="r", code_verifier="v", state="s",
+        )
 
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *a):
-            return False
-
-        async def post(self, url, data=None, headers=None):
-            return FakeResp()
-
-    return FakeClient
+    return send
 
 
 # --- generic OAuth provider ------------------------------------------------
@@ -99,40 +97,90 @@ def test_generic_authorize_url_no_pkce_and_existing_query():
     assert "&client_id=cid" in url  # appended with & since URL already has ?
 
 
-@pytest.mark.asyncio
-async def test_generic_exchange_code_comma_scopes(monkeypatch):
-    import server.connectors.custom as cu
-
-    monkeypatch.setattr(
-        cu.httpx,
-        "AsyncClient",
-        _fake_client(
-            {"access_token": "at", "refresh_token": "rt", "expires_in": 3600,
-             "scope": "read,write"}
-        ),
-    )
-    p = GenericOAuthProvider(kind="x", authorize_url="a", token_url="t",
-                             default_scopes=[], pkce=True)
-    ts = await p.exchange_code(
-        client_id="cid", client_secret="csec", code="c", redirect_uri="r",
-        code_verifier="v", state="s",
-    )
+@pytest.mark.parametrize("duration", [3600, "3600"])
+async def test_generic_token_response(token_request, duration):
+    now = time.time()
+    ts = await token_request(httpx.Response(200, json={
+        "access_token": "at", "refresh_token": "rt", "expires_in": duration,
+        "scope": "read,write offline", "token_type": "bearer",
+    }))
     assert ts.access_token == "at" and ts.refresh_token == "rt"
-    assert ts.scopes == ["read", "write"]  # comma split
-    assert ts.expires_at_epoch > time.time()
+    assert ts.scopes == ["read", "write", "offline"] and ts.token_type == "bearer"
+    assert now + 3600 <= ts.expires_at_epoch <= time.time() + 3600
 
 
-@pytest.mark.asyncio
-async def test_generic_refresh_keeps_old_token(monkeypatch):
-    import server.connectors.custom as cu
+async def test_generic_optional_fields(token_request, grant):
+    ts = await token_request(httpx.Response(200, json={"access_token": "at2"}))
+    assert ts.access_token == "at2" and ts.expires_at_epoch == 0
+    assert ts.scopes == [] and ts.token_type == "Bearer"
+    assert ts.refresh_token == ("old" if grant == "refresh" else None)
 
-    monkeypatch.setattr(
-        cu.httpx, "AsyncClient", _fake_client({"access_token": "at2", "expires_in": 3600})
-    )
-    p = GenericOAuthProvider(kind="x", authorize_url="a", token_url="t",
-                             default_scopes=[], pkce=True)
-    ts = await p.refresh(client_id="cid", client_secret="csec", refresh_token="old")
-    assert ts.access_token == "at2" and ts.refresh_token == "old"
+
+async def test_generic_keeps_token_url_and_provider_phrase_out_of_logs(token_request, caplog):
+    caplog.set_level(logging.INFO, logger="httpx")
+    response = httpx.Response(400, json={"error": "invalid_client"},
+                              extensions={"reason_phrase": b"private-phrase"})
+    with pytest.raises(ConnectorTokenError) as failed:
+        await token_request(response)
+    assert response.request.url.params["key"] == "private-query"
+    assert (failed.value.kind, failed.value.code) == ("configuration", "invalid_client")
+    logging.getLogger("httpx").info("unrelated request")
+    assert "unrelated request" in caplog.text
+    assert "private-query" not in caplog.text and "private-phrase" not in caplog.text
+
+
+@pytest.mark.parametrize("body", [
+    [], {}, {"access_token": []}, {"access_token": ""}, {"access_token": " "},
+    {"access_token": "bad\nheader"}, {"access_token": "汉"},
+    *[{"access_token": "private-response", key: value} for key, values in (
+        ("refresh_token", [None, "", [], "  ", "\ud800"]),
+        ("token_type", [None, [], "", "Basic"]),
+        ("scope", [None, [], False, "\ud800", "a\0b"]),
+        ("expires_in", [None, [], False, True, 0, "0", -1, "-2", 1.5, "", "1.5", "bad", 10**12, "9" * 5000]),
+        ("error", [None, False, ""]),
+    ) for value in values],
+])
+async def test_generic_rejects_malformed_token_response(token_request, body):
+    response = httpx.Response(200, content=json.dumps(body))
+    with pytest.raises(ConnectorTokenError) as failed:
+        await token_request(response)
+    assert (failed.value.kind, failed.value.code) == ("unknown", "invalid_response")
+    assert "private-response" not in str(failed.value)
+
+
+async def test_generic_exchange_accepts_created_but_refresh_requires_ok(token_request, grant):
+    response = httpx.Response(201, json={"access_token": "at", "scope": ""})
+    if grant == "exchange":
+        ts = await token_request(response)
+        assert ts.access_token == "at" and ts.scopes == []
+    else:
+        with pytest.raises(ConnectorTokenError) as failed:
+            await token_request(response)
+        assert failed.value.kind == "unknown"
+
+
+@pytest.mark.parametrize("status,content", [
+    (200, b'{"access_token":"private-value", "access_token":"other"}'),
+    (400, b'{"error":"invalid_client", "error":"invalid_grant"}'),
+    (200, b'{"access_token":"private-value"'),
+])
+async def test_generic_ambiguous_or_incomplete_response_is_unknown(token_request, status, content):
+    with pytest.raises(ConnectorTokenError) as failed:
+        await token_request(httpx.Response(status, content=content))
+    assert failed.value.kind == "unknown" and "private-value" not in str(failed.value)
+
+
+@pytest.mark.parametrize("extension", [b"NaN", b"Infinity", b"-Infinity", b'"\xed\xa0\x80"'])
+async def test_generic_rejects_invalid_json_even_in_extensions(token_request, extension):
+    raw = b'{"access_token":"private-access","extra":[' + extension + b']}'
+    with pytest.raises(ConnectorTokenError) as failed:
+        await token_request(httpx.Response(200, content=raw))
+    assert (failed.value.kind, failed.value.code) == ("unknown", "invalid_response")
+
+
+async def test_generic_accepts_utf8_extensions_with_bom(token_request):
+    raw = '{"access_token":"at","extra":["中文",1.5,null]}'.encode("utf-8-sig")
+    assert (await token_request(httpx.Response(200, content=raw))).access_token == "at"
 
 
 # --- CustomConnector -------------------------------------------------------

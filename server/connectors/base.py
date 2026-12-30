@@ -107,9 +107,8 @@ class ConnectorBase(abc.ABC):
     ) -> dict[str, Any]:
         """Backend-neutral spawn spec for this installation's MCP server.
 
-        `callback_env` is the shared MCP env (OCTOPUS_API_BASE / _AUTH_TOKEN /
-        _SESSION_ID / PYTHONPATH); we add OCTOPUS_INSTALLATION_ID so the server
-        knows which installation's token to fetch.
+        Add the installation ID to the explicitly supplied stdio callback
+        environment. Session-scoped HTTP mounts carry their own identity.
         """
         return {
             "command": sys.executable,

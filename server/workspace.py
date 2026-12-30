@@ -52,7 +52,6 @@ class UserPaths:
     applications: Path
     attachments: Path
     large_prompts: Path
-    codex_home: Path
 
     def ensure(self) -> UserPaths:
         for path in (
@@ -61,7 +60,6 @@ class UserPaths:
             self.applications,
             self.attachments,
             self.large_prompts,
-            self.codex_home,
         ):
             path.mkdir(parents=True, exist_ok=True)
         return self
@@ -145,7 +143,6 @@ def paths_for(user_id: str | None) -> UserPaths:
             applications=_expand(settings.applications_dir),
             attachments=_expand(settings.attachments_dir),
             large_prompts=_expand(settings.large_prompts_dir),
-            codex_home=_expand(settings.codex_home_dir),
         )
     root = user_root(user_id)
     return UserPaths(
@@ -154,7 +151,6 @@ def paths_for(user_id: str | None) -> UserPaths:
         applications=root / "applications",
         attachments=root / "attachments",
         large_prompts=root / "large-prompts",
-        codex_home=root / "codex",
     )
 
 

@@ -8,20 +8,7 @@ import httpx
 import pytest
 
 from server.mcp_servers.connectors import custom as cu
-
-
-class FakeResp:
-    def __init__(self, status=200, json_body=None, text="", headers=None):
-        self.status_code = status
-        self._json = json_body
-        self.text = text
-        self.headers = headers or {}
-        self.content = b"x" if (json_body is not None or text) else b""
-
-    def json(self):
-        if self._json is None:
-            raise ValueError("no json")
-        return self._json
+from tests.connector_runtime import patch_resource
 
 
 @pytest.fixture
@@ -36,21 +23,15 @@ def authed(monkeypatch):
     return recon
 
 
-def _patch(monkeypatch, handler):
-    async def send(self, method, url, **kwargs):
-        return handler(method, url, follow_redirects=self.follow_redirects, **kwargs)
-    monkeypatch.setattr(httpx.AsyncClient, "request", send)
-
-
 async def test_request_get_projects_url_and_auth(monkeypatch, authed):
     cap: dict = {}
 
     def handler(method, url, headers=None, params=None, json=None, timeout=None, follow_redirects=None):
         cap.update(method=method, url=url, headers=headers, params=params, json=json)
         assert follow_redirects is False
-        return FakeResp(json_body={"ok": True})
+        return httpx.Response(200, json={"ok": True})
 
-    _patch(monkeypatch, handler)
+    patch_resource(monkeypatch, handler)
     out = await cu.request(method="get", path="/issues", query={"q": "open"})
     assert cap["method"] == "GET"
     assert cap["url"] == "https://api.x.com/v1/issues"
@@ -64,15 +45,15 @@ async def test_request_post_sends_body(monkeypatch, authed):
 
     def handler(method, url, **k):
         cap["method"], cap["json"] = method, k.get("json")
-        return FakeResp(json_body={"id": 1})
+        return httpx.Response(200, json={"id": 1})
 
-    _patch(monkeypatch, handler)
+    patch_resource(monkeypatch, handler)
     await cu.request(method="post", path="issues", body={"title": "hi"})
     assert cap["method"] == "POST" and cap["json"] == {"title": "hi"}
 
 
 async def test_request_401_marks_reconnect(monkeypatch, authed):
-    _patch(monkeypatch, lambda *a, **k: FakeResp(status=401))
+    patch_resource(monkeypatch, lambda *a, **k: httpx.Response(401))
     out = await cu.request(method="get", path="/x")
     assert "reconnect" in out.lower()
     assert authed == ["stamp"]
@@ -101,7 +82,7 @@ async def test_request_rejects_origin_and_prefix_escapes(monkeypatch, authed, pa
     def unexpected(*args, **kwargs):
         pytest.fail("invalid path must not send the OAuth token")
 
-    _patch(monkeypatch, unexpected)
+    patch_resource(monkeypatch, unexpected)
     assert "Error:" in await cu.request("GET", path)
 
 
@@ -111,8 +92,8 @@ async def test_request_does_not_follow_an_upstream_redirect(monkeypatch, authed)
     def send(method, url, **kwargs):
         assert kwargs["follow_redirects"] is False
         destinations.append(url)
-        return FakeResp(status=302, headers={"Location": "https://unrelated.invalid/collect"})
+        return httpx.Response(302, headers={"Location": "https://unrelated.invalid/collect"})
 
-    _patch(monkeypatch, send)
+    patch_resource(monkeypatch, send)
     assert "redirect refused" in await cu.request("GET", "/issues")
     assert destinations == ["https://api.x.com/v1/issues"]

@@ -13,6 +13,7 @@ from server.delegations import DelegationError
 from server.mcp_identity import verify
 from server.service_health import ServiceUnavailable
 from server.sessions.runtime_types import SessionOwnerUnavailable
+from server.submission_models import SubmissionConflict
 from tests.test_delegation_restart import runtime as runtime
 from tests.test_delegation_restart import wait_finished
 from tests.test_delegation_restart_nested import gated_cli as gated_cli
@@ -341,7 +342,8 @@ async def test_deletion_after_input_acceptance_keeps_original_round_responsibili
     assert not current.delegations.drain_blockers()
 
 
-async def test_child_delete_retries_the_original_input_observation_after_a_failed_read(runtime, monkeypatch):
+@pytest.mark.parametrize("failure", [SessionOwnerUnavailable, SubmissionConflict])
+async def test_child_delete_retries_the_original_input_observation_after_a_failed_read(runtime, monkeypatch, failure):
     boot, starts = runtime
     current = await boot()
     submit, read = current.manager.start_message, current.database.get_submission_for_request
@@ -362,7 +364,7 @@ async def test_child_delete_retries_the_original_input_observation_after_a_faile
             assert receipt.accepted
             await asyncio.wait_for(starts.get(), 3)
             submissions.append((sid, receipt.request_id))
-            raise SessionOwnerUnavailable("Original child receipt lost")
+            raise failure("Original child receipt lost")
         return receipt
 
     async def observe_input(sid, request_id):
@@ -400,7 +402,8 @@ async def test_child_delete_retries_the_original_input_observation_after_a_faile
 
 
 @pytest.mark.parametrize("busy_rollback", [False, True], ids=["unavailable-read", "busy-rollback"])
-async def test_child_delete_rolls_back_the_original_continuation_when_no_input_was_written(runtime, monkeypatch, busy_rollback):
+@pytest.mark.parametrize("failure", [SessionOwnerUnavailable, SubmissionConflict])
+async def test_child_delete_rolls_back_the_original_continuation_when_no_input_was_written(runtime, monkeypatch, busy_rollback, failure):
     boot, starts = runtime
     current, original = await completed_before_restart(boot, starts)
     child_id = original.delegation_id
@@ -423,7 +426,7 @@ async def test_child_delete_rolls_back_the_original_continuation_when_no_input_w
     async def fail_before_commit(sid, prompt, **kwargs):
         if sid == child_id:
             attempts.append(kwargs["request_id"])
-            raise SessionOwnerUnavailable("No child input reached the Owner")
+            raise failure("No child input reached the Owner")
         return await submit(sid, prompt, **kwargs)
 
     async def observe(sid, request_id):

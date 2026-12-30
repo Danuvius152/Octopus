@@ -711,4 +711,110 @@ describe("05a targeted confirmation, cross-window sync and unread alerts", () =>
     expect(rows().find((r) => r.id === "a")?.status).toBe("ready");
     expect(rows().find((r) => r.id === "a")?.name).toBe("a");
   });
+
+  it("aborts a stalled detail body at the original deadline and accepts only the retry", async () => {
+    const previous = row("a", { status: "ready" });
+    useSessionStore.setState({ applications: [previous] });
+    const changed = () => list.receive({ type: "application_updated", application: row() });
+    changed(); await flush();
+    const body = deferred<Application>();
+    const decode = vi.fn(() => body.promise);
+    const signal = calls[0].init?.signal;
+    await vi.advanceTimersByTimeAsync(29_000);
+    calls[0].reply.resolve({ ok: true, json: decode } as unknown as Response);
+    await flush();
+    expect(decode).toHaveBeenCalledOnce();
+    expect(signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(signal?.aborted).toBe(true);
+    expect(rows()).toEqual([previous]);
+    expect(useSessionStore.getState().applicationReads.live.error).toMatch(/timed out/i);
+    expect(calls).toHaveLength(1);
+    changed(); await flush();
+    const newer = row("a", { name: "Retry" });
+    calls[1].reply.resolve(json(newer)); await flush();
+    body.resolve(row("a", { name: "Late" })); await flush();
+    expect(rows()).toEqual([newer]);
+    expect(useSessionStore.getState().applicationReads.live.error).toBeNull();
+  });
+
+  it.each(["dispose", "switch"])("ignores a late item body after %s", async (action) => {
+    useSessionStore.setState({ applications: [row()] });
+    list.receive({ type: "application_updated", application: row() }); await flush();
+    const body = deferred<Application>();
+    calls[0].reply.resolve({ ok: true, json: () => body.promise } as Response); await flush();
+    if (action === "dispose") list.dispose();
+    else useSessionStore.setState({ accountGeneration: useSessionStore.getState().accountGeneration + 1 });
+    expect(calls[0].init?.signal?.aborted).toBe(true);
+    const replacement = row("a", { name: "Replacement" });
+    useSessionStore.setState({ applications: [replacement] });
+    body.resolve(row()); await flush();
+    expect(rows()).toEqual([replacement]);
+    expect(useSessionStore.getState().applicationReads.live.error).toBeNull();
+  });
+
+  it("stops observing a creation POST when the list is disposed without assuming refusal", async () => {
+    const creation = list.create({ name: "App", description: "Brief", agent_id: "agent" }, new AbortController().signal);
+    list.dispose();
+    expect(calls[0].init?.signal?.aborted).toBe(true);
+    await expect(creation).rejects.toThrow(/outcome is unknown/i);
+    calls[0].reply.resolve(json(row(), 201)); await flush();
+    expect(rows()).toEqual([]);
+    expect(calls).toHaveLength(1);
+  });
+
+  it.each(["dispose", "switch"])("retires a pending creation detail on %s", async (action) => {
+    const lifetime = new AbortController();
+    const creation = list.create({ name: "App", description: "Brief", agent_id: "agent" }, lifetime.signal);
+    calls[0].reply.resolve(json({ id: "a" }, 201)); await flush();
+    expect(calls[1].url).toMatch(/applications\/a$/);
+    const body = deferred<Application>();
+    calls[1].reply.resolve({ ok: true, json: () => body.promise } as Response); await flush();
+    if (action === "dispose") list.dispose();
+    else useSessionStore.setState({ accountGeneration: useSessionStore.getState().accountGeneration + 1 });
+    expect(calls[1].init?.signal?.aborted).toBe(true);
+    const result = await creation;
+    expect(result.state).toBe("unconfirmed");
+    if (result.state !== "unconfirmed") throw new Error("Expected no creation proof");
+    const replacement = row("a", { name: "Replacement" });
+    useSessionStore.setState({ applications: [replacement] });
+    body.resolve(row()); await flush();
+    expect((await result.checkAgain()).state).toBe("unconfirmed");
+    expect(rows()).toEqual([replacement]);
+    expect(calls).toHaveLength(2);
+    lifetime.abort();
+  });
+
+  it.each([
+    { error: {} }, { icon: false }, { icon_src: 1 }, { session_id: [] }, { agent_id: {} },
+    { pin_order: "first" }, { last_built_at: 0 }, { latest_build: { state: "building", request_id: 2 } },
+    { backend: null }, { backend: { state: "failed", log_tail: [1] } },
+    { backend: { state: "running", port: "bad" } }, { backend: { state: "running", uptime_s: {} } },
+    { deletion: { phase: "files" } }, { deletion: { phase: "unknown", keep_files: true } },
+  ])("rejects an invalid optional build field %j", async fields => {
+    const pending = list.build("a", "Add dark mode");
+    calls[0].reply.resolve(json({ ...row(), ...fields }));
+    await expect(pending).rejects.toMatchObject({ outcome: "unknown" });
+    expect(rows()).toEqual([]);
+  });
+
+  it("accepts a complete build with nullable fields and a concurrent latest request", async () => {
+    const receipt = row("a", {
+      backend: { state: "absent", port: null, uptime_s: null, error: null, log_tail: [] },
+      latest_build: { state: "building", request_id: "newer", error: null },
+      deletion: null, icon_src: null, pin_order: null,
+    });
+    const pending = list.build("a", "Add dark mode");
+    calls[0].reply.resolve(json(receipt));
+    await expect(pending).resolves.toEqual(receipt);
+    expect(rows()).toEqual([receipt]);
+  });
+
+  it.each(["name", "description", "app_dir", "entrypoint", "status", "writer_exit_unconfirmed",
+    "latest_build", "archived", "created_at", "updated_at", "pinned"])("rejects a build without %s", async field => {
+    const pending = list.build("a", "Add dark mode");
+    calls[0].reply.resolve(json({ ...row(), [field]: undefined }));
+    await expect(pending).rejects.toMatchObject({ outcome: "unknown" });
+    expect(rows()).toEqual([]);
+  });
 });

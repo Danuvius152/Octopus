@@ -42,13 +42,18 @@ async function openAccountPage(page: Page) {
 
 test.describe("Accounts", () => {
   test("explains how to recover when the browser denies access to site storage", async ({ page }) => {
+    const errors: string[] = [];
+    page.on("pageerror", error => errors.push(error.message));
     await page.addInitScript(() => {
       Object.defineProperty(window, "localStorage", {
         get: () => { throw new DOMException("Site storage denied", "SecurityError"); },
       });
     });
     await page.goto("/");
+    await expect(page.locator("#username")).toBeVisible();
     await expect(page.getByRole("alert")).toContainText("Enable site storage and reload.");
+    await page.evaluate(() => window.dispatchEvent(new StorageEvent("storage", { key: "octopus_token" })));
+    expect(errors).toEqual([]);
   });
 
   test("a fresh install requires setup before business is available", async ({ page, request }) => {
@@ -353,6 +358,73 @@ test.describe("Accounts", () => {
     await page.locator("button.btn-create").click();
     await expect(page.locator("textarea")).toHaveValue("");
     await expect(page.getByRole("button", { name: "Remove owner-private.txt" })).toHaveCount(0);
+  });
+
+  test("a missed shared login read retires the old view without erasing the other tab's login", async ({ page, context }) => {
+    const second = await context.newPage();
+    // Keep the second sign-in form open through the first login.
+    await second.addInitScript(() => window.addEventListener("storage", event => {
+      if (event.key === "octopus_token") event.stopImmediatePropagation();
+    }, { capture: true, once: true }));
+    await second.goto("/");
+    await expect(second.locator("#username")).toBeVisible();
+    await signIn(page, OWNER);
+    const errors: string[] = [];
+    page.on("pageerror", error => errors.push(error.message));
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    await page.route("**/api/auth/logout", async route => {
+      await held;
+      await route.continue();
+    });
+    try {
+      const started = page.waitForRequest("**/api/auth/logout");
+      await page.locator("button.btn-account").click();
+      await page.locator(".menu-sign-out").click();
+      await started;
+      await page.evaluate(() => {
+        const read = Storage.prototype.getItem;
+        Storage.prototype.getItem = function (key) {
+          if (key === "octopus_token") throw new DOMException("Unavailable", "SecurityError");
+          return read.call(this, key);
+        };
+        window.addEventListener("restore-storage", () => { Storage.prototype.getItem = read; }, { once: true });
+      });
+      await second.locator("#username").fill(GUEST.username);
+      await second.locator("#password").fill(GUEST.password);
+      await second.locator("button.btn-login").click();
+      await expect(second.locator(".account-handle")).toHaveText(GUEST.username);
+      await expect(page.locator(".account-handle")).toHaveCount(0);
+      await expect(page.getByRole("alert")).toContainText("Enable site storage");
+      const current = await second.evaluate(() => localStorage.getItem("octopus_token"));
+      expect(current).toBeTruthy();
+      await page.evaluate(() => {
+        window.dispatchEvent(new Event("restore-storage"));
+        window.dispatchEvent(new Event("focus"));
+      });
+      await expect(page.locator(".account-handle")).toHaveText(GUEST.username);
+      await page.evaluate(() => {
+        const transaction = IDBDatabase.prototype.transaction;
+        IDBDatabase.prototype.transaction = function (...args) {
+          const tx = transaction.apply(this, args);
+          if (this.name === "octopus-login") {
+            IDBDatabase.prototype.transaction = transaction;
+            tx.addEventListener("complete", () => { document.documentElement.dataset.logoutReceipt = "settled"; });
+          }
+          return tx;
+        };
+      });
+      release();
+      await expect(page.locator("html")).toHaveAttribute("data-logout-receipt", "settled");
+      await expect(page.locator(".account-handle")).toHaveText(GUEST.username);
+      expect(await second.evaluate(() => localStorage.getItem("octopus_token")) === current).toBe(true);
+      const cookie = (await context.cookies(new URL("/apps/example", page.url()).href)).find(c => c.name === "octopus_app_token");
+      expect(cookie?.value === current).toBe(true);
+      expect(errors).toEqual([]);
+    } finally {
+      release();
+      await second.close();
+    }
   });
 
   for (const outcome of ["success", "network failure"] as const) {

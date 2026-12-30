@@ -13,6 +13,7 @@ from importlib.metadata import version
 from typing import Any
 
 from ..acp_stop_reasons import acp_prompt_stop
+from .rpc_frames import valid_method, valid_response
 
 FRAME_LIMIT = 4 * 1024 * 1024 - 4096
 
@@ -94,7 +95,7 @@ def activity_content_block(value: Any) -> tuple[str, str] | None:
 
 def encode_frame(**frame: Any) -> bytes:
     data = (json.dumps({"jsonrpc": "2.0", **frame}, ensure_ascii=False, allow_nan=False,
-                       separators=(",", ":")) + "\n").encode()
+                       separators=(",", ":")) + "\n").encode(errors="backslashreplace")
     if len(data) > FRAME_LIMIT:
         raise ValueError(f"ACP {frame.get('method', 'response')} exceeds the {FRAME_LIMIT}-byte frame limit")
     return data
@@ -104,21 +105,13 @@ def new_rpc_id() -> str:
     return f"octopus:{uuid.uuid4().hex}"
 
 
-def _valid_id(value: Any) -> bool:
-    return type(value) is int or isinstance(value, str)
-
-
 def require_envelope(frame: dict[str, Any]) -> None:
     if frame.get("jsonrpc") != "2.0":
         raise AcpProtocolError("ACP requires JSON-RPC 2.0")
     if "method" in frame:
-        if (not isinstance(frame["method"], str) or not frame["method"]
-                or not isinstance(frame.get("params", {}), dict)
-                or ("id" in frame and not _valid_id(frame["id"]))
-                or "result" in frame or "error" in frame):
+        if not valid_method(frame):
             raise AcpProtocolError("Malformed ACP request or notification")
-    elif (not _valid_id(frame.get("id")) or "params" in frame or ("result" in frame) == ("error" in frame)
-          or ("result" in frame and not isinstance(frame["result"], dict))
+    elif (not valid_response(frame)
           or ("error" in frame and (type(object_fields(frame["error"]).get("code")) is not int
                                     or not isinstance(frame["error"].get("message"), str)))):
         raise AcpProtocolError("Malformed ACP response")

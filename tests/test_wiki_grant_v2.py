@@ -1,5 +1,6 @@
 """A worker's write authority comes from its admitted job, not its role."""
 
+import asyncio
 import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -53,6 +54,34 @@ async def publish(client, headers, path, reservation_id=None):
         "path": path, "expected_revision": None, "kind": "concept", "content": "# Requested knowledge\n\nA bounded conclusion.\n",
         "reason": "Create the explicitly requested page", "reservation_id": reservation_id,
     })
+
+
+async def test_worker_prompt_waits_for_selection_off_loop(client, tmp_path, monkeypatch):
+    from server.harness import RunConfig, get_harness
+    from server.mcp_identity import verify
+
+    root = tmp_path / "vault"
+    root.mkdir()
+    job, config = await proposed(client, root, paths=["Library/new.md"])
+    async with assigned(job, config, client=client) as (headers, task):
+        token = verify(headers["Authorization"].removeprefix("Bearer ")).wiki_task_id
+        run = get_harness("claude-code").create_run(RunConfig(
+            session_id=task.session_id, user_id=task.user_id, wiki_mode="maintain", wiki_task_id=token,
+        ))
+        entered, release = wiki_api.hold_wiki_sql(
+            monkeypatch, lambda sql: "SELECT DISTINCT selection_id FROM job_selection_evidence" in sql,
+        )
+        preparing = asyncio.create_task(run.prepare_reuse_candidate(str(tmp_path), None))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            assert not preparing.done() and registry.drain_blockers()
+            release.set()
+            await preparing
+            assert "当前角色 worker" in run._reuse_candidate.system_prompt
+        finally:
+            release.set()
+            await asyncio.gather(preparing, return_exceptions=True)
+            await run.stop()
 
 
 async def test_existing_document_worker_cannot_publish_an_unrequested_page(client, tmp_path):
@@ -155,8 +184,9 @@ async def test_actual_replace_rechecks_original_worker_lease_even_when_task_and_
         assert ((root / path).read_bytes() if (root / path).exists() else None) == before
         with jobs.store.connect() as db:
             receipt = db.execute("SELECT change_id FROM operation_receipts WHERE job_id=?", (job["id"],)).fetchone()
-            assert receipt and db.execute("SELECT status FROM changes WHERE id=?", (receipt[0],)).fetchone()[0] == "prepared"
-            assert db.execute("SELECT count(*) FROM wiki_path_reservations WHERE job_id=? AND state='bound'", (job["id"],)).fetchone()[0] == 0
+            assert receipt and db.execute("SELECT status FROM changes WHERE id=?", (receipt[0],)).fetchone()[0] == "rejected"
+            reservations = db.execute("SELECT state,change_id FROM wiki_path_reservations WHERE job_id=?", (job["id"],))
+            assert [tuple(row) for row in reservations] == ([("blocked", receipt[0])] if kind == "creation" else [])
 
 
 async def test_requested_page_consumes_reservation_and_can_be_revised_as_the_same_document(client, tmp_path):

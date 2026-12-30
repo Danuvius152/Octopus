@@ -145,7 +145,7 @@ async def test_restore_registers_the_configuration_after_concurrent_credential_d
         parent = await manager.create_session(session.agent_id, "Bound parent", str(directory), backend="codex")
         await manager.db.append_message(session_id=parent.id, seq=0, role="user", type="text", content="Rewind here")
         session = await manager.fork_session(parent.id, 0)
-        assert json.loads(session.fork_metadata)["rewind_worktree_id"]
+        assert session.rewind_binding and session.rewind_binding.worktree
     url = f"/api/sessions/{session.id}"
     saved = await client.patch(url, json={
         "expected_backend": "codex", "expected_configuration_version": session.configuration_version,
@@ -197,9 +197,9 @@ async def test_restore_registers_the_configuration_after_concurrent_credential_d
         # The committed restore marker survived application cleanup and this
         # session is still absent from the live map.
         assert await manager.db.begin_bound_archive_restore(
-            session.id, session.fork_metadata, "restoring", require_current_directory=lambda: None,
+            session.id, session.fork_metadata, "restoring", binding=session.rewind_binding, require_current_directory=lambda: None,
         )
-        restoring = asyncio.create_task(manager.release_application_writers([session.id], rewind_updates={}))
+        restoring = asyncio.create_task(manager.release_application_writers([session.id], rewind_updates=set()))
     else:
         restoring = asyncio.create_task(restore_session(client, session.id))
     deleting = None

@@ -474,10 +474,12 @@ def check_write(db, store, context, path, *, change_id=None, doc_id=None):
 
 
 def settle_creation(db, store, change_id):
+    from .history import WikiHistory
+
     row = db.execute("""SELECT r.*,c.status AS change_status,c.after_hash,t.document_id AS recorded_document
         FROM wiki_path_reservations r JOIN changes c ON c.id=r.change_id
         JOIN change_retention t ON t.change_id=c.id WHERE r.change_id=?""", (change_id,)).fetchone()
-    if row is None or row["state"] == "bound":
+    if row is None:
         return
     if row["change_status"] != "applied":
         if row["change_status"] != "prepared" and row["state"] == "prepared":
@@ -487,7 +489,19 @@ def settle_creation(db, store, change_id):
     if (current is None or current["id"] != row["document_id"] or row["recorded_document"] != row["document_id"]
             or current["revision"] != row["output_revision"] or row["after_hash"] != row["output_revision"]):
         raise WikiError("Creation recording requires verification of the original output identity", 409)
-    store.require_indexed(db, row["path"])
+    # Indexing can reuse an ID and update its file key. Recheck the
+    # independent creation evidence even for an already bound material.
+    try:
+        indexed = store.require_indexed(db, row["path"])
+    except FileNotFoundError as error:
+        if error.filename != str(store.root / row["path"]):
+            raise
+        raise WikiError("Creation output disappeared during index verification", 404) from error
+    if ((indexed["id"], indexed["revision"]) != (row["document_id"], row["output_revision"])
+            or not WikiHistory(store).creation_effect_matches(db, change_id)):
+        raise WikiError("Creation output changed during index verification", 409)
+    if row["state"] == "bound":
+        return
     db.execute("UPDATE wiki_path_reservations SET state='bound' WHERE id=?", (row["id"],))
     bind_document(db, row["job_id"], row["document_id"], row["path"], row["output_revision"],
                   "material" if row["purpose"] == "framework_material" else "created", row["id"])

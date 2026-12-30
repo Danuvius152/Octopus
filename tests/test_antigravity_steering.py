@@ -174,6 +174,22 @@ async def _collect_configuration(read, release):
         release()
 
 
+async def test_inotify_accepts_high_mask_bit_and_reports_bad_path(tmp_path):
+    import ctypes
+
+    observer = AcpExecutionObservation(lambda: None, _collect_configuration)
+    try:
+        assert observer.add_watch.argtypes == [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        assert observer.add_watch.restype is ctypes.c_int
+        with pytest.raises(FileNotFoundError):
+            observer._watch_entries(tmp_path / "missing", set(), 0x100)
+        observer._watch_entries(tmp_path, {b"new"}, 0x80000100)  # IN_ONESHOT | IN_CREATE
+        (tmp_path / "new").touch()
+        assert not observer.confirm()
+    finally:
+        observer.close()
+
+
 @pytest.mark.parametrize("identity", ["match", "other-image", "other-uid"])
 async def test_execution_observation_requires_actual_process_identity(tmp_path, monkeypatch, identity):
     cat = Path("/usr/bin/cat")

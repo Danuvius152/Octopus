@@ -38,6 +38,26 @@ async def tool_owner():
 
 
 class TestIdentity:
+    def test_current_callback_cannot_be_redirected_by_ambient_stdio_settings(self, monkeypatch):
+        from server.mcp_identity import reset_current_scope, set_current_scope
+        from server.mcp_servers import _host
+
+        monkeypatch.setenv("OCTOPUS_API_BASE", "http://previous.invalid")
+        monkeypatch.setenv("OCTOPUS_AUTH_TOKEN", "previous-token")
+        monkeypatch.setenv("OCTOPUS_SESSION_ID", "previous")
+        monkeypatch.setenv("OCTOPUS_INSTALLATION_ID", "previous-installation")
+        scope = McpScope("current", user_id="owner")
+        token = set_current_scope(scope)
+        try:
+            assert _host.resolve("OCTOPUS_API_BASE") == _host.api_base()
+            assert verify(_host.resolve("OCTOPUS_AUTH_TOKEN")) == scope
+            assert _host.resolve("OCTOPUS_SESSION_ID") == "current"
+            assert _host.resolve("OCTOPUS_INSTALLATION_ID") is None
+        finally:
+            reset_current_scope(token)
+        assert _host.resolve("OCTOPUS_API_BASE") == "http://previous.invalid"
+        assert _host.resolve("OCTOPUS_AUTH_TOKEN") == "previous-token"
+
     def test_a_bearer_round_trips_to_its_scope(self):
         assert verify(mint("sess-a")) == McpScope("sess-a", None)
 
@@ -204,14 +224,18 @@ class TestRendering:
         assert not any("mcp_servers.bg.tool_timeout_sec=" in arg for arg in argv)
         assert argv[:2] == ["codex", "app-server"]
 
-    def test_claude_renders_http_with_the_bearer_inline(self):
-        from server.harness import claude_code
+    def test_claude_renders_http_with_the_bearer_only_in_the_private_file(self):
+        from server.harness import RunConfig, get_harness
+        from tests.harness_profiles import claude_config
 
-        e = assembly.select_mcp_servers(["bg"], [], {}, session_id="s-1").entries[0]
-        rendered = claude_code._mcp_entry(e)
+        run = get_harness("claude-code").create_run(RunConfig(session_id="s-1", mcp_servers=["bg"]))
+        argv, options = run.build_argv("hello", "/tmp")
+        rendered = claude_config(argv, options)["mcpServers"]["bg"]
         assert rendered["type"] == "http"
-        assert rendered["url"] == e.url
-        assert rendered["headers"]["Authorization"] == f"Bearer {e.credential}"
+        assert rendered["url"].endswith("/mcp/bg/mcp")
+        bearer = rendered["headers"]["Authorization"].removeprefix("Bearer ")
+        assert verify(bearer).session_id == "s-1"
+        assert bearer not in str(argv) and bearer not in repr(options["private_settings"])
         assert "command" not in rendered
 
     def test_codex_renders_a_url_and_an_env_var_name(self):

@@ -858,6 +858,156 @@ async def test_extraction_error_after_publish_recovers_index_without_another_mod
         assert db.execute("SELECT count(*),sum(indexed) FROM job_publications").fetchone()[:] == (1, 1)
 
 
+@pytest.mark.parametrize("fault", ["none", "unindexed", "replacement", "edited", "conflict", "prepared", "replacement-after-refresh"])
+async def test_verify_ingest_between_file_commit_and_item_recording(jobs, monkeypatch, fault):
+    raw = "# Input\nMaterial awaiting organization.\n"
+    job = jobs.maintain("before-items", raw, "Review", [], "Library/input.md", [], "human")
+    assert jobs.next_queued() == job["id"]
+    with monkeypatch.context() as patch:
+        if fault in {"unindexed", "prepared"}:
+            def stop_before_index(*args):
+                raise RuntimeError("interrupted before indexing")
+
+            patch.setattr(WikiHistory, "index_applied" if fault == "unindexed" else "status", stop_before_index)
+            with pytest.raises(RuntimeError, match="before indexing"):
+                jobs.ingest(job["id"])
+        else:
+            jobs.ingest(job["id"])
+    receipt, = jobs.get(job["id"])["receipts"]
+    path = jobs.store.path(receipt["path"])
+    if fault == "replacement":
+        sapphire_delete(WikiHistory(jobs.store), receipt["path"])
+        WikiHistory(jobs.store).write(receipt["path"], raw.encode(), None, "human", "replacement")
+    elif fault == "edited":
+        path.write_text("# Later edit\nPreserve the owner's changes.\n")
+    elif fault == "conflict":
+        with jobs.store.connect() as db:
+            db.execute("UPDATE operation_receipts SET details='{}' WHERE id=?", (receipt["id"],))
+    before = path.read_bytes()
+    jobs.store.refresh()
+    jobs.recover_jobs(previous_writers_retired=True)
+    restarted = WikiJobs(jobs.user_id)
+    curator = Curator(restarted)
+    assert restarted.next_queued() is None
+    assert not restarted.get(job["id"])["items"]
+    with pytest.raises(WikiError):
+        restarted.retry(job["id"])
+    if fault == "replacement-after-refresh":
+        refresh = restarted.store.refresh
+
+        def replace_after_refresh():
+            refresh()
+            monkeypatch.setattr(restarted.store, "refresh", refresh)
+            with path.open("rb") as old:
+                path.unlink()
+                path.write_bytes(old.read())
+
+        monkeypatch.setattr(restarted.store, "refresh", replace_after_refresh)
+    for _ in range(2):
+        checked = await restarted.verify(job["id"], curator)
+        assert checked["status"] == "completed_with_attention"
+        assert [r["id"] for r in checked["receipts"]] == [receipt["id"]]
+        assert path.read_bytes() == before
+        item, = checked["items"]
+        assert item["doc"] == receipt["doc_id"] and item["revision"] == receipt["output_revision"]
+        assert item["receipt_id"] == receipt["id"] and item["operation"] == "ingest"
+        if fault in {"none", "unindexed"}:
+            assert item["status"] == "pending" and item["index_complete"]
+            assert not restarted.control_blockers(checked)["retry"]
+        else:
+            assert item["status"] == "unknown" and not item["index_complete"]
+            with pytest.raises(WikiError):
+                restarted.retry(job["id"])
+    assert curator.turns == curator.sessions == 0
+
+
+@pytest.mark.parametrize("replace", [False, True])
+async def test_retry_rechecks_recovered_material_after_read(jobs, monkeypatch, replace):
+    from server.wiki import job_events
+
+    job = jobs.maintain("late-ingest", "# Input\nOriginal material.\n", "Review", [], "Library/input.md", [], "human")
+    identifier = job["id"]
+    assert jobs.next_queued() == identifier
+    document = jobs.ingest(identifier)
+    jobs.recover_jobs(previous_writers_retired=True)
+    checked = await jobs.verify(identifier, Curator(jobs))
+    assert checked["items"][0]["status"] == "pending"
+    with jobs.store.connect() as db:
+        dispatch = job_events.dispatch_identity(db, identifier)
+    if replace:
+        read = jobs.store.read
+
+        def replace_after_read(*args, **kwargs):
+            current = read(*args, **kwargs)
+            monkeypatch.setattr(jobs.store, "read", read)
+            path = jobs.store.path(document["path"])
+            with path.open("rb") as old:
+                path.unlink()
+                path.write_bytes(old.read())
+            return current
+
+        monkeypatch.setattr(jobs.store, "read", replace_after_read)
+        with pytest.raises(WikiError) as rejected:
+            jobs.retry(identifier)
+        assert rejected.value.status == 409 and jobs.store.read == read
+        with jobs.store.connect() as db:
+            assert job_events.dispatch_identity(db, identifier) == dispatch
+        assert jobs.next_queued() is None
+    else:
+        assert jobs.retry(identifier)["status"] == "queued"
+        assert jobs.next_queued() == identifier
+
+
+@pytest.mark.parametrize("edited", [False, True])
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_cold_cancel_between_ingest_and_item_recording(jobs, edited, mixed):
+    from server.wiki.registry import registry
+
+    creation = {"purpose": "requested_knowledge_page", "paths": ["Library/new.md"]} if mixed else None
+    job = jobs.maintain("cancel-before-items", "# Input\nOriginal material.\n", "Review", [], "Library/input.md", [], "human",
+                        creation=creation)
+    assert jobs.next_queued() == job["id"]
+    doc = jobs.ingest(job["id"])
+    stopped = jobs.mark_cancelled(job["id"])
+    assert stopped["items"] == job["items"] and stopped["attempt"] > 0
+    if edited:
+        jobs.store.path(doc["path"]).write_text("# Later edit\nKeep this.\n")
+    registry.close()
+    registry._recovery_results.clear()
+    registry.resume_access()
+    jobs = WikiJobs(jobs.user_id)
+
+    class MixedCurator(Curator):
+        async def _events(self, session_id, prompt, **kwargs):
+            self.turns += 1
+            page, material = jobs.get(job["id"])["items"]
+            assert page["worker_request"] == material["worker_request"]
+            assert material["doc"] == doc["id"] and material["status"] == "pending"
+            yield {"type": "result", "is_error": False}
+
+    curator = MixedCurator(jobs) if mixed else Curator(jobs)
+    assert jobs.next_queued() is None
+    for _ in range(2):
+        checked = await jobs.verify(job["id"], curator)
+        assert checked["receipts"] == stopped["receipts"]
+        assert checked["status"] == "cancelled"
+        assert checked["settlement_phase"] == ("attention" if edited else "confirmed")
+        assert len(checked["items"]) == 1 + int(mixed)
+        item = checked["items"][-1]
+        assert item["doc"] == doc["id"] and item["operation"] == "ingest"
+        assert item["index_complete"] is not edited
+    assert curator.turns == curator.sessions == 0
+    if edited:
+        with pytest.raises(WikiError):
+            jobs.retry(job["id"])
+    else:
+        queued = jobs.retry(job["id"])
+        assert jobs.next_queued() == job["id"]
+        result = await process(jobs, queued, curator)
+        assert result["status"] == ("completed_with_attention" if mixed else "completed") and curator.turns == 1
+        assert [r for r in result["receipts"] if r["operation"] == "ingest"] == stopped["receipts"]
+
+
 async def test_replacement_at_ingested_path_is_reused_without_organizing_new_identity(jobs):
     raw = "# Original\nexact material\n"
     job = jobs.maintain("crashed-ingest", raw, "organize", [], "Library/note.md", [], "human")
@@ -950,16 +1100,21 @@ async def test_published_item_recovery_never_generates_again_or_consumes_reread_
         assert db.execute("SELECT count(*) FROM job_publications").fetchone()[0] == 1
 
 
-async def test_restart_after_claim_cannot_ingest_with_unknown_reservation(jobs):
+@pytest.mark.parametrize("initial", ["pending", "unknown"])
+async def test_restart_after_claim_cannot_ingest_with_unknown_reservation(jobs, initial):
     job = jobs.maintain("claim-before-ingest", "# Input\nOriginal material.", "Review", [], None, [], "human",
                         creation={"purpose": "requested_knowledge_page", "paths": ["Library/new.md"]})
     assert jobs.next_queued() == job["id"]
+    if initial == "unknown":
+        jobs.update(job["id"], items=[job["items"][0] | {"status": "unknown"}])
     jobs.recover_jobs(previous_writers_retired=True)
-    assert jobs.next_queued() == job["id"]
     curator = Curator(jobs)
-    result = await process(jobs, job, curator)
-    assert result["status"] == "completed_with_attention"
-    assert [item["status"] for item in result["items"]] == ["unknown"]
+    assert jobs.next_queued() is None
+    result = await jobs.verify(job["id"], curator)
+    if initial == "pending":
+        assert all(r["state"] == "reserved" for r in result["grant"]["reservations"])
+    assert result["status"] == ("failed" if initial == "pending" else "completed_with_attention")
+    assert [item["status"] for item in result["items"]] == [initial]
     assert curator.turns == curator.sessions == 0
     assert not result["receipts"] and not list(jobs.store.root.rglob("*.md"))
 

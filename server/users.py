@@ -494,13 +494,14 @@ class UserManager:
     async def create_invite(
         self, *, created_by: str | None, max_uses: int = 1, ttl_days: int | None = 14
     ) -> dict[str, Any]:
-        if max_uses < 1:
-            raise UserError("An invite has to be good for at least one use")
-        expires = (
-            (datetime.now(UTC) + timedelta(days=ttl_days)).isoformat()
-            if ttl_days
-            else None
-        )
+        if type(max_uses) is not int or not 1 <= max_uses < 2**63:
+            raise UserError("Invite uses must be a positive signed 64-bit integer")
+        if ttl_days is not None and (type(ttl_days) is not int or ttl_days < 0):
+            raise UserError("Invite lifetime must be a nonnegative number of whole days")
+        try:
+            expires = (datetime.now(UTC) + timedelta(days=ttl_days)).isoformat() if ttl_days else None
+        except OverflowError:
+            raise UserError("Invite expiry is outside the supported date range") from None
         return await self.db.create_invite(
             code=secrets.token_urlsafe(9),
             created_by=created_by,

@@ -1,6 +1,6 @@
 import { accountFetch as fetch } from "./accountFetch";
 import { RequestDeadline } from "./requestDeadline";
-import { commitBrowserLogin, useSessionStore, type Identity } from "../stores/sessionStore";
+import { invalidateBrowserLogin, useSessionStore, type Identity } from "../stores/sessionStore";
 
 /** Ask who this browser is signed in as, and act on what the server says.
  *
@@ -70,7 +70,7 @@ export async function loadIdentity(): Promise<void> {
       if (!res || !deadline.active || !canCommit(read)) return;
       if (res.status === 401) {
         // Timing out the wait cannot cancel a queued cross-tab transaction.
-        await deadline.wait(commitBrowserLogin("", () => deadline.active && canCommit(read)));
+        await deadline.wait(invalidateBrowserLogin(() => deadline.active && canCommit(read)));
         return;
       }
       if (res.ok) {

@@ -44,7 +44,7 @@ async def notification_runtime(tmp_path, monkeypatch):
     starts, receipts, frames = [], [], []
     questioned = set()
     question_entered, release_question = asyncio.Event(), asyncio.Event()
-    controls = SimpleNamespace(enabled=True, archive_error=None, command_error=None)
+    controls = SimpleNamespace(enabled=True, session_error=None, command_error=None)
     failure = asyncio.CancelledError("Original delegated question publication was cancelled")
     harness = get_harness("codex")
 
@@ -87,46 +87,61 @@ async def notification_runtime(tmp_path, monkeypatch):
     delegations = DelegationManager()
     delegations.bind(manager, database)
 
-    def observed_archive_failure(error):
-        return error is controls.archive_error or (
-            isinstance(error, asyncio.CancelledError) and isinstance(controls.archive_error, asyncio.CancelledError)
-        )
+    def check_command_error(error):
+        assert isinstance(error, RuntimeError)
+        if isinstance(controls.command_error, asyncio.CancelledError):
+            assert str(error) == "Delegation command was cancelled before cleanup"
+        else:
+            assert str(error) == "Delegation command cleanup failed"
+            assert error.__cause__ is controls.command_error
 
     async def confirm_recording():
         failure = controls.command_error
         if failure is None:
             await delegations.confirm_recording()
             return
-        if isinstance(failure, asyncio.CancelledError):
-            with pytest.raises(RuntimeError, match="Delegation command was cancelled before cleanup"):
-                await delegations.confirm_recording()
-            return
-        with pytest.raises(RuntimeError, match="Delegation command cleanup failed") as blocked:
+        with pytest.raises(RuntimeError) as blocked:
             await delegations.confirm_recording()
-        assert blocked.value.__cause__ is failure
+        check_command_error(blocked.value)
 
     try:
         yield SimpleNamespace(
             manager=manager, delegations=delegations, parent=parent, starts=starts, receipts=receipts,
             frames=frames, entered=question_entered, release=release_question, controls=controls, root=tmp_path,
-            confirm_recording=confirm_recording, observed_archive_failure=observed_archive_failure,
+            confirm_recording=confirm_recording,
         )
     finally:
         release_question.set()
         for scope, _context in starts:
             (tmp_path / f"{scope.run_lease_id}.result").touch()
         try:
-            try:
+            if controls.session_error is None:
                 await asyncio.wait_for(manager.drain_turns(timeout=3), 4)
-            except (Exception, asyncio.CancelledError) as error:
-                if not observed_archive_failure(error):
-                    raise
+            else:
+                with pytest.raises(type(controls.session_error)) as blocked:
+                    await asyncio.wait_for(manager.drain_turns(timeout=3), 4)
+                assert blocked.value is controls.session_error
             await manager.stop_all_held_processes()
             await confirm_recording()
         finally:
             delegations.shutdown()
-            await database.close()
-            await peer.retire()
+            try:
+                if controls.command_error is None:
+                    await database.close()
+                else:
+                    with pytest.raises(RuntimeError, match="Database teardown remains unconfirmed") as blocked:
+                        await database.close()
+                    assert database._conn is not None and not database._closed
+                    cause = blocked.value.__cause__
+                    if controls.session_error is not None:
+                        assert isinstance(cause, ExceptionGroup)
+                        session_error, cause = cause.exceptions
+                        assert session_error is controls.session_error
+                    check_command_error(cause)
+            finally:
+                if database._conn is not None:
+                    await database.conn.close()
+                await peer.retire()
 
 
 async def release_model(runtime, rec):

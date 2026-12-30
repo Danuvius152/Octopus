@@ -148,11 +148,15 @@ async def test_encoded_reserve_boundary_and_first_turn_after_restart(native_runt
         await restored.close_session_owners()
 
 
-@pytest.mark.parametrize("lifetime", [60, -60], ids=["near-expiry", "expired"])
-async def test_rewind_reads_selected_oauth_without_refreshing(claude_runtime, monkeypatch, tmp_path, lifetime):
+@pytest.mark.parametrize(("lifetime", "refresh_token"), [
+    pytest.param(60, "stored-refresh", id="near-expiry"),
+    pytest.param(-60, "stored-refresh", id="expired"),
+    pytest.param(-60, None, id="expired-without-refresh"),
+])
+async def test_rewind_reads_selected_oauth_without_refreshing(claude_runtime, monkeypatch, tmp_path, lifetime, refresh_token):
     manager, db, parent, _, _ = claude_runtime
     key = await UserManager(db).data_key_for(parent.user_id)
-    secret = encrypt(json.dumps({"access_token": "stored-access", "refresh_token": "stored-refresh",
+    secret = encrypt(json.dumps({"access_token": "stored-access", "refresh_token": refresh_token,
                                 "expires_at_epoch": time.time() + lifetime}), key)
     await db.save_credential("short-oauth", "claude-code", "Selected", "oauth", secret, "now", user_id=parent.user_id)
     await manager.update_session_configuration(parent.id, {"expected_backend": parent.backend, "expected_configuration_version": parent.configuration_version, "credential_id": "short-oauth"}, parent.user_id)

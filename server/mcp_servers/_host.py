@@ -133,16 +133,9 @@ def resolve(name: str) -> str | None:
     if name == "OCTOPUS_AUTH_TOKEN":
         return bearer()
 
-    # For the rest, the process environment wins when it is set, and in
-    # production it never is: the sidecars that used to be spawned with these
-    # variables are gone, and `serve` does not export them. What the fallback
-    # buys is a single resolution path that still works outside a request — a
-    # test exercising a tool body directly, and `python -m
-    # server.mcp_servers.bg` for diagnosing one by hand. Checking it first,
-    # rather than last, is what makes those two cases behave identically to the
-    # request path instead of subtly differently.
-    from_env = os.environ.get(name)
-    if from_env:
+    # Only standalone diagnostics use stdio routing. Never send a scoped
+    # callback to an address inherited from a previous invocation.
+    if current_scope() is None and (from_env := os.environ.get(name)):
         return from_env
 
     if name == "OCTOPUS_API_BASE":

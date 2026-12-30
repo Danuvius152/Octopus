@@ -142,12 +142,13 @@ def test_original_html_only_exposes_addressable_fragments_after_projection_upgra
 
 def test_html_anchor_validation_parses_each_original_once_and_graph_reuses_the_index(store, monkeypatch):
     from server.wiki import format
+    from server.wiki import store as storage
 
     target = store.root / "page.html"
     target.write_text('<p id="one">Text</p><a name="two"></a>')
     parsed, reads = [], []
     anchors = format.html_anchors
-    open_file = type(target).open
+    open_file = storage.open_wiki_file
 
     def observe_parse(text):
         parsed.append(text)
@@ -159,7 +160,7 @@ def test_html_anchor_validation_parses_each_original_once_and_graph_reuses_the_i
         return open_file(path, *args, **kwargs)
 
     monkeypatch.setattr(format, "html_anchors", observe_parse)
-    monkeypatch.setattr(type(target), "open", observe_read)
+    monkeypatch.setattr(storage, "open_wiki_file", observe_read)
     store.refresh()
     assert len(parsed) == 1
     parsed.clear()

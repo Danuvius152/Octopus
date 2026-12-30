@@ -100,6 +100,27 @@ async def notices(tmp_path):
         await database.close()
 
 
+async def test_material_notice_subscribers_receive_independent_payloads(notices):
+    manager, session, client = notices
+    received = asyncio.get_running_loop().create_future()
+
+    async def edit(event):
+        if event["type"] == "delivery_notice":
+            event["tool_input"]["delivery_id"] = "edited"
+            event["content"] = "changed"
+
+    async def observe(event):
+        if event["type"] == "delivery_notice":
+            received.set_result((event["tool_input"]["delivery_id"], event["content"]))
+
+    manager.on_broadcast("edit", edit)
+    manager.on_broadcast("observe", observe, user_id=session.user_id)
+    assert await manager.retain_result_notice(session.id, "original", "Saved")
+    assert await asyncio.wait_for(received, 2) == ("original", "Saved")
+    detail = await client.get(f"/api/sessions/{session.id}")
+    assert [row["content"] for row in detail.json()["messages"]] == ["Saved"]
+
+
 async def test_reentrant_material_notice_finishes_original_subscriber_prefix(notices):
     manager, session, client = notices
     observed = []

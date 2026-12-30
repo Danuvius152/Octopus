@@ -40,7 +40,11 @@ function mockFetch(meta: MetaPayload, body: string) {
     }
     return new Response(body, {
       status: 200,
-      headers: { "content-type": meta.mime_type },
+      headers: {
+        "content-type": meta.mime_type,
+        "content-disposition": meta.kind === "pdf" && new URL(url).searchParams.get("preview") === "true"
+          ? "inline" : "attachment",
+      },
     });
   });
 }
@@ -537,8 +541,13 @@ describe("FileViewerDialog", () => {
   });
 
   it("loads Markdown and relative images from the canonical document in the source session", async () => {
+    const create = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:diagram");
+    const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
     const fileFetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
+      if (url.searchParams.get("path") === "../assets/图%20#.png") {
+        return new Response("diagram", { headers: { "Content-Type": "image/png" } });
+      }
       if (url.pathname === "/api/sessions/original/files/meta") {
         return Response.json({
           source: "/repo", absolute_path: "/repo/docs/original.md", path: "docs/original.md", canonical_path_id: "original-path",
@@ -553,6 +562,7 @@ describe("FileViewerDialog", () => {
           "![Diagram](../assets/图%2520%23.png?token=author)",
           "[External](https://example.test/help?q=1#ref)",
           "[Protocol relative](//example.test/help)",
+          "[Unsafe](javascript:bad)",
           "[Site root](/help)",
           "![Remote](//example.test/figure.png)",
           "![Site asset](/figure.png)",
@@ -567,19 +577,31 @@ describe("FileViewerDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open file: Old report" }));
 
     await screen.findByRole("heading", { name: "Original" });
-    const diagram = new URL((await screen.findByRole("img", { name: "Diagram" })).getAttribute("src")!);
+    await waitFor(() => expect(screen.getByRole("img", { name: "Diagram" })).toHaveAttribute("src", "blob:diagram"));
+    expect(create).toHaveBeenCalledOnce();
+    const diagram = new URL(String(fileFetch.mock.calls.at(-1)![0]));
     expect(diagram.pathname).toBe("/api/sessions/original/files");
     expect(diagram.searchParams.get("source")).toBe("/repo");
     expect(diagram.searchParams.get("path")).toBe("../assets/图%20#.png");
     expect(diagram.searchParams.get("source_directory")).toBe("docs");
     expect(diagram.searchParams.get("source_directory_id")).toBe("docs-path");
-    expect(diagram.searchParams.getAll("token")).toEqual(["tok"]);
+    expect(diagram.searchParams.has("token")).toBe(false);
+    expect(fileFetch).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ headers: { Authorization: "Bearer tok" } }));
     expect(fileFetch).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ cache: "no-store" }));
     expect(screen.getByRole("link", { name: "External" })).toHaveAttribute("href", "https://example.test/help?q=1#ref");
     expect(screen.getByRole("link", { name: "Protocol relative" })).toHaveAttribute("href", "//example.test/help");
     expect(screen.getByRole("link", { name: "Site root" })).toHaveAttribute("href", "/help");
+    expect(screen.getByRole("link", { name: "Site root" })).not.toHaveAttribute("target");
+    expect(screen.getByText("Unsafe")).not.toHaveAttribute("href");
+    for (const name of ["External", "Protocol relative"]) {
+      const link = screen.getByRole("link", { name });
+      expect(link).toHaveAttribute("target", "_blank");
+      expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    }
     expect(screen.getByRole("img", { name: "Remote" })).toHaveAttribute("src", "//example.test/figure.png");
     expect(screen.getByRole("img", { name: "Site asset" })).toHaveAttribute("src", "/figure.png");
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(revoke).toHaveBeenCalledWith("blob:diagram");
   });
 
   it.each(["close", "change account"] as const)("retires pending link metadata on %s", async (transition) => {
@@ -721,7 +743,26 @@ describe("FileViewerDialog", () => {
     expect(screen.queryByAltText("diagram.svg")).not.toBeInTheDocument();
   });
 
-  it("requests explicit PDF preview and preserves the download URL", async () => {
+  it.each([
+    ["diagram.png", "image/png", "/files/diagram.%73%56%67?path=other.png"],
+    ["diagram.SVG", "image/png", ""],
+    ["diagram.png", "application/xml; charset=UTF-8", ""],
+    ["diagram.png", "text/xml", ""],
+    ["diagram.png", "image/svg+xml; charset=utf-8", ""],
+    ["diagram.png", "image/png", "/files?path=diagram.%73%76%67z"],
+  ])("keeps %s opaque for %s from %s", async (path, mime_type, url) => {
+    const reading = vi.spyOn(FileReader.prototype, "readAsDataURL").mockImplementation(() => {});
+    const objectUrl = vi.spyOn(URL, "createObjectURL");
+    const fetch = mockFetch({ kind: "image", mime_type, size: 64 }, "<svg/>");
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) =>
+      Object.defineProperty(await fetch(input), "url", { value: url }));
+    render(<FileViewerDialog />);
+    act(() => useSessionStore.getState().openViewer("s1", path));
+    await waitFor(() => expect(reading).toHaveBeenCalledOnce());
+    expect(objectUrl).not.toHaveBeenCalled();
+  });
+
+  it("reauthorizes PDF actions and cancels a pending new tab when the viewer closes", async () => {
     const meta = mockFetch({ kind: "pdf", mime_type: "application/pdf", size: 8000 }, "");
     const bytes = deferred<Response>();
     const read = vi.fn((input: RequestInfo | URL, _init?: RequestInit) =>
@@ -738,14 +779,49 @@ describe("FileViewerDialog", () => {
     expect(preview.searchParams.has("token")).toBe(false);
     expect(init?.headers).toEqual({ Authorization: "Bearer tok" });
     expect(screen.getByTitle("PDF preview")).toHaveAttribute("inert");
-    preview.searchParams.set("token", "tok");
-    const open = new URL(screen.getByRole("link", { name: "Open in new tab" }).getAttribute("href")!);
-    preview.searchParams.sort();
-    open.searchParams.sort();
-    expect(open.href).toBe(preview.href);
-    const download = screen.getByRole("link", { name: "Download file" });
-    expect(new URL(download.getAttribute("href")!).searchParams.has("preview")).toBe(false);
-    expect(download).toHaveAttribute("download", "doc.pdf");
+    const close = vi.fn();
+    const tab = { close, document: { title: "" }, opener: window, closed: false, location: { href: "about:blank" } };
+    vi.spyOn(window, "open").mockReturnValue(tab as unknown as Window);
+    const create = vi.spyOn(URL, "createObjectURL");
+    const open = screen.getByRole("button", { name: "Open in new tab" });
+    expect(open).not.toHaveAttribute("href");
+    fireEvent.click(open);
+    expect(tab.opener).toBeNull();
+    const [request, options] = read.mock.calls[2];
+    expect(request).toBe(input);
+    expect(options?.headers).toEqual({ Authorization: "Bearer tok" });
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(options?.signal?.aborted).toBe(true);
+    expect(close).toHaveBeenCalledOnce();
+    await act(async () => bytes.resolve(new Response("late", { headers: { "Content-Type": "application/pdf" } })));
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("keeps an opened PDF alive until its own tab closes", async () => {
+    const read = mockFetch({ kind: "pdf", mime_type: "application/pdf", size: 32 }, "bytes");
+    vi.stubGlobal("fetch", read);
+    const tab = { close: vi.fn(), closed: false, document: { title: "" },
+      location: { href: "about:blank", replace: vi.fn() } };
+    vi.spyOn(window, "open").mockReturnValue(tab as unknown as Window);
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:pdf");
+    const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    render(<FileViewerDialog />);
+    act(() => useSessionStore.getState().openViewer("s1", "doc.pdf"));
+    const open = await screen.findByRole("button", { name: "Open in new tab" });
+    vi.useFakeTimers();
+    try {
+      await act(async () => fireEvent.click(open));
+      expect(tab.location.replace).toHaveBeenCalledWith("blob:pdf");
+      fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(tab.close).not.toHaveBeenCalled();
+      expect(revoke).not.toHaveBeenCalled();
+      tab.closed = true;
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(revoke).toHaveBeenCalledExactlyOnceWith("blob:pdf");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("renders <pre><code> for kind=code", async () => {

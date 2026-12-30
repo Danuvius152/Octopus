@@ -86,9 +86,10 @@ such as `Basic`) preserve query → percent-decoded `octopus_app_token` order
 and App-scoped credentials (`X-Octopus-App-Token`). Shared token
 extraction percent-decodes `octopus_app_token` across account and `/apps/*`
 routes, and a per-request cache keyed by manager instance and token digest
-avoids duplicate `auth_tokens` lookups when a route combines `AccountId` and
-`Depends(verify_token)` while keeping overridden `get_user_manager` instances
-isolated. A selected invalid
+avoids duplicate `auth_tokens` lookups while keeping overridden
+`get_user_manager` instances isolated. Routes requiring an account and a
+Bearer header use `HeaderAccountId`. A query parameter or cookie cannot
+satisfy the header requirement. A selected invalid
 bearer fails authentication without trying a lower-priority source. `CurrentUser`
 projects the account from this same result; logout and self-service password
 change consume its credential digest instead of re-reading the header. Logout
@@ -133,13 +134,17 @@ operation. Cancellation alone does not prove rollback, particularly during
 COMMIT; durable state is checked by reopening the database. No recovery queue
 finishes half an account operation.
 
-The login route keeps an in-process limit of eight combined in-flight
-attempts and failures from the preceding 300 seconds for each normalized
-username and request address. It claims a slot before validation and returns
-429 when the limit is reached. A failed validation records a failure at
-settlement. A successful login clears settled failures, and cancellation
-releases its slot. Other in-flight attempts keep their own slots. Opaque tokens
-can be checked for revocation against the open SQLite authority.
+Login and current-password checks count in-flight attempts and failures in
+the last 300 seconds. The process allows eight per normalized username and
+source, 64 per source and 4096 active sources. A full table rejects new
+sources with 429 until space is available. Success clears the account's
+settled failures while preserving their source charge. Cancellation releases
+the in-flight slot.
+
+Use the direct peer by default. With `OCTOPUS_TRUSTED_PROXIES` configured and
+a trusted peer, walk all X-Forwarded-For entries from the right to the first
+untrusted address. A malformed hop or an entirely trusted chain falls back to
+the peer. Start Uvicorn with `--no-proxy-headers` to preserve that peer.
 
 UserManager runs password derivation and known/dummy verification through one
 bounded worker entry, including setup, registration, user creation and both
@@ -184,6 +189,12 @@ deleted sessions drop content; foreign ownership drops with an error diagnostic.
 Archived sessions remain readable by their owner. The decision-to-send interval
 adds no other awaited lookup. This is a check at that snapshot, not a promise
 to retract a frame already handed to the transport.
+
+The same writer checks authorization for foreground probe replies. Queued
+business frames go first. One extra slot keeps the latest pong or a reader
+busy signal. While handling a long command, the reader can signal every ten
+seconds if neither business data nor a pong is pending. A busy signal cannot
+acknowledge a command or replace a pending pong.
 
 Every drop releases both frame and byte budgets. Closing owns the budget reset,
 so cancellation cannot double-decrement. The minimal `session_deleted` event

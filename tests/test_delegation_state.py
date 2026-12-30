@@ -233,7 +233,9 @@ async def test_deleted_child_cannot_reserve_another_round(db, owner):
 
 async def test_ordinary_session_cannot_gain_delegation_authority(db, owner):
     child, parent, agent = await _save_conversation(db, owner=owner)
-    await db.update_session_field(child, origin="fork")
+    async with db.transaction() as tx:
+        await tx.execute("UPDATE sessions SET origin='fork',forked_from_session_id=?,fork_status='ready',"
+                         "fork_after_seq=-1 WHERE id=?", (parent, child))
     assert not await db.compare_and_set_delegation_state(
         child, None, "state", parent_session_id=parent, user_id=owner, target_agent_id=agent,
     )

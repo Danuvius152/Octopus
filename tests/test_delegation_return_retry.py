@@ -1,8 +1,10 @@
 """A completed round owns its original return until admission is confirmed."""
 
 import asyncio
+import gc
 import json
 import sqlite3
+import weakref
 
 import pytest
 
@@ -385,6 +387,7 @@ async def test_followup_retires_old_question_writer_only_after_confirmed_takeove
         await asyncio.wait_for(failed.wait(), 3)
         with pytest.raises(RuntimeError, match='cleanup failed'):
             await delegations.confirm_recording()
+        old_delivery = weakref.ref(first._question_deliveries[question_id])
         assert await manager.answer_question(first.delegation_id, question_id, [{'text': 'Manual answer'}])
         (tmp_path / 'release').touch()
         await wait_state(delegations, first.delegation_id, 'completed')
@@ -473,6 +476,9 @@ async def test_followup_retires_old_question_writer_only_after_confirmed_takeove
         await delegations.confirm_recording()
         settled = True
         assert second.work_id != first.work_id and first.state == 'completed'
+        assert question_id not in first._question_deliveries
+        gc.collect()
+        assert old_delivery() is None
         assert second.state == 'running' and attempts == 1
     finally:
         monkeypatch.setattr(manager, 'start_message', submit)
@@ -1129,6 +1135,83 @@ async def test_unconfirmed_question_return_keeps_original_question_answerable(
     finally:
         monkeypatch.setattr(manager, "source_receipt", lookup)
         await delegations.confirm_recording()
+
+
+@pytest.mark.parametrize("question", [True, False])
+async def test_expired_return_keeps_child_result_or_answerable_question(work_runtime, monkeypatch, question):
+    from server.sessions import return_retry
+
+    manager, delegations, parent, starts = work_runtime
+    now = 0
+    monkeypatch.setattr(return_retry, "monotonic", lambda: now)
+    attempts = []
+    submit, admit = manager.start_message, manager.admit_return
+
+    def expire():
+        nonlocal now
+        now = 300
+
+    async def refuse(session_id, prompt, **kwargs):
+        if session_id == parent.id:
+            attempts.append(kwargs["delivery_id"])
+            if len(attempts) == 1:
+                raise SessionMailboxFull("No capacity")
+        return await submit(session_id, prompt, **kwargs)
+
+    async def observe(target, **kwargs):
+        result = await admit(target, **kwargs)
+        asyncio.get_running_loop().call_soon(expire)
+        return result
+
+    monkeypatch.setattr(manager, "start_message", refuse)
+    monkeypatch.setattr(manager, "admit_return", observe)
+    writes = []
+    save = manager.db.compare_and_set_delegation_state
+
+    async def busy_once(*args, **kwargs):
+        from server.db.base import DatabaseBusy
+
+        if json.loads(args[2])["terminal_disposition"] == "stopped":
+            writes.append(args[2])
+            if len(writes) == 1:
+                raise DatabaseBusy("Original diagnostic write did not begin")
+        return await save(*args, **kwargs)
+
+    if question:
+        append = manager.db.append_message
+
+        async def busy_notice(**kwargs):
+            from server.db.base import DatabaseBusy
+
+            if kwargs["type"] == "delivery_notice":
+                writes.append(kwargs["seq"])
+                if len(writes) == 1:
+                    raise DatabaseBusy("Notice write did not begin")
+            await append(**kwargs)
+
+        monkeypatch.setattr(manager.db, "append_message", busy_notice)
+    else:
+        monkeypatch.setattr(manager.db, "compare_and_set_delegation_state", busy_once)
+    rec = await delegations.start_delegation(
+        parent_session_id=parent.id, agent_name="Worker", request="held for question" if question else "complete",
+    )
+    await asyncio.wait_for(starts.get(), 3)
+    if question:
+        question_id = await manager.create_pending_question(rec.delegation_id, [{"question": "What now?"}])
+    else:
+        await wait_state(delegations, rec.delegation_id, "completed")
+    await delegations.confirm_recording()
+    assert len(attempts) == 1 and not manager.dispatch_snapshot(parent.id)["items"]
+    if question:
+        messages = await manager.db.load_messages(rec.delegation_id)
+        notice, = [row for row in messages if row["type"] == "delivery_notice"]
+        assert "300" in notice["content"] and question_id in notice["content"]
+        assert await manager.answer_question(rec.delegation_id, question_id, [{"text": "Manual"}])
+    else:
+        result = delegations.public_round(rec)
+        assert result["state"] == "completed" and result["terminal_disposition"] == "stopped"
+        assert "300" in result["terminal_delivery_error"]
+    assert len(writes) == 2 and writes[0] == writes[1]
 
 
 @pytest.mark.parametrize("failure", ["refused", "lost_ack", "shutdown_after_ack"])

@@ -227,7 +227,7 @@ async def test_definitive_spawn_failure_does_not_become_retirement_failure(
 @pytest.mark.parametrize("kind", ["oneshot", "run"])
 async def test_failed_launch_still_exposes_private_settings_cleanup_failure(tmp_path, monkeypatch, kind):
     original_spawn = asyncio.create_subprocess_exec
-    private = PrivateSettings(argument_index=1, values={"test": True})
+    private = PrivateSettings({1: {"test": True}})
     captured = []
 
     async def fail_with_unremovable_settings(*argv, **kwargs):
@@ -332,9 +332,13 @@ async def test_late_run_keeps_failed_process_exit_responsibility(tmp_path, monke
         starting.cancel()
         await asyncio.gather(starting, return_exceptions=True)
         release_handle.set()
-        with pytest.raises(TimeoutError):
-            await asyncio.wait_for(run.stop(), 2)
+        # The withheld signal leaves both pipes open after the group check
+        # fails. Let the independent two-second drain finish as well.
+        async with asyncio.timeout(4):
+            with pytest.raises(TimeoutError):
+                await run.stop()
         assert run.retirement_state == "failed"
+        assert "pipe_drain" in [phase["phase"] for phase in run.retirement_phases]
         assert process.returncode is None
         assert group_has_live_members_after_kill(process.pid)
         with pytest.raises(TimeoutError):
@@ -413,3 +417,170 @@ async def test_late_handle_retires_descendant_pipes_after_the_leader_has_exited(
         await asyncio.gather(starting, return_exceptions=True)
         if kind == "run":
             await asyncio.gather(run.stop(), return_exceptions=True)
+
+
+async def test_busy_executor_cannot_hold_run_readers_and_settings(tmp_path, monkeypatch, short_process_shutdown):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    ready = tmp_path / "private-path"
+    script = ("import pathlib,signal,sys,time\n"
+              "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+              f"pathlib.Path({str(ready)!r}).write_text(sys.argv[1])\n"
+              "time.sleep(60)")
+    settings = PrivateSettings({3: {"test": True}})
+
+    def render(ctx):
+        return [sys.executable, "-c", script, "settings"], {"private_settings": settings}
+
+    run = Harness(process_profile(get_harness("claude-code").profile, build_turn_argv=render)).create_run()
+    await run.start("test", str(tmp_path))
+    pgid = run.process_group_id
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    submit = loop.run_in_executor
+    try:
+        async with asyncio.timeout(2):
+            while not ready.exists() or not ready.read_text():
+                await asyncio.sleep(.01)
+        private = Path(ready.read_text())
+        assert private.exists()
+        with ThreadPoolExecutor(max_workers=1) as pool, monkeypatch.context() as busy:
+            pool.submit(release.wait, 5)
+            busy.setattr(loop, "run_in_executor", lambda executor, fn, *args: submit(executor or pool, fn, *args))
+            try:
+                # SIGKILL must still happen. A queued group proof cannot
+                # establish retirement, but it must leave cleanup runnable.
+                async with asyncio.timeout(2):
+                    with pytest.raises(TimeoutError):
+                        await run.stop()
+                assert run.retirement_state == "failed"
+                assert not group_has_live_members_after_kill(pgid)
+                phases = {phase["phase"] for phase in run.retirement_phases}
+                assert {"reader_exit", "pipe_drain"} <= phases
+                assert not private.parent.exists()
+            finally:
+                release.set()
+    finally:
+        if group_exists(pgid):
+            os.killpg(pgid, signal.SIGKILL)
+        await asyncio.gather(run.stop(), return_exceptions=True)
+
+
+@pytest.mark.parametrize("kind", ["oneshot", "run"])
+@pytest.mark.parametrize("denied", [True, False])
+async def test_retirement_cleans_files_and_pipes_even_when_signal_denied(tmp_path, monkeypatch, kind, denied):
+    original_spawn, original_kill = asyncio.create_subprocess_exec, os.killpg
+    spawned = asyncio.get_running_loop().create_future()
+    release = asyncio.Event()
+    settings = PrivateSettings({3: {"test": True}})
+
+    async def deliver_late(*argv, **kwargs):
+        process = await original_spawn(*argv, **kwargs)
+        spawned.set_result((process, Path(argv[3])))
+        await release.wait()
+        return process
+
+    def render(ctx):
+        return [sys.executable, "-c", "print('buffered')", "settings"], {"private_settings": settings}
+
+    attempts = []
+
+    def signal_group(pid, sig):
+        if pid == process.pid:
+            attempts.append(sig)
+        if denied and sig and pid == process.pid:
+            raise PermissionError("signal denied")
+        return original_kill(pid, sig)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", deliver_late)
+    base = get_harness("claude-code").profile
+    harness = Harness(process_profile(base, build_turn_argv=render, oneshot=oneshot_with_builder(base, render)))
+    run = harness.create_run()
+    caller = asyncio.create_task(harness.run_oneshot(OneShotContext(prompt="test")) if kind == "oneshot"
+                                 else run.start("test", str(tmp_path)))
+    process, path = await asyncio.wait_for(spawned, 2)
+    try:
+        await asyncio.wait_for(process.wait(), 2)
+        assert path.exists() and not process.stdout.at_eof()
+        monkeypatch.setattr(os, "killpg", signal_group)
+        caller.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        stop = run.stop() if kind == "run" else harness.shutdown()
+        if denied:
+            with pytest.raises(PermissionError, match="signal denied"):
+                await stop
+            assert 0 in attempts[attempts.index(signal.SIGKILL) + 1:]
+            assert run.retirement_state == "failed" if kind == "run" else harness.drain_blockers()
+        else:
+            await stop
+        assert process.stdout.at_eof() and process.stderr.at_eof()
+        assert not path.parent.exists()
+    finally:
+        release.set()
+        await asyncio.gather(caller, return_exceptions=True)
+        if path.parent.exists():
+            settings.close()
+
+
+async def test_live_denied_group_keeps_signal_error_after_pipe_deadline(tmp_path, monkeypatch):
+    from server import process_groups
+
+    settings = PrivateSettings({3: {"test": True}})
+    ready = tmp_path / "started"
+    script = ("import os,sys,time,pathlib\n"
+              f"pathlib.Path({str(ready)!r}).write_text(f'{{os.getpid()}} {{sys.argv[1]}}')\n"
+              "time.sleep(60)")
+
+    def render(ctx):
+        return [sys.executable, "-c", script, "settings"], {"private_settings": settings}
+
+    def denied(pid, sig):
+        if sig and pid == group:
+            raise PermissionError("group still running")
+        return killpg(pid, sig)
+
+    base = get_harness("claude-code").profile
+    harness = Harness(process_profile(base, oneshot=oneshot_with_builder(base, render)))
+    caller = asyncio.create_task(harness.run_oneshot(OneShotContext(prompt="test")))
+    killpg = os.killpg
+    monkeypatch.setattr(process_groups, "PIPE_DRAIN_TIMEOUT", .05)
+    async with asyncio.timeout(2):
+        while not ready.exists() or not ready.read_text():
+            await asyncio.sleep(.01)
+    pid, private = ready.read_text().split(" ", 1)
+    group = int(pid)
+    try:
+        monkeypatch.setattr(os, "killpg", denied)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(caller, 1)
+        with pytest.raises(PermissionError, match="group still running"):
+            await harness.shutdown(timeout=.5)
+        assert group_exists(group) and harness.drain_blockers()
+        assert not Path(private).parent.exists()
+    finally:
+        killpg(group, signal.SIGKILL)
+        await wait_group_exit(group, timeout=2, after_kill=True)
+        settings.close()
+
+
+async def test_failed_wait_receipt_still_drains_buffered_pipes():
+    from server.process_groups import drain_process_pipes
+
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", "import sys;print(1);print(2,file=sys.stderr)",
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True,
+    )
+    await proc.wait()
+
+    async def lost_receipt():
+        raise OSError("wait receipt unavailable")
+
+    proc.wait = lost_receipt
+    with pytest.raises(OSError, match="wait receipt unavailable"):
+        await drain_process_pipes(proc)
+    assert proc.stdout.at_eof() and proc.stderr.at_eof()

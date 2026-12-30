@@ -125,17 +125,17 @@ async def test_child_steps_follow_bound_items_not_labels_or_current_thread(nativ
     inject(tmp_path, creation, activity, commentary("unknown", "unbound"), child_start(),
            delta("answer"), item("child", "child-turn", "answer", "Final answer"))
     await until(lambda: any(event.get("content") == "Final answer" for event in events))
-    path_only, = (await get_session(manager, session.id, view="browser", _="")).subagents
+    path_only, = (await get_session(manager, session.id, view="browser")).subagents
     assert (path_only.agent_path, path_only.name, path_only.description, path_only.steps) == ("/root/helper", "", "", [])
     inject(tmp_path, role)
     await until(lambda: any(event.get("name") == "reviewer" for event in events))
-    first, = (await get_session(manager, session.id, view="browser", _="")).subagents
+    first, = (await get_session(manager, session.id, view="browser")).subagents
     assert (first.name, first.agent_path, first.prompt, first.steps) == ("reviewer", "/root/helper", "Audit docs", [])
 
     opened = {**commentary("progress", text=""), "method": "item/started"}
     inject(tmp_path, opened, delta("progress"), delta("progress"), child_start(turn="next"))
     await until(lambda: any(event.get("native_turn_id") == "next" for event in events))
-    cards = {run.native_turn_id: run for run in (await get_session(manager, session.id, view="browser", _="")).subagents}
+    cards = {run.native_turn_id: run for run in (await get_session(manager, session.id, view="browser")).subagents}
     assert cards["child-turn"].steps == ["Commentary"]
     assert not cards["next"].steps and not cards["next"].prompt
     assert (cards["next"].name, cards["next"].agent_path) == ("reviewer", "/root/helper")
@@ -156,6 +156,41 @@ async def test_child_steps_follow_bound_items_not_labels_or_current_thread(nativ
     assert {row["native_turn_id"]: row["steps"] for row in rows if row["native_turn_id"]} == {
         "child-turn": ["Commentary", "Commentary"], "next": ["Commentary", "Command"],
     }
+
+
+@pytest.mark.parametrize("extension", ["deep", "phase"])
+async def test_child_thinking_preview_cannot_interrupt_the_root_answer(native_runtime, tmp_path, extension, caplog):
+    manager, database, session, mode, starts, events = native_runtime
+    mode[0] = "control_output"
+    receipt = await manager.start_message(session.id, "Keep the original answer", source="human")
+    await until(lambda: session._run.backend is not None and session._run.backend.active_turn is not None)
+    reasoning = {"id": "reason", "type": "reasoning", "content": ["Saved child thought"]}
+    if extension == "deep":
+        extra = "leaf"
+        for _ in range(350):
+            extra = [extra]
+        reasoning["extension"] = extra
+    else:
+        reasoning["phase"] = "\ud800"
+    inject(tmp_path, child_start(), {"method": "item/completed", "params": {
+        "threadId": "child", "turnId": "child-turn", "item": reasoning}}, child_end(),
+        item(ROOT, "turn-1", "final", "Root survives"), terminal())
+    completion = await asyncio.wait_for(receipt.wait(), 5)
+    await wait_dispatch_idle(manager, session.id)
+    assert len(starts) == 1
+    assert completion.recording_state == "committed" and completion.notification_state == "delivered"
+    thought, = [row for row in await database.load_messages(session.id) if row["type"] == "thinking"]
+    assert thought["content"] == "Saved child thought"
+    assert not any(event.get("seq") == thought["seq"] for event in events)
+    assert f"Skipped child thinking position session={session.id} seq={thought['seq']}" in caplog.text
+    assert "Saved child thought" not in caplog.text
+    result = await database.read_session_result(session.id, receipt.request_id)
+    assert result.outcome.status == "success" and result.outcome.recording_integrity == "complete"
+    assert result.fragments == ("Root survives",)
+    answer, = [event_view(event) for event in events if event["type"] == "assistant_text"]
+    end, = [event_view(event) for event in events if event["type"] == "result" and event.get("terminal")]
+    assert answer["content"] == "Root survives" and end["request_id"] == receipt.request_id
+    assert thought["seq"] < answer["seq"] < end["seq"]
 
 
 async def test_root_and_child_same_item_survive_storage_and_ws(native_runtime, tmp_path):
@@ -310,7 +345,7 @@ async def test_multiple_receivers_rounds_stale_wait_and_duplicate_notifications(
     # Replay the actual live and HTTP representations of the same native
     # settlement in ChatView. Its work association survives both views.
     wire = event_view(next(event for event in events if event.get("seq") == spawned["seq"]))
-    snapshot = await get_session(manager, session.id, view="browser", _="")
+    snapshot = await get_session(manager, session.id, view="browser")
     saved = next(row for row in snapshot.messages if row.seq == spawned["seq"])
     assert "tool" not in wire and saved.tool_name == "spawnAgent"
     assert wire["runtime_metadata"]["tool_call_id"] == saved.runtime_metadata.tool_call_id == call
@@ -400,7 +435,7 @@ async def test_wait_evidence_requires_the_original_child_turn(native_runtime, tm
     detail = await database.read_native_details(session.id, session.user_id, anchor)
     assert (detail.child.status, detail.child.tool_call_id) == ("completed", call)
     assert [message.content for message in detail.messages] == ["Child answer"]
-    saved = await get_session(manager, session.id, view="browser", _="")
+    saved = await get_session(manager, session.id, view="browser")
     assert {row.tool_input["card_id"]: row.tool_input["status"] for row in saved.messages
             if row.type == "native_subagent"} == {key: card["status"] for key, card in latest.items()}
 
@@ -415,7 +450,7 @@ async def test_user_stop_preserves_earlier_wait_interruption_with_an_unanswered_
         (event.get("runtime_metadata") or {}).get("native", {}).get("item_id") == "first" for event in events))
     await manager.interrupt(session.id)
     await wait_dispatch_idle(manager, session.id)
-    saved = await get_session(manager, session.id, view="browser", _="")
+    saved = await get_session(manager, session.id, view="browser")
     cards = [row for row in saved.messages if row.type == "native_subagent"]
     assert [row.tool_input["status"] for row in cards] == ["running", "interrupted"]
     detail = await database.read_native_details(session.id, session.user_id, cards[0].seq)
@@ -460,7 +495,7 @@ async def test_direct_child_completion_supersedes_wait_interruption_in_snapshot_
            collaboration("wait", "wait", "completed", "child", states={"child": {"status": "interrupted"}}),
            child_end(), collaboration("spawn", "spawnAgent", "completed", "child"), terminal())
     await wait_dispatch_idle(manager, session.id)
-    saved = await get_session(manager, session.id, view="browser", _="")
+    saved = await get_session(manager, session.id, view="browser")
     cards = [row for row in saved.messages if row.type == "native_subagent"]
     assert [row.tool_input["status"] for row in cards] == ["running", "interrupted", "completed", "completed"]
     detail = await database.read_native_details(session.id, session.user_id, cards[0].seq)
@@ -735,7 +770,7 @@ async def test_long_creation_keeps_bounded_action_and_task_in_http_and_ws(native
         frame["params"]["item"]["prompt"] = prompt
     inject(tmp_path, *frames, child_start(), child_end(), item(ROOT, "turn-1", "reply", "Done"), terminal())
     await wait_dispatch_idle(manager, session.id)
-    snapshot = await get_session(manager, session.id, view="browser", _="")
+    snapshot = await get_session(manager, session.id, view="browser")
     rows = [row for row in snapshot.messages if row.type in ("tool_use", "tool_result")]
     assert [row.type for row in rows] == ["tool_use", "tool_result"]
     for row in rows:

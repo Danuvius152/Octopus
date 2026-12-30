@@ -893,7 +893,9 @@ async def test_unreceipted_unfinished_work_blocks_another_actor(client, tmp_path
         jobs.recover_jobs()
     if job_status == "interrupted" or item_status == "unknown":
         unknown = jobs.get(retained["id"])
-        assert unknown["status"] == job_status and unknown["items"][0]["status"] == "unknown"
+        assert unknown["status"] == ("completed_with_attention" if job_status == "interrupted" else job_status)
+        assert unknown["items"][0]["status"] == "unknown"
+        assert jobs.next_queued() is None
         original = (vault / "Library/journal.md").read_bytes()
         with pytest.raises(WikiError, match="original unknown execution") as denied:
             jobs.retry(retained["id"])

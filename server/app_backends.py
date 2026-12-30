@@ -30,6 +30,7 @@ import anyio
 import httpx
 
 from .aio import await_owned_task, complete_cleanup, drain_cancelled
+from .app_backend_sockets import owns_socket
 from .app_writers import EXIT_MESSAGE, WriterHandle
 from .applications import (
     app_scope_token,
@@ -70,6 +71,8 @@ MAX_RUNNING = 4
 LOG_TAIL_LINES = 200
 LOG_FRAGMENT_CHARS = 4096
 _LOG_READ_BYTES = 4096
+LOG_FILE_BYTES = 4 * 1024 * 1024
+_LOG_BATCH_FRAGMENTS = 128
 # A crashed backend is retried, but not in a tight loop.
 RETRY_BACKOFF_S = 30.0
 _TERM_TIMEOUT_SECONDS = 5.0
@@ -80,7 +83,7 @@ _TASK_DRAIN_SECONDS = 5.0
 def _process_stop_timeout() -> float:
     # TERM and KILL each wait for both leader and group; readers get an EOF
     # window followed by a cancellation window. Outer owners must allow both.
-    return 2 * (_TERM_TIMEOUT_SECONDS + _KILL_TIMEOUT_SECONDS + _TASK_DRAIN_SECONDS)
+    return 2 * (_TERM_TIMEOUT_SECONDS + _KILL_TIMEOUT_SECONDS) + 3 * _TASK_DRAIN_SECONDS
 
 
 def _free_port() -> int:
@@ -89,8 +92,7 @@ def _free_port() -> int:
     There is an unavoidable gap between closing this socket and the child
     binding it. Binding in the parent and passing the fd would close that gap
     but would force every backend to accept an inherited descriptor — a much
-    worse contract for a shell script. A collision here is rare, and shows up
-    as a start failure with the child's own "address in use" in the log.
+    worse contract for a shell script. Verify the listener after launch.
     """
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -222,6 +224,14 @@ class BackendUse:
             self._start_finish()
 
     async def _check_dispatch(self, event: str, info: dict[str, Any]) -> None:
+        if event == "connection.connect_tcp.complete":
+            stream = info["return_value"]
+            try:
+                await self._verify_connection(stream)
+            except BaseException:
+                # HTTPcore has not adopted a stream when this hook raises.
+                self.add_cleanup(stream.aclose)
+                raise
         if event in {"connection.connect_tcp.started", "http11.send_request_headers.started"}:
             self.require_running()
         if event == "http11.send_request_headers.started":
@@ -230,6 +240,30 @@ class BackendUse:
             self.dispatched = True
         elif event in {"http11.send_request_body.complete", "http11.receive_response_headers.started"}:
             self._sending = None
+
+    async def _verify_connection(self, stream: Any) -> None:
+        self.require_running()
+        process = self.target.process
+        assert process is not None
+        client = stream.get_extra_info("client_addr")
+        server = stream.get_extra_info("server_addr")
+        if server == ("127.0.0.1", self.target.port) and client and client[0] == "127.0.0.1":
+            deadline = time.monotonic() + READY_TIMEOUT_S
+            while True:
+                owned = await asyncio.to_thread(owns_socket, process.pid, self.target.port, client_port=client[1])
+                self.require_running()
+                if owned:
+                    return
+                if owned is False:
+                    break
+                if time.monotonic() >= deadline:
+                    raise BackendCapacityError("Application backend has not accepted the connection")
+                await asyncio.sleep(.02)
+        # Retire just the original group. The current request must still
+        # release its use, so it cannot synchronously join full retirement.
+        reason = f"Could not verify application connection on port {self.target.port}"
+        self.supervisor._fail_running(self.state, reason, time.monotonic())
+        raise BackendCapacityError(reason)
 
     def proxy_transport(self) -> httpx.AsyncHTTPTransport:
         """Instance-scoped HTTP connection pool shared across visitors without cookies."""
@@ -353,6 +387,83 @@ class BackendUse:
             raise BackendExitUnconfirmed(f"Application {self.state.app_id} process exit unconfirmed") from error
 
 
+class _BackendLog:
+    """One ordered disk writer. Pipe readers never wait for filesystem I/O."""
+
+    def __init__(self, app_dir: str) -> None:
+        self.path = os.path.join(runtime_dir_for(app_dir), "logs", "backend.log")
+        self._pending: deque[tuple[str, bool]] = deque(maxlen=_LOG_BATCH_FRAGMENTS)
+        self._omitted = False
+        self.writer: asyncio.Task[None] | None = None
+        # Only the serial worker touches this handle, including on rotation.
+        self._file: TextIO | None = None
+
+    def offer(self, text: str, *, close: bool = False) -> None:
+        width = min(LOG_FRAGMENT_CHARS, LOG_FILE_BYTES // 4)
+        for start in range(0, max(1, len(text)), width):
+            if len(self._pending) == self._pending.maxlen:
+                self._omitted = True
+            end = start + width
+            self._pending.append((text[start:end], close and end >= len(text)))
+        if self.writer is None or self.writer.done():
+            self.writer = asyncio.create_task(self._flush(), name="app-backend-log")
+
+    async def _flush(self) -> None:
+        # At most one batch in flight plus one pending tail per backend.
+        while self._pending:
+            batch = list(self._pending)
+            self._pending.clear()
+            if self._omitted:
+                self._omitted = False
+                batch.insert(0, ("\n[earlier output omitted while disk was busy]\n", False))
+            await asyncio.to_thread(self._write, batch)
+
+    def _close(self) -> None:
+        if self._file is not None:
+            with contextlib.suppress(OSError):
+                self._file.close()
+            self._file = None
+
+    def _append(self, text: str) -> None:
+        if self._file is None:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            self._file = open(self.path, "a", encoding="utf-8")
+        size = self._file.tell()
+        if size + len(text.encode("utf-8")) > LOG_FILE_BYTES:
+            self._close()
+            if size > LOG_FILE_BYTES:
+                # An unbounded pre-rotation log cannot become a valid backup.
+                os.unlink(self.path)
+            else:
+                os.replace(self.path, self.path + ".1")
+            self._file = open(self.path, "a", encoding="utf-8")
+        self._file.write(text)
+        self._file.flush()
+
+    def _write(self, batch: list[tuple[str, bool]]) -> None:
+        for text, close in batch:
+            try:
+                if text:
+                    self._append(text)
+            except OSError:
+                # A later fragment can reopen after a transient disk failure.
+                self._close()
+            if close:
+                self._close()
+
+    async def join(self) -> None:
+        if self.writer is not None and (not self.writer.done() or self._file is not None):
+            self.offer("", close=True)
+        while self.writer is not None:
+            original = self.writer
+            done, _ = await asyncio.wait({original}, timeout=_TASK_DRAIN_SECONDS)
+            if not done or original.cancelled():
+                raise RuntimeError("Backend log writer retirement unconfirmed")
+            original.result()
+            if self.writer is original:
+                self.writer = None
+
+
 @dataclass
 class BackendState:
     """Live state for one application's backend."""
@@ -372,6 +483,7 @@ class BackendState:
     process: asyncio.subprocess.Process | None = field(default=None, repr=False)
     log: deque[str] = field(default_factory=lambda: deque(maxlen=LOG_TAIL_LINES), repr=False)
     _log_truncated: bool = field(default=False, repr=False)
+    _disk_log: _BackendLog = field(init=False, repr=False, compare=False)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     # Serialize this app's admission while its lifecycle lock is released
     # for another app's retirement. Stop/install never acquire this lock.
@@ -401,6 +513,9 @@ class BackendState:
     _proxy_transport: httpx.AsyncHTTPTransport | None = field(default=None, repr=False)
     _proxy_close: asyncio.Task[None] | None = field(default=None, repr=False)
     _pause_failed: bool = field(default=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._disk_log = _BackendLog(self.app_dir)
 
     def stable_at(self, observed: float) -> bool:
         return self.started_at is not None and observed - self.started_at >= RETRY_BACKOFF_S
@@ -446,6 +561,9 @@ class BackendSupervisor:
     def is_build_paused(self, app_id: str) -> bool:
         return app_id in self._build_paused
 
+    def owns_build_pause(self, app_id: str, token: object) -> bool:
+        return self._build_paused.get(app_id) is token and token is not None
+
     def require_running(self, app_id: str, target: BackendTarget) -> BackendState:
         """Readmit the original backend after a managed writer waits for its lock."""
         state = self.get(app_id)
@@ -474,13 +592,19 @@ class BackendSupervisor:
         st = self._backends.get(app_id)
         if st is not None:
             return st.public()
+        return self.describe_unstarted(app_id, app_dir)
+
+    @staticmethod
+    def describe_unstarted(app_id: str, app_dir: str) -> dict[str, Any]:
         absent = BackendState(app_id=app_id, app_dir=app_dir)
         absent.state = STOPPED if backend_script(app_dir, "start.sh") else ABSENT
         return absent.public()
 
     def _state_for(self, app_id: str, app_dir: str) -> BackendState:
         st = self._backends.get(app_id)
-        if st is not None and st.app_dir != app_dir and (id(st) in self._slots or st._retiring or st.lock.locked()):
+        if st is not None and st.app_dir != app_dir and (
+            id(st) in self._slots or st._retiring or st.lock.locked() or st._disk_log.writer is not None
+        ):
             raise BackendCapacityError("Original application backend has not retired")
         if st is None or st.app_dir != app_dir:
             st = BackendState(app_id=app_id, app_dir=app_dir)
@@ -490,9 +614,7 @@ class BackendSupervisor:
     # -------------------------------------------------------------- logging
 
     def _log(self, st: BackendState, line: str) -> None:
-        with contextlib.suppress(OSError):
-            with self._open_log(st) as disk_log:
-                disk_log.write(line + "\n")
+        st._disk_log.offer(line + "\n", close=not any(not reader.done() for reader in st._readers))
         for start in range(0, max(1, len(line)), LOG_FRAGMENT_CHARS):
             fragment = line[start:start + LOG_FRAGMENT_CHARS]
             if start + LOG_FRAGMENT_CHARS < len(line):
@@ -504,32 +626,15 @@ class BackendSupervisor:
             st._log_truncated = True
         st.log.append(fragment)
 
-    def _open_log(self, st: BackendState) -> TextIO:
-        path = os.path.join(runtime_dir_for(st.app_dir), "logs")
-        os.makedirs(path, exist_ok=True)
-        return open(os.path.join(path, "backend.log"), "a", encoding="utf-8")
-
     async def _pump(self, st: BackendState, stream: asyncio.StreamReader, tag: str) -> None:
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         pending = ""
-        disk_log: TextIO | None = None
         try:
             while True:
                 raw = await stream.read(_LOG_READ_BYTES)
                 text = decoder.decode(raw, final=not raw)
                 if text:
-                    try:
-                        if disk_log is None:
-                            disk_log = self._open_log(st)
-                        disk_log.write(text)
-                        disk_log.flush()
-                    except OSError:
-                        # Keep displaying output and allow the next chunk to
-                        # recover a disk log after a transient failure.
-                        if disk_log is not None:
-                            with contextlib.suppress(OSError):
-                                disk_log.close()
-                            disk_log = None
+                    st._disk_log.offer(text)
                 pending += text
                 while pending:
                     newline = pending.find("\n", 0, LOG_FRAGMENT_CHARS + 1)
@@ -552,9 +657,7 @@ class BackendSupervisor:
         except Exception:
             logger.debug("%s pump for %s failed", tag, st.app_id, exc_info=True)
         finally:
-            if disk_log is not None:
-                with contextlib.suppress(OSError):
-                    disk_log.close()
+            st._disk_log.offer("", close=True)
 
     # -------------------------------------------------------------- install
 
@@ -649,6 +752,7 @@ class BackendSupervisor:
             st.state = FAILED
             st.error = f"install.sh could not be run: {exc}"
             self._log(st, st.error)
+            await self._join_log(st)
             return False
 
         assert proc.stdout is not None  # spawned with stdout=PIPE
@@ -669,10 +773,12 @@ class BackendSupervisor:
             st.state = FAILED
             st.error = f"install.sh exited {code}"
             self._log(st, st.error)
+            await self._join_log(st)
             return False
         st.installed = True
         st.state = STOPPED
         self._log(st, "install.sh ok")
+        await self._join_log(st)
         return True
 
     # ---------------------------------------------------------------- start
@@ -840,6 +946,15 @@ class BackendSupervisor:
                 await self._stop_state(st)
                 return
             if await asyncio.to_thread(_port_accepts, port) and proc.returncode is None:
+                if not await asyncio.to_thread(owns_socket, proc.pid, port):
+                    st.state = FAILED
+                    st.error = f"Could not verify the application listener on port {port}"
+                    st.failed_at = time.monotonic()
+                    self._log(st, st.error)
+                    await self._stop_state(st)
+                    return
+                if proc.returncode is not None:
+                    continue
                 if (st._retiring or st._pause_failed or self._shutting_down
                         or st.app_id in self._blocked_apps
                         or st.app_id in self._build_paused):
@@ -895,11 +1010,14 @@ class BackendSupervisor:
         # its protocol. In that case retain the earlier direct observation.
         if st._leader_exit is not None and st._leader_exit.done():
             observed = min(observed, st._leader_exit.result())
+        self._fail_running(st, f"Application backend exited {proc.returncode} after readiness", observed)
+
+    def _fail_running(self, st: BackendState, reason: str, observed: float) -> None:
         repeated = st._crashed and not st.stable_at(observed)
         st.failed_at = time.monotonic() if repeated else None
         st._crashed = True
         st.state = FAILED
-        st.error = f"Application backend exited {proc.returncode} after readiness"
+        st.error = reason
         for use in st._uses:
             use.withdraw_send()
         self._log(st, st.error)
@@ -995,6 +1113,7 @@ class BackendSupervisor:
         if errors or st._uses:
             raise RuntimeError(f"Application {st.app_id} request cleanup unconfirmed") from (errors[0] if errors else None)
         await self._close_transport(st)
+        await self._join_log(st)
         self._release_process(st)
         if st._rebuild_dir is not None:
             st.installed = False
@@ -1010,6 +1129,8 @@ class BackendSupervisor:
     def close_application(self, app_id: str) -> None:
         """Seal install/start before joining their original state in stop()."""
         self._blocked_apps.add(app_id)
+        # The permanent seal supersedes even a handoff scanning for reopen.
+        self._build_paused.pop(app_id, None)
 
     async def pause_for_build(
         self, app_id: str, app_dir: str, *, timeout: float | None = None,
@@ -1046,7 +1167,8 @@ class BackendSupervisor:
                 diagnostic = f"Backend pause failed: {exc}"
             st.error = diagnostic
             st._pause_failed = True
-            self._log(st, diagnostic)
+            if app_id not in self._blocked_apps:
+                self._log(st, diagnostic)
             if self._build_paused.get(app_id) is token:
                 del self._build_paused[app_id]
             if isinstance(exc, BackendPauseError):
@@ -1063,11 +1185,9 @@ class BackendSupervisor:
         self, app_id: str, app_dir: str, *, token: object, invalidate_install: bool,
     ) -> None:
         """Release a build pause token and optionally invalidate install cache."""
-        if self._build_paused.get(app_id) is not token:
+        if not self.owns_build_pause(app_id, token):
             return
         del self._build_paused[app_id]
-        if app_id in self._blocked_apps:
-            return
         st = self._backends.get(app_id)
         if st is None or st.app_dir != app_dir:
             return
@@ -1075,11 +1195,10 @@ class BackendSupervisor:
             st.installed = False
             st.failed_at = None
             st._crashed = False
-            if st._pause_failed or st.state != FAILED:
-                st.error = None
             st._pause_failed = False
             if not st._retiring and st.process is None and not st._uses:
                 st.state = STOPPED if backend_script(app_dir, "start.sh") else ABSENT
+                st.error = None
             return
         if not st._retiring and st.process is None and not st._uses:
             has_script = backend_script(app_dir, "start.sh") is not None
@@ -1177,6 +1296,14 @@ class BackendSupervisor:
                 await drain_process_pipes(proc)
                 assert st._waiter is not None
                 await await_owned_task(st._waiter)
+        await self._join_log(st)
+
+    async def _join_log(self, st: BackendState) -> None:
+        try:
+            await st._disk_log.join()
+        except RuntimeError:
+            st._retiring = True
+            raise
 
     async def _close_transport(self, st: BackendState) -> None:
         transport = st._proxy_transport
@@ -1297,6 +1424,8 @@ class BackendSupervisor:
         states = self._owned_states()
         if any(st._proxy_close is not None for st in states):
             return ("backend proxy pool retirement unconfirmed",)
+        if any(st.process is None and st._disk_log.writer is not None and not st._disk_log.writer.done() for st in states):
+            return ("backend log write",)
         if any(st._uses or st._retiring or st._process_retirement is not None
                or st.lock.locked() or st._admission.locked() or st._spawn is not None
                or st._operation is not None for st in states):

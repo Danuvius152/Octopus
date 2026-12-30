@@ -8,6 +8,7 @@ import threading
 import pytest
 
 from server.config import settings
+from server.db.base import DatabaseBusy
 from server.harness import claude_code
 from server.harness import run as harness_run
 from server.harness.claude_code import ClaudeDriver
@@ -363,7 +364,8 @@ async def test_claude_replay_holds_active_children_only_after_installation(claud
     assert len(await inputs(tmp_path, 1)) == 1
 
 
-async def test_claude_replay_retirement_keeps_late_history_and_child_completion(claude_runtime, tmp_path, monkeypatch):
+@pytest.mark.parametrize("busy", [False, True])
+async def test_claude_replay_retirement_keeps_late_history_and_child_completion(claude_runtime, tmp_path, monkeypatch, busy):
     manager, db, parent, _, events = claude_runtime
     config = tmp_path / "claude-home"
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config))
@@ -386,6 +388,19 @@ async def test_claude_replay_retirement_keeps_late_history_and_child_completion(
         await asyncio.wait_for(retiring.wait(), 3)
         assert child.fork_needs_replay and original.is_alive()
         assert await db.get_committed_terminal(child.id, receipt.request_id) is None
+        read = db.session_input_history
+        confirmed_reads = 0
+
+        async def read_after_install(*args, **kwargs):
+            nonlocal confirmed_reads
+            result = await read(*args, **kwargs)
+            if result[0] == SID and not result[1]:
+                confirmed_reads += 1
+                if busy and confirmed_reads == 1:
+                    raise DatabaseBusy("first projection after installation")
+            return result
+
+        monkeypatch.setattr(db, "session_input_history", read_after_install)
         # Installation during shutdown consumes the original replay without
         # changing the already selected outcome or resending its input.
         directory = config / "projects" / re.sub(r"[^A-Za-z0-9]", "-", child.working_dir)
@@ -406,6 +421,7 @@ async def test_claude_replay_retirement_keeps_late_history_and_child_completion(
     assert not any(outcome.recovery.values()) and len(await inputs(tmp_path, 1)) == 1
     assert not any(event.get("task_id") == "helper" and event.get("status") == "interrupted" for event in events)
     assert not child.fork_needs_replay and await db.get_session_resume_id(child.id) == SID
+    assert confirmed_reads >= (2 if busy else 1)
     saved, = await db.load_sessions(session_id=child.id)
     assert saved["fork_needs_replay"] == 0
     assert original.retirement_state == "proven"
@@ -643,8 +659,11 @@ async def test_saved_replay_resumes_without_wrapping_again(native_runtime, tmp_p
     if full_copy:
         metadata = {**json.loads(child.fork_metadata), "full_copy": True, "duplicated_from": parent.id}
         child.fork_metadata = json.dumps(metadata)
-        child.fork_revert_record = '{"status":"applied"}'
-        await db.update_session_field(child.id, fork_metadata=child.fork_metadata, fork_revert_record=child.fork_revert_record)
+        await db.update_session_field(child.id, fork_metadata=child.fork_metadata)
+    else:
+        child.fork_revert_record = '{"status":"completed"}'
+        async with db.transaction() as tx:
+            await tx.execute("UPDATE sessions SET fork_revert_record=? WHERE id=?", (child.fork_revert_record, child.id))
     mode[0] = "replay_installed_failure" if failed else "replay_installed"
     await submit_client_message(manager, child.id, "First input", [], "first", wiki_mode=None)
     await wait_dispatch_idle(manager, child.id)
@@ -656,7 +675,8 @@ async def test_saved_replay_resumes_without_wrapping_again(native_runtime, tmp_p
     assert saved["claude_session_id"] == "exact-native-thread"
     assert (json.loads(saved["fork_metadata"]) if saved["fork_metadata"] else None) == (
         {"full_copy": True, "duplicated_from": parent.id} if full_copy else None)
-    assert saved["fork_revert_record"] == ('{"status":"applied"}' if full_copy else None)
+    assert saved["fork_revert_record"] == (None if full_copy else '{"status":"completed"}')
+    assert saved["rewind_binding"] is None and child.rewind_binding is None
     mode[0] = "normal"
     await submit_client_message(manager, child.id, "Next input", [], "next", wiki_mode=None)
     await wait_dispatch_idle(manager, child.id)

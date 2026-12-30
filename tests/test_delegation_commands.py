@@ -376,9 +376,9 @@ async def test_child_owner_decides_input_already_in_mailbox_when_parent_archives
                 raise ConnectionError("lost original child acknowledgement")
         return receipt
 
-    async def record_observation(rec, child, request_id):
+    async def record_observation(rec, child, request_id, digest, *, conflict):
         observed_requests.append((child.id, request_id))
-        return await observe_input(rec, child, request_id)
+        return await observe_input(rec, child, request_id, digest, conflict=conflict)
 
     monkeypatch.setattr(manager.db, "admit_client_submission", hold_child_input)
     monkeypatch.setattr(manager, "start_message", observe_receipt)

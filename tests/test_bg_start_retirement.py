@@ -248,13 +248,18 @@ async def test_bg_startup_keeps_original_responsibility_when_retirement_or_recor
             await release.wait()
 
         monkeypatch.setattr(database, "create_bg_task", held_creation)
+    owned = derive(capture(SimpleNamespace(id="session", user_id=None, agent_id=None), None, prompt="sleep"), "sleep")
+    caller = owned.return_binding.reference
+    exits = []
+    manager.on_work_retired("writer", lambda _: exits.append(manager.has_active_writers(set(), caller)))
     startup = asyncio.create_task(manager.start_task(
-        session_id="session", command="exec sleep 60", working_dir=str(tmp_path),
+        session_id="session", command="exec sleep 60", working_dir=str(tmp_path), owned_context=owned,
     ))
     try:
         await asyncio.wait_for(entered.wait(), 3)
         if phase == "prelaunch_recording":
             await database.close()
+        assert manager.has_active_writers(set(), caller) and not exits
         manager.begin_shutdown()
         await asyncio.gather(startup, return_exceptions=True)
         if phase == "recording":
@@ -268,6 +273,8 @@ async def test_bg_startup_keeps_original_responsibility_when_retirement_or_recor
         with pytest.raises(RuntimeError, match="shutdown incomplete"):
             await manager.shutdown()
         assert manager.drain_blockers()
+        assert manager.has_active_writers(set(), caller) == (phase == "process")
+        assert exits == ([] if phase == "process" else [False])
         with sqlite3.connect(tmp_path / "failure.db") as reader:
             persisted = reader.execute("SELECT status, completed_at FROM bg_tasks").fetchall()
         assert persisted == [("running", None)]

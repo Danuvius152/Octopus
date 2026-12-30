@@ -7,6 +7,7 @@ same URL + code shape and writes auth.json on the success path."""
 import asyncio
 import json
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -94,6 +95,56 @@ async def test_device_scrape_budget_requires_both_fields_and_confirms_process_ex
         assert manager.drain_blockers() == ()
     finally:
         await manager.shutdown()
+
+
+@pytest.mark.parametrize("ending", ["\n", ""])
+async def test_login_scrapes_buffered_device_code_after_leader_exit(monkeypatch, ending):
+    output = "https://auth.example/device TEST-CODE9" + ending
+    monkeypatch.setattr(codex_login, "build_codex_login_argv",
+                        lambda: [sys.executable, "-c", f"print({output!r}, end=''); exit(1)"])
+    spawn = asyncio.create_subprocess_exec
+
+    async def delayed(*args, **kwargs):
+        proc = await spawn(*args, **kwargs)
+        await proc.wait()
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed)
+    manager = codex_login.CodexLoginManager()
+    try:
+        session = await manager.start("Fast exit")
+        await asyncio.wait_for(asyncio.shield(session._task), 2)
+        assert session.state == codex_login.CodexLoginState.error
+        assert session.verification_url == "https://auth.example/device"
+        assert session.user_code == "TEST-CODE9"
+    finally:
+        await manager.shutdown()
+
+
+async def test_shutdown_retries_failed_watchdog_cleanup_once_permission_returns(monkeypatch):
+    monkeypatch.setattr(codex_login, "build_codex_login_argv",
+                        lambda: [sys.executable, "-c", "import time; time.sleep(30)"])
+    monkeypatch.setattr(codex_login, "_SCRAPE_TIMEOUT_SECONDS", .1)
+    manager = codex_login.CodexLoginManager()
+    session = await manager.start("Timeout")
+    original = os.killpg
+
+    def refuse(pid, sig):
+        if pid == session._proc.pid and sig:
+            raise PermissionError("watchdog denied")
+        return original(pid, sig)
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(os, "killpg", refuse)
+            await asyncio.wait_for(asyncio.gather(session._watchdog, return_exceptions=True), 4)
+        assert manager.drain_blockers()
+        assert "watchdog denied" in session.message
+    finally:
+        await manager.shutdown()
+    assert session._proc.returncode is not None
+    assert manager.get(session.id) is None and not manager.drain_blockers()
+    assert "watchdog denied" in session.message
 
 
 async def test_scrape_deadline_rechecks_complete_fields_instead_of_the_wakeup_event(monkeypatch, tmp_path):
@@ -204,7 +255,7 @@ async def test_shutdown_joins_login_and_watchdog_before_releasing_session(monkey
             await mgr.start("too late")
         await mgr.shutdown()
     finally:
-        codex_login._kill_process_group(session._proc)
+        codex_login.signal_process_group(session._proc, signal.SIGKILL)
         await asyncio.gather(session._task, session._watchdog, return_exceptions=True)
 
 
@@ -284,7 +335,7 @@ async def test_shutdown_owns_login_spawn_before_its_process_handle_arrives(monke
     finally:
         release_handle.set()
         for proc in processes:
-            codex_login._kill_process_group(proc)
+            codex_login.signal_process_group(proc, signal.SIGKILL)
         await asyncio.gather(login, *(task for task in [cleanup] if task is not None), return_exceptions=True)
 
 
@@ -831,14 +882,15 @@ async def test_committed_login_retains_target_and_success_until_failed_staging_c
     assert not manager.drain_blockers()
 
 
-async def test_successful_login_retires_descendants_before_releasing_its_target(client, tmp_path, monkeypatch):
+@pytest.mark.parametrize("inherit_stdout", [False, True])
+async def test_successful_login_retires_descendants_before_releasing_its_target(client, tmp_path, monkeypatch, inherit_stdout):
     from server.process_groups import group_has_live_members_after_kill
 
     script = tmp_path / "login_with_descendant.py"
     script.write_text(
         "import os, pathlib, subprocess, sys\n"
         "home=pathlib.Path(os.environ['CODEX_HOME'])\n"
-        "child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        f"child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'], stdout={None if inherit_stdout else subprocess.DEVNULL}, stderr=subprocess.DEVNULL)\n"
         "(home/'descendant').write_text(str(child.pid))\n"
         "(home/'auth.json').write_text('{\"tokens\":{\"access_token\":\"valid\"}}')\n"
         "print('https://auth.example/device TEST-CODE9',flush=True)\n"
@@ -855,7 +907,7 @@ async def test_successful_login_retires_descendants_before_releasing_its_target(
 
 @pytest.mark.parametrize("failure,reauthorize", [
     ("commit-before", False), ("commit-after", False), ("commit-before", True),
-    ("commit-after", True), ("file-ownership", True), ("ownership-check", True),
+    ("commit-after", True), ("file-ownership", True), ("ownership-check", True), ("publication-stat", True),
 ])
 def test_uncertain_publication_uses_storage_fail_stop_without_guessing_or_overwriting_external_auth(tmp_path, failure, reauthorize):
     probe = Path(__file__).parent / "_fixtures" / "codex_publication_probe.py"
@@ -1324,3 +1376,33 @@ async def test_stdout_drained_to_eof_before_wait_even_after_scrape(owned_manager
     await asyncio.wait_for(asyncio.shield(session._task), 5)
     assert session.state == codex_login.CodexLoginState.success
     assert stdout_eof_at_wait and stdout_eof_at_wait[0] is True
+
+
+async def test_cancel_refused_signal_retains_login_target_and_removes_staging(monkeypatch):
+    monkeypatch.setenv("CODEX_FAKE_LOGIN_MODE", "hang")
+    manager = codex_login.CodexLoginManager()
+    session = await manager.start("Denied")
+    await asyncio.wait_for(session._scraped.wait(), 2)
+    original = os.killpg
+    attempts = []
+
+    def refuse(pid, sig):
+        if pid == session._proc.pid:
+            attempts.append(sig)
+        if pid == session._proc.pid and sig:
+            raise PermissionError("login group denied")
+        return original(pid, sig)
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(os, "killpg", refuse)
+            with pytest.raises(PermissionError, match="login group denied"):
+                await asyncio.wait_for(manager.cancel(session.id), 3)
+        assert 0 in attempts[1:]
+        assert session._proc.returncode is None and manager.drain_blockers()
+        assert not Path(session._login_home).exists()
+        with pytest.raises(codex_login.CodexLoginConflict):
+            await manager.start("Retry", reauth_credential_id=session.credential_id)
+    finally:
+        await manager.shutdown()
+    assert session._proc.returncode is not None and not manager.drain_blockers()

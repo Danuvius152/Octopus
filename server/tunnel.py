@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import shutil
+
+from .process_groups import child_environment
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +64,7 @@ class CloudflareTunnel:
                 "tunnel",
                 "--url",
                 f"http://localhost:{self._port}",
+                env=dict(child_environment(os.environ)),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )

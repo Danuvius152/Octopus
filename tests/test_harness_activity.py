@@ -327,3 +327,19 @@ async def test_oversize_unrelated_native_body_remains_safely_skipped(tmp_path, c
     assert [event.raw["response_id"] for event in events] == ["fresh"]
     assert caplog.text == ""
     await observer.close()
+
+
+async def test_oversized_rollout_identity_stops_polling_without_trusting_later_lines(tmp_path, caplog):
+    thread = "018f0000-1111-4222-8333-444444444444"
+    root = tmp_path / "sessions"
+    root.mkdir()
+    path = root / f"rollout-identity-{thread}.jsonl"
+    path.write_text("x" * (256 * 1024 + 1) + "\n" + _child_rollout(thread))
+    observer = CodexActivityObserver({"CODEX_HOME": str(tmp_path)}, native_thread_id=thread, rollout_path=str(path))
+    try:
+        await observer.poll_once()
+        assert observer.metrics_status == "rollout_header_limit"
+        await observer.poll_once()
+        assert caplog.text.count("rollout_header_limit") == 1
+    finally:
+        await observer.close()

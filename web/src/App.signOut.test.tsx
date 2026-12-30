@@ -5,6 +5,7 @@ import App from "./App";
 import { mockChatViewport } from "./components/chatViewport.test-support";
 import { useSessionStore } from "./stores/sessionStore";
 import { deferred } from "./test-support/deferred";
+import * as browserLogin from "./lib/browserLoginWrite";
 
 vi.mock("./hooks/useWebSocket", () => ({ useWebSocket: () => ({}) }));
 
@@ -36,6 +37,42 @@ async function beginSignOut() {
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
   fireEvent.click(signOut);
 }
+
+it.each(["getItem", "setItem", "transaction"] as const)("explains %s failure after revocation and keeps shared credentials", async fault => {
+  let revoked = false;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const { pathname } = new URL(String(input), location.origin);
+    if (pathname === "/api/auth/state") return Response.json({ accounts_exist: true });
+    if (pathname === "/api/auth/identity") return revoked ? new Response(null, { status: 401 })
+      : Response.json({ user_id: "old-user", label: "Original account", is_admin: false });
+    return Response.json([]);
+  }));
+  render(<App />);
+  await screen.findByText("Original account");
+  revoked = true;
+  const deny = () => { throw new Error("denied"); };
+  const blocked = fault === "transaction"
+    ? vi.spyOn(browserLogin, "withBrowserLoginWrite").mockImplementation(deny)
+    : vi.spyOn(Storage.prototype, fault).mockImplementation(deny);
+  try {
+    fireEvent.focus(window);
+    expect(await screen.findByLabelText("Username")).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent("Enable site storage");
+    if (fault !== "getItem") expect(screen.getByRole("alert")).toHaveTextContent("Could not clear the expired sign-in");
+    expect(screen.queryByText("Original account")).toBeNull();
+    expect(navigate).not.toHaveBeenCalled();
+  } finally {
+    blocked.mockRestore();
+  }
+  expect(localStorage.getItem("octopus_token")).toBe("old-token");
+  expect(jsdom.cookieJar.getCookieStringSync(`${location.origin}/apps/example/`)).toBe("octopus_app_token=old-token");
+  revoked = false;
+  await act(async () => { useSessionStore.getState().setToken("new-token"); });
+  expect(await screen.findByText("Original account")).toBeVisible();
+  await act(async () => { useSessionStore.getState().setToken(""); });
+  expect(await screen.findByLabelText("Username")).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
 
 it("keeps the shared login when its storage event arrives after the old sign out", async () => {
   const logout = deferred<Response>();
@@ -187,6 +224,7 @@ it.each(["success", "network error", "server error", "timeout"] as const)("signs
   }
 
   expect(screen.getByLabelText("Username")).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
   expect(localStorage.getItem("octopus_token")).toBe("");
   expect(jsdom.cookieJar.getCookieStringSync(`${window.location.origin}/apps/example/`)).toBe("");
   if (result === "timeout") await completeLogout(logout, "success");

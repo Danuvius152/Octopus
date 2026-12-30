@@ -47,7 +47,7 @@ from .aio import await_owned_task, complete_cleanup, drain_cancelled
 from .app_writers import WriterHandle, writer_directory
 from .database import Database
 from .diagnostics import exception_diagnostic, safe_diagnostic
-from .knowledge import OwnedTaskContext, RequestRef, capture, derive, encode
+from .knowledge import OwnedTaskContext, RequestRef, capture_entry, derive, encode
 from .mcp_identity import McpScope, require_live_scope, work_is_open
 from .process_groups import child_environment, drain_process_pipes
 from .process_groups import group_exists as _group_exists
@@ -57,6 +57,7 @@ from .process_groups import (
 from .service_health import ServiceUnavailable
 from .sessions.configuration import SessionConfigurationError
 from .sessions.publication import WorkPublication, WorkPublications
+from .sessions.return_retry import ReturnRetry, record_return
 from .sessions.runtime_types import AdmissionIntegrityError
 from .sessions.submission import (
     ReturnAdmission,
@@ -155,6 +156,7 @@ class BgTaskRecord:
     delivery_error: str | None = None
     _return_attempt_id: str | None = None
     _caller: RequestRef | None = None
+    _return_retry: ReturnRetry = field(default_factory=ReturnRetry, repr=False, compare=False)
 
 
 def _now_iso() -> str:
@@ -222,7 +224,8 @@ class _RunningTask:
         self.publication = publication
         self.stop_reason: str | None = None
         self.termination: asyncio.Task[None] | None = None
-        self.retired = False
+        self.group_retired = False
+        self.writer_retired = False
         self.handle: WriterHandle | None = None
         self.recorded = False
         self.notified = False
@@ -253,6 +256,12 @@ class _StartingTask:
     # The caller can continue unrelated work after start_task returns/raises.
     # Retirement joins only registration or compensation handoff, not its life.
     handoff: asyncio.Future[None] = field(default_factory=lambda: asyncio.get_running_loop().create_future())
+
+    @property
+    def writer_retired(self) -> bool:
+        if self.running is not None:
+            return self.running.writer_retired
+        return self.terminal_fields is not None  # Compensation confirmed no launch.
 
     def cancel_preflight_wait(self) -> None:
         # Cancellation is safe only before the launch coroutine enters OS creation.
@@ -302,11 +311,21 @@ class BgTaskManager:
             except Exception:
                 logger.exception("bg_task work retired listener failed for work_id=%s", work_id)
 
-    def has_active_work(self, work_ids: set[str], caller: RequestRef) -> bool:
+    def has_active_writers(self, work_ids: set[str], caller: RequestRef) -> bool:
+        # Both registries retain recording and delivery long after writes end.
         return (
-            any(item.work_id in work_ids or item.caller == caller for item in self._starting.values())
-            or any(rt.record.work_id in work_ids or rt.record._caller == caller for rt in self._running.values())
+            any(not item.writer_retired and (item.work_id in work_ids or item.caller == caller)
+                for item in self._starting.values())
+            or any(not rt.writer_retired and (rt.record.work_id in work_ids or rt.record._caller == caller)
+                   for rt in self._running.values())
         )
+
+    def _confirm_writer_exit(self, rt: _RunningTask) -> None:
+        # Group disappearance and the original leader's wait can arrive in
+        # either order. Retrying a failed terminal write must not notify twice.
+        if rt.group_retired and rt.proc.returncode is not None and not rt.writer_retired:
+            rt.writer_retired = True
+            self._notify_work_retired(rt.record.work_id)
 
     def require_delegated_account_tasks_finished(self, session_ids: set[str]) -> None:
         """App deletion owns the delegated round, but not a later human launch.
@@ -361,6 +380,8 @@ class BgTaskManager:
     def begin_shutdown(self) -> None:
         """Seal admission and cancel startup waiters while retaining owners."""
         self._shutting_down = True
+        for rt in self._running.values():
+            rt.record._return_retry.stop("Automatic return stopped during shutdown")
         current = asyncio.current_task()
         for item in self._starting.values():
             item.request_stop("server_shutdown")
@@ -459,7 +480,7 @@ class BgTaskManager:
             binding = await self._db.get_session_binding(session_id)
             if binding is None:
                 raise BgTaskError("Background task session no longer exists")
-            parent = capture(SimpleNamespace(
+            parent = await capture_entry(SimpleNamespace(
                 id=session_id, user_id=binding["user_id"], agent_id=binding["agent_id"],
                 _next_message_seq=await self._db.next_message_sequence(session_id),
             ), None, prompt=command)
@@ -568,12 +589,17 @@ class BgTaskManager:
                 await self._terminate_proc(running, reason=reservation.stop_reason or "startup_failed")
                 if running.termination is not None:
                     await await_owned_task(running.termination)
-                if not running.retired:
+                if not running.group_retired:
                     raise BgTaskError(f"aborted bg startup {task_id} group exit unconfirmed")
                 async with asyncio.timeout(_STARTUP_DRAIN_SECONDS):
                     await drain_process_pipes(abandoned)
+                self._confirm_writer_exit(running)
+                if not running.writer_retired:
+                    raise BgTaskError(f"aborted bg startup {task_id} leader exit unconfirmed")
             status, reason = startup_outcome()
             reservation.terminal_fields = dict(status=status, completed_at=_now_iso(), stop_reason=reason, stderr=diagnostic)
+            if abandoned is None:
+                self._notify_work_retired(work_id)
             await self._record_aborted_start(reservation)
 
         def compensate_start(spawn: asyncio.Task[asyncio.subprocess.Process | None] | None) -> asyncio.Task[None]:
@@ -646,7 +672,7 @@ class BgTaskManager:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=working_dir,
-                env=child_environment(os.environ),
+                env=dict(child_environment(os.environ, backend="background")),
                 start_new_session=True,  # isolate process group so we can SIGTERM cleanly
             )
 
@@ -723,6 +749,9 @@ class BgTaskManager:
     def close_session(self, session_id: str) -> None:
         """Seal startup before a session loses its resource relationship."""
         self._closed_sessions.add(session_id)
+        for rt in self._running.values():
+            if rt.record.session_id == session_id:
+                rt.record._return_retry.stop("The original session is closing")
 
     def reopen_session(self, session_id: str) -> None:
         self._closed_sessions.discard(session_id)
@@ -947,14 +976,17 @@ class BgTaskManager:
             raise
 
         finally:
-            # Stop the idle watchdog regardless of how we got here.
-            # If proc already exited it's a no-op; if we're cleaning up
-            # after the watchdog itself triggered, this cancels the
-            # already-returned task (no-op).
-            await drain_cancelled(idle_task, f"bg task {rt.record.id} idle watchdog")
-            await drain_cancelled(completion, f"bg task {rt.record.id} completion")
-            for reader_task in readers:
-                await drain_cancelled(reader_task, f"bg task {rt.record.id} reader")
+            # A second cancellation must not skip a reader or lose the
+            # command's terminal outcome before settlement has taken over.
+            cancellation = None
+            for task, label in (
+                (idle_task, "idle watchdog"), (completion, "completion"),
+                *((reader_task, "reader") for reader_task in readers),
+            ):
+                try:
+                    await drain_cancelled(task, f"bg task {rt.record.id} {label}")
+                except asyncio.CancelledError as error:
+                    cancellation = cancellation or error
 
             # No command outcome is selected until the captured leader exits.
             # Shutdown can time out while retaining this original waiter.
@@ -1013,6 +1045,8 @@ class BgTaskManager:
             rt.record.completed_at = completed_at
             rt.record.stop_reason = rt.stop_reason
             await self._settle_task(rt)
+            if cancellation is not None:
+                raise cancellation
 
     def _resume_settlement(self, rt: _RunningTask) -> None:
         """Retry failed retirement/recording/delivery, using the original result."""
@@ -1034,11 +1068,11 @@ class BgTaskManager:
         await self._terminate_proc(rt, reason=None)
         if rt.termination is not None:
             await asyncio.shield(rt.termination)
-        if not rt.retired or rt.proc.returncode is None:
+        self._confirm_writer_exit(rt)
+        if not rt.writer_retired:
             raise BgTaskError(f"Background task {rt.record.id} retirement unconfirmed")
         await self._publish_terminal(rt)
         self._running.pop(rt.record.id, None)
-        self._notify_work_retired(rt.record.work_id)
 
     def _cleanup_done(self, task: asyncio.Task[None]) -> None:
         if not task.cancelled() and task.exception() is None:
@@ -1056,10 +1090,11 @@ class BgTaskManager:
     async def _record_aborted_start(self, item: _StartingTask) -> None:
         assert self._db is not None and item.terminal_fields is not None
         await self._db.update_bg_task(item.task_id, **item.terminal_fields)
-        if item.handle is not None:
+        # Only a returned process transferred its published handle to us.
+        # A rejected launch may have collided with another writer's file.
+        if item.running is not None and item.handle is not None:
             item.handle.retired()
         self._starting.pop(item.task_id)
-        self._notify_work_retired(item.work_id)
 
     def _resume_startup_recording(self, item: _StartingTask) -> None:
         cleanup = item.cleanup
@@ -1122,6 +1157,11 @@ class BgTaskManager:
         await self._publish_delivery(rt)
         if rt.record.delivery_disposition == "stopped":
             return
+        retry = rt.record._return_retry
+        if self._shutting_down:
+            retry.stop("Automatic return stopped during shutdown")
+        if rt.record.session_id in self._closed_sessions:
+            retry.stop("The original session is closing")
         while self._deliver_cb:
             observing = rt.record.delivery_disposition == "unknown"
             try:
@@ -1146,14 +1186,15 @@ class BgTaskManager:
                     # acceptance. Only its original receipt can clear unknown.
                     if observing:
                         return
-                    if result.reason in {"capacity", "busy"}:
-                        if self._shutting_down:
-                            raise result.cause or BgTaskError("Background return is still busy during shutdown")
-                        await asyncio.sleep(1)
-                        continue
-                    self._remember_delivery(rt, "stopped", result.cause or BgTaskError(
-                        f"Automatic return refused: {result.reason}; output retained in the task record",
-                    ))
+                    if result.retryable:
+                        reason = await retry.wait(result, rt.record.work_id)
+                        if reason is None:
+                            continue
+                        self._remember_delivery(rt, "stopped", BgTaskError(reason))
+                    else:
+                        self._remember_delivery(rt, "stopped", result.cause or BgTaskError(
+                            f"Automatic return refused: {result.reason}; output retained in the task record",
+                        ))
                 elif isinstance(result, ReturnUnconfirmed):
                     self._remember_delivery(rt, "unknown", result.cause)
                     await self._publish_delivery(rt)
@@ -1182,9 +1223,10 @@ class BgTaskManager:
         diagnostic = (rt.record.delivery_disposition, rt.record.delivery_error)
         if diagnostic == rt.delivery_saved:
             return
-        await self._db.update_bg_task(
+        update = self._db.update_bg_task
+        await record_return(lambda: update(
             rt.record.id, delivery_disposition=diagnostic[0], delivery_error=diagnostic[1],
-        )
+        ))
         rt.delivery_saved = diagnostic
         await self._broadcast(rt, {
             "type": "bg_delivery", "session_id": rt.record.session_id, "task_id": rt.record.id,
@@ -1198,7 +1240,7 @@ class BgTaskManager:
         sweeps up any children the model's shell command forked off
         (e.g. `bash -c "long_running &"`).
         """
-        if rt.retired:
+        if rt.group_retired:
             return False
         if rt.termination is not None:
             if not rt.termination.done():
@@ -1223,7 +1265,8 @@ class BgTaskManager:
             if rt.record.status == "running" and rt.stop_reason is None:
                 rt.stop_reason = reason
         except ProcessLookupError:
-            rt.retired = True
+            rt.group_retired = True
+            self._confirm_writer_exit(rt)
             if rt.record.status == "running" and reason in {"idle_timeout", "total_timeout"}:
                 rt.stop_reason = reason
             return False
@@ -1238,7 +1281,8 @@ class BgTaskManager:
             deadline = asyncio.get_running_loop().time() + _TERM_GRACE_SECONDS
             while True:
                 if not await asyncio.to_thread(_group_exists, pgid):
-                    rt.retired = True
+                    rt.group_retired = True
+                    self._confirm_writer_exit(rt)
                     return
                 remaining = deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:
@@ -1259,7 +1303,8 @@ class BgTaskManager:
             async with asyncio.timeout(1.0):
                 while await asyncio.to_thread(_group_has_live_members_after_kill, pgid):
                     await asyncio.sleep(0.01)
-            rt.retired = True
+            rt.group_retired = True
+            self._confirm_writer_exit(rt)
         cleanup = asyncio.create_task(_kill_later(), name=f"bg-kill-{rt.record.id}")
         rt.termination = cleanup
         self._cleanup_tasks.add(cleanup)

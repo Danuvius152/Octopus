@@ -111,6 +111,176 @@
     },
     "prefix": []
   },
+  "child_thinking": {
+    "event": {
+      "record_type": "thinking",
+      "role": "assistant",
+      "runtime_metadata": {
+        "attempt_id": "a",
+        "native": {
+          "root_thread_id": "root",
+          "root_turn_id": "turn",
+          "thread_id": "child",
+          "turn_id": "step"
+        },
+        "request_id": "r"
+      },
+      "seq": 1,
+      "session_id": "s",
+      "type": "hidden_record"
+    },
+    "native": {
+      "anchor_seq": 1,
+      "availability": "available",
+      "child": {
+        "card_id": null,
+        "description": "",
+        "display_truncated": false,
+        "duration_ms": null,
+        "name": "",
+        "native_thread_id": "child",
+        "native_turn_id": "step",
+        "parent_thread_id": null,
+        "prompt": "",
+        "runtime_metadata": {
+          "attempt_id": "a",
+          "native": {
+            "item_id": "reason",
+            "parent_thread_id": null,
+            "phase": null,
+            "root_thread_id": "root",
+            "root_turn_id": "turn",
+            "thread_id": "child",
+            "turn_id": "step"
+          },
+          "receipt": null,
+          "request_id": "r",
+          "tool_call_id": null
+        },
+        "status": "unknown",
+        "steps": [],
+        "stop_reason": null,
+        "summary": "",
+        "task_id": "child",
+        "tokens": null,
+        "tool_call_id": null,
+        "tool_use_id": null,
+        "tool_uses": null
+      },
+      "has_more": false,
+      "messages": [
+        {
+          "attachments": [],
+          "body_state": "preview",
+          "content": "private-summary\nprivate-body",
+          "cost": null,
+          "created_at": "2026-12-30T00:00:00Z",
+          "detail_ref": "/api/sessions/s/messages/1",
+          "identity_unavailable": false,
+          "is_error": null,
+          "role": "assistant",
+          "runtime_metadata": {
+            "attempt_id": "a",
+            "native": {
+              "item_id": "reason",
+              "parent_thread_id": null,
+              "phase": null,
+              "root_thread_id": "root",
+              "root_turn_id": "turn",
+              "thread_id": "child",
+              "turn_id": "step"
+            },
+            "receipt": null,
+            "request_id": "r",
+            "tool_call_id": null
+          },
+          "seq": 1,
+          "session_id": null,
+          "tool_input": {
+            "native_item": {
+              "id": "reason",
+              "summary": [
+                "private-summary"
+              ],
+              "type": "reasoning"
+            }
+          },
+          "tool_name": null,
+          "tool_use_id": null,
+          "type": "thinking"
+        }
+      ],
+      "next_after_seq": 1
+    }
+  },
+  "child_thinking_unavailable": {
+    "event": {
+      "detail_ref": "/api/sessions/s/messages/1",
+      "identity_unavailable": true,
+      "message": "Some event data could not fit this browser view. Read the saved message or refresh session state; unsaved live data is unavailable.",
+      "seq": 1,
+      "session_id": "s",
+      "type": "browser_unavailable"
+    },
+    "full": {
+      "attachments": [],
+      "content": "private-summary\nprivate-body",
+      "cost": null,
+      "created_at": "2026-12-30T00:00:00Z",
+      "is_error": null,
+      "role": "assistant",
+      "runtime_metadata": {
+        "attempt_id": "a",
+        "native": {
+          "item_id": "reason",
+          "parent_thread_id": null,
+          "phase": null,
+          "root_thread_id": "root",
+          "root_turn_id": "turn",
+          "thread_id": "child",
+          "turn_id": "step"
+        },
+        "receipt": null,
+        "request_id": "r",
+        "tool_call_id": null
+      },
+      "seq": 1,
+      "session_id": null,
+      "tool_input": {
+        "native_item": {
+          "content": [
+            "private-body"
+          ],
+          "id": "reason",
+          "summary": [
+            "private-summary"
+          ],
+          "type": "reasoning"
+        }
+      },
+      "tool_name": null,
+      "tool_use_id": null,
+      "type": "thinking"
+    },
+    "message": {
+      "attachments": [],
+      "body_state": "preview",
+      "content": "This message's identity exceeds browser capacity. Open the full saved message to inspect it.",
+      "cost": null,
+      "created_at": null,
+      "detail_ref": "/api/sessions/s/messages/1",
+      "identity_unavailable": true,
+      "is_error": null,
+      "role": "assistant",
+      "runtime_metadata": null,
+      "seq": 1,
+      "session_id": null,
+      "tool_input": null,
+      "tool_name": null,
+      "tool_use_id": null,
+      "type": "notice"
+    }
+  },
   "command_inline": {
     "event": {
       "body_state": "inline",

@@ -103,7 +103,7 @@ type FlowState =
   | { kind: "claude_starting" }
   | { kind: "claude_awaiting_code"; loginId: string; deviceUrl: string }
   | { kind: "claude_operation"; loginId: string; request: OAuthRequest | null; phase: "submitting" | "cancelling" | "error"; message?: string }
-  | { kind: "claude_result"; message: string }
+  | { kind: "claude_result"; message: string; request?: OAuthRequest | null }
   | { kind: "sign_in_result"; backend: "codex" | "claude-code"; credentialId: string | null; phase: "syncing" | "failed" | "missing"; alreadyCompleted?: boolean }
   | { kind: "codex_label" }
   | { kind: "codex_starting" }
@@ -337,9 +337,15 @@ export function HarnessPage({
       }
       if (!response.ok) throw new Error(response.message);
       const result = response.data;
-      if (result.status !== "cancelled" && result.status !== "already_completed") throw new Error("Login cancellation was not confirmed.");
       if (result.status === "already_completed") await confirmSignIn("claude-code", null, true);
-      else setFlow({ kind: "claude_result", message: "Sign-in cancelled." });
+      else if (result.status === "already_failed") {
+        setFlow({
+          kind: "claude_result",
+          message: operation.request ? "Sign-in failed. Select Wait again to see the original error." : "Sign-in failed.",
+          request: operation.request,
+        });
+      } else if (result.status === "cancelled") setFlow({ kind: "claude_result", message: "Sign-in cancelled." });
+      else throw new Error("Login cancellation was not confirmed.");
     } catch (error) {
       if (current()) setFlow({ ...operation, phase: "error", message: String(error) });
     }
@@ -935,7 +941,7 @@ export function HarnessPage({
                 Cancel sign-in
               </Button>
             )}
-            {flow.kind === "claude_operation" && flow.phase === "error" && flow.request && (
+            {(flow.kind === "claude_result" || flow.kind === "claude_operation" && flow.phase === "error") && flow.request && (
               <Button onClick={() => { if (flow.request) void completeClaudeLogin(flow.request); }}>Wait again</Button>
             )}
             {flow.kind === "codex_label" && (

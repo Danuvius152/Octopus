@@ -15,7 +15,7 @@ from server.users import UserManager
 from server.workspace import paths_for
 from tests.accounts import create_account
 from tests.fake_run import FakeRunBase, model_run_factory
-from tests.harness_profiles import process_profile
+from tests.harness_profiles import claude_config, process_profile
 from tests.schedule_support import dispatch_schedule
 
 
@@ -886,7 +886,6 @@ async def test_credential_env_var_reaches_spawned_subprocess(manager):
 async def test_make_run_applies_agent_config(manager):
     """_make_run builds a run whose argv reflects the agent's system prompt /
     model / MCP set / tool allow-deny (agent-refactor.md §5.2)."""
-    import json as _json
     import uuid as _uuid
     from datetime import datetime
 
@@ -906,7 +905,7 @@ async def test_make_run_applies_agent_config(manager):
     session = await manager.create_session(aid, name="S")
     agent = await manager.db.get_agent(aid)
     backend = manager._make_run(session, agent)
-    argv, _ = backend.build_argv("hi", session.working_dir, None)
+    argv, options = backend.build_argv("hi", session.working_dir, None)
 
     # model
     assert "--model" in argv and "claude-opus-4-7" in argv
@@ -919,7 +918,7 @@ async def test_make_run_applies_agent_config(manager):
     assert "AskUserQuestion" in dis and "Bash" in dis
     assert "--allowedTools" not in argv
     # only the selected MCP server is registered
-    cfg = _json.loads(argv[argv.index("--mcp-config") + 1])
+    cfg = claude_config(argv, options)
     assert set(cfg["mcpServers"].keys()) == {"ask"}
 
 

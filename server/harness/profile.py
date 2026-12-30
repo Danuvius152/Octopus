@@ -124,6 +124,8 @@ class OneShotContext:
     # An admission that binds cwd supplies the open directory for the child's chdir.
     authorize_spawn: SpawnAuthorizer | None = None
     accepted_isolations: frozenset[OneshotIsolation] = STRICT_TEXT
+    # Parsers that resolve identities must validate them before replacing damaged text.
+    output_mode: Literal["display", "verbatim"] = "display"
 
 
 class ManagedProbeRunner(Protocol):
@@ -169,7 +171,8 @@ class ModelDiscovery(Protocol):
 
 
 class ModelDiscoveryIdentity(Protocol):
-    def __call__(self, cwd: str | None, /, *, executable: str | None = None) -> Hashable: ...
+    def __call__(self, cwd: str | None, /, *, executable: str | None = None,
+                 env: Mapping[str, str] | None = None) -> Hashable: ...
 
 
 @dataclass(frozen=True)
@@ -184,6 +187,7 @@ class ExecutionBinding:
     identity: Hashable
     verify: Callable[[str, str], None]
     executable: PreparedExecutable
+    verify_environment: Callable[[Mapping[str, str]], None]
     usage: UsageBinding | None = field(default=None, compare=False, repr=False)
 
 
@@ -200,6 +204,8 @@ class ParseOutput:
     # Presence excludes an event from the active stream. A missing writer
     # under that index means even a connection-level observation is unproven.
     observations: dict[int, ObservationBinding | HostConnection | None] = field(default_factory=dict)
+    # A malformed part may coexist with useful events on the same wire line.
+    protocol_issue: str | None = None
 
 
 class EventParser(ABC):

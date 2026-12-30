@@ -29,6 +29,7 @@ from ..acp_stop_reasons import acp_prompt_stop
 from ..aio import complete_cleanup
 from ..antigravity_output import (
     ACP_FILE_KINDS,
+    ACP_PATH_ARGUMENTS,
     ACP_READ_ONLY_KINDS,
     ACP_TOOL_TERMINAL,
     ACP_UNNAMED_TOOL,
@@ -60,6 +61,7 @@ from ..runtime_records import (
 )
 from ..session_operations import CompactResult
 from ..submission_models import AcpHistoryInstallation, AcpNativeInputEvidence
+from ..unicode_text import evidence_bytes
 from ..usage import count
 from ..usage.measurement import Measurement
 from ._agy_acp_children import (
@@ -208,7 +210,7 @@ def _text_prefix(text: str, *, json_bytes: int, utf8_bytes: int | None = None) -
     while low < high:
         end = (low + high + 1) // 2
         prefix = text[:end]
-        if json_text_bytes(prefix) <= json_bytes and (utf8_bytes is None or len(prefix.encode()) <= utf8_bytes):
+        if json_text_bytes(prefix) <= json_bytes and (utf8_bytes is None or len(evidence_bytes(prefix)) <= utf8_bytes):
             low = end
         else:
             high = end - 1
@@ -403,7 +405,7 @@ def _plain_tool_text(value: Any) -> str | None:
 
 
 def _text_digest(text: str) -> bytes:
-    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
+    return hashlib.sha256(evidence_bytes(text)).digest()
 
 
 def _tool_echo_text(output: Any, *, decode: bool) -> str | None:
@@ -682,7 +684,7 @@ class _AcpToolProgress:
             if claims and not ambiguous:
                 paths = scope_paths(claims)
                 for path in sorted(paths or ()):
-                    digest = hashlib.sha256(str(path).encode()).digest()
+                    digest = hashlib.sha256(evidence_bytes(str(path))).digest()
                     if digest not in self.paths:
                         self.paths.add(digest)
                         progress = True
@@ -713,7 +715,7 @@ class _AcpToolIndex:
         self._identity_bytes = 0
 
     def register(self, key: tuple[str, str], source: AcpRecordSource) -> _AcpToolProgress | None:
-        size = self._identity_bytes + sum(len(value.encode()) for value in key)
+        size = self._identity_bytes + sum(len(evidence_bytes(value)) for value in key)
         if len(self.progress_by_call) >= 16 * self._max_count or size > self._max_bytes // 4:
             return None
         self._identity_bytes = size
@@ -1366,7 +1368,7 @@ class AntigravityDriver(RunDriver):
     def bind_launch(self, context: TurnContext, env: dict[str, str]) -> tuple[str, ...]:
         assert self.mcp_input_binding is not None
         values = (settings.auth_token, context.credential.secret if context.credential else "",
-                  *context.mcp_diagnostic_secrets(), self.mcp_input_binding.challenge)
+                  *super().bind_launch(context, env), self.mcp_input_binding.challenge)
         self._secrets = credential_literals(*values)
         return values
 
@@ -2056,10 +2058,10 @@ class AntigravityDriver(RunDriver):
             json_room = stream.thinking_capacity - stream.thinking_json_bytes
             chars = max(0, min(THINKING_PREVIEW_CHARS - len(block.content or ""), json_room))
             piece = remaining[:chars]
-            size, json_size = len(piece.encode()), json_text_bytes(piece)
+            size, json_size = len(evidence_bytes(piece)), json_text_bytes(piece)
             if size > budget or json_size > json_room:
                 piece = _text_prefix(piece, json_bytes=json_room, utf8_bytes=budget)
-                size, json_size = len(piece.encode()), json_text_bytes(piece)
+                size, json_size = len(evidence_bytes(piece)), json_text_bytes(piece)
             if not piece and stream.thinking is None:
                 projected.append(replace(block, content=remaining[:1]))
                 return False
@@ -2869,7 +2871,7 @@ class AntigravityDriver(RunDriver):
             elif child is None:
                 return self._root_tool_overflow(
                     io, "Antigravity tool identities exceeded the bounded handoff capacity",
-                    index.rejection_context(sum(len(value.encode()) for value in key), identity=True),
+                    index.rejection_context(sum(len(evidence_bytes(value)) for value in key), identity=True),
                     position=io.stdout_frame_position,
                 )
             else:
@@ -3023,8 +3025,17 @@ class AntigravityDriver(RunDriver):
         if diffs := acp_file_path_groups(fields)[1]:
             metadata["content"] = [{"type": "diff", "path": path} for path in diffs]
         if start:
+            # The opening can supply a path before any locations or diffs arrive.
+            # Compare here because the saved arguments have already been redacted.
+            original_input = object_fields(original.get("rawInput", original.get("args")))
+            if identity is not None and name == "call_mcp_tool":
+                original_input = object_fields(original_input.get("Arguments"))
+            inputs = {**raw_input, "_acp": metadata}
+            if any(isinstance(raw_input.get(key), str) and raw_input[key] != original_input.get(key)
+                   for key in ACP_PATH_ARGUMENTS):
+                inputs["_octopus_lossy_path"] = True
             events.append(HarnessEvent(type="tool_use", tool_use_id=identifier, tool_name=tool_name,
-                                       tool_input={**raw_input, "_acp": metadata},
+                                       tool_input=inputs,
                                        tool_call_id=call_id, observation_source=record_source, observation_work=work))
         changes = _changes_to_tool_fields(fields, display, previous)
         if snapshot or (previous is not None and tool_name != previous.name):
@@ -3075,7 +3086,8 @@ class AntigravityDriver(RunDriver):
             if new_paths and not patch:
                 events.append(HarnessEvent(type="tool_progress", tool_use_id=identifier, tool_name=tool_name,
                     tool_call_id=call_id, observation_source=record_source, observation_work=work,
-                    tool_input={"_acp": {"kind": fields["kind"], "observed_paths": sorted(new_paths)}}))
+                    tool_input={"_acp": {"kind": fields["kind"], "observed_paths": sorted(new_paths),
+                                         "ambiguous_paths": ambiguous_paths}}))
         # Charge both source keys but never expand the shared body twice.
         charged = {**fields, "args": None} if shared_input else fields
         size = (len(json.dumps(charged)) + len(input_digest or b"")
@@ -3264,10 +3276,11 @@ class AntigravityDriver(RunDriver):
                 is_error=True, error_code=getattr(error, "error_code", None), error_details=details,
             )
             if required:
-                terminal = replace(
-                    terminal, is_error=True,
-                    error_code="replay_installation_unknown", content="Antigravity could not verify the installed opening.",
-                )
+                if terminal.error_code != "native_turn_interrupted":
+                    terminal = replace(
+                        terminal, is_error=True,
+                        error_code="replay_installation_unknown", content="Antigravity could not verify the installed opening.",
+                    )
                 events = [diagnostic, terminal]
         finally:
             self.charge_stdout_frame = self.abort_stdout_observation = None
@@ -3395,7 +3408,10 @@ class AntigravityDriver(RunDriver):
                     assert self._session_id is not None and self._opening
                     # The group is finished. Keep the run lease only for the original control work.
                     io.restrict_mcp_input()
-                    self._status = None
+                    # An interrupted tail is final even if the opening cannot
+                    # be verified. The Owner checks installation independently.
+                    if stop.status != "interrupted":
+                        self._status = None
                     joined = bool(self._written_steers)
                     replay = self._replay = _OpeningReplay(self._session_id, self._opening, joined_inputs=joined)
                     self.abort_stdout_observation = self._connection.close
@@ -3413,7 +3429,7 @@ class AntigravityDriver(RunDriver):
                         name="antigravity-opening-replay",
                     )
                     return ParseOutput(events)
-                elif io.needs_input_history_proof:
+                elif io.needs_input_history_proof and stop.status != "interrupted":
                     self._status = "failed"
                     terminal = replace(
                         terminal, is_error=True, error_code="replay_installation_unknown",
@@ -3825,7 +3841,7 @@ class AntigravityDriver(RunDriver):
                     exact_schema = form_schema_numbers_are_lossless(raw)
                     if not exact_schema:
                         # A rejected raw schema must never deduplicate a different, representable schema.
-                        identity = b"\x00" + raw.encode("utf-8")
+                        identity = b"\x00" + evidence_bytes(raw)
                 params_digest = hmac.digest(self._reply_identity_key, identity, "sha256").hex()
             request = io.register_native_request(connection, obj["id"], origin=origin, fingerprint=method,
                                                  params_digest=params_digest) if connection is not None else None

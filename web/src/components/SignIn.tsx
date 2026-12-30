@@ -1,7 +1,7 @@
 import { accountFetch as fetch } from "../lib/accountFetch";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { LoginResponse } from "../api";
-import { readBrowserToken, useSessionStore } from "../stores/sessionStore";
+import { browserLoginCleanupFailed, readBrowserToken, useSessionStore } from "../stores/sessionStore";
 import { isImeComposing } from "../lib/composerKeys";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -11,6 +11,13 @@ const API = window.location.origin;
 
 /** First setup exchanges a proof for an account; only account bearers sign in. */
 type Mode = "loading" | "unavailable" | "setup" | "login" | "register";
+const storageError = "Could not read the sign-in in this browser. Enable site storage and reload.";
+
+function storageNotice() {
+  if (readBrowserToken() === null) return storageError;
+  if (browserLoginCleanupFailed()) return "Could not clear the expired sign-in. Enable site storage and sign in again.";
+  return null;
+}
 
 export function SignIn({
   /** Called with the bearer to store once the server has issued one. */
@@ -34,7 +41,7 @@ export function SignIn({
     active.current = null;
     modeRef.current = next;
     setBusy(false);
-    setError(null);
+    setError(next === "loading" ? null : storageNotice());
     setMode(next);
   }, []);
 
@@ -73,11 +80,9 @@ export function SignIn({
 
   const post = async (kind: "login" | "setup" | "register", body: object, proof?: string) => {
     if (!mounted.current || active.current || modeRef.current !== kind) return;
-    let sharedAtSubmission: string;
-    try {
-      sharedAtSubmission = readBrowserToken();
-    } catch {
-      setError("Could not read the sign-in in this browser. Enable site storage and try again.");
+    const sharedAtSubmission = readBrowserToken();
+    if (sharedAtSubmission === null) {
+      setError(storageError);
       return;
     }
     const operation = { generation: useSessionStore.getState().accountGeneration };

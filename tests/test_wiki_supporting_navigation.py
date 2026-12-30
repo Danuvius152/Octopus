@@ -369,7 +369,12 @@ async def test_navigation_checks_the_original_scope_at_each_write_boundary(clien
             assert db.execute("SELECT count(*) FROM operation_receipts WHERE job_id=?", (job["id"],)).fetchone()[0] == before + (phase == "replace")
             assert db.execute("SELECT count(*) FROM job_publications WHERE job_id=?", (job["id"],)).fetchone()[0] == 0
             if phase == "replace":
-                assert db.execute("SELECT status FROM changes WHERE id=(SELECT change_id FROM operation_receipts WHERE job_id=?)", (job["id"],)).fetchone()[0] == "prepared"
+                change_id = db.execute("SELECT change_id FROM operation_receipts WHERE job_id=?", (job["id"],)).fetchone()[0]
+                assert db.execute("SELECT status FROM changes WHERE id=?", (change_id,)).fetchone()[0] == "rejected"
+        if phase == "replace":
+            history.WikiHistory(jobs.store).recover()
+            assert [(r["change_id"], r["status"]) for r in jobs.get(job["id"])["receipts"]] == [(change_id, "rejected")]
+            assert (root / navigation["path"]).read_bytes() == original
 
 
 @pytest.mark.parametrize("phase", ["prepare", "replace"])

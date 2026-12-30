@@ -32,7 +32,12 @@ from ..db.schedules import (
     ScheduleOriginChanged,
 )
 from ..diagnostics import exception_diagnostic, safe_diagnostic
-from ..fork_git import drain_git_executions, require_rewind_worktree
+from ..fork_git import (
+    drain_git_executions,
+    git_executions_pending,
+    require_rewind_worktree,
+    retiring_git_executions,
+)
 from ..harness import (
     HarnessEvent,
     HarnessRun,
@@ -44,6 +49,7 @@ from ..harness.harness import classify_failure
 from ..harness.model_settings import (
     ModelAdmission,
     NativeModelEvidence,
+    effective_settings,
     model_settings_for,
     settings_with_sources,
 )
@@ -356,6 +362,8 @@ class TurnsMixin(SessionManagerBase):
             if not done.cancelled() and done.exception() is not None:
                 error = done.exception()
                 assert error is not None
+                if isinstance(error, SessionAdmissionBusy):
+                    return  # A typed pre-admission refusal goes back to its caller.
                 logger.error("Session-owned task %s failed error=%s\n%s", done.get_name(), type(error).__name__,
                              exception_diagnostic(error, secrets=(settings.auth_token,)))
 
@@ -415,57 +423,122 @@ class TurnsMixin(SessionManagerBase):
     def close_admission(self) -> None:
         """Seal new session requests while original completions settle."""
         self._admission_closed = True
+        self._return_shutdown.set()
         for notification in tuple(self._notification_tasks):
             notification.cancel()
 
     async def drain_turns(self, timeout: float = 5.0) -> int:
+        return await self.drain_turns_until(asyncio.get_running_loop().time() + max(0, timeout))
+
+    async def drain_turns_until(self, deadline: float) -> int:
         self.close_admission()
         # The application shutdown writer takes over completion observers
         # that still need the transaction lock.
         self.completion_storage_admission.close()
-        owners = tuple(self._session_owners.values())
-        active = sum(owner.runtime.current is not None for owner in owners)
-        async def close_original(owner: Any) -> None:
-            if owner.failed:
-                return
-            if not owner.sealed:
-                try:
-                    await owner.call_runtime(CloseExecution("shutdown"))
-                    return
-                except SessionOwnerUnavailable:
-                    if not owner.sealed or owner.failed:
-                        raise
-            # Removal already closed admission and retired command effects.
-            # Its original publication may still be completing; join it
-            # without submitting another command to the sealed owner.
-            await owner.close()
-        async with asyncio.timeout(max(0, timeout)):
-            await asyncio.gather(*(close_original(owner) for owner in owners))
-            for owner in owners:
-                if owner.failed:
-                    if owner.cleanup is not None:
-                        await asyncio.shield(owner.cleanup)
-                    continue
-                execution = owner.runtime.current
-                if execution is not None:
-                    await asyncio.shield(execution.completed)
-                await self._await_backend_retirement(owner.session)
-            current = asyncio.current_task()
-            while True:
-                pending = tuple(
-                    task for task in tuple(self._owned_tasks)
-                    if task is not current and not task.done()
-                )
-                if not pending:
-                    break
-                await asyncio.gather(*(asyncio.shield(task) for task in pending), return_exceptions=True)
-            await self.join_mcp_question_calls()
-            await drain_git_executions()
+        active = sum(owner.runtime.current is not None for owner in self._session_owners.values())
+        with retiring_git_executions():
+            await self._join_drain(deadline)
         return active
+
+    async def _shutdown_original(self, owner: SessionOwner) -> None:
+        try:
+            if owner.sealed:
+                await owner.close()
+            else:
+                await owner.call_runtime(CloseExecution("shutdown"))
+            execution = owner.runtime.current
+            if execution is not None:
+                await asyncio.shield(execution.completed)
+            await self._await_backend_retirement(owner.session)
+            # Shutdown can overtake an archive whose outcome the owner
+            # has yet to consume.
+            if owner.runtime._auto_archive_operation is not None:
+                await owner.wait_idle()
+        except (Exception, asyncio.CancelledError):
+            observer = asyncio.current_task()
+            if not owner.failed or (observer is not None and observer.cancelling()):
+                raise
+            if owner.failed_during_shutdown:
+                # Cleanup can retire the writer but cannot confirm a failed
+                # shutdown write. Report its original error to this drain.
+                owner.task.result()
+            # The drain joins the original failure handoff on its next pass.
+
+    async def _join_drain(self, deadline: float) -> None:
+        current = asyncio.current_task()
+        loop = asyncio.get_running_loop()
+        closed: set[SessionOwner] = set()
+        joined: set[SessionOwner] = set()
+        failures: dict[str, list[BaseException]] = {}
+
+        def failure_cause() -> BaseException | None:
+            # A shutdown write and the same owner's cleanup can fail independently.
+            errors = [error for group in failures.values() for error in group]
+            if len(errors) > 1:
+                return BaseExceptionGroup(f"Session cleanup is unconfirmed: {', '.join(failures)}", errors)
+            return errors[0] if errors else None
+
+        observers = {asyncio.create_task(self.join_mcp_question_calls()): "MCP questions"}
+        try:
+            while True:
+                # A completion can start another archive, fail a previously
+                # idle owner or launch Git. Recheck before declaring quiescence.
+                for owner in self._session_owners.values():
+                    label = f"session {owner.session.id}"
+                    if owner.failed and owner not in joined:
+                        joined.add(owner)
+                        observers[asyncio.create_task(owner.join_failed_cleanup())] = label
+                    elif not owner.failed and owner not in closed:
+                        closed.add(owner)
+                        observers[asyncio.create_task(self._shutdown_original(owner))] = label
+                if (git_executions_pending() and "Git execution" not in failures
+                        and "Git execution" not in observers.values()):
+                    observers[asyncio.create_task(drain_git_executions(deadline=deadline))] = "Git execution"
+
+                # Wait directly on original tasks. Only the observers belong
+                # to this call, and the drain itself can be an owned task.
+                owned = {task for task in self._owned_tasks if task is not current and not task.done()}
+                if not observers and not owned:
+                    break
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    unresolved = set(failures) | set(observers.values()) | {task.get_name() for task in owned}
+                    message = f"Session cleanup is unconfirmed: {', '.join(sorted(unresolved))}"
+                    raise TimeoutError(message) from failure_cause()
+                done, _ = await asyncio.wait(
+                    observers.keys() | owned, timeout=remaining, return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in done & observers.keys():
+                    label = observers.pop(task)
+                    try:
+                        task.result()
+                    except (Exception, asyncio.CancelledError) as error:
+                        failures.setdefault(label, []).append(error)
+        finally:
+            for task in observers:
+                task.cancel()
+            if observers:
+                await asyncio.gather(*observers, return_exceptions=True)
+        if failures:
+            cause = failure_cause()
+            if len(failures) == 1 and isinstance(cause, Exception):
+                raise cause
+            raise RuntimeError(f"Session cleanup is unconfirmed: {', '.join(failures)}") from cause
 
     def running_turns_for(self, user_id: str | None) -> int:
         return sum(1 for session in self.sessions.values()
                    if session.user_id == user_id and self.session_is_executing(session))
+
+    def _wake_turn_waiters(self, released: Session) -> None:
+        """All eligible peers recheck quota at claim, including paused priority inputs."""
+        if released.user_id is None or settings.max_concurrent_turns_per_user <= 0:
+            return
+        for owner in self._session_owners.values():
+            session = owner.session
+            if (session is not released and session.user_id == released.user_id
+                    and session._pending_queue and not owner.runtime.busy
+                    and self.sessions.get(session.id) is session and self._eligible_request(session) is not None):
+                owner.wake()
 
     def _check_turn_quota(self, session: Session) -> None:
         """Refuse a turn that would put an account over its cap (§8).
@@ -491,9 +564,8 @@ class TurnsMixin(SessionManagerBase):
                 "or interrupt it."
             )
 
-    @staticmethod
-    def _eligible_request(session: Session) -> int | None:
-        if session._admission_closed:
+    def _eligible_request(self, session: Session) -> int | None:
+        if session._admission_closed or session.agent_id in self._closed_agents:
             return None
         first = None
         for i, item in enumerate(session._pending_queue):
@@ -601,13 +673,18 @@ class TurnsMixin(SessionManagerBase):
 
     async def admit_return(
         self, target: ReturnTarget, *, prepare: Callable[[], Awaitable[ReturnBody | ReturnSkipped]],
-        wait_for_lifecycle: bool = True,
+        wait_for_lifecycle: bool = True, before_submit: Callable[[], None] | None = None,
     ) -> ReturnAdmission:
         """Own the complete receipt-first handoff; the source owns retry policy.
 
         Preparation is pure, may repeat across callers, and holds no mailbox,
         lifecycle lock or transaction. Wake-up and input COMMIT stay separate.
         """
+        session = self.sessions.get(target.session_id)
+        dispatch_changed = (session.ticket_return_change() if session is not None and target.owned is not None
+                            and target.owned.return_binding.context.origin.session_id == target.session_id else None)
+        agent_closed: asyncio.Event | None = None
+
         async def observe() -> SubmissionReceipt | ReturnUnconfirmed | None:
             try:
                 existing = await self.source_receipt(target.source, target.delivery_id, session_id=target.session_id)
@@ -621,17 +698,29 @@ class TurnsMixin(SessionManagerBase):
                 # Keep the original uncertain handoff's cause when observation
                 # fails too. No lookup failure permits a new submission.
                 return result if isinstance(result, ReturnUnconfirmed) else observation
+            if observation is None and isinstance(result, ReturnRefused) and result.retryable:
+                return replace(result, shutdown=self._return_shutdown, dispatch_changed=dispatch_changed,
+                               agent_closed=agent_closed)
             return observation or result
+
+        def watch_agent(agent_id: str | None) -> None:
+            nonlocal agent_closed
+            if agent_id in self._closed_agents:
+                raise SessionAdmissionClosed("Agent admission is closed")
+            if agent_closed is None:
+                agent_closed = self._agent_admissions.setdefault(agent_id, asyncio.Event())
 
         async def eligibility() -> ReturnRefused | None:
             try:
+                if before_submit is not None:
+                    before_submit()
                 observation = await self._task_return_eligibility(
-                    target.owned, session_id=target.session_id, work_id=target.work_id,
+                    target.owned, session_id=target.session_id, work_id=target.work_id, on_agent_bound=watch_agent,
                 )
                 return observation if isinstance(observation, ReturnRefused) else None
             except (SessionAdmissionClosed, ApplicationDeleting) as error:
                 return ReturnRefused("admission_closed", error)
-            except SessionAdmissionBusy as error:
+            except (SessionAdmissionBusy, DatabaseBusy) as error:
                 return ReturnRefused("busy", error)
 
         try:
@@ -644,7 +733,10 @@ class TurnsMixin(SessionManagerBase):
         if refusal is not None:
             return await reconcile(refusal)
 
-        body = await prepare()  # Preparation errors and cancellation retain their identity.
+        try:
+            body = await prepare()
+        except DatabaseBusy as error:
+            return await reconcile(ReturnRefused("busy", error))
         try:
             existing = await observe()
             if existing is not None:
@@ -663,19 +755,28 @@ class TurnsMixin(SessionManagerBase):
             refusal = await eligibility()
             if refusal is not None:
                 return await reconcile(refusal)
-            _, context = resolved
+            destination, context = resolved
+
+            def check_source() -> None:
+                assert target.owned is not None
+                watch_agent(destination.agent_id)
+                self._require_task_return(target.owned, target.session_id, target.owned.return_binding.reference.user_id)
+                if before_submit is not None:
+                    before_submit()
+
             receipt = await self.start_message(
                 target.session_id, body.prompt, source=target.source, delivery_id=target.delivery_id,
                 work_id=target.work_id, knowledge_context=context, steerable=body.question_id is None,
                 question_session_id=body.question_session_id, question_id=body.question_id,
                 return_parent=target.owned.return_binding if target.owned else None,
+                before_submit=check_source,
             )
             if receipt.accepted:
                 return receipt
             result: ReturnRefused | ReturnUnconfirmed = ReturnRefused("admission_closed")
         except (SessionMailboxFull, QuotaExceeded) as error:
             result = ReturnRefused("capacity", error)
-        except SessionAdmissionBusy as error:
+        except (SessionAdmissionBusy, DatabaseBusy) as error:
             result = ReturnRefused("busy", error)
         except (SessionAdmissionClosed, ApplicationDeleting) as error:
             result = ReturnRefused("admission_closed", error)
@@ -729,8 +830,7 @@ class TurnsMixin(SessionManagerBase):
             if (self._admission_closed or schedule["agent_id"] in self._closed_agents
                     or origin is not None and (origin._admission_closed or self.session_deleting(origin.id))):
                 raise ScheduleChangedError("The schedule's destination admission closed")
-
-        admission = ScheduleAdmission(fire, schedule, validate_admission)
+            require_lifetime()
 
         async def admit_temporary() -> tuple[str, SubmissionReceipt]:
             candidate = await self._create_session(schedule["agent_id"], origin="schedule", persist=False)
@@ -760,6 +860,18 @@ class TurnsMixin(SessionManagerBase):
                     raise ScheduleChangedError("Schedule disappeared before target preparation")
                 if current["origin_session_id"] != origin_id:
                     raise ScheduleOriginChanged("The schedule was rebound before target preparation")
+            # Capture the binding before preparing either destination. A deletion
+            # can clear the stored selection while this command waits for SQLite.
+            user_id = context.origin.user_id
+            agent = await self.input_database().get_agent(schedule["agent_id"], user_id)
+            if agent is None or agent["archived"] or agent["user_id"] != user_id:
+                raise SessionAdmissionClosed("Schedule Agent unavailable")
+            backend = origin.backend if origin else agent["backend"]
+            credential_id = effective_settings(origin or {"backend": backend}, agent)["credential_id"]
+            credential_use, require_lifetime = await self.prepare_schedule_credential(
+                credential_id, backend=backend, user_id=user_id,
+            )
+            admission = ScheduleAdmission(fire, schedule, validate_admission, credential_id, credential_use)
             if origin is not None:
                 receipt = await self.start_message(
                     origin.id, prompt, source="schedule", delivery_id=fire.delivery_id, request_id=fire.request_id,
@@ -849,7 +961,7 @@ class TurnsMixin(SessionManagerBase):
             # Retirement can still drain captured output in the stream phase.
             if (current.interrupted or current.settlement.outcome is not None
                     or current.phase == "stream" and current.retirement is not None
-                    or current.phase in {"retire", "terminal"}):
+                    or current.finishing):
                 return "finishing"
             if any(q.wait_mode != "optional" and q.answer_target != "none"
                    and q.work_id == work_id and q.request_id == current.request.request_id
@@ -942,7 +1054,7 @@ class TurnsMixin(SessionManagerBase):
             owned = replace(owned, return_binding=replace(owned.return_binding, attempt_id=rec._return_attempt_id))
         result = await self.admit_return(
             ReturnTarget(rec.session_id, "bg", f"bg:{rec.id}", rec.work_id, owned),
-            prepare=prepare,
+            prepare=prepare, wait_for_lifecycle=False, before_submit=rec._return_retry.require_open,
         )
         if (isinstance(result, ReturnRefused) and result.reason in {"binding_unavailable", "admission_closed"}
                 and rec.delivery_disposition is None):
@@ -1115,6 +1227,8 @@ class TurnsMixin(SessionManagerBase):
     @staticmethod
     def _capture_failure(attempt: _Attempt, event: HarnessEvent) -> None:
         """Accept an owned error or failed root result, never a tool or stderr."""
+        if attempt.native_interrupted:
+            return
         if event.error_code:
             attempt.error_code = event.error_code
         if event.type == "error" and event.content:
@@ -1368,6 +1482,10 @@ class TurnsMixin(SessionManagerBase):
         if (turn.operation == "compact" or turn.settlement.interruption_cause is not None
                 or turn.settlement.overall_expired_at(time.monotonic())):
             return None
+        # A late terminal can prove idle expiry without a watchdog cancellation.
+        # Only a locally requested interruption can consume the idle retry budget.
+        if attempt.native_interrupted and not (idle and attempt.clock.cancel_requested):
+            return None
         native = attempt.backend.profile.native_input_transport
         if turn.harness.profile.retry_unwritten_transient_only and (attempt.backend.input_may_have_run
                 or attempt.failure_code not in turn.harness.profile.transient_error_codes):
@@ -1554,7 +1672,10 @@ class TurnsMixin(SessionManagerBase):
         """Settle hard stops before selecting any recovery budget."""
         # Credential rejection is a separate effect even if protocol ownership
         # failure must determine the outcome of the original request.
-        auth = await self._auth_decision(session, turn, attempt) if attempt.failed else None
+        # An interruption can carry a diagnostic. Keep it out of provider
+        # recovery while preserving recording checks and local deadlines.
+        provider_failed = attempt.failed and not attempt.native_interrupted
+        auth = await self._auth_decision(session, turn, attempt) if provider_failed else None
         issues = attempt.backend.protocol_issues
         if issues.get("fatal_protocol_error"):
             collection = getattr(attempt.backend, "collection_error", None)
@@ -1566,7 +1687,7 @@ class TurnsMixin(SessionManagerBase):
                 + (f" {detail}" if detail else "")})
         if auth is not None:
             return auth
-        if attempt.failed and attempt.failure == "refused":
+        if provider_failed and attempt.failure == "refused":
             return self._preparation_stop(attempt) if attempt.preparation_failed else _Decision.stop()
         if session.fork_needs_replay and attempt.backend.input_may_have_run:
             return _Decision.stop({"code": "replay_installation_unknown", "message":
@@ -1586,7 +1707,7 @@ class TurnsMixin(SessionManagerBase):
         decision = await self._timeout_decision(session, turn, attempt)
         if decision is not None:
             return decision
-        if (not attempt.failed or turn.settlement.interruption_cause is not None
+        if (not provider_failed or turn.settlement.interruption_cause is not None
                 or turn.settlement.overall_expired_at(time.monotonic())):
             return _Decision.stop()
         if not turn.harness.profile.retry_unwritten_transient_only:
@@ -1731,7 +1852,7 @@ class TurnsMixin(SessionManagerBase):
                 ) from error
             current = self.sessions.get(session.id, session)
             if not binds_directory:
-                require_rewind_worktree(session.working_dir, current.fork_metadata)
+                require_rewind_worktree(session.working_dir, current.rewind_binding)
 
         async def discover_native_defaults(
             working_dir: str, directory: os.stat_result, require_live: ModelAdmission, timeout: float,

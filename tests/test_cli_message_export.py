@@ -25,7 +25,7 @@ async def test_handoff_keeps_unpreviewable_sessions_selectable(export_runtime, t
     (tmp_path / "c-block.jsonl").write_text(
         '{"type":"user","message":{"content":[{"type":"text","text":42},{"type":"text","text":"later"}]}}'
     )
-    (tmp_path / "d-utf8.jsonl").write_bytes(b"\xe4\xb8")
+    (tmp_path / "d-utf8.jsonl").write_bytes(b"\xe4\xb8" + later.encode())
     (tmp_path / "e-json.jsonl").write_text("{" + later)
     (tmp_path / "f-read.jsonl").mkdir()
     (tmp_path / "g-assistant.jsonl").write_text('{"type":"assistant","message":[]}' + later)
@@ -39,22 +39,25 @@ async def test_handoff_keeps_unpreviewable_sessions_selectable(export_runtime, t
     handoff = build_parser().parse_args([
         "handoff", "--server", "http://test", f"--token={args.token}", "--project-dir", str(tmp_path),
     ])
-    choices = iter(["4", "1", "7", "8"])
+    choices = iter(["6", "4", "1", "7", "8"])
     monkeypatch.setattr("builtins.input", lambda _: next(choices))
 
-    # Selecting a broken file still invokes the strict UTF-8 transcript reader.
-    with pytest.raises(UnicodeDecodeError):
+    # The unreadable entry fails locally before any POST.
+    with pytest.raises(SystemExit) as error:
         await asyncio.to_thread(do_handoff, handoff)
+    assert error.value.code == 1
     listing = capsys.readouterr().out
     broken = ["a-record", "b-message", "c-block", "d-utf8", "e-json", "f-read", "g-assistant"]
     for index, name in enumerate(broken, 1):
         assert f"{index}. {name}...  (no preview)" in listing
     assert f"8. h-valid...  {'好' * 100}\n" in listing
-    # Both the non-object record and the malformed assistant reach the original codec.
-    for _ in range(2):
-        with pytest.raises(AttributeError, match="list.*get"):
-            await asyncio.to_thread(do_handoff, handoff)
     assert requests == []
+    # A failed preview does not hide valid later messages from the record-wise codec.
+    for _ in range(3):
+        await asyncio.to_thread(do_handoff, handoff)
+        imported_id = capsys.readouterr().out.split("Session imported: ", 1)[1].splitlines()[0]
+        imported = (await client.get(f"/api/sessions/{imported_id}")).json()
+        assert [message["content"] for message in imported["messages"]] == ["later"]
 
     await asyncio.to_thread(do_handoff, handoff)
     imported_id = capsys.readouterr().out.split("Session imported: ", 1)[1].splitlines()[0]
@@ -286,8 +289,12 @@ async def test_pull_refuses_unrecoverable_history_before_creating_output(export_
     assert "Pulled session" not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("fault", ["http", "json", "schema", "snapshot", "count", "max_seq", "cursor", "stalled", "duplicate", "order", "delete_member", "delete_session"])
+@pytest.mark.parametrize("fault", ["http", "deadline", "json", "schema", "private_first", "private_next",
+                                   "snapshot", "count", "max_seq", "cursor", "stalled", "duplicate", "order",
+                                   "delete_member", "delete_session"])
 async def test_download_and_membership_failures_preserve_previous_file(export_runtime, tmp_path, monkeypatch, capsys, fault):
+    from server import cli
+
     database, _, session, _, args, _ = export_runtime
     for seq in range(203):
         await database.append_message(session.id, seq, "user", "text", f"original-{seq}")
@@ -296,12 +303,21 @@ async def test_download_and_membership_failures_preserve_previous_file(export_ru
     previous = b"previous local transcript\n"
     target.write_bytes(previous)
     opener, loop = urllib.request.urlopen, asyncio.get_running_loop()
+    now = 100.0
+    timeouts = []
+    if fault == "deadline":
+        monkeypatch.setattr(cli, "monotonic", lambda: now, raising=False)
+        monkeypatch.setattr(cli, "_PULL_SECONDS", 10, raising=False)
 
     async def delete_unread_member():
         async with database.transaction(write=True) as tx:
             await tx.execute("DELETE FROM messages WHERE session_id=? AND seq=200", (session.id,))
 
     def damaged(request, **kwargs):
+        nonlocal now
+        if fault == "deadline":
+            timeouts.append(kwargs["timeout"])
+            now += 6
         subsequent = "after_seq=" in request.full_url
         if subsequent:
             if fault == "http":
@@ -314,6 +330,9 @@ async def test_download_and_membership_failures_preserve_previous_file(export_ru
         if subsequent and fault == "json":
             return io.BytesIO(b"incomplete JSON{")
         page = json.loads(content)
+        if fault == ("private_next" if subsequent else "private_first"):
+            page["messages"] = ["private-response", args.token]
+            return io.BytesIO(json.dumps(page).encode())
         if not subsequent:
             if fault == "count":
                 page["snapshot"]["expected_count"] += 1
@@ -340,6 +359,13 @@ async def test_download_and_membership_failures_preserve_previous_file(export_ru
     assert target.read_bytes() == previous and list(target.parent.iterdir()) == [target]
     output = capsys.readouterr()
     assert "Error:" in output.err and "Pulled session" not in output.out
+    if fault.startswith("private_"):
+        assert "private-response" not in output.out + output.err
+        assert args.token not in output.out + output.err
+        assert "Invalid message export" in output.err
+    if fault == "deadline":
+        assert timeouts == [10, 4]
+        assert "timed out" in output.err
 
 
 @pytest.mark.parametrize("stage", ["mkstemp", "fdopen", "write", "flush", "close", "file_fsync", "replace", "directory_open", "directory_fsync"])

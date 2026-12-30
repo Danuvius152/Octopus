@@ -13,6 +13,7 @@ import base64
 import logging
 import re
 import sys
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from email._header_value_parser import get_cfws, get_msg_id
@@ -37,9 +38,12 @@ if str(_REPO_ROOT) not in sys.path:
 from mcp.server.fastmcp import FastMCP  # noqa: E402
 
 from server.mcp_servers._host import path_segment  # noqa: E402
+from server.mcp_servers.connectors import _shared  # noqa: E402
 from server.mcp_servers.connectors._shared import (  # noqa: E402
+    MAX_RESULT_BYTES,
     ConnectorContext,
     ConnectorTokenError,
+    RequestEncodingError,
     ResourceBudgetError,
     ResourceDecodeError,
     ResourceResult,
@@ -47,7 +51,10 @@ from server.mcp_servers.connectors._shared import (  # noqa: E402
     decode_response,
     logical_resource,
     object_data,
+    prepare_json,
     request_failure,
+    request_too_large,
+    request_utf8,
     request_with_retry,
     response_failure,
     text_data,
@@ -68,6 +75,7 @@ ctx = ConnectorContext()
 
 _API = "https://gmail.googleapis.com/gmail/v1"
 _GET_BUDGET_SECONDS = 50.0
+_SEARCH_BUDGET_SECONDS = 50.0
 # Two 256 KiB alternatives need up to 699,056 base64url bytes together.
 # Leave the rest for headers, MIME structure and other JSON fields.
 _FULL_MESSAGE_MAX_BYTES = 1024 * 1024
@@ -83,13 +91,17 @@ def _gmail_message_id(message_id: str) -> str:
 
 async def _api(
     method: str, path: str, *, retry_safe: bool = False,
-    operation: str = "", check: str = "Check the original Gmail resource.",
+    operation: str | Callable[[], str] = "", check: str = "Check the original Gmail resource.",
     decode: Callable[[Any], Any], finish: Callable[[Any, ResourceResult], Awaitable[tuple[Any, str | None]]] | None = None,
     **kw: Any,
 ) -> tuple[Any, str | None]:
     """Return a fully projected resource or an explicit tool error."""
     if not path.startswith("/"):
         raise ValueError("Gmail API path must start with '/'")
+    try:
+        payload = prepare_json(kw.pop("json", None))
+    except (RequestEncodingError, ResourceBudgetError) as exc:
+        return {}, f"Error: {exc}"
     with logical_resource(ctx) as result:
         try:
             info = await asyncio.to_thread(ctx.token_info)
@@ -98,9 +110,9 @@ async def _api(
             return {}, token_failure_message(token_error)
         headers = {"Authorization": f"Bearer {info['access_token']}"}
         url = f"{_API}{path}"
-        operation = operation or f"{method} {url}"
+        operation = operation() if callable(operation) else operation or f"{method} {url}"
         r, failure = await request_with_retry(
-            method, url, retry_safe=retry_safe, operation=operation,
+            method, url, retry_safe=retry_safe, operation=operation, payload=payload,
             check=check, headers=headers, **kw,
         )
         if failure:
@@ -515,42 +527,68 @@ def _labels(value: Any) -> list[dict]:
             for lbl in map(object_data, array_data(object_data(value).get("labels", [])))]
 
 
+def _search_result(listing: dict, messages: list[dict], failures: list[dict]) -> str:
+    page = {"complete": False, "matched_in_page": len(listing["ids"]), "has_more": listing["has_more"]}
+    if not any(msg.get("truncated") for msg in messages):
+        text = to_text({**page, "messages": messages, "failures": failures} if failures else messages)
+        if len(text.encode()) <= MAX_RESULT_BYTES:
+            return text
+
+    # Fit whole records, keeping failed IDs and the reason for a partial page.
+    compact: dict[str, Any] = {**page, "truncated": True, "messages": [], "failures": []}
+    for key, rows in (("failures", failures), ("messages", messages)):
+        for row in rows:
+            item = {"id": row["id"]}
+            if key == "failures":
+                item["error"] = truncate(row["error"], cap=512)
+            compact[key].append(item)
+            if len(to_text(compact).encode()) > MAX_RESULT_BYTES:
+                compact[key].pop()
+                break
+    return to_text(compact)
+
+
 @mcp.tool(name="search")
 async def search(query: str, limit: int = 10) -> str:
     """Search messages with Gmail query syntax (e.g. 'from:alice is:unread
     newer_than:7d'). Returns brief headers + snippet per match."""
-    listing, err = await _api(
-        "GET", "/users/me/messages", retry_safe=True, decode=_message_listing,
-        params={"q": query, "maxResults": min(limit, 25)}
-    )
-    if err:
-        return err
+    deadline = time.monotonic() + _SEARCH_BUDGET_SECONDS
+    timeout_error = f"Error: Gmail search budget ({_SEARCH_BUDGET_SECONDS:g}s) exhausted"
     out = []
     failures = []
-    for message_id in listing["ids"]:
-        try:
-            encoded_id = _gmail_message_id(message_id)
-        except ValueError:
-            failures.append({"id": message_id, "error": "Error: invalid Gmail message ID."})
-            continue
-        msg, merr = await _api(
-            "GET",
-            f"/users/me/messages/{encoded_id}",
-            retry_safe=True, decode=_message_headers,
-            params={
-                "format": "metadata",
-                "metadataHeaders": ["Subject", "From", "Date"],
-            },
-        )
-        if merr:
-            failures.append({"id": message_id, "error": merr})
-            continue
-        out.append(msg)
-    if failures:
-        return truncate(to_text({"messages": out, "complete": False, "failures": failures,
-                                 "matched_in_page": len(listing["ids"]),
-                                 "has_more": listing["has_more"]}))
-    return truncate(to_text(out))
+    message_id = None
+    try:
+        async with asyncio.timeout(_SEARCH_BUDGET_SECONDS):
+            listing, err = await _api(
+                "GET", "/users/me/messages", retry_safe=True, decode=_message_listing, deadline=deadline,
+                params={"q": query, "maxResults": min(limit, 25)},
+            )
+            if err:
+                return err
+            for message_id in listing["ids"]:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                try:
+                    encoded_id = _gmail_message_id(message_id)
+                except ValueError:
+                    failures.append({"id": message_id, "error": "Error: invalid Gmail message ID."})
+                    continue
+                msg, merr = await _api(
+                    "GET", f"/users/me/messages/{encoded_id}",
+                    retry_safe=True, decode=_message_headers, deadline=deadline,
+                    params={"format": "metadata", "metadataHeaders": ["Subject", "From", "Date"]},
+                )
+                if merr:
+                    failures.append({"id": message_id, "error": merr})
+                    continue
+                if len(to_text(msg).encode()) > MAX_RESULT_BYTES:
+                    msg = {"id": message_id, "truncated": True}
+                out.append(msg)
+    except TimeoutError:
+        if message_id is None:
+            return timeout_error
+        failures.append({"id": message_id, "error": timeout_error})
+    return _search_result(listing, out, failures)
 
 
 @mcp.tool(name="get")
@@ -656,8 +694,19 @@ def _reply_resource(data: Any, message_id: str, *, infer_recipient: bool) -> tup
 
 
 def _build_raw(
-    to: str, subject: str, body: str, *, in_reply_to: str | None = None, references: str | None = None,
+    to: str, subject: str, body: str, *, max_bytes: int, in_reply_to: str | None = None, references: str | None = None,
 ) -> str:
+    # EmailMessage normalizes CRLF and may add transfer encoding. Reject
+    # oversized input before MIME expansion, then check the exact MIME size
+    # before allocating the outer base64 string.
+    remaining = max_bytes + body.count("\r\n")
+    for field in (to, subject, body, in_reply_to or "", references or ""):
+        if len(field) > remaining:
+            raise request_too_large()
+        for start in range(0, len(field), 4096):
+            remaining -= len(request_utf8(field[start:start + 4096]))
+            if remaining < 0:
+                raise request_too_large()
     msg = EmailMessage()
     msg["To"] = to
     msg["Subject"] = subject
@@ -665,7 +714,10 @@ def _build_raw(
         msg["In-Reply-To"] = in_reply_to
         msg["References"] = references
     msg.set_content(body)
-    return base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
+    raw = msg.as_bytes()
+    if len(raw) > max_bytes:
+        raise request_too_large()
+    return base64.urlsafe_b64encode(raw).decode("ascii")
 
 
 @mcp.tool(name="create_draft")
@@ -709,7 +761,12 @@ async def create_draft(
     if subject is None:
         subject = ""
     try:
-        message["raw"] = _build_raw(to, subject, body, in_reply_to=parent_id, references=references)
+        envelope = prepare_json({"message": {**message, "raw": ""}})
+        assert envelope is not None
+        max_bytes = (_shared.MAX_REQUEST_BYTES - len(envelope)) // 4 * 3
+        message["raw"] = _build_raw(to, subject, body, max_bytes=max_bytes, in_reply_to=parent_id, references=references)
+    except (RequestEncodingError, ResourceBudgetError) as exc:
+        return f"Error: {exc}"
     except ValueError as header_error:
         return f"Error: invalid draft headers: {header_error}; no draft was created."
     data, err = await _api(
@@ -720,7 +777,18 @@ async def create_draft(
     )
     if err:
         return err
-    return to_text(data)
+    return _write_result(data, "draft_id")
+
+
+def _write_result(data: dict, id_key: str) -> str:
+    text = to_text(data)
+    if len(text.encode()) <= MAX_RESULT_BYTES:
+        return text
+    # An incomplete ID could target another resource. Omit it if it cannot fit.
+    summary = to_text({id_key: data[id_key], "truncated": True})
+    if len(summary.encode()) <= MAX_RESULT_BYTES:
+        return summary
+    return to_text({"truncated": True, "omitted": id_key})
 
 
 def _receipt_id(value: Any) -> str:
@@ -738,7 +806,7 @@ async def send_draft(draft_id: str) -> str:
     data, err = await _api(
         "POST", "/users/me/drafts/send", json={"id": draft_id},
         decode=lambda data: {"sent": True, "message_id": _receipt_id(object_data(data).get("id"))},
-        operation=f"send_draft draft_id={draft_id!r}",
+        operation=f"send_draft draft_id={draft_id[:1024]!r}",
         check="Check Gmail Sent and the original draft; a missing draft alone does not prove delivery.",
     )
     if err:
@@ -769,12 +837,12 @@ async def label(message_id: str, label_ids: list[str]) -> str:
         f"/users/me/messages/{encoded_id}/modify",
         json={"addLabelIds": label_ids},
         decode=lambda value: _label_receipt(value, message_id, label_ids, adding=True),
-        operation=f"label message_id={message_id!r} label_ids={label_ids!r}",
+        operation=lambda: f"label message_id={message_id!r} label_ids={label_ids!r}",
         check=f"Check labels on Gmail message {message_id!r}.",
     )
     if err:
         return err
-    return to_text(data)
+    return _write_result(data, "id")
 
 
 @mcp.tool(name="unlabel")
@@ -789,12 +857,12 @@ async def unlabel(message_id: str, label_ids: list[str]) -> str:
         f"/users/me/messages/{encoded_id}/modify",
         json={"removeLabelIds": label_ids},
         decode=lambda value: _label_receipt(value, message_id, label_ids, adding=False),
-        operation=f"unlabel message_id={message_id!r} label_ids={label_ids!r}",
+        operation=lambda: f"unlabel message_id={message_id!r} label_ids={label_ids!r}",
         check=f"Check labels on Gmail message {message_id!r}.",
     )
     if err:
         return err
-    return to_text(data)
+    return _write_result(data, "id")
 
 
 if __name__ == "__main__":

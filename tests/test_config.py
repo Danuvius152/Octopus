@@ -35,6 +35,23 @@ def test_retired_environment_keys_warn_without_values(tmp_path, monkeypatch, cap
         Settings(_env_file=dotenv)
 
 
+def test_listener_and_per_account_limit_bounds(monkeypatch):
+    from pydantic import ValidationError
+
+    from server.config import Settings
+
+    for port, cap in [(1, 0), (65535, 1)]:
+        monkeypatch.setenv("OCTOPUS_PORT", str(port))
+        monkeypatch.setenv("OCTOPUS_MAX_CONCURRENT_TURNS_PER_USER", str(cap))
+        config = Settings(_env_file=None)
+        assert (config.port, config.max_concurrent_turns_per_user) == (port, cap)
+    for key, value in [("port", 0), ("port", 65536), ("max_concurrent_turns_per_user", -1)]:
+        with pytest.raises(ValidationError, match=key):
+            with monkeypatch.context() as invalid:
+                invalid.setenv(f"OCTOPUS_{key.upper()}", str(value))
+                Settings(_env_file=None)
+
+
 def test_settings_defaults():
     """The declared defaults are what we think they are.
 

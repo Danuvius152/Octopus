@@ -81,27 +81,33 @@ class SessionPublisher:
     def _budget(self, event: dict[str, Any]) -> _PublicationBudget:
         return self._positions if event.get("type") == "hidden_record" else self._notifications
 
-    def can_offer(self, event: dict[str, Any]) -> bool:
+    def _offer_size(self, event: dict[str, Any]) -> int | None:
         if self._sealed:
-            return False
+            return None
         budget = self._budget(event)
+        # One legal large frame may own an otherwise empty notification buffer.
         if budget is self._notifications and not budget.count:
-            # One legal large frame may own an otherwise empty buffer. The
-            # publisher does not narrow the pre-existing event-size contract.
-            return True
-        return (budget.count < _MAX_PUBLICATIONS
-                and budget.size + publication_bytes(event) <= _MAX_PUBLICATION_BYTES)
+            return publication_bytes(event)
+        if budget.count >= _MAX_PUBLICATIONS:
+            return None
+        size = publication_bytes(event)
+        return size if budget.size + size <= _MAX_PUBLICATION_BYTES else None
+
+    def can_offer(self, event: dict[str, Any]) -> bool:
+        if not self._notifications.count and self._budget(event) is self._notifications:
+            return not self._sealed
+        return self._offer_size(event) is not None
 
     def offer(
         self, event: dict[str, Any], audience: str | None, *, marker: object | None = None,
     ) -> Publication | None:
-        if not self.can_offer(event):
+        size = self._offer_size(event)
+        if size is None:
             return None
-        return self._enqueue(event, audience, marker)
+        return self._enqueue(event, audience, marker, size)
 
-    def _enqueue(self, event: dict[str, Any], audience: str | None, marker: object | None) -> Publication:
+    def _enqueue(self, event: dict[str, Any], audience: str | None, marker: object | None, size: int) -> Publication:
         captured = deepcopy(event)
-        size = publication_bytes(captured)
         publication = Publication(captured, audience, marker)
         budget = self._budget(captured)
         self._entries.append((publication, (budget, size)))
@@ -149,7 +155,7 @@ class SessionPublisher:
         if not self._sealed:
             # The failed Owner can no longer consume completed entries to
             # release their charge. The one closing revision has its own slot.
-            self._enqueue(event, audience, None)
+            self._enqueue(event, audience, None, publication_bytes(event))
             self._sealed = True
 
     async def close(self) -> None:

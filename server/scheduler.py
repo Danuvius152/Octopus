@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -32,6 +32,8 @@ from .schedule_ai import (
 from .schedule_targets import ScheduleTargetError, resolve_schedule_target
 from .service_health import ServiceUnavailable
 from .sessions.runtime_types import (
+    AdmissionIntegrityError,
+    PreviousWriterUnconfirmed,
     QuotaExceeded,
     SessionAdmissionBusy,
     SessionAdmissionClosed,
@@ -62,6 +64,7 @@ from .monitor import record as _mon_record
 
 logger = logging.getLogger(__name__)
 _RETRY_DELAY = timedelta(seconds=5)
+_MAX_DATE_RETRY = timedelta(minutes=5)
 _CONTROL_REFUSALS = (ScheduleNotFound, ScheduleChangedError, RequestingWorkClosedError, ScheduleParseError)
 
 
@@ -87,6 +90,7 @@ class _ScheduleRegistration:
     job_id: str
     timing: _ScheduleTiming
     agent_id: str
+    retry_delay: timedelta = timedelta()
     admission_revoked: bool = False
 
 
@@ -111,7 +115,9 @@ class ScheduleRunner:
         self._closing_event = asyncio.Event()
         self._registration_lock = asyncio.Lock()
         self._registrations: dict[str, _ScheduleRegistration] = {}
-        self._unsettled_fires: set[ScheduleFire] = set()
+        # Keep the original audience until the pending indicator is published.
+        # Recovered fires already appear in the initial schedule snapshot.
+        self._unsettled_fires: dict[ScheduleFire, str | None] = {}
         self._control_tasks: set[asyncio.Task[dict | None]] = set()
         self._shutdown_controls: tuple[asyncio.Task[dict | None], ...] = ()
         self._shutdown_tasks: tuple[asyncio.Future, ...] | None = None
@@ -144,7 +150,7 @@ class ScheduleRunner:
                 except DatabaseBusy:
                     settled = False
                 if not settled:
-                    self._unsettled_fires.add(fire)
+                    self._unsettled_fires[fire] = None
             await self.reconcile(row["id"])
         self._scheduler.add_job(
             self._recheck_active_fires, IntervalTrigger(seconds=_RETRY_DELAY.total_seconds()),
@@ -183,16 +189,16 @@ class ScheduleRunner:
 
         await sweep()
 
-    def _add_job(self, row: dict, *, not_before: datetime | None = None) -> None:
+    def _add_job(self, row: dict, *, retry_delay: timedelta = timedelta()) -> None:
         timing = _ScheduleTiming.capture(row)
         schedule_id = row["id"]
         # Periodic jobs share the instance limit across edits. Each date arm
         # gets its own executor slot even if its predecessor is still unwinding.
         job_id = f"{schedule_id}:date:{uuid4().hex}" if timing.run_at is not None else schedule_id
-        registration = _ScheduleRegistration(schedule_id, job_id, timing, row["agent_id"])
+        registration = _ScheduleRegistration(schedule_id, job_id, timing, row["agent_id"], retry_delay)
         common = dict(id=job_id, args=[registration], replace_existing=True)
         if timing.run_at is not None:
-            run_date = max(stored_run_at(timing.run_at), not_before or datetime.now(UTC))
+            run_date = max(stored_run_at(timing.run_at), datetime.now(UTC) + retry_delay)
             self._scheduler.add_job(self._fire, DateTrigger(run_date=run_date), misfire_grace_time=None, **common)
         elif timing.cron is not None:
             # cron_trigger, not CronTrigger.from_crontab: crontab counts
@@ -274,12 +280,15 @@ class ScheduleRunner:
                 continue
             except ServiceUnavailable:
                 return
-            except (AgentConfigurationError, CredentialBindingError):
-                logger.warning("Schedule %s: Agent configuration prevents admission", schedule_id)
+            except (AgentConfigurationError, CredentialBindingError) as error:
+                reason = "invalid Agent configuration" if isinstance(error, AgentConfigurationError) else "credential unavailable"
+                logger.warning("Schedule %s: %s", schedule_id, reason)
                 await self._recover_date(registration, delivery_id)
                 return
-            except (ApplicationDeleting, DatabaseBusy, ScheduleChangedError, QuotaExceeded,
-                    SessionAdmissionBusy, SessionAdmissionClosed, SessionMailboxFull, SubmissionConflict):
+            except (AdmissionIntegrityError, ApplicationDeleting, DatabaseBusy, PreviousWriterUnconfirmed,
+                    ScheduleChangedError, QuotaExceeded, SessionAdmissionBusy, SessionAdmissionClosed,
+                    SessionMailboxFull, SubmissionConflict) as error:
+                logger.info("Schedule %s admission refused: %s", schedule_id, error)
                 await self._recover_date(registration, delivery_id)
                 return
             except (TimeoutError, ConnectionError, SessionOwnerUnavailable):
@@ -341,7 +350,10 @@ class ScheduleRunner:
                         continue
                     self._db.health.require_healthy()
                     if self._owns_registration(registration) and self._db.health.state != "stopping":
-                        self._add_job(current, not_before=datetime.now(UTC) + _RETRY_DELAY)
+                        # The same date can see different refusals while a
+                        # dependency stays unavailable. Keep one backoff.
+                        delay = min(_MAX_DATE_RETRY, max(_RETRY_DELAY, registration.retry_delay * 2))
+                        self._add_job(current, retry_delay=delay)
                     return
             except ServiceUnavailable:
                 return
@@ -414,8 +426,13 @@ class ScheduleRunner:
             if settled:
                 await self._notify_fire_change(context.origin.user_id)
             else:
-                self._unsettled_fires.add(fire)
-                await self._notify_fire_change(context.origin.user_id)
+                self._unsettled_fires[fire] = context.origin.user_id
+                try:
+                    await self._refresh_unsettled_fire(fire)
+                except DatabaseBusy:
+                    # The sweep owns the next attempt. Sleeping here would
+                    # occupy the periodic job's only executor slot.
+                    return
         except ServiceUnavailable:
             return
         finally:
@@ -431,20 +448,33 @@ class ScheduleRunner:
                 await self._wait_for_retry_or_shutdown()
         return False
 
+    async def _refresh_unsettled_fire(self, fire: ScheduleFire) -> dict | None:
+        row = await self._db.get_schedule_definition(fire.schedule_id)
+        if self._closing or fire not in self._unsettled_fires:
+            return None
+        if row is None or ScheduleFire.from_active(row) != fire:
+            # Deletion or another writer already published the result.
+            del self._unsettled_fires[fire]
+            return None
+        if (audience := self._unsettled_fires[fire]) is not None:
+            # The first check and the sweep may overlap. Claim before yielding.
+            self._unsettled_fires[fire] = None
+            await self._notify_fire_change(audience)
+        return row
+
     async def _recheck_active_fires(self) -> None:
         """Revisit unresolved slots even when their future triggers are disabled."""
         for fire in tuple(self._unsettled_fires):
             if self._closing:
                 return
             try:
-                row = await self._db.get_schedule_definition(fire.schedule_id)
-                if row is None or ScheduleFire.from_active(row) != fire:
-                    self._unsettled_fires.discard(fire)
+                row = await self._refresh_unsettled_fire(fire)
+                if row is None:
                     continue
                 session_id = row["active_session_id"]
                 user_id = await self._db.get_session_owner(session_id)
                 if await settle_original_fire(self._session_mgr, fire, session_id):
-                    self._unsettled_fires.discard(fire)
+                    self._unsettled_fires.pop(fire, None)
                     if user_id is not None:
                         await self._notify_fire_change(user_id)
             except DatabaseBusy:
@@ -592,9 +622,6 @@ class ScheduleRunner:
         Each edit is a distinct operation. Cancelling a waiter cannot cancel an
         admitted definition write or lose the subsequent trigger update.
         """
-        if self._closing:
-            raise RuntimeError("ScheduleRunner is shutting down")
-
         async def finish() -> dict | None:
             committed = None
             if write is not None:
@@ -618,14 +645,19 @@ class ScheduleRunner:
                     logger.debug("schedules_changed notification resolution failed", exc_info=True)
             return committed
 
-        task = asyncio.create_task(finish(), name=f"schedule-control-{schedule_id}")
+        return await self._run_control(schedule_id, finish)
+
+    async def _run_control(self, identity: str, finish: Callable[[], Coroutine[Any, Any, dict | None]]) -> dict | None:
+        if self._closing:
+            raise RuntimeError("ScheduleRunner is shutting down")
+        task = asyncio.create_task(finish(), name=f"schedule-control-{identity}")
         self._control_tasks.add(task)
 
         def retired(original: asyncio.Task[dict | None]) -> None:
             if original.cancelled():
-                logger.error("Owned schedule control cancelled schedule=%s", schedule_id)
+                logger.error("Owned schedule control cancelled identity=%s", identity)
             elif (error := original.exception()) is not None and not isinstance(error, _CONTROL_REFUSALS):
-                logger.error("Schedule control failed schedule=%s", schedule_id, exc_info=error)
+                logger.error("Schedule control failed identity=%s", identity, exc_info=error)
             self._control_tasks.discard(original)
 
         task.add_done_callback(retired)
@@ -635,7 +667,7 @@ class ScheduleRunner:
         """Rebuild only this identity's trigger from its current definition."""
         await self._change(schedule_id)
 
-    async def _register(self, schedule_id: str) -> None:
+    async def _register(self, schedule_id: str, *, reopening_agent: str | None = None) -> None:
         # The DB definition is authoritative even when a later edit/deletion
         # overtook this operation. No SQL transaction spans target validation.
         while True:
@@ -643,7 +675,7 @@ class ScheduleRunner:
             self._remove_job(schedule_id)
             if current is None or not current["enabled"]:
                 return
-            reason = await self._target_unavailable_reason(current)
+            reason = await self._target_unavailable_reason(current, reopening_agent=reopening_agent)
             if reason is None and current.get("run_at") is not None:
                 try:
                     stored_run_at(current["run_at"])
@@ -681,7 +713,7 @@ class ScheduleRunner:
             pass
         self._registrations.pop(schedule_id)
 
-    async def _target_unavailable_reason(self, row: dict) -> str | None:
+    async def _target_unavailable_reason(self, row: dict, *, reopening_agent: str | None = None) -> str | None:
         """Observe this fire's target without mutating current registration."""
         try:
             agent = await resolve_schedule_target(
@@ -697,7 +729,9 @@ class ScheduleRunner:
             return exc.reason
         # A pending hard deletion closes creation at the SessionManager. An
         # unconsumed date can still rearm and periodic jobs keep their cadence.
-        return "agent_archived" if row["agent_id"] in self._session_mgr._closed_agents else None
+        if row["agent_id"] != reopening_agent and row["agent_id"] in self._session_mgr._closed_agents:
+            return "agent_archived"
+        return None
 
     async def remove_deleted_agent_schedules(self, agent_id: str) -> None:
         """Remove triggers after SQLite has cascaded their definitions."""
@@ -711,7 +745,38 @@ class ScheduleRunner:
             await self.reconcile(schedule_id)
 
     async def suspend_agent(self, agent_id: str) -> None:
-        await self._reconcile_agent(agent_id)
+        try:
+            await self._reconcile_agent(agent_id)
+        except ScheduleRegistrationError as error:
+            # This control only reconciles existing definitions. The Agent
+            # transition can undo a partial suspension after lock contention.
+            if isinstance(error.__cause__, DatabaseBusy):
+                raise error.__cause__
+            raise
+
+    async def resume_after_archive_refusal(self, agent_id: str, reopen: Callable[[], None]) -> None:
+        """Rebuild current triggers behind the original Agent admission fence."""
+        # Shutdown retires in-memory registrations. Keep admission closed and
+        # leave the enabled definitions for initialize() on the next start.
+        if self._closing:
+            return
+
+        async def finish() -> None:
+            while not self._closing:
+                try:
+                    async with self._registration_lock:
+                        for schedule_id in await self._db.schedule_ids_for_agent(agent_id):
+                            if self._closing:
+                                return
+                            await self._register(schedule_id, reopening_agent=agent_id)
+                        if not self._closing:
+                            reopen()
+                        return
+                except DatabaseBusy:
+                    self._db.health.require_healthy()
+                    await asyncio.sleep(.05)
+
+        await self._run_control(f"reopen-{agent_id}", finish)
 
     async def restore_agent(self, agent_id: str) -> None:
         await self._reconcile_agent(agent_id)

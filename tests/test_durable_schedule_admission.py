@@ -852,6 +852,280 @@ async def test_overdue_unadmitted_one_shot_is_registered_for_catchup(setup):
     assert runner.next_run_at("overdue") is not None
 
 
+@pytest.mark.parametrize("destination", ["temporary", "override"])
+async def test_reconnect_before_acceptance_preserves_date_and_periodic_cadence(setup, monkeypatch, destination):
+    from server.crypto import encrypt
+
+    manager, db, runner = setup
+    agent = await db.get_system_agent()
+    owner = agent["user_id"]
+    key = await deps.get_user_manager().data_key_for(owner)
+    for identifier in ("selected", "alternative"):
+        await db.save_credential(identifier, "claude-code", identifier, "api_key", encrypt(identifier, key), _DUE, user_id=owner)
+    await db.update_agent(agent["id"], backend="claude-code",
+                          credential_id="selected" if destination == "temporary" else "alternative")
+    origin = await manager.create_session(agent["id"], credential_id="selected") if destination == "override" else None
+    for schedule_id, timing in [("date", {"run_at": _DUE}), ("periodic", {"interval_seconds": 60})]:
+        await save_schedule(db, schedule_id=schedule_id, agent_id=agent["id"], name=schedule_id, prompt=schedule_id,
+                            created_at=_DUE, origin_session_id=origin.id if origin else None, **timing)
+    await runner.initialize(paused=True)
+    periodic_next = runner.next_run_at("periodic")
+    runs = capture_model_runs(manager, monkeypatch)
+    await db.update_credential("selected", needs_reconnect=True, status="needs_reconnect")
+    for schedule_id in ("date", "periodic"):
+        before = await db.get_schedule_definition(schedule_id)
+        await dispatch_schedule(runner, schedule_id)
+        assert await db.get_schedule_definition(schedule_id) == before
+        assert runner.next_run_at(schedule_id)
+    assert runner.next_run_at("periodic") == periodic_next
+    assert await manager.source_receipt("schedule", f"schedule:date:{_DUE}") is None
+    assert not runs
+    await db.update_credential("selected", needs_reconnect=False, status="active")
+    await db.update_credential("alternative", needs_reconnect=True)
+    await dispatch_schedule(runner, "date")
+    _, receipt = await manager.source_receipt("schedule", f"schedule:date:{_DUE}")
+    assert (await asyncio.wait_for(receipt.wait(), 3)).outcome.status == "success"
+    await dispatch_schedule(runner, "periodic")
+    periodic = await db.get_schedule_definition("periodic")
+    assert periodic["last_run_outcome"] == "success"
+    assert runs[0].request_id == receipt.request_id
+    assert runs[1].session_id == periodic["last_run_session_id"]
+    assert [run.credential.secret for run in runs] == ["selected", "selected"]
+    assert await db.get_schedule_definition("date") is None
+
+
+@pytest.mark.parametrize("lifetime", [-1, 120, 301])
+async def test_schedule_waits_for_locally_refreshable_oauth_before_admission(setup, monkeypatch, lifetime):
+    from types import SimpleNamespace
+
+    from server.crypto import encrypt
+    from server.oauth_providers import OAuthTokenSet, get_provider
+
+    manager, db, runner = setup
+    agent = await db.get_system_agent()
+    owner = agent["user_id"]
+    key = await deps.get_user_manager().data_key_for(owner)
+    now = 2_000_000_000
+    monkeypatch.setattr("server.sessions.credentials.time", SimpleNamespace(time=lambda: now))
+    bundle = {"access_token": "old", "expires_at_epoch": now + lifetime}
+    await db.save_credential("login", "claude-code", "Login", "oauth", encrypt(json.dumps(bundle), key), _DUE, user_id=owner)
+    await db.update_agent(agent["id"], backend="claude-code", credential_id="login")
+    await save_once(db, agent["id"], "date")
+    await save_schedule(db, schedule_id="periodic", agent_id=agent["id"], name="Repeat", prompt="Repeat",
+                        interval_seconds=60, created_at=_DUE)
+    await runner.initialize(paused=True)
+    next_tick = runner.next_run_at("periodic")
+    delivery = f"schedule:date:{_DUE}"
+    runs = capture_model_runs(manager, monkeypatch)
+    refreshes = []
+
+    async def refresh(token):
+        refreshes.append((token, await db.get_schedule_definition("date")))
+        return OAuthTokenSet("fresh", None, now + 3600)
+
+    monkeypatch.setattr(get_provider("claude-code"), "refresh_access_token", refresh)
+    execute = Transaction.execute
+    staged = []
+
+    async def enter_refresh_window(tx, sql, parameters=()):
+        nonlocal now
+        cursor = await execute(tx, sql, parameters)
+        if sql.startswith(("DELETE FROM schedules WHERE id=", "UPDATE schedules SET active_fire_id=?")):
+            staged.append(parameters[-1])
+            now += 2
+        return cursor
+
+    for schedule_id in ("date", "periodic"):
+        original = await db.get_schedule_definition(schedule_id)
+        with monkeypatch.context() as attempt:
+            if lifetime == 301:
+                now = bundle["expires_at_epoch"] - lifetime
+                attempt.setattr(Transaction, "execute", enter_refresh_window)
+            await dispatch_schedule(runner, schedule_id)
+        assert await db.get_schedule_definition(schedule_id) == original
+    assert staged == (["date", "periodic"] if lifetime == 301 else [])
+    assert await db.load_sessions(include_archived=True) == []
+    assert runner.next_run_at("date") and runner.next_run_at("periodic") == next_tick
+    assert await manager.source_receipt("schedule", delivery) is None
+    assert not runs and not refreshes
+    assert not (await db.get_credential("login"))["needs_reconnect"]
+
+    # Repair just the refresh material. Only execution may contact the provider.
+    bundle["refresh_token"] = "restored"
+    await db.update_credential("login", secret_encrypted=encrypt(json.dumps(bundle), key))
+    await dispatch_schedule(runner, "date")
+    _, receipt = await manager.source_receipt("schedule", delivery)
+    assert (await asyncio.wait_for(receipt.wait(), 3)).outcome.status == "success"
+    assert [run.request_id for run in runs] == [receipt.request_id]
+    assert await db.get_schedule_definition("date") is None
+    await dispatch_schedule(runner, "periodic")
+    assert (await db.get_schedule_definition("periodic"))["last_run_outcome"] == "success"
+    assert [run.credential.secret for run in runs] == ["fresh", "fresh"]
+    assert refreshes == [("restored", None)]
+
+
+@pytest.mark.parametrize("cross_before_dispatch", [False, True])
+async def test_oauth_window_after_commit_keeps_the_original_receipt(setup, monkeypatch, cross_before_dispatch):
+    from types import SimpleNamespace
+
+    from server.crypto import encrypt
+
+    manager, db, _ = setup
+    agent = await db.get_system_agent()
+    owner = agent["user_id"]
+    key = await deps.get_user_manager().data_key_for(owner)
+    now = 2_000_000_000
+    monkeypatch.setattr("server.sessions.credentials.time", SimpleNamespace(time=lambda: now))
+    bundle = {"access_token": "usable", "expires_at_epoch": now + 301}
+    await db.save_credential("login", "claude-code", "Login", "oauth", encrypt(json.dumps(bundle), key), _DUE, user_id=owner)
+    session = await manager.create_session(agent["id"], backend="claude-code", credential_id="login")
+    await save_once(db, agent["id"], "live", origin_session_id=session.id)
+    original = await db.get_schedule_definition("live")
+    context = decode_context(original["knowledge_context"])
+    runs = capture_model_runs(manager, monkeypatch)
+    admit = db.admit_client_submission
+    committed = []
+
+    async def observe_commit(*args, **kwargs):
+        nonlocal now
+        result = await admit(*args, **kwargs)
+        committed.append((args, kwargs))
+        if cross_before_dispatch:
+            now += 1
+        return result
+
+    monkeypatch.setattr(db, "admit_client_submission", observe_commit)
+    _, receipt = await manager.start_one_shot(original, "Once only", context)
+    assert receipt.accepted and await db.get_schedule_definition("live") is None
+    result = await asyncio.wait_for(receipt.wait(), 3)
+    assert result.outcome.status == ("failed" if cross_before_dispatch else "success")
+    now = bundle["expires_at_epoch"]
+    # Both an Owner finding a concurrent commit and the source fast path
+    # must return the accepted identity after the token expires.
+    (args, kwargs), = committed
+    created, row = await admit(*args, **kwargs)
+    assert not created and row["request_id"] == receipt.request_id
+    target, duplicate = await manager.start_one_shot(original, "Once only", context)
+    assert (target, duplicate.request_id) == (session.id, receipt.request_id)
+    assert [run.request_id for run in runs] == ([] if cross_before_dispatch else [receipt.request_id])
+
+
+async def test_backend_default_session_ignores_a_disconnected_agent_credential(setup, monkeypatch):
+    manager, db, runner = setup
+    agent = await db.get_system_agent()
+    await db.save_credential("offline", "codex", "Offline", "oauth", "", _DUE, user_id=agent["user_id"])
+    await db.update_agent(agent["id"], backend="codex", credential_id="offline")
+    await db.update_credential("offline", needs_reconnect=True)
+    session = await manager.create_session(agent["id"], backend="claude-code")
+    assert session.defaults_source == "backend"
+    await save_once(db, agent["id"], "independent", origin_session_id=session.id)
+    runs = capture_model_runs(manager, monkeypatch)
+    await dispatch_schedule(runner, "independent")
+    target, receipt = await manager.source_receipt("schedule", f"schedule:independent:{_DUE}")
+    assert target == session.id and (await asyncio.wait_for(receipt.wait(), 3)).outcome.status == "success"
+    assert [run.credential for run in runs] == [None]
+
+
+@pytest.mark.parametrize("live", [False, True])
+async def test_date_cannot_inherit_a_different_login_when_its_prepared_binding_is_deleted(setup, monkeypatch, live):
+    from server.crypto import encrypt
+
+    manager, db, runner = setup
+    agent = await db.get_system_agent()
+    owner = agent["user_id"]
+    key = await deps.get_user_manager().data_key_for(owner)
+    for identifier in ("original", "replacement"):
+        await db.save_credential(identifier, "claude-code", identifier, "api_key", encrypt(identifier, key), _DUE, user_id=owner)
+    await db.update_agent(agent["id"], backend="claude-code", credential_id="replacement" if live else "original")
+    origin = await manager.create_session(agent["id"], credential_id="original") if live else None
+    await save_once(db, agent["id"], "binding", origin_session_id=origin.id if origin else None)
+    await runner.initialize(paused=True)
+    runs = capture_model_runs(manager, monkeypatch)
+    original = await db.get_schedule_definition("binding")
+    delivery = f"schedule:binding:{_DUE}"
+    admit = db.admit_client_submission
+
+    async def delete_before_writer(*args, **kwargs):
+        assert await manager.delete_credential_binding("original", owner)
+        return await admit(*args, **kwargs)
+
+    with monkeypatch.context() as race:
+        race.setattr(db, "admit_client_submission", delete_before_writer)
+        await dispatch_schedule(runner, "binding")
+    assert await db.get_schedule_definition("binding") == original
+    assert await manager.source_receipt("schedule", delivery) is None
+    assert runner.next_run_at("binding") and not runs
+    assert len(await db.load_sessions(include_archived=True)) == int(live)
+    if not live:
+        await db.update_agent(agent["id"], credential_id="replacement")
+    await dispatch_schedule(runner, "binding")
+    _, receipt = await manager.source_receipt("schedule", delivery)
+    assert (await asyncio.wait_for(receipt.wait(), 3)).outcome.status == "success"
+    assert [run.credential.secret for run in runs] == ["replacement"]
+
+
+@pytest.mark.parametrize("fault", ["configuration", "account", "login"])
+async def test_persistent_agent_failure_slows_date_until_original_delivery_can_run(setup, monkeypatch, fault):
+    from server.codex_login import codex_home_for
+    from server.db.base import DatabaseBusy
+
+    manager, db, runner = setup
+    agent = await db.get_system_agent()
+    await save_once(db, agent["id"], "repair")
+    original = await db.get_schedule_definition("repair")
+    delivery = f"schedule:repair:{_DUE}"
+    runs = capture_model_runs(manager, monkeypatch)
+
+    class Clock(datetime):
+        current = datetime(2030, 1, 1, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.astimezone(tz)
+
+    monkeypatch.setattr(scheduler, "datetime", Clock)
+    if fault == "configuration":
+        async with db.transaction(write=True) as tx:
+            await tx.execute("UPDATE agents SET mcp_servers='null' WHERE id=?", (agent["id"],))
+    elif fault == "account":
+        await db.set_user_disabled(agent["user_id"], at=_DUE)
+    else:
+        await db.save_credential("login", "codex", "Login", "oauth", "", _DUE, user_id=agent["user_id"])
+        await db.update_agent(agent["id"], backend="codex", credential_id="login")
+    await runner.initialize(paused=True)
+    first = schedule_job(runner, "repair")
+    for seconds in (5, 10, 20, 40, 80, 160, 300, 300):
+        with monkeypatch.context() as busy:
+            if seconds == 20:
+                async def unavailable(*args, **kwargs):
+                    raise DatabaseBusy("waiting for storage")
+
+                busy.setattr(manager, "start_one_shot", unavailable)
+            await dispatch_schedule(runner, "repair")
+        assert await db.get_schedule_definition("repair") == original
+        assert await manager.source_receipt("schedule", delivery) is None
+        assert not runs
+        Clock.current += timedelta(seconds=seconds)
+        assert datetime.fromisoformat(runner.next_run_at("repair")) == Clock.current
+
+    if fault == "configuration":
+        async with db.transaction(write=True) as tx:
+            await tx.execute("UPDATE agents SET mcp_servers='[]' WHERE id=?", (agent["id"],))
+    elif fault == "account":
+        await db.set_user_disabled(agent["user_id"], at=None)
+    else:
+        home = Path(codex_home_for("login"))
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "auth.json").write_text('{"OPENAI_API_KEY":"offline"}')
+    await dispatch_schedule(runner, "repair")
+    await first.func(*first.args)
+    _, receipt = await manager.source_receipt("schedule", delivery)
+    assert (await asyncio.wait_for(receipt.wait(), 3)).outcome.status == "success"
+    assert [run.request_id for run in runs] == [receipt.request_id]
+    assert await db.get_schedule_definition("repair") is None
+    assert runner.next_run_at("repair") is None
+
+
 @pytest.mark.parametrize("destination", ["live", "temporary", "rebound"])
 async def test_bad_agent_keeps_schedule_registered_and_original_receipt_readable(setup, monkeypatch, destination):
     manager, db, runner = setup

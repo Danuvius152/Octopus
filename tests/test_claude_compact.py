@@ -409,19 +409,29 @@ async def test_terminal_errors_keep_native_reason_in_query_live_and_restored_his
     reason = "Earlier native failure" if local_failure else "\n".join(errors)
     frames = []
     if local_failure:
+        labels = {"note�": "literal", "note" + chr(0xd800): "damaged"}
+        if effect == "applied":
+            labels = dict(reversed(labels.items()))
         frames.append({"type": "assistant", "session_id": SID,
-            "local_command_run": {"command": "compact", "args": ""}, "local_command_outcome": {"kind": "failed"},
+            "local_command_run": {"command": "compact", "args": "", "details": [{"line": "start\ud800"}, labels]},
+            "local_command_outcome": {"kind": "failed", "message": "end\udfff", "token": "private-fixture"},
             "message": {"model": "<synthetic>", "content": [{"type": "text", "text": reason}]}})
     if effect == "applied":
         frames.append({"type": "system", "subtype": "compact_boundary", "session_id": SID,
-            "uuid": "errors-boundary", "compact_metadata": {"trigger": "manual", "pre_tokens": 90000}})
+            "uuid": "errors-boundary\ud800" if local_failure else "errors-boundary",
+            "compact_metadata": {"trigger": "manual", "pre_tokens": 90000}})
     inject(tmp_path, *frames, {"type": "result", "session_id": SID, "user_message_uuid": current,
         "subtype": "error_during_execution", "is_error": True, "local_command": "compact", "errors": errors})
-    assert (await receipt.wait()).outcome.status == "failed"
+    completion = await receipt.wait()
+    assert completion.outcome.status == "failed"
+    assert completion.outcome.compact.model_dump_json()
     await wait_dispatch_idle(manager, session.id)
     result = await get_submission_status(manager, session.id, "compact-original", user_id=session.user_id)
     assert result["outcome"]["compact"]["reason"] == reason
     assert result["outcome"]["compact"]["effect"] == effect
+    if effect == "applied":
+        recorded, = result["outcome"]["compact"]["item_ids"]
+        assert recorded.encode()
     live = [event for event in events if event.get("request_id") == receipt.request_id and event.get("terminal")][-1]
     detail = await get_session(manager, session.id, user_id=session.user_id)
     history = [message for message in detail.model_dump(mode="json")["messages"]
@@ -437,6 +447,16 @@ async def test_terminal_errors_keep_native_reason_in_query_live_and_restored_his
         retained = [message for message in detail.model_dump(mode="json")["messages"]
             if message["type"] == "result" and message["content"].get("request_id") == receipt.request_id][-1]
         assert retained["content"]["compact"]["reason"] == reason
+        for outcome in (completion.outcome.model_dump(), live["content"], result["outcome"], history["content"],
+                        restored["outcome"], retained["content"]):
+            json.dumps(outcome, ensure_ascii=False).encode()
+            if local_failure:
+                command = outcome["compact"]["native_command"]
+                line, labels = command["local_command_run"]["details"]
+                assert line == {"line": "start�"}
+                assert labels["note�"] == "literal"
+                assert sorted(labels.values()) == ["damaged", "literal"]
+                assert command["local_command_outcome"] == {"kind": "failed", "message": "end�", "token": "[redacted]"}
     finally:
         await restarted.close_session_owners()
 

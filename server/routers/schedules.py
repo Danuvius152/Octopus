@@ -44,6 +44,7 @@ from ..schedule_ai import (
 from ..schedule_targets import ScheduleTargetError, resolve_schedule_target
 from ..sessions import SessionManager
 from ..users import token_digest
+from ..wiki.registry import registry
 from ..wiki.tasks import SplitWikiCommand, confirm_selection
 
 router = APIRouter(prefix="/api/schedules", tags=["schedules"])
@@ -123,7 +124,7 @@ Caller = Annotated[ScheduleCaller, Depends(account_schedule_caller)]
 SessionCaller = Annotated[ScheduleCaller, Depends(schedule_caller)]
 
 
-def schedule_edit(caller: ScheduleCaller, session_manager: SessionManager, prompt: str, *,
+async def schedule_edit(caller: ScheduleCaller, session_manager: SessionManager, prompt: str, *,
                   selected: str | None = None, session_id: str | None = None) -> AdmittedRequest:
     """Capture the authenticated run before awaiting any plan/target lookup."""
     scope, user_id = caller.scope, caller.user_id
@@ -136,7 +137,7 @@ def schedule_edit(caller: ScheduleCaller, session_manager: SessionManager, promp
         except ValueError as exc:
             raise HTTPException(403, str(exc)) from exc
     try:
-        context = for_account(session_id=session_id or f"definition:{uuid.uuid4().hex}",
+        context = await registry.run_sync(for_account, session_id=session_id or f"definition:{uuid.uuid4().hex}",
                               request_id=uuid.uuid4().hex, user_id=user_id, prompt=prompt, selected=selected)
     except SplitWikiCommand as exc:
         raise HTTPException(422, str(exc)) from exc
@@ -201,7 +202,8 @@ async def create_schedule_for_agent(
     if knowledge_context is None:
         # Internal creation is a separately trusted entry, never a lookup of
         # the latest turn in origin_session_id.
-        knowledge_context = for_account(
+        knowledge_context = await registry.run_sync(
+            for_account,
             session_id=origin_session_id or f"definition:{schedule_id}", request_id=uuid.uuid4().hex,
             user_id=agent["user_id"], prompt=prompt, selected=wiki_mode,
         )
@@ -370,7 +372,7 @@ async def create_schedule(
 async def create_explicit_schedule(
     caller: ScheduleCaller, session_manager: SessionManager, agent_id: str, req: CreateAgentScheduleRequest,
 ) -> ScheduleInfo:
-    edit = schedule_edit(caller, session_manager, req.prompt, selected=req.wiki_mode, session_id=req.session_id)
+    edit = await schedule_edit(caller, session_manager, req.prompt, selected=req.wiki_mode, session_id=req.session_id)
     context = schedule_context(edit, req.prompt, req.wiki_mode)
 
     await require_schedule_agent(caller, agent_id)
@@ -394,7 +396,7 @@ async def update_schedule(
     schedule_id: str,
     req: UpdateScheduleRequest,
 ):
-    edit = schedule_edit(caller, session_manager, req.prompt or "", selected=req.wiki_mode)
+    edit = await schedule_edit(caller, session_manager, req.prompt or "", selected=req.wiki_mode)
     existing = await _owned_row(schedule_id, caller.user_id, caller.agent_id)
     return to_schedule_info(await apply_schedule_edit(existing, req, edit, caller))
 
@@ -413,7 +415,7 @@ async def delete_schedule(
     caller: Caller, session_manager: SessionMgr,
     schedule_id: str,
 ):
-    edit = schedule_edit(caller, session_manager, "")
+    edit = await schedule_edit(caller, session_manager, "")
     await _delete_visible(schedule_id, edit, caller, caller.agent_id)
 
 
@@ -499,7 +501,7 @@ async def create_session_schedule(
     outright (no AI parse). `in_session` decides where the fires land: this
     conversation, or a throwaway session per fire."""
     agent_id = _session_agent_id(session_manager, session_id, caller.user_id, caller.scope)
-    edit = schedule_edit(caller, session_manager, req.prompt, selected=req.wiki_mode, session_id=session_id)
+    edit = await schedule_edit(caller, session_manager, req.prompt, selected=req.wiki_mode, session_id=session_id)
     context = schedule_context(edit, req.prompt, req.wiki_mode)
     row = await create_schedule_for_agent(
         agent_id,
@@ -527,7 +529,7 @@ async def update_session_schedule(
     req: UpdateScheduleRequest,
 ):
     agent_id = _session_agent_id(session_manager, session_id, caller.user_id, caller.scope)
-    edit = schedule_edit(caller, session_manager, req.prompt or "", selected=req.wiki_mode, session_id=session_id)
+    edit = await schedule_edit(caller, session_manager, req.prompt or "", selected=req.wiki_mode, session_id=session_id)
     existing = await _owned_row(schedule_id, caller.user_id, agent_id)
     return to_schedule_info(await apply_schedule_edit(existing, req, edit, caller))
 
@@ -543,5 +545,5 @@ async def delete_session_schedule(
     schedule_id: str,
 ):
     agent_id = _session_agent_id(session_manager, session_id, caller.user_id, caller.scope)
-    edit = schedule_edit(caller, session_manager, "", session_id=session_id)
+    edit = await schedule_edit(caller, session_manager, "", session_id=session_id)
     await _delete_visible(schedule_id, edit, caller, agent_id)

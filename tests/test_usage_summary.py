@@ -99,6 +99,61 @@ async def test_installation_refusals_are_uncacheable_and_usage_recovers(history,
         assert recovered.status_code == 200 and recovered.json()["overview"][0]["total_tokens"] == 20
 
 
+async def test_usage_cannot_assume_application_paths_from_another_format(history):
+    import sqlite3
+    from contextlib import closing
+
+    client, _, _ = history
+    with closing(sqlite3.connect(settings.db_path)) as db:
+        db.execute("CREATE TABLE applications(app_dir TEXT)")
+        db.execute("PRAGMA user_version=999")
+    response = await client.get(URL)
+    assert response.status_code == 503 and response.headers["cache-control"] == "no-store"
+
+
+async def test_reports_recheck_layout_after_successful_reads(history, tmp_path, monkeypatch):
+    import asyncio
+    import json
+
+    from server.cli import do_monitor
+    from server.routers.monitor import router
+
+    client, store, owner = history
+    store.record(sample(owner, "visible", total_tokens=20))
+    await store.drain()
+    monkeypatch.setattr(settings, "users_root", str(tmp_path / "accounts"))
+    state = tmp_path / "accounts" / "other" / "wiki"
+    state.mkdir(parents=True)
+    app = FastAPI()
+    app.include_router(router)
+    args = SimpleNamespace(report="resources", since="24h")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers=client.headers) as admin:
+        async def check(safe):
+            response = await client.get(URL)
+            expected = 200 if safe else 503
+            assert response.status_code == expected
+            assert (await admin.get("/api/monitor/resources")).status_code == expected
+            health = (await admin.get("/api/monitor/health")).json()
+            assert (health["status"] != "unavailable") == safe
+            if safe:
+                assert response.json()["overview"][0]["total_tokens"] == 20
+            with pytest.raises(SystemExit) as result:
+                await asyncio.to_thread(do_monitor, args)
+            assert result.value.code == (0 if safe else 1)
+
+        await check(True)
+        journal = tmp_path / "metrics.db-journal"
+        journal.symlink_to(tmp_path / "absent")
+        await check(False)
+        journal.unlink()
+        await check(True)
+        registration = state / "config.json"
+        registration.write_text(json.dumps(dict(root=str(journal / "vault"), curator_agent_id="a", vault_id="a" * 32)))
+        await check(False)
+        registration.unlink()
+        await check(True)
+
+
 async def test_usage_gaps_are_private_windowed_and_never_contribute_samples(history):
     client, store, owner = history
     for key, account, scope, at in (
@@ -347,6 +402,38 @@ async def test_agent_groups_preserve_ownership_units_and_independent_clocks(hist
     assert len(unknown["groups"]) == 4 and all(row["label"] == "Unknown Agent" for row in unknown["groups"])
 
 
+async def test_reopening_includes_late_prices_and_reads_the_current_database(history, monkeypatch, tmp_path):
+    client, store, owner = history
+    store.record(sample(owner, "new", at=END - 60, total_tokens=3,
+                        pricing_status="exact", cost_nanousd=9_000_000_000_000_000_000))
+    await store.drain()
+    first = (await client.get(URL)).json()
+    assert first["overview"][0]["usd"] == "9000000000.000000000"
+    store.record(sample(owner, "late", at=END - 6 * 3600, total_tokens=4,
+                        pricing_status="exact", cost_nanousd=1))
+    await store.drain()
+    utc = (await client.get(URL)).json()
+    local = (await client.get(URL, params={"tz": "Asia/Taipei"})).json()
+    assert utc["overview"][0]["usd"] == local["overview"][0]["usd"] == "9000000000.000000001"
+    assert utc["buckets"][-1]["total_tokens"] == 3
+    assert local["buckets"][-1]["total_tokens"] == 7
+
+    await store.stop()
+    (tmp_path / "metrics.db").rename(tmp_path / "old.db")
+    replacement = MetricsStore(settings.metrics_db_path)
+    monkeypatch.setattr(monitor, "monitor", replacement)
+    monkeypatch.setattr(storage.time, "time", lambda: END - 60)
+    await replacement.initialize()
+    try:
+        monkeypatch.setattr(storage.time, "time", lambda: END)
+        replacement.record(sample(owner, "new", total_tokens=0))
+        await replacement.drain()
+        current = (await client.get(URL)).json()["overview"][0]
+        assert current["total_tokens"] == 0 and current["usd"] is None
+    finally:
+        await replacement.stop()
+
+
 async def test_committed_snapshot_ignores_a_write_during_the_read(history, monkeypatch):
     import aiosqlite
 
@@ -469,3 +556,106 @@ async def test_real_agent_named_like_a_missing_label(history):
     groups = (await client.get(URL, params={"group": "agent"})).json()["groups"]
     assert sorted((g["label"], g["label_status"]) for g in groups) == [
         ("Deleted Agent", "deleted"), ("Deleted Agent", "named")]
+
+
+@pytest.mark.parametrize(("read", "write", "reason", "priced"), [
+    (80, 40, None, False), (80, 40, "unknown_model", False),
+    (101, 1, None, False), (1, 101, "unknown_model", False),
+    (101, None, "invalid_writes", False), (80, 40, None, True),
+])
+async def test_historical_cache_conflict_preserves_price_and_totals(history, read, write, reason, priced):
+    client, store, owner = history
+    store.record(sample(owner, "old", input_tokens=100, output_tokens=10, cache_read_tokens=read,
+                        cache_write_tokens=write, unpriced_reason=reason, pricing_status="exact" if priced else "unpriced",
+                        cost_nanousd=123 if priced else None))
+    await store.drain()
+    data = (await client.get(URL)).json()
+    for row in (data["overview"][0], data["groups"][0]):
+        assert row["total_tokens"] == 110
+        assert row["cache_read_tokens"] is row["cache_write_tokens"] is row["cache_pct"] is None
+        assert row["coverage"][0]["cached"] == 0
+        assert "Conflicting token counts" in row["unpriced_reasons"]
+        assert row["usd"] == ("0.000000123" if priced else None)
+
+
+@pytest.mark.parametrize("priced", [False, True])
+async def test_legacy_invalid_writes_cannot_prove_a_conflict(history, priced):
+    client, store, owner = history
+    # Both a negative write count and a count larger than the input lost their original value.
+    store.record(sample(owner, "legacy", input_tokens=100, output_tokens=10, cache_read_tokens=20,
+                        cache_write_tokens=None, unpriced_reason="invalid_writes",
+                        pricing_status="exact" if priced else "unpriced", cost_nanousd=123 if priced else None))
+    store.record(sample(owner, "valid", input_tokens=50, output_tokens=5, cache_read_tokens=25,
+                        cache_write_tokens=0, pricing_status="exact", cost_nanousd=100))
+    await store.drain()
+    data = (await client.get(URL)).json()
+    for row in (data["overview"][0], data["groups"][0]):
+        assert row["unpriced_reasons"] == ["Invalid cache write count. Cannot determine whether counts conflict."]
+        assert row["cache_read_tokens"] == 25 and row["cache_write_tokens"] == 0
+        assert row["cache_pct"] == 50 and row["coverage"][0]["cached"] == 1
+        assert row["total_tokens"] == 165 and row["coverage"][0]["priced"] == (2 if priced else 1)
+        assert row["usd"] == ("0.000000223" if priced else "0.000000100")
+
+
+@pytest.mark.parametrize(("reads", "writes"), [(101, None), (101, 0), (None, 101), (4, 101), (80, 40)])
+def test_new_conflict_drops_the_entire_cache_breakdown(reads, writes):
+    from server.usage.measurement import Measurement, UsageBinding, observation
+
+    measured = observation(
+        UsageBinding("user", "agent", "codex", "session", "request", "attempt"),
+        Measurement(unit="response", source_identity="bad", input_tokens=100, output_tokens=10,
+                    cache_read_tokens=reads, cache_write_tokens=writes,
+                    cache_write_5m_tokens=1, cache_write_1h_tokens=2, unpriced_reason="unknown_model"),
+        END - 1,
+    )
+    assert measured is not None and measured.total_tokens == 110
+    assert measured.unpriced_reason == "conflicting_counts"
+    assert measured.cache_read_tokens is measured.cache_write_tokens is None
+    assert measured.cache_write_5m_tokens is measured.cache_write_1h_tokens is None
+
+
+async def test_malformed_write_without_a_known_count_keeps_independent_reads(history):
+    client, store, owner = history
+    store.record(sample(owner, "invalid", input_tokens=40, output_tokens=6,
+                        cache_read_tokens=2, unpriced_reason="invalid_counts"))
+    await store.drain()
+    row = (await client.get(URL)).json()["overview"][0]
+    assert row["cache_read_tokens"] == 2 and row["cache_pct"] == 5
+    assert row["unpriced_reasons"] == ["Invalid token counts"]
+
+
+async def test_conflicting_cache_counts_are_excluded_from_summary_and_cache_pct(history):
+    from server.usage.measurement import Measurement, UsageBinding, observation
+
+    client, store, owner = history
+    measured = observation(
+        UsageBinding(owner, "agent-a", "codex", "session-a", "request-a", "attempt-a"),
+        Measurement(
+            unit="response", source_identity="obs-conflicting", scope="root",
+            model="gpt-5.4-2026-03-05", input_tokens=100, output_tokens=10,
+            cache_read_tokens=80, cache_write_tokens=40,
+        ),
+        END - 5,
+    )
+    assert measured is not None
+    assert measured.cache_read_tokens is None and measured.cache_write_tokens is None
+    assert measured.unpriced_reason == "conflicting_counts"
+    store.record(measured)
+    # Also verify pre-existing historical rows stored before the measurement fix.
+    store.record(sample(owner, "hist-conflict", agent="agent-a", input_tokens=100, output_tokens=10,
+                        cache_read_tokens=80, cache_write_tokens=40))
+    store.record(sample(owner, "valid-cache", agent="agent-b", input_tokens=100, output_tokens=10,
+                        cache_read_tokens=50, cache_write_tokens=50))
+    for key, reads, writes in (("less", 10, 5), ("zero", 0, None), ("missing", None, 0), ("over", 9, 101)):
+        store.record(sample(owner, key, input_tokens=100, output_tokens=10,
+                            cache_read_tokens=reads, cache_write_tokens=writes))
+    await store.drain()
+    data = (await client.get(URL, params={"group": "agent"})).json()
+    codex = data["overview"][0]
+    assert codex["input_tokens"] == 700 and codex["output_tokens"] == 70 and codex["total_tokens"] == 770
+    assert codex["cache_read_tokens"] == 60
+    assert codex["cache_write_tokens"] == 55
+    assert codex["cache_pct"] == 20.0
+    assert codex["coverage"][0]["cached"] == 3
+    assert codex["coverage"][0]["parts"]["write"] == 3
+    assert "Conflicting token counts" in codex["unpriced_reasons"]

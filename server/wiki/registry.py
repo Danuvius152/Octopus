@@ -11,9 +11,13 @@ import os
 import tempfile
 import threading
 import uuid
+import weakref
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
+
+import anyio
 
 from ..aio import complete_cleanup
 from ..config import settings
@@ -62,15 +66,22 @@ class WikiRegistry:
         self._task: asyncio.Task | None = None
         self._stopping: asyncio.Event | None = None
         self._account_locks: dict[str, threading.RLock] = {}
+        self._binding_changes: dict[Path, threading.Event] = {}
+        self._dispatch_changes: weakref.WeakValueDictionary[tuple[Path, str], threading.Event] = weakref.WeakValueDictionary()
         self._blocked: set[str | None] = set()
         self._retired_stores: dict[WikiStore, str | None] = {}
         self._owner_epochs: dict[str | None, int] = {}
         self._drained: dict[str | None, tuple[int, int]] = {}
         self._constructing: dict[Construction, None] = {}
+        self._construction_generation = 0
         self._incarnation = 0
         self._closing = False
         self._admission_closed = False
         self._sync_operations: set[asyncio.Task] = set()
+        # Ordinary Wiki calls may all wait on vault.lock. Keep them off the
+        # executor used for backend socket checks and the lock holder's exit.
+        self._wiki_threads = anyio.CapacityLimiter(32)
+        self._dispatch_lock = threading.RLock()
         self._stopped = False
         self._stop_operations = 0
         self._stop_drained = False
@@ -101,17 +112,25 @@ class WikiRegistry:
         if not self._lock.acquire(blocking=False):
             raise WikiError("Wiki registry admission is busy", 409)
         try:
-            if (self._constructing or self._sync_operations or self._starting is not None
-                    or self._stop_operations or self._closing or self._blocked):
-                raise WikiError("Wiki construction, transition, scheduled synchronization or cleanup remains owned", 409)
-            with contextlib.ExitStack() as gates:
-                if self._recoveries is not None:
-                    gates.enter_context(self._recoveries.handoff_guard())
-                for store in dict.fromkeys((*self._stores.values(), *self._retired_stores)):
-                    gates.enter_context(store.handoff_guard())
-                yield
+            with self._dispatch_lock:
+                with self._idle_stores() as observation:
+                    yield observation
         finally:
             self._lock.release()
+
+    @contextlib.contextmanager
+    def _idle_stores(self):
+        if (self._constructing or self._sync_operations or self._starting is not None
+                or self._stop_operations or self._closing or self._blocked):
+            raise WikiError("Wiki construction, transition, scheduled synchronization or cleanup remains owned", 409)
+        with contextlib.ExitStack() as gates:
+            if self._recoveries is not None:
+                gates.enter_context(self._recoveries.handoff_guard())
+            # A finished borrow or even a transient construction can have
+            # published a delivery since the off-loop ledger observation.
+            stores = dict.fromkeys((*self._stores.values(), *self._retired_stores))
+            yield (self._incarnation, self._construction_generation,
+                   tuple((store, gates.enter_context(store.handoff_guard())) for store in stores))
 
     def begin_shutdown(self) -> None:
         """Seal ordinary work while leaving final synchronization to stop()."""
@@ -122,20 +141,38 @@ class WikiRegistry:
             if self._stopping is not None:
                 self._stopping.set()
 
-    async def run_sync(self, function, *args):
-        """Own a dispatched thread before it can start or acquire a Store."""
-        with self._lock:
-            if self._admission_closed or self._closing or self._stopped:
+    def dispatch(self, operation, *args, name=None):
+        """A registered owner may transfer cleanup after ordinary admission stops."""
+        with self._dispatch_lock:
+            if (self._admission_closed or self._closing
+                    or self._stopped and asyncio.current_task() not in self._sync_operations):
                 raise WikiError("Wiki synchronization admission is closed", 503)
-            operation = asyncio.create_task(asyncio.to_thread(function, *args))
-            self._sync_operations.add(operation)
+            task = asyncio.create_task(operation(*args), name=name)
+            self._sync_operations.add(task)
+            task.add_done_callback(self._operation_done)
+            return task
+
+    def _operation_done(self, task):
+        with self._dispatch_lock:
+            self._sync_operations.discard(task)
+
+    async def run_sync(self, function, *args, **kwargs):
+        """Own a dispatched thread before it can start or acquire a Store."""
+        async def ordinary():
+            with anyio.CancelScope(shield=True):
+                return await anyio.to_thread.run_sync(partial(function, *args, **kwargs), limiter=self._wiki_threads)
+
+        return await self._join_thread(self.dispatch(ordinary))
+
+    async def run_locked(self, function):
+        """Only for the Sapphire owner already holding the cross-request vault lock."""
+        return await self._join_thread(self.dispatch(asyncio.to_thread, function))
+
+    async def _join_thread(self, operation):
         async def join():
             return await asyncio.shield(operation)
-        try:
-            return await complete_cleanup(join())
-        finally:
-            with self._lock:
-                self._sync_operations.discard(operation)
+
+        return await complete_cleanup(join())
 
     def bind_health(self, health: ServiceHealth) -> None:
         """A new service generation may bind only after every old owner exits."""
@@ -170,6 +207,7 @@ class WikiRegistry:
     def begin_transition(self, user_id):
         """Stop admission immediately; block() separately confirms the drain."""
         with self._account_lock(user_id), self._lock:
+            self._invalidate_binding(self.state(user_id).resolve())
             self._blocked.add(user_id)
             self._advance(user_id)
 
@@ -179,10 +217,18 @@ class WikiRegistry:
             return self._account_locks.setdefault(key, threading.RLock())
 
     def states(self, *, include_blocked: bool = False):
+        """Only account registrations participate in online recovery and work.
+
+        The historical wiki_dir is retained for explicit inspection and
+        installation ownership checks. It has no inferred user or worker.
+        """
         states = [(path.parent.name, path) for path in Path(settings.users_root).expanduser().glob("*/wiki")]
         if include_blocked:
             return states
         return [(user_id, state) for user_id, state in states if user_id not in self._blocked]
+
+    def configured_users(self):
+        return [owner for owner, state in self.states() if (state / "config.json").is_file()]
 
     def block(self, user_id):
         with self._lock:
@@ -245,6 +291,8 @@ class WikiRegistry:
         root: Path,
         curator_agent_id: str,
         app_id: str | None = None,
+        *,
+        authorize=None,
     ) -> dict[str, Any]:
         self.health.require_healthy()
         account = self._account_lock(user_id)
@@ -257,13 +305,16 @@ class WikiRegistry:
                 raise WikiError("Wiki registration is unavailable during account transition", 503)
             permit = Construction(user_id, state, {}, self._owner_epochs.get(user_id, 0), self._incarnation)
             self._constructing[permit] = None
+            self._construction_generation += 1
         try:
             with account:
                 if permit.revoked:
                     raise WikiError("Wiki registration was revoked before commit", 503)
                 state.mkdir(parents=True, exist_ok=True, mode=0o700)
                 with self._registration_lock(state, shared=False):
-                    config = self._configure(state, root, curator_agent_id, app_id)
+                    if authorize:
+                        authorize()
+                    config = self._configure(state, root, curator_agent_id, app_id, authorize)
         finally:
             try:
                 self._dispose(permit)
@@ -275,7 +326,26 @@ class WikiRegistry:
             raise WikiError("Wiki registration committed, but Store initialization failed; retry the same registration", 503) from exc
         return config
 
-    def _configure(self, state, root, curator_agent_id, app_id):
+    def archive_changes(self, store, job_id):
+        """Subscribe inside registered(). Only live archive checks retain per-job signals."""
+        state = store.state.resolve()
+        binding = self._binding_changes.setdefault(state, threading.Event())
+        dispatch = self._dispatch_changes.setdefault((state, job_id), threading.Event())
+        return binding, dispatch
+
+    def invalidate_dispatch(self, store, job_id):
+        # The same account lock orders subscription and requeue. Fence the
+        # outstanding checks before publishing the new generation to SQLite.
+        if signal := self._dispatch_changes.pop((store.state.resolve(), job_id), None):
+            signal.set()
+
+    def _invalidate_binding(self, state):
+        # The account lock orders subscriptions against publication. If the
+        # rename fails, only outstanding checks are conservatively invalidated.
+        if signal := self._binding_changes.pop(state, None):
+            signal.set()
+
+    def _configure(self, state, root, curator_agent_id, app_id, authorize):
         if not root.is_dir():
             raise WikiError("Vault root must be an existing directory")
         config_path = state / "config.json"
@@ -296,11 +366,11 @@ class WikiRegistry:
         except (ValueError, TypeError, AttributeError) as exc:
             raise WikiError("Wiki ledger has an invalid vault binding; durable state retained", 503) from exc
         try:
-            guard_vault(settings, root, state, bind=True, health=self.health)
+            guard_vault(settings, root, state, bind=True, health=self.health, authorize=authorize)
         except InstallationError as error:
             raise WikiError(str(error), 409) from error
         if not old and binding is None:
-            self._create_ledger(root, state, vault_id)
+            self._create_ledger(root, state, vault_id, authorize)
         elif not old:
             # A prior process may have stopped immediately after link(), before
             # confirming its namespace. Complete that sync before config exists.
@@ -318,6 +388,8 @@ class WikiRegistry:
         config |= {"registration_protocol": 1,
                    "registration_generation": old["registration_generation"] if same else uuid.uuid4().hex}
         if old == config:
+            if authorize:
+                authorize()
             with storage.file_effect(self.health):
                 self._sync_config(state)
             return config
@@ -331,6 +403,9 @@ class WikiRegistry:
                     json.dump(config, handle, ensure_ascii=False)
                     handle.flush()
                     os.fsync(handle.fileno())
+                if authorize:
+                    authorize()
+                self._invalidate_binding(state)
                 os.replace(temporary, state / "config.json")
                 self._sync_config(state)
         finally:
@@ -339,7 +414,7 @@ class WikiRegistry:
                     temporary.unlink(missing_ok=True)
         return config
 
-    def _create_ledger(self, root, state, vault_id):
+    def _create_ledger(self, root, state, vault_id, authorize):
         """The registration lock owns first creation through config publication."""
         temporary = None
         try:
@@ -351,6 +426,8 @@ class WikiRegistry:
             with storage.file_effect(self.health):
                 with temporary.open("rb") as handle:
                     os.fsync(handle.fileno())
+                if authorize:
+                    authorize()
                 try:
                     os.link(temporary, state / "index.sqlite3")
                 except FileExistsError as exc:
@@ -417,13 +494,16 @@ class WikiRegistry:
                 self._recoveries = RecoveryManager(self)
             return self._recoveries
 
-    def publish_recovery(self, user_id, store, permit, completion):
+    def publish_recovery(self, user_id, store, permit, completion, caller):
         """Publish the verified same-observer receiver after its durable receipt."""
+        from . import recovery_state
+        from .history import WikiHistory
         from .recovery import RecoveryRootUnavailable
 
-        with store.events._lock, self._account_lock(user_id), self.registration_lock(user_id), self._lock:
+        with WikiHistory(store).locked(shared=True), self._account_lock(user_id), self.registration_lock(user_id), self._lock, store.events._lock:
             config = self.config(user_id, require_root=False)
-            if (config != permit.config or permit.manager.registry is not self or store.events is not permit.observer
+            if (permit.handle.thread is not None or config != permit.config
+                    or permit.manager.registry is not self or store.events is not permit.observer
                     or store._recovery is not permit or self._closing or self._stopped or self._admission_closed
                     or user_id not in self._blocked
                     or self._drained.get(user_id) != (self._owner_epochs.get(user_id, 0), self._incarnation)):
@@ -436,14 +516,43 @@ class WikiRegistry:
             except RecoveryRootUnavailable as error:
                 permit.handle.retain_handoff_loss(error)
                 raise
-            permit.handle.drain()
             key = self._key(user_id, self.state(user_id).resolve(), config)
-            self._recovery_results[(str(store.state.resolve()), store.vault_id)] = None
-            store._on_retired = self._collect_retired
-            receiver.recovery = None
-            store._recovery = None
-            self._stores[key] = store
+            recovery_key = (str(store.state.resolve()), store.vault_id)
+            permit.manager._require_open()
+            caller.require_access()
+            permit.handle.drain()
+            # Install the receiver while admission remains sealed. A crash
+            # before installation must leave the cold-open fence in place.
+            try:
+                with receiver.connect() as db:
+                    receiver.check(db)
+                    # A cold open may have stopped before classifying jobs.
+                    # Commit its writes under the same authority as publication.
+                    if recovery_key not in self._recovery_results or self._recovery_results[recovery_key] is not None:
+                        self._recover_jobs(user_id, store, config, db=db)
+                    permit.handle.check_root()
+                    if db.execute("UPDATE filesystem_state SET uncertain=NULL WHERE singleton=1 AND uncertain=?",
+                                  (permit.pending_publication,)).rowcount != 1:
+                        raise WikiError("Filesystem recovery transfer evidence changed", 503)
+                    recovery_state.audit(db, completion["id"], completion["generation"], "published",
+                                         {"completion_receipt": completion["completion_receipt"]})
+                    store._on_retired = self._collect_retired
+                    receiver.recovery = None
+                    store._recovery = None
+                    self._stores[key] = store
+                    permit.manager._require_open()
+                    caller.require_access()
+                    permit.handle.check_root()
+            except BaseException as error:
+                self._stores.pop(key, None)
+                store._recovery = permit
+                receiver.recovery = permit.handle.handoff_permit
+                if isinstance(error, RecoveryRootUnavailable):
+                    permit.handle.retain_handoff_loss(error)
+                raise
+            self._recovery_results[recovery_key] = None
             self._advance(user_id)
+            permit.handle.published = True
             self._blocked.discard(user_id)
 
     def _allowed(self, user_id):
@@ -493,6 +602,7 @@ class WikiRegistry:
                 if waiting is None:
                     permit = Construction(user_id, state, config, self._owner_epochs.get(user_id, 0), self._incarnation)
                     self._constructing[permit] = None
+                    self._construction_generation += 1
         if waiting is not None:
             if not waiting.finished.wait(30):
                 raise WikiError("Wiki recovery is still running; ordinary access remains closed", 503)
@@ -559,7 +669,6 @@ class WikiRegistry:
     def _prepare_store(self, candidate, permit):
         """Recover only the captured candidate; never borrow our unpublished Store."""
         from .history import WikiHistory
-        from .jobs import WikiJobs
 
         user_id, config = permit.owner, permit.config
         with self._account_lock(user_id), self.registration_lock(user_id), self._lock:
@@ -596,14 +705,20 @@ class WikiRegistry:
         with WikiHistory(candidate).locked(shared=True), self._account_lock(user_id), self.registration_lock(user_id), self._lock:
             self._require_construction(permit)
             try:
-                jobs = WikiJobs(user_id, store=candidate, registration=config)
-                jobs.recover_jobs(previous_writers_retired=self._previous_writers_retired)
+                self._recover_jobs(user_id, candidate, config)
             except WikiDatabaseBusy:
                 raise
             except BaseException as error:
                 self._recovery_results[key] = error
                 raise
             self._recovery_results[key] = None
+
+    def _recover_jobs(self, user_id, store, config, *, db=None):
+        """Classify original work before either cold-open path admits a claim."""
+        from .jobs import WikiJobs
+
+        jobs = WikiJobs(user_id, store=store, registration=config)
+        jobs.recover_jobs(previous_writers_retired=self._previous_writers_retired, db=db)
 
     def _dispose(self, permit):
         with permit.cleanup_gate:
@@ -748,8 +863,12 @@ class WikiRegistry:
                 break
             except TimeoutError:
                 pass
-            with self._lock:
+            if not self._lock.acquire(blocking=False):
+                continue
+            try:
                 stores = list(self._stores.values())
+            finally:
+                self._lock.release()
             for store in stores:
                 if self._stopping.is_set():
                     return
@@ -767,18 +886,23 @@ class WikiRegistry:
     async def stop(self) -> None:
         await complete_cleanup(self._stop())
 
-    async def _stop(self) -> None:
+    def _stop_admission(self):
         with self._lock:
-            self._stop_operations += 1
-            self._stop_drained = False
-            self._stopped = True
             self._incarnation += 1
             for permit in self._constructing:
                 permit.revoked = True
-        drained = False
-        try:
+
+    async def _stop(self) -> None:
+        # No loop turn may observe a sealed dispatcher with a live producer.
+        with self._dispatch_lock:
+            self._stop_operations += 1
+            self._stop_drained = False
+            self._stopped = True
             if self._stopping is not None:
                 self._stopping.set()
+        drained = False
+        try:
+            await asyncio.to_thread(self._stop_admission)
             if self._task is not None:
                 # Join any ongoing filesystem/database operation before releasing
                 # its observer; cancelling to_thread would leave a writer alive.
@@ -787,8 +911,9 @@ class WikiRegistry:
             self._stopping = None
             # Includes dispatches not owned by the reconciler loop. A cancelled
             # caller cannot release its thread's original retirement duty.
-            operations = tuple(self._sync_operations)
-            if operations:
+            # A cancellation can hand off to a distinct retirement task
+            # between dispatches. Only registered parents can still add work.
+            while operations := tuple(self._sync_operations):
                 await asyncio.gather(*(asyncio.shield(task) for task in operations), return_exceptions=True)
             # Writers have retired. Receive the final kernel events while the
             # original observers still exist; a same-bytes replacement must

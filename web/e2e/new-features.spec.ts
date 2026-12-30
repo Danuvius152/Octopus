@@ -1616,17 +1616,15 @@ test.describe("Notifier framework", () => {
 
     await page.locator(".btn-notifier-add").click();
     await page.locator("#notifier-label").fill("CRUD probe");
-    await page
-      .locator("#notifier-url")
-      .fill("https://example.invalid/hook");
+    // CRUD only. A literal avoids local DNS mapping .invalid to a private address.
+    const hookUrl = "https://93.184.216.34/hook";
+    await page.locator("#notifier-url").fill(hookUrl);
     await page.locator(".btn-notifier-create").click();
 
     // UI shows the new row
     await expect(page.locator(".notifier-item")).toHaveCount(1);
     await expect(page.locator(".notifier-item")).toContainText("CRUD probe");
-    await expect(page.locator(".notifier-item")).toContainText(
-      "https://example.invalid/hook"
-    );
+    await expect(page.locator(".notifier-item")).toContainText(hookUrl);
 
     // Server persisted it (REST source of truth)
     const listRes = await request.get(`${API}/notifiers`, {
@@ -1636,7 +1634,7 @@ test.describe("Notifier framework", () => {
       await listRes.json();
     const ours = items.find((n) => n.label === "CRUD probe");
     expect(ours).toBeDefined();
-    expect(ours!.config.url).toBe("https://example.invalid/hook");
+    expect(ours!.config.url).toBe(hookUrl);
 
     // Delete via hover + click; row removed from UI AND from DB
     await page.hover(".notifier-item");
@@ -1801,7 +1799,7 @@ test.describe("File attachments", () => {
     await expect(page.locator(".msg-assistant", { hasText: "Offline UI execution complete." })).toBeVisible();
   });
 
-  test("attachment metadata survives a reload and the download URL works", async ({
+  test("attachment metadata survives a reload and the download uses the original name", async ({
     page,
     request,
   }) => {
@@ -1887,19 +1885,16 @@ test.describe("File attachments", () => {
     });
     await expect(chip).toBeVisible({ timeout: 10_000 });
 
-    // The chip's href is a download URL with ?token=… so <img>/<a download>
-    // can authenticate without a custom header. The `meta.id` we got from
-    // the API upload also exists in the chat history's chip — confirms
-    // the round-trip carries the right attachment id end-to-end.
-    const href = await chip.getAttribute("href");
-    expect(href).toContain(`/api/sessions/${sid}/attachments/`);
-    expect(href).toContain("token=");
-    expect(href).toContain(userMessages[0].attachments![0].id);
-
-    // Fetch the download URL to confirm the file is actually retrievable.
-    const dl = await request.get(href!);
-    expect(dl.ok()).toBeTruthy();
-    expect(await dl.text()).toBe("# heading");
+    await expect(chip).not.toHaveAttribute("href");
+    const endpoint = `/api/sessions/${sid}/attachments/${userMessages[0].attachments![0].id}`;
+    const read = page.waitForRequest(req => new URL(req.url()).pathname === endpoint);
+    const download = page.waitForEvent("download");
+    await chip.click();
+    expect(new URL((await read).url()).search).toBe("");
+    expect((await read).headers().authorization).toBe(`Bearer ${accountToken()}`);
+    const file = await download;
+    expect(file.suggestedFilename()).toBe("doc.md");
+    expect(fs.readFileSync((await file.path())!, "utf8")).toBe("# heading");
 
     // Reference meta.id so the test linter doesn't complain it's unused —
     // it's there for documentation: the chat history carries the SAME
