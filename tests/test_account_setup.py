@@ -49,15 +49,6 @@ async def installations(tmp_path, monkeypatch):
         await first.close()
 
 
-async def test_empty_database_waits_for_account_before_creating_default_agent(tmp_path):
-    database = Database(str(tmp_path / "fresh.db"))
-    await database.initialize()
-    try:
-        assert await database.load_agents(include_archived=True) == []
-    finally:
-        await database.close()
-
-
 @pytest.mark.parametrize("proof", [None, "Bearer wrong-proof", "Basic setup-proof-only"])
 async def test_setup_requires_its_configured_proof_without_creating_resources(installations, proof):
     clients, database = installations

@@ -293,6 +293,40 @@ async def test_execution_observation_follows_project_discovery(tmp_path, reposit
         observation.close()
 
 
+@pytest.mark.parametrize("case", ["project-agent-aba", "host-hooks-aba", "discovery-host-plugin"])
+async def test_execution_observation_detects_transient_customizations(tmp_path, case):
+    home = tmp_path / "home"
+    config = home / ".gemini/config"
+    config.mkdir(parents=True)
+    project = tmp_path / "project"
+    agents = project / ".agents"
+    agents.mkdir(parents=True)
+    work = project
+    if case == "discovery-host-plugin":
+        subprocess.run(["git", "init", "-q", str(project)], check=True)
+        work = project / "src"
+        work.mkdir()
+    changed = asyncio.Event()
+    observation = AcpExecutionObservation(changed.set, _collect_configuration)
+    try:
+        await observation.collect(lambda: observation.observe(home, work, Path(sys.executable)))
+        assert observation.confirm() and not changed.is_set()
+        if case == "project-agent-aba":
+            (agents / "agents").mkdir()
+            (agents / "agents").rmdir()
+        else:
+            setting = config / ("hooks.json" if case == "host-hooks-aba" else "plugins.json")
+            setting.write_text("{}")
+            setting.unlink()
+        if case == "discovery-host-plugin":
+            # A pending writer can recheck before the event loop drains notifications.
+            assert not observation.confirm()
+        await asyncio.wait_for(changed.wait(), 3)
+        assert not observation.confirm()
+    finally:
+        observation.close()
+
+
 @pytest.mark.parametrize("loss", ["overflow", "read-error", "history", "link", "new", "restored-map",
                                   "git-in-place", "installation"])
 async def test_execution_observation_loses_coverage_once(tmp_path, monkeypatch, loss):
@@ -384,8 +418,7 @@ async def test_chat_requires_the_current_connection_capabilities(acp_installatio
     ("host-login-changed", "session/new"), ("mutable-host-login", "session/new"), ("late-login-drift", "session/new"),
     ("newer", "session/resume"), ("alternative", "session/new"), ("empty", "session/new"),
     ("host-agent", "session/new"), ("project-hooks", "session/new"),
-    ("project-agent-aba", "session/new"), ("host-hooks-aba", "session/new"),
-    ("discovery-parent-manifest", "session/new"), ("discovery-host-plugin", "session/new"),
+    ("discovery-parent-manifest", "session/new"),
 ])
 async def test_current_connection_qualifies_steering(acp_installation, monkeypatch, case, method):
     from server import monitor
@@ -406,10 +439,10 @@ async def test_current_connection_qualifies_steering(acp_installation, monkeypat
     else:
         monkeypatch.delenv("AGY_CLI_DISABLE_AUTO_UPDATE", raising=False)
     managers = []
-    discovery_case = case in {"discovery-parent-manifest", "discovery-host-plugin"}
+    discovery_case = case == "discovery-parent-manifest"
     session_dir = work / "src" if discovery_case else work
     revoked_in_run = case in {
-        "project-agent-aba", "host-hooks-aba", "agent-prompt",
+        "agent-prompt",
         "host-configuration-aba", "host-directory-permissions-aba", "cli-path-changed", "host-login-changed",
     } or discovery_case
     live_config = revoked_in_run or case in {
@@ -433,9 +466,8 @@ async def test_current_connection_qualifies_steering(acp_installation, monkeypat
         agents = host_config.parent / "agents"
         agents.mkdir()
         (agents / "other.md").write_text("---\nname: other\nmodel: pro\n---\nFixture")
-    if case in {"project-hooks", "project-agent-aba"}:
-        (work / ".agents").mkdir(exist_ok=True)
     if case == "project-hooks":
+        (work / ".agents").mkdir()
         (work / ".agents/hooks.json").write_text("{}")
     if case == "mutable-host-login":
         host_login.write_text("synthetic login material")
@@ -510,8 +542,7 @@ async def test_current_connection_qualifies_steering(acp_installation, monkeypat
             try:
                 assert steering.disposition == "steered"
                 await asyncio.wait_for(committed.wait(), 3)
-                setting = (work / ".agents/agents.json" if case == "discovery-parent-manifest"
-                           else host_config.parent / "plugins.json")
+                setting = work / ".agents/agents.json"
                 setting.write_text("{}")
                 setting.unlink()
                 assert not (await client.get(f"/api/sessions/{sid}")).json()["can_steer"]
@@ -545,14 +576,6 @@ async def test_current_connection_qualifies_steering(acp_installation, monkeypat
             elif case == "host-configuration-aba":
                 host_config.write_bytes(host_settings)
                 host_config.unlink()
-            elif case == "project-agent-aba":
-                agents = work / ".agents/agents"
-                agents.mkdir()
-                agents.rmdir()
-            elif case == "host-hooks-aba":
-                hooks = host_config.parent / "hooks.json"
-                hooks.write_text("{}")
-                hooks.unlink()
             elif case == "host-directory-permissions-aba":
                 original_mode = host_config.parent.stat().st_mode & 0o777
                 host_config.parent.chmod(0o600)

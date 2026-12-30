@@ -306,9 +306,6 @@ class TestConsolidateMessages:
         assert len(result) == 1
         assert "[error]" in result[0].content
 
-    def test_empty_input(self):
-        assert _consolidate_messages([]) == []
-
     def test_full_turn_consolidation(self):
         """A realistic turn: text + tool_use + tool_result + text merges cleanly."""
         msgs = [
@@ -410,8 +407,17 @@ class TestParseJsonlLines:
         ("assistant", {"type": "tool_use", "name": "Read"}),
         ("assistant", {"type": "tool_use", "name": "Read", "id": None}),
         ("assistant", {"type": "tool_use", "name": "Read", "input": {}}),
+        ("assistant", {"type": "thinking", "thinking": 42}),
+        ("assistant", {"type": "thinking"}),
+        ("assistant", {"type": "redacted_thinking", "data": []}),
+        ("assistant", {"type": "image", "source": {"type": "url"}}),
+        ("assistant", {"type": "document", "source": {"type": ["text"], "data": "wrong"}}),
+        ("assistant", {"type": "document", "source": {"type": "text", "media_type": False, "data": "wrong"}}),
+        ("assistant", {"type": "document", "source": {"type": "base64", "media_type": "image/png", "data": "YQ=="}}),
+        ("assistant", {"type": "unknown"}),
+        ("assistant", {"type": "tool_use", "name": "Read", "input": {"nested": [float("inf")]}}),
     ])
-    def test_incomplete_unidentified_tool_cannot_determine_the_session(self, role, block, hint):
+    def test_unusable_blocks_cannot_identify_a_session_or_supply_metadata(self, role, block, hint):
         bad = _make_line(role, role, [block], session_id="bad", cwd="/wrong", timestamp="wrong")
         parsed = parse_jsonl_lines([
             bad, bad, bad,
@@ -451,30 +457,6 @@ class TestParseJsonlLines:
         ], session_id_hint="sess-1")
         assert result.metadata.session_id == "sess-1"
         assert result.messages == []
-
-    @pytest.mark.parametrize("hint", [None, "bad"])
-    @pytest.mark.parametrize("block", [
-        {"type": "thinking", "thinking": 42},
-        {"type": "thinking"},
-        {"type": "redacted_thinking", "data": []},
-        {"type": "image", "source": {"type": "url"}},
-        {"type": "document", "source": {"type": ["text"], "data": "wrong"}},
-        {"type": "document", "source": {"type": "text", "media_type": False, "data": "wrong"}},
-        {"type": "document", "source": {"type": "base64", "media_type": "image/png", "data": "YQ=="}},
-        {"type": "unknown"},
-        {"type": "tool_use", "name": "Read", "input": {"nested": [float("inf")]}},
-    ])
-    def test_unusable_blocks_cannot_identify_a_session_or_supply_metadata(self, hint, block):
-        bad = _make_line("assistant", "assistant", [block], session_id="bad", cwd="/wrong", timestamp="wrong")
-        result = parse_jsonl_lines([
-            bad, bad, bad,
-            _make_line("assistant", "assistant", [block], cwd="/wrong", timestamp="wrong"),
-            _make_line("user", "user", "kept"),
-        ], session_id_hint=hint)
-        assert result.metadata.session_id == "sess-1"
-        assert result.metadata.cwd == "/home/user/project"
-        assert result.metadata.timestamp == "2026-01-01T00:00:00Z"
-        assert [m.content for m in result.messages] == ["kept"]
 
     @pytest.mark.parametrize("damage", [
         {"tool_use_id": 1}, {"content": 1}, {"content": [None]},

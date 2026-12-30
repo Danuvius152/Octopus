@@ -2,10 +2,13 @@
 
 import hashlib
 import os
+import re
 import sqlite3
 import zipfile
 from contextlib import closing, contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import NamedTuple
 
 import pytest
 
@@ -1577,6 +1580,73 @@ async def test_import_no_wiki_rejects_target_wiki_sidecars(
     assert not db_path.with_name(db_path.name + ".import.env").exists()
 
 
+class _WikiPackage(NamedTuple):
+    content: bytes
+    db: Path
+    account_wiki: Path
+    default_wiki: Path
+    vault: Path | None
+    owner: str
+    agent: str
+
+
+_WIKI_PACKAGES = pytest.StashKey[dict[bool, _WikiPackage]]()
+
+
+async def _build_wiki_package(root: Path, source: pytest.MonkeyPatch, has_wiki: bool) -> _WikiPackage:
+    if has_wiki:
+        home, config, owner, vault, state, _ = await _make_transferable_wiki(root, source)
+    else:
+        home, config, owner, state = await _create_no_wiki_account(root, source)
+        vault = None
+    with closing(sqlite3.connect(config.db_path)) as db:
+        (agent,), = db.execute("SELECT id FROM agents WHERE user_id=? AND is_system=1", (owner["id"],))
+    archive = root / "account.zip"
+    export_account(config, owner["id"], archive, home=home)
+    return _WikiPackage(
+        archive.read_bytes(), Path(config.db_path).relative_to(home), state.relative_to(home),
+        Path(config.wiki_dir).relative_to(home), vault.relative_to(home) if vault else None,
+        owner["id"], agent,
+    )
+
+
+@pytest.fixture
+async def wiki_package_template(request, octopus_private_account, monkeypatch, has_wiki):
+    from server import deps
+
+    packages = request.session.stash.setdefault(_WIKI_PACKAGES, {})
+    if has_wiki not in packages:
+        explicit = settings.model_fields_set.copy()
+        try:
+            with TemporaryDirectory(dir=octopus_private_account) as root, monkeypatch.context() as source:
+                source.setattr(deps, "_user_manager", None)
+                template = await _build_wiki_package(Path(root), source, has_wiki)
+        finally:
+            # Undoing settings assignments also marks defaults as explicitly configured.
+            settings.model_fields_set.intersection_update(explicit)
+        packages[has_wiki] = template
+    return packages[has_wiki]
+
+
+@pytest.fixture
+def wiki_package_copy(tmp_path, wiki_package_template):
+    archive = tmp_path / "account.zip"
+    archive.write_bytes(wiki_package_template.content)
+    return archive, wiki_package_template
+
+
+@pytest.mark.parametrize("has_wiki", [False, True])
+def test_wiki_package_copy_imports_without_source(tmp_path, wiki_package_copy, has_wiki):
+    archive, package = wiki_package_copy
+    target = tmp_path / "target"
+    restored = import_account(archive, home=target)
+    assert Path(restored.db_path) == target / package.db
+    with closing(sqlite3.connect(restored.db_path)) as db:
+        assert db.execute("SELECT id, user_id FROM agents").fetchall() == [(package.agent, package.owner)]
+    assert (target / package.account_wiki / "index.sqlite3").exists() == has_wiki
+    assert archive.read_bytes() == package.content
+
+
 @pytest.mark.parametrize("has_wiki,when", [
     (False, "before-rebind"),
     (True, "before-rebind"),
@@ -1584,29 +1654,29 @@ async def test_import_no_wiki_rejects_target_wiki_sidecars(
 ])
 @pytest.mark.parametrize("target_dir", ["account", "default"])
 @pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
-async def test_import_rejects_staging_wiki_sidecars_with_and_without_wiki(
-    tmp_path, monkeypatch, has_wiki, when, target_dir, suffix,
+def test_import_rejects_staging_wiki_sidecars_with_and_without_wiki(
+    tmp_path, monkeypatch, wiki_package_copy, has_wiki, when, target_dir, suffix,
 ):
     from server import portability as portability_mod
     from server.wiki import portability as wiki_portability_mod
 
-    if has_wiki:
-        home, config, owner, vault, state, _ = await _make_transferable_wiki(tmp_path, monkeypatch)
-    else:
-        home, config, owner, state = await _create_no_wiki_account(tmp_path, monkeypatch)
-    archive = tmp_path / "account.zip"
-    export_account(config, owner["id"], archive, home=home)
-    wiki_rel = (state if target_dir == "account" else Path(config.wiki_dir)).relative_to(home)
+    archive, package = wiki_package_copy
+    wiki_rel = package.account_wiki if target_dir == "account" else package.default_wiki
+    injected = None
+
+    def write_sidecar(staging, content):
+        nonlocal injected
+        injected = staging / wiki_rel / f"index.sqlite3{suffix}"
+        injected.parent.mkdir(parents=True, exist_ok=True)
+        injected.write_bytes(content)
 
     if when == "before-rebind":
         orig_rebind_account = portability_mod.rebind_account
 
         def inject_before_rebind(staged_db, *args, **kwargs):
             result = orig_rebind_account(staged_db, *args, **kwargs)
-            staging = staged_db.parents[len(Path(config.db_path).relative_to(home).parents) - 1]
-            sidecar = staging / wiki_rel / f"index.sqlite3{suffix}"
-            sidecar.parent.mkdir(parents=True, exist_ok=True)
-            sidecar.write_bytes(b"staging-sidecar")
+            staging = staged_db.parents[len(package.db.parents) - 1]
+            write_sidecar(staging, b"staging-sidecar")
             return result
 
         monkeypatch.setattr(portability_mod, "rebind_account", inject_before_rebind)
@@ -1615,17 +1685,17 @@ async def test_import_rejects_staging_wiki_sidecars_with_and_without_wiki(
 
         def inject_after_rebind(staging, *args, **kwargs):
             result = orig_rebind_wiki(staging, *args, **kwargs)
-            sidecar = staging / wiki_rel / f"index.sqlite3{suffix}"
-            sidecar.parent.mkdir(parents=True, exist_ok=True)
-            sidecar.write_bytes(b"staging-sidecar-after-rebind")
+            write_sidecar(staging, b"staging-sidecar-after-rebind")
             return result
 
         monkeypatch.setattr(wiki_portability_mod, "rebind_wiki", inject_after_rebind)
 
     target = tmp_path / "target"
-    db_path = target / Path(config.db_path).relative_to(home)
-    with pytest.raises(ValueError, match="sidecar"):
+    db_path = target / package.db
+    with pytest.raises(ValueError, match="SQLite sidecar") as refused:
         import_account(archive, home=target)
+    assert injected is not None and str(refused.value).endswith(f": {injected}")
+    assert archive.read_bytes() == package.content
     assert not db_path.exists()
     assert not db_path.with_name(db_path.name + ".importing").exists()
     assert not db_path.with_name(db_path.name + ".import.env").exists()
@@ -1933,45 +2003,48 @@ async def test_no_wiki_account_allows_ordinary_file_in_wiki_dir(tmp_path, monkey
     (False, "db-owner"),
     (True, "db-owner"),
 ])
-async def test_import_rejects_installation_marker_codex_and_control_files(
-    tmp_path, monkeypatch, has_wiki, smuggled,
+def test_import_rejects_installation_marker_codex_and_control_files(
+    tmp_path, wiki_package_copy, has_wiki, smuggled,
 ):
-    if has_wiki:
-        home, config, owner, vault, state, _ = await _make_transferable_wiki(tmp_path, monkeypatch)
-    else:
-        home, config, owner, state = await _create_no_wiki_account(tmp_path, monkeypatch)
-        vault = None
-    archive = tmp_path / "source.zip"
-    export_account(config, owner["id"], archive, home=home)
-    account_rel = state.parent.relative_to(home).as_posix()
-    db_rel = Path(config.db_path).relative_to(home).as_posix()
+    archive, package = wiki_package_copy
+    account_rel = package.account_wiki.parent.as_posix()
     tampered = tmp_path / f"smuggled-{smuggled}.zip"
 
+    if smuggled in ("account-marker", "marker-symlink"):
+        path, raw = f"{account_rel}/.octopus-installation", b"marker"
+    elif smuggled == "vault-marker":
+        assert package.vault is not None
+        path, raw = f"{package.vault.as_posix()}/.octopus-installation", b"marker"
+    elif smuggled == "account-codex":
+        path, raw = f"{account_rel}/codex/auth.json", b"{}"
+    else:
+        suffix, raw = {
+            "db-service-env": (".service.env", b"X=1\n"), "db-import-env": (".import.env", b"X=1\n"),
+            "db-importing": (".importing", b"{}"), "db-owner": (".owner", b""),
+        }[smuggled]
+        path = package.db.as_posix() + suffix
+
+    link = f"{account_rel}/link-to-marker" if smuggled == "marker-symlink" else None
+
     def mutate(manifest, contents):
-        if smuggled == "account-marker":
-            _inject_file(manifest, contents, f"{account_rel}/.octopus-installation", b"marker")
-        elif smuggled == "vault-marker":
-            assert vault is not None
-            vault_rel = vault.relative_to(home).as_posix()
-            _inject_file(manifest, contents, f"{vault_rel}/.octopus-installation", b"marker")
-        elif smuggled == "marker-symlink":
-            _inject_file(manifest, contents, f"{account_rel}/.octopus-installation", b"marker")
-            _inject_symlink(manifest, f"{account_rel}/link-to-marker", f"{account_rel}/.octopus-installation")
-        elif smuggled == "account-codex":
-            _inject_file(manifest, contents, f"{account_rel}/codex/auth.json", b"{}")
-        elif smuggled == "db-service-env":
-            _inject_file(manifest, contents, f"{db_rel}.service.env", b"X=1\n", add_root=True)
-        elif smuggled == "db-import-env":
-            _inject_file(manifest, contents, f"{db_rel}.import.env", b"X=1\n", add_root=True)
-        elif smuggled == "db-importing":
-            _inject_file(manifest, contents, f"{db_rel}.importing", b"{}", add_root=True)
-        elif smuggled == "db-owner":
-            _inject_file(manifest, contents, f"{db_rel}.owner", b"", add_root=True)
+        if link:
+            # Check the link before its required target can trigger ordinary path rejection.
+            _inject_symlink(manifest, link, path)
+        _inject_file(manifest, contents, path, raw, add_root=smuggled.startswith("db-"))
 
     _rewrite_manifest(archive, tampered, mutate)
     target = tmp_path / "target"
-    with pytest.raises(ValueError):
+    original = tampered.read_bytes()
+    if link:
+        error = f"Archive symlink targets an excluded path: {link}"
+    else:
+        # The manifest declares the excluded codex directory before auth.json.
+        excluded = f"{account_rel}/codex" if smuggled == "account-codex" else path
+        error = f"Archive contains an excluded path: {excluded}"
+    with pytest.raises(ValueError, match=rf"^{re.escape(error)}$"):
         import_account(tampered, home=target)
+    assert tampered.read_bytes() == original
+    assert archive.read_bytes() == package.content
     assert not target.exists()
 
 

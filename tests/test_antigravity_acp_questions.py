@@ -7,7 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pytest
@@ -17,7 +17,7 @@ from scripts.pytest_capabilities import require
 from server import process_groups
 from server.config import settings
 from server.db.schema import CURRENT_VERSION
-from server.harness import antigravity_acp, antigravity_mcp
+from server.harness import RunConfig, antigravity_acp, antigravity_mcp, get_harness
 from server.harness import run as run_module
 from server.harness.antigravity_mcp import AntigravityAskSettings
 from server.harness.driver import SteerNotAccepted
@@ -388,13 +388,7 @@ async def test_private_stdio_bridge_change_latches_steering_closed(acp_installat
             await _events(socket, lambda event: event.get("terminal"))
 
 
-@pytest.mark.parametrize("private", [False, True], ids=["ordinary", "private"])
-@pytest.mark.parametrize("location", ["host", "project"])
-@pytest.mark.parametrize("payload", ["empty", "image", "many", "combined"])
-async def test_plugins_do_not_require_per_file_mounts(acp_installation, monkeypatch, private, location, payload):
-    boot, db, work, agent_id = acp_installation
-    if private:
-        _private_host(monkeypatch)
+def _install_plugin(work, location, payload):
     base = Path.home() / ".gemini/config" if location == "host" else work / ".agents"
     plugin = base / "plugins/probe"
     plugin.mkdir(parents=True)
@@ -403,6 +397,10 @@ async def test_plugins_do_not_require_per_file_mounts(acp_installation, monkeypa
     if payload in {"many", "combined"}:
         for i in range(291):
             (plugin / f"file-{i}").write_text("small")
+
+
+@contextmanager
+def _check_plugin_launches(monkeypatch, private, expected):
     spawn = asyncio.create_subprocess_exec
     launches = []
     permits = []
@@ -421,14 +419,55 @@ async def test_plugins_do_not_require_per_file_mounts(acp_installation, monkeypa
             await admit(send)
         await confirm(view, process, observe)
 
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio, "create_subprocess_exec", capture)
+        patch.setattr(AntigravityAskSettings, "confirm_launch", count)
+        yield
+    assert len(permits) == (expected if private else 0)
+    assert len(launches) == expected
+    for args, fds in launches:
+        assert not fds and "--ro-bind-data" not in args
+        assert ("--tmp-overlay" in args) == private
+        if not private:
+            assert args[0] == settings.antigravity_cli_binary
+
+
+@pytest.mark.parametrize("private", [False, True], ids=["ordinary", "private"])
+@pytest.mark.parametrize("location", ["host", "project"])
+@pytest.mark.parametrize("payload", ["image", "many"])
+async def test_single_plugin_payload_launch(acp_peer, monkeypatch, private, location, payload):
+    async def record_input(evidence, **kwargs):
+        pass
+
+    if private:
+        _private_host(monkeypatch)
+    _install_plugin(acp_peer, location, payload)
+    run = get_harness(BACKEND).create_run(RunConfig(session_id="original", mcp_servers=["ask"] if private else []))
+    run.bind_tool_context("root", "attempt")
+    run.bind_input_recorder(record_input)
+    try:
+        with _check_plugin_launches(monkeypatch, private, expected=1):
+            await run.start("fixture steering reservation", str(acp_peer))
+            assert run.active_input_target is not None
+    finally:
+        (acp_peer / "release-steering").touch()
+        await run.stop()
+
+
+@pytest.mark.parametrize("private", [False, True], ids=["ordinary", "private"])
+@pytest.mark.parametrize("location", ["host", "project"])
+@pytest.mark.parametrize("payload", ["empty", "combined"])
+async def test_plugins_do_not_require_per_file_mounts(acp_installation, monkeypatch, private, location, payload):
+    boot, db, work, agent_id = acp_installation
+    if private:
+        _private_host(monkeypatch)
+    _install_plugin(work, location, payload)
     async with boot() as (client, address), connect(address) as socket:
         for switch in (False, True):
             await db.update_agent(agent_id, mcp_servers=["ask"] if private else [],
                                   model="fixture-next" if switch else None, reasoning_effort="high" if switch else None)
             sid = await _conversation(client, work, agent_id)
-            with monkeypatch.context() as patch:
-                patch.setattr(asyncio, "create_subprocess_exec", capture)
-                patch.setattr(AntigravityAskSettings, "confirm_launch", count)
+            with _check_plugin_launches(monkeypatch, private, expected=2):
                 for turn, method in enumerate(("session/new", "session/resume")):
                     offset = len(_wire(work))
                     await _send(socket, sid, f"root-{turn}", "fixture steer during invocation")
@@ -446,13 +485,6 @@ async def test_plugins_do_not_require_per_file_mounts(acp_installation, monkeypa
                     assert method in methods
                     if switch:
                         assert methods.index("session/set_config_option") < methods.index("session/prompt")
-    assert len(permits) == (4 if private else 0)
-    assert len(launches) == 4
-    for args, fds in launches:
-        assert not fds and "--ro-bind-data" not in args
-        assert ("--tmp-overlay" in args) == private
-        if not private:
-            assert args[0] == settings.antigravity_cli_binary
 
 
 async def test_private_ask_view_preserves_unrelated_host_entries(acp_installation, monkeypatch):

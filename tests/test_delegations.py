@@ -878,9 +878,7 @@ async def test_depth_cap_rejected(models, dm, mgr, db, monkeypatch, archived):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_reply_injection_on_result(models, dm, mgr, db, monkeypatch):
-    """The original committed success receipt produces one parent reply."""
+def _capture_messages(models, mgr, monkeypatch) -> list[tuple[str, str]]:
     injected: list[tuple[str, str]] = []
 
     async def capture(sid, prompt, attachment_ids=None, *, source="human", work_id=None, delivery_id=None, **kwargs):
@@ -888,6 +886,13 @@ async def test_reply_injection_on_result(models, dm, mgr, db, monkeypatch):
         return await models.start_message(mgr, sid, prompt, source=source, work_id=work_id, delivery_id=delivery_id, **kwargs)
 
     monkeypatch.setattr(mgr, "start_message", capture)
+    return injected
+
+
+@pytest.mark.asyncio
+async def test_reply_injection_on_result(models, dm, mgr, db, monkeypatch):
+    """The original committed success receipt produces one parent reply."""
+    injected = _capture_messages(models, mgr, monkeypatch)
     octo = await db.get_system_agent()
     await _make_agent(db, "Vera")
     parent = await _make_session(mgr, octo["id"], name="parent")
@@ -925,13 +930,7 @@ async def test_parent_delegation_waits_for_its_own_sub_delegation(
     (agent-collaboration.md §5: "Pete replies, Vera relays, Octo summarises").
     Vera stays running until she has no sub-delegation in flight.
     """
-    injected: list[tuple[str, str]] = []
-
-    async def capture(sid, prompt, attachment_ids=None, *, source="human", work_id=None, delivery_id=None, **kwargs):
-        injected.append((sid, prompt))
-        return await models.start_message(mgr, sid, prompt, source=source, work_id=work_id, delivery_id=delivery_id, **kwargs)
-
-    monkeypatch.setattr(mgr, "start_message", capture)
+    injected = _capture_messages(models, mgr, monkeypatch)
     octo = await db.get_system_agent()
     await _make_agent(db, "Vera")
     await _make_agent(db, "Pete")
@@ -997,13 +996,7 @@ async def test_parent_delegation_waits_when_its_sub_delegation_finished_first(
     ASKED someone during the turn, not whether they happen to still be working
     when it ends.
     """
-    injected: list[tuple[str, str]] = []
-
-    async def capture(sid, prompt, attachment_ids=None, *, source="human", work_id=None, delivery_id=None, **kwargs):
-        injected.append((sid, prompt))
-        return await models.start_message(mgr, sid, prompt, source=source, work_id=work_id, delivery_id=delivery_id, **kwargs)
-
-    monkeypatch.setattr(mgr, "start_message", capture)
+    injected = _capture_messages(models, mgr, monkeypatch)
     octo = await db.get_system_agent()
     await _make_agent(db, "Vera")
     await _make_agent(db, "Pete")
@@ -1065,13 +1058,7 @@ async def test_plain_delegation_finalises_on_its_first_result(
     Only a child that asked someone else waits for a second turn; a child that
     simply answers finalises on its first result, as it always has.
     """
-    injected: list[tuple[str, str]] = []
-
-    async def capture(sid, prompt, attachment_ids=None, *, source="human", work_id=None, delivery_id=None, **kwargs):
-        injected.append((sid, prompt))
-        return await models.start_message(mgr, sid, prompt, source=source, work_id=work_id, delivery_id=delivery_id, **kwargs)
-
-    monkeypatch.setattr(mgr, "start_message", capture)
+    injected = _capture_messages(models, mgr, monkeypatch)
     octo = await db.get_system_agent()
     await _make_agent(db, "Vera")
     parent = await _make_session(mgr, octo["id"], name="parent")
@@ -1097,13 +1084,7 @@ async def test_parent_delegation_still_fails_fast_on_error(models, dm, mgr, db, 
     """The wait-for-children rule must not swallow failures: an error result
     finalises immediately even with a sub-delegation in flight, otherwise a
     crashed middle agent would hang its caller forever."""
-    injected: list[tuple[str, str]] = []
-
-    async def capture(sid, prompt, attachment_ids=None, *, source="human", work_id=None, delivery_id=None, **kwargs):
-        injected.append((sid, prompt))
-        return await models.start_message(mgr, sid, prompt, source=source, work_id=work_id, delivery_id=delivery_id, **kwargs)
-
-    monkeypatch.setattr(mgr, "start_message", capture)
+    injected = _capture_messages(models, mgr, monkeypatch)
     octo = await db.get_system_agent()
     await _make_agent(db, "Vera")
     await _make_agent(db, "Pete")
@@ -1127,13 +1108,7 @@ async def test_parent_delegation_still_fails_fast_on_error(models, dm, mgr, db, 
 @pytest.mark.asyncio
 async def test_error_injection_on_result_error(models, dm, mgr, db, monkeypatch):
     """result(is_error=True) → [agent-error:...] turn, state=failed."""
-    injected: list[tuple[str, str]] = []
-
-    async def capture(sid, prompt, attachment_ids=None, *, source="human", work_id=None, delivery_id=None, **kwargs):
-        injected.append((sid, prompt))
-        return await models.start_message(mgr, sid, prompt, source=source, work_id=work_id, delivery_id=delivery_id, **kwargs)
-
-    monkeypatch.setattr(mgr, "start_message", capture)
+    injected = _capture_messages(models, mgr, monkeypatch)
     octo = await db.get_system_agent()
     await _make_agent(db, "Vera")
     parent = await _make_session(mgr, octo["id"])
@@ -1154,13 +1129,7 @@ async def test_error_injection_on_result_error(models, dm, mgr, db, monkeypatch)
 @pytest.mark.asyncio
 async def test_error_injection_on_error_event(models, dm, mgr, db, monkeypatch):
     """A committed child error completes its captured request and terminates."""
-    injected: list[tuple[str, str]] = []
-
-    async def capture(sid, prompt, attachment_ids=None, *, source="human", work_id=None, delivery_id=None, **kwargs):
-        injected.append((sid, prompt))
-        return await models.start_message(mgr, sid, prompt, source=source, work_id=work_id, delivery_id=delivery_id, **kwargs)
-
-    monkeypatch.setattr(mgr, "start_message", capture)
+    injected = _capture_messages(models, mgr, monkeypatch)
     octo = await db.get_system_agent()
     await _make_agent(db, "Vera")
     parent = await _make_session(mgr, octo["id"])
@@ -1321,13 +1290,7 @@ async def test_post_terminal_events_ignored(models, dm, mgr, db, monkeypatch):
 async def test_empty_reply_gets_placeholder(models, dm, mgr, db, monkeypatch):
     """A child that ends successfully without any assistant_text still
     gets a reply injection, with a placeholder body."""
-    injected: list[tuple[str, str]] = []
-
-    async def capture(sid, prompt, attachment_ids=None, *, source="human", work_id=None, delivery_id=None, **kwargs):
-        injected.append((sid, prompt))
-        return await models.start_message(mgr, sid, prompt, source=source, work_id=work_id, delivery_id=delivery_id, **kwargs)
-
-    monkeypatch.setattr(mgr, "start_message", capture)
+    injected = _capture_messages(models, mgr, monkeypatch)
     octo = await db.get_system_agent()
     await _make_agent(db, "Vera")
     parent = await _make_session(mgr, octo["id"])
@@ -1385,13 +1348,7 @@ async def test_cancel_delegation(models, dm, mgr, db, monkeypatch):
 @pytest.mark.asyncio
 async def test_follow_up_happy_path(models, dm, mgr, db, monkeypatch):
     """Parent follow-up creates a new round in the retained conversation."""
-    injected: list[tuple[str, str]] = []
-
-    async def capture(sid, prompt, attachment_ids=None, *, source="human", work_id=None, delivery_id=None, **kwargs):
-        injected.append((sid, prompt))
-        return await models.start_message(mgr, sid, prompt, source=source, work_id=work_id, delivery_id=delivery_id, **kwargs)
-
-    monkeypatch.setattr(mgr, "start_message", capture)
+    injected = _capture_messages(models, mgr, monkeypatch)
     octo = await db.get_system_agent()
     await _make_agent(db, "Vera")
     parent = await _make_session(mgr, octo["id"], name="octo")
@@ -1706,13 +1663,7 @@ async def test_cancel_delegation_single_inject_under_interrupt_broadcast(
 
     With the fix, state flips to "cancelled" before interrupt fires,
     so `_on_broadcast` short-circuits on `rec.state != "running"`."""
-    injected: list[tuple[str, str]] = []
-
-    async def capture(sid, prompt, attachment_ids=None, *, source="human", work_id=None, delivery_id=None, **kwargs):
-        injected.append((sid, prompt))
-        return await models.start_message(mgr, sid, prompt, source=source, work_id=work_id, delivery_id=delivery_id, **kwargs)
-
-    monkeypatch.setattr(mgr, "start_message", capture)
+    injected = _capture_messages(models, mgr, monkeypatch)
 
     async def fake_interrupt(sid):
         # Mirror the real session_manager.interrupt: broadcast an
@@ -1754,13 +1705,7 @@ async def test_terminal_injection_is_idempotent(models, dm, mgr, db, monkeypatch
     race past the state guard (e.g. a `result` and an `error` from a
     crashing child arrive in quick succession), exactly one
     `[agent-…]` turn lands in the parent."""
-    injected: list[tuple[str, str]] = []
-
-    async def capture(sid, prompt, attachment_ids=None, *, source="human", work_id=None, delivery_id=None, **kwargs):
-        injected.append((sid, prompt))
-        return await models.start_message(mgr, sid, prompt, source=source, work_id=work_id, delivery_id=delivery_id, **kwargs)
-
-    monkeypatch.setattr(mgr, "start_message", capture)
+    injected = _capture_messages(models, mgr, monkeypatch)
     octo = await db.get_system_agent()
     await _make_agent(db, "Vera")
     parent = await _make_session(mgr, octo["id"])
@@ -1815,13 +1760,7 @@ async def test_list_keeps_early_running_round_beside_latest_25_terminals(models,
 async def test_concurrent_delegations_to_same_target(models, dm, mgr, db, monkeypatch):
     """Two delegations to Vera in flight at once: both run, both reply
     independently, parent sees both terminal turns."""
-    injected: list[tuple[str, str]] = []
-
-    async def capture(sid, prompt, attachment_ids=None, *, source="human", work_id=None, delivery_id=None, **kwargs):
-        injected.append((sid, prompt))
-        return await models.start_message(mgr, sid, prompt, source=source, work_id=work_id, delivery_id=delivery_id, **kwargs)
-
-    monkeypatch.setattr(mgr, "start_message", capture)
+    injected = _capture_messages(models, mgr, monkeypatch)
     octo = await db.get_system_agent()
     await _make_agent(db, "Vera")
     parent = await _make_session(mgr, octo["id"])

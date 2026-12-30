@@ -562,5 +562,11 @@ Regression entry points: `tests/test_delegations.py` and the shared
 `tests/test_delegation_consumption.py` covers fast two/three-child replies,
 reused-child follow-up, seal/admission races and concurrent setup withdrawal;
 `test_delegation_state.py` covers one carrier processing multiple confirmed inputs.
+`test_delegation_restart_deletion.py` retains accepted/unknown input
+responsibility, typed-refusal rollback and previous question writers through
+public entry points, controlled peers and real SQLite/files; only confirmed
+resource-free unadmitted setup retires on deletion. These prove process-local
+offline ownership, not provider auth, crash recovery or deployment; a `202`, UI
+label or cancelled waiter is never a substitute for an effect/retirement receipt.
 Native subagents have a separate [observation contract](native-subagents.md).
 There is no per-agent delegation allowlist or automatic memory-write lock.

@@ -202,7 +202,7 @@ workspace，测试数据库、账户、服务安装资源和 CLI 输出仍须与
 ## 本机测试
 
 测试命令与范围见 [testing.md](testing.md#test-coverage)，浏览器资源和服务复用见
-[执行规则](testing.md#browser-ownership-and-execution)。本节只说明本机环境。
+[执行规则](reference/test-fixtures.md#browser-ownership-and-execution)。本节只说明本机环境。
 
 ### 离线目录与浏览器
 
@@ -229,6 +229,26 @@ WSL 的 `/tmp` 是容量有限的 tmpfs。后端 pytest、浏览器入口和 Cod
 仓库锁定的 Playwright 1.58.2 尚未提供 Ubuntu 26.04 平台包，本机使用它的
 Ubuntu 24.04 Chromium 构建，并已安装官方浏览器依赖。运行浏览器测试前须完成
 [PATH、代理绕过与 Playwright 平台设置](#path-与代理)。
+
+### 离线覆盖率采样
+
+覆盖率仅用于诊断（不设百分比阈值，策略见 [testing.md](testing.md#markers-providers-and-isolation)）。后端对 `server/` 做跨 worker/子进程分支覆盖，前端统计未执行的 `src/` TS/TSX（排除测试、support 与生成的 contracts，不含浏览器 E2E）：
+
+```bash
+octopus_test_base="$HOME/.cache/octopus-tests"
+mkdir -p "$octopus_test_base"
+octopus_coverage_root=$(mktemp -d "$octopus_test_base/coverage.XXXXXX")
+mkdir "$octopus_coverage_root/tmp"
+export TMPDIR="$octopus_coverage_root/tmp"
+export COVERAGE_FILE="$octopus_coverage_root/.coverage"
+.venv/bin/pytest tests/ -m "not real and not knowledge_eval and not wiki_perf and not gate_selftest" \
+  -n 4 --dist=loadfile --max-worker-restart=0 -q --cov=server --cov-branch \
+  --cov-report=term --cov-report=json:"$octopus_coverage_root/backend.json" \
+  --cov-report=html:"$octopus_coverage_root/backend"
+(cd web && bun run test:coverage --coverage.reportsDirectory="$octopus_coverage_root/frontend")
+```
+
+保留覆盖率报告时一并记录源码修订、依赖版本、选择范围与排除的夹具。
 
 ### PATH 与代理
 
@@ -276,7 +296,7 @@ skip 的零退出码不能计为验收通过。
 网络审计仅记录 method/host/port/转发结果，不解密 TLS；它证明经过本轮代理的
 请求，不是操作系统级网络隔离。
 
-[Usage 专项](testing.md#usage-live-verification)显式选择 `codex` 时，
+[Usage 专项](implemented/codex-performance-monitor.md#usage-live-verification)显式选择 `codex` 时，
 浏览器运行器用 `bwrap` 将所选 `auth.json` 只读绑定到最终 `CODEX_HOME`。
 额度读取要求普通文件。临时状态目录仍需可写。例行发布保持 Codex 单后端范围。
 
@@ -292,7 +312,7 @@ Claude Code 只读挂载 `CLAUDE_CONFIG_DIR` 指定目录的 `settings.json`，
 不切换主机登录或改动已保存的 Agent。
 
 输出目录必须尚不存在，保留 `result.json`、网络审计及已执行套件的原始报告/日志。
-逐字段核验须在启动前[安排原生取证](testing.md#capture-native-evidence-before-cleanup)，
+逐字段核验须在启动前[安排原生取证](implemented/codex-performance-monitor.md#capture-native-evidence-before-cleanup)，
 在外层协调器清理前导出脱敏读数。
 直接执行时，浏览器数据库、账户和 CLI 目录归启动器统一清理。通过
 `targeted_check` 启动时，浏览器目录由外层协调器保留至退役。

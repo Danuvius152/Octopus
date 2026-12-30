@@ -332,6 +332,15 @@ Real-runtime test selection, signed-in credential checks, isolation and this
 installation's provider scope are owned by [testing.md](../testing.md).
 Hermetic protocol/refresh tests remain distinct from separately selected native
 sign-in or model calls. This document does not keep another gate policy.
+`tests/test_codex_login.py` places barriers at publication COMMIT (distinct
+from key/read commits), covering observer cancellation, overlap, disable/delete,
+labels, whole-group exit, compensation/reentry, drain blockers,
+and `os.stat` errors through public entry points and real SQLite/files.
+[`HarnessPage.test.tsx`](../../web/src/components/HarnessPage.test.tsx) checks
+that late sign-in results cannot overwrite another account's credential list
+or restore a deleted credential. These offline checks cover process-local ownership and UI
+state. Provider authentication, crash recovery and deployment need separate
+evidence. A `202`, UI label or cancelled waiter cannot prove completion or retirement.
 
 <a id="8-what-this-defers"></a>
 ## Current behavior and limits

@@ -34,7 +34,10 @@ from server.mcp_identity import (
     scope_is_live,
 )
 from server.process_groups import group_exists
-from server.runtime_record_reads import RuntimeRecordError
+from server.runtime_record_reads import (
+    RuntimeRecordError,
+    decode_acp_history_observation,
+)
 from server.session_operations import ConversationHandoffSource
 from server.sessions.fork_directory import fork_copy_root
 from server.sessions.owner_runtime import OwnerRuntime
@@ -1388,8 +1391,7 @@ async def _rewrite_acp_history(db: Database, work: Path, sid: str, storage_type:
         yield stored
 
 
-@pytest.mark.parametrize("storage_type", ["TEXT", "BLOB"])
-@pytest.mark.parametrize(("damage", "placement", "codec", "bom"), [
+_HISTORY_DAMAGE = [
     pytest.param(b"\xff", "field", "utf-8", "", id="field"),
     pytest.param(b"\xff", "suffix", "utf-8", "", id="suffix"),
     pytest.param(b"\xff", "prefix", "utf-8", "", id="prefix"),
@@ -1431,46 +1433,71 @@ async def _rewrite_acp_history(db: Database, work: Path, sid: str, storage_type:
     pytest.param(b"", "unmatched-close-before-kind", "utf-8", "", id="unmatched-close-before-kind"),
     pytest.param(b"", "array-bom", "utf-8", "", id="bom-before-array-value"),
     pytest.param(b"", "array-bom", "utf-32-be", "\ufeff", id="utf32-bom-before-array-value"),
+]
+
+
+def _damaged_history_pair(sid: str, damage: bytes, placement: str, codec: str, bom: str) -> tuple[bytes, bytes]:
+    def damaged(raw: str) -> bytes:
+        if placement == "prefix-and-missing-value":
+            return damage + (bom + raw[:-1] + ',"damaged":}').encode(codec)
+        if placement == "leading-comma":
+            return damage + ("{," + raw[1:]).encode(codec)
+        encoded = (bom + raw).encode(codec)
+        if placement == "prefix":
+            return damage + encoded
+        if placement == "suffix":
+            return encoded + damage
+        if placement == "nested-bom":
+            return (bom + raw.replace('":{', '":\ufeff{')).encode(codec)
+        if placement == "unmatched-close-before-observation":
+            return raw.replace('"acp_history_observation":{"kind"',
+                               '"acp_history_observation":]\ufeff{"kind"', 1).encode(codec)
+        if placement == "unmatched-close-before-kind":
+            return raw.replace(':"antigravity_history_installation"', ':]"antigravity_history_installation"', 1).encode(codec)
+        if placement == "array-bom":
+            return (bom + raw.replace('":[{', '":[\ufeff{')).encode(codec)
+        return b'{"old_extension":"private-fixture-' + damage + b'",' + encoded[1:]
+
+    observation = {
+        "kind": "antigravity_history_installation", "version": 1, "source_session_id": sid,
+        "request_id": "request", "attempt_id": "attempt", "state": "confirmed",
+    }
+    claim = json.dumps({"ordinary": "中文", "ordinary_array": [{"value": "nested"}],
+                        "acp_history_observation": observation},
+                       ensure_ascii=False, separators=(",", ":"))
+    shadow = json.dumps({"acp_history_observation": observation}, separators=(",", ":"))
+    legacy = ('{"ordinary":"中文","acp_history_observation":{"state":"old field"},"legacy_nested":' + shadow
+              + ',"legacy_array":[' + shadow + '],"legacy_quoted":' + json.dumps(shadow) + "}")
+    return damaged(legacy), damaged(claim)
+
+
+@pytest.mark.pure_rules
+@pytest.mark.parametrize(("damage", "placement", "codec", "bom"), _HISTORY_DAMAGE)
+def test_offline_acp_decode_distinguishes_damaged_claims_from_legacy(damage, placement, codec, bom):
+    legacy, claim = _damaged_history_pair("source-session", damage, placement, codec, bom)
+    assert decode_acp_history_observation(legacy, backend=BACKEND) is None
+    with pytest.raises(RuntimeRecordError) as rejected:
+        decode_acp_history_observation(claim, backend=BACKEND)
+    assert str(rejected.value) == "invalid_acp_history_observation"
+
+
+# Exercise both readers on representative committed bytes. Decode every variant above.
+@pytest.mark.parametrize("storage_type", ["TEXT", "BLOB"])
+@pytest.mark.parametrize(("damage", "placement", "codec", "bom"), [
+    case for case in _HISTORY_DAMAGE if case.id in {
+        "field", "utf16-without-bom", "real-utf32be-bom", "wide-unmatched-close-before-observation",
+        "utf32-bom-after-utf16-object",
+    }
 ])
 async def test_offline_acp_observation_scan_handles_non_utf8_history(offline_history, storage_type, damage, placement, codec, bom):
     async with offline_history("Legacy history") as (db, work, user_id, sid):
-        def damaged(raw):
-            if placement == "prefix-and-missing-value":
-                return damage + (bom + raw[:-1] + ',"damaged":}').encode(codec)
-            if placement == "leading-comma":
-                return damage + ("{," + raw[1:]).encode(codec)
-            encoded = (bom + raw).encode(codec)
-            if placement == "prefix":
-                return damage + encoded
-            if placement == "suffix":
-                return encoded + damage
-            if placement == "nested-bom":
-                return (bom + raw.replace('":{', '":\ufeff{')).encode(codec)
-            if placement == "unmatched-close-before-observation":
-                return raw.replace('"acp_history_observation":{"kind"',
-                                   '"acp_history_observation":]\ufeff{"kind"', 1).encode(codec)
-            if placement == "unmatched-close-before-kind":
-                return raw.replace(':"antigravity_history_installation"', ':]"antigravity_history_installation"', 1).encode(codec)
-            if placement == "array-bom":
-                return (bom + raw.replace('":[{', '":[\ufeff{')).encode(codec)
-            return b'{"old_extension":"private-fixture-' + damage + b'",' + encoded[1:]
-
-        observation = {
-            "kind": "antigravity_history_installation", "version": 1, "source_session_id": sid,
-            "request_id": "request", "attempt_id": "attempt", "state": "confirmed",
-        }
-        claim = json.dumps({"ordinary": "中文", "ordinary_array": [{"value": "nested"}],
-                            "acp_history_observation": observation},
-                           ensure_ascii=False, separators=(",", ":"))
-        shadow = json.dumps({"acp_history_observation": observation}, separators=(",", ":"))
-        legacy = ('{"ordinary":"中文","acp_history_observation":{"state":"old field"},"legacy_nested":' + shadow
-                  + ',"legacy_array":[' + shadow + '],"legacy_quoted":' + json.dumps(shadow) + "}")
-        async with _rewrite_acp_history(db, work, sid, storage_type, damaged(legacy)) as stored:
+        legacy, claim = _damaged_history_pair(sid, damage, placement, codec, bom)
+        async with _rewrite_acp_history(db, work, sid, storage_type, legacy) as stored:
             assert verify_main(stored) == CURRENT_VERSION
             stored.row_factory = sqlite3.Row
             assert "messages" not in read_account(stored, user_id, key=settings.master_key)
 
-        async with _rewrite_acp_history(db, work, sid, storage_type, damaged(claim)) as stored:
+        async with _rewrite_acp_history(db, work, sid, storage_type, claim) as stored:
             expected = "Primary database contains invalid ACP history installation evidence"
             with pytest.raises(RuntimeError) as rejected:
                 verify_main(stored)
@@ -1481,8 +1508,7 @@ async def test_offline_acp_observation_scan_handles_non_utf8_history(offline_his
             assert str(rejected.value) == expected
 
 
-@pytest.mark.parametrize("storage_type", ["TEXT", "BLOB"])
-@pytest.mark.parametrize(("codec", "document", "prefix"), [
+_NESTED_HISTORY = [
     pytest.param("utf-16-le", "[{},]", b"", id="utf16-trailing-comma"),
     pytest.param("utf-32-be", "[{},]", b"", id="utf32-trailing-comma"),
     pytest.param("utf-16-le", "[\ufeff{}]", b"", id="utf16-array-bom"),
@@ -1504,22 +1530,40 @@ async def test_offline_acp_observation_scan_handles_non_utf8_history(offline_his
     pytest.param("utf-32-be", '{{"legacy":\ufeff{}}}', b"{\x00", id="cross-prefix-field"),
     pytest.param("utf-32-le", "quoted", b"{\x00", id="cross-prefix-quoted-bom"),
     pytest.param("utf-32-be", "quoted-field", b"{\x00", id="cross-prefix-quoted-field-bom"),
+]
+
+
+def _nested_history(sid: str, codec: str, document: str, prefix: bytes) -> bytes:
+    nested = json.dumps({"acp_history_observation": {
+        "kind": "antigravity_history_installation", "version": 1, "source_session_id": sid,
+        "attempt_id": "attempt", "request_id": "request", "state": "confirmed",
+    }})
+    if document == "quoted":
+        content = json.dumps("\ufeff" + nested, ensure_ascii=False)
+    elif document == "quoted-field":
+        content = json.dumps({"legacy": "\ufeff" + nested}, ensure_ascii=False)
+    else:
+        content = document.format(nested)
+    return prefix + content.encode(codec)
+
+
+@pytest.mark.pure_rules
+@pytest.mark.parametrize(("codec", "document", "prefix"), _NESTED_HISTORY)
+def test_offline_acp_decode_ignores_nested_observations(codec, document, prefix):
+    raw = _nested_history("source-session", codec, document, prefix)
+    assert decode_acp_history_observation(raw, backend=BACKEND) is None
+
+
+@pytest.mark.parametrize("storage_type", ["TEXT", "BLOB"])
+@pytest.mark.parametrize(("codec", "document", "prefix"), [
+    case for case in _NESTED_HISTORY
+    if case.id in {"utf16-array-bom", "wide-bom-after-unmatched-close-in-field", "cross-prefix-quoted-bom"}
 ])
 async def test_offline_acp_recovery_keeps_damaged_wide_containers_in_scope(
     offline_history, storage_type, codec, document, prefix,
 ):
     async with offline_history("Legacy array") as (db, work, user_id, sid):
-        nested = json.dumps({"acp_history_observation": {
-            "kind": "antigravity_history_installation", "version": 1, "source_session_id": sid,
-            "attempt_id": "attempt", "request_id": "request", "state": "confirmed",
-        }})
-        if document == "quoted":
-            content = json.dumps("\ufeff" + nested, ensure_ascii=False)
-        elif document == "quoted-field":
-            content = json.dumps({"legacy": "\ufeff" + nested}, ensure_ascii=False)
-        else:
-            content = document.format(nested)
-        raw = prefix + content.encode(codec)
+        raw = _nested_history(sid, codec, document, prefix)
         async with _rewrite_acp_history(db, work, sid, storage_type, raw) as stored:
             assert verify_main(stored) == CURRENT_VERSION
             stored.row_factory = sqlite3.Row

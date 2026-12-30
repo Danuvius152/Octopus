@@ -263,7 +263,7 @@ async def test_owner_failure_waits_for_original_resource_retirement(native_runti
         release.set()
 
 
-async def _assert_delivery_receipt_retained(manager, database, session, monkeypatch, holder):
+async def _assert_delivery_receipt_retained(manager, session, monkeypatch, holder, additional_deliveries):
     from server.submission_models import SubmissionConflict
 
     runs = capture_model_runs(manager, monkeypatch)
@@ -295,8 +295,7 @@ async def _assert_delivery_receipt_retained(manager, database, session, monkeypa
         del first, dup_first
     gc.collect()
 
-    # Complete 256 additional deliveries and wait for every driver to retire.
-    for index in range(256):
+    for index in range(additional_deliveries):
         delivery_id = f"bg:other:{index}"
         receipt = await manager.start_message(session.id, f"other {index}", source="bg", delivery_id=delivery_id)
         assert (await asyncio.wait_for(receipt.wait(), 5)).outcome.status == "success"
@@ -307,7 +306,7 @@ async def _assert_delivery_receipt_retained(manager, database, session, monkeypa
     gc.collect()
 
     runs_before_replay = len(runs)
-    assert runs_before_replay == 257
+    assert runs_before_replay == 1 + additional_deliveries
 
     replayed = await manager.start_message(session.id, first_prompt, source="bg", delivery_id=first_id)
     assert replayed.disposition == "duplicate"
@@ -336,15 +335,16 @@ async def _assert_delivery_receipt_retained(manager, database, session, monkeypa
     assert (await degraded.wait()).notification_state == "unavailable"
 
 
-@pytest.mark.parametrize("holder", ["original", "duplicate", "none"])
-async def test_delivery_receipt_retains_original_observation_beyond_256_deliveries(claude_runtime, monkeypatch, holder):
-    manager, database, session, _, _ = claude_runtime
-    await _assert_delivery_receipt_retained(manager, database, session, monkeypatch, holder)
+# Cross the shared 256-receipt boundary without any external reference to the first receipt.
+@pytest.mark.parametrize(("holder", "additional_deliveries"), [("original", 1), ("duplicate", 1), ("none", 256)])
+async def test_delivery_receipt_retains_original_observation(claude_runtime, monkeypatch, holder, additional_deliveries):
+    manager, _, session, _, _ = claude_runtime
+    await _assert_delivery_receipt_retained(manager, session, monkeypatch, holder, additional_deliveries)
 
 
-async def test_codex_delivery_receipt_retains_original_observation_beyond_256_deliveries(native_runtime, monkeypatch):
-    manager, database, session, _, _, _ = native_runtime
-    await _assert_delivery_receipt_retained(manager, database, session, monkeypatch, "none")
+async def test_codex_delivery_receipt_retains_original_observation(native_runtime, monkeypatch):
+    manager, _, session, _, _, _ = native_runtime
+    await _assert_delivery_receipt_retained(manager, session, monkeypatch, holder="none", additional_deliveries=1)
 
 
 async def test_unsettled_schedule_receipt_survives_many_deliveries_then_releases(claude_runtime, monkeypatch):

@@ -486,7 +486,12 @@ Code: [ApplicationManager](../../server/applications.py),
 [ApplicationView](../../web/src/components/ApplicationView.tsx).
 Regression entry points include `tests/test_applications.py`,
 `tests/test_app_backend_capacity.py`, `tests/test_app_agent.py` and
-`web/e2e/applications.spec.ts`.
+`web/e2e/applications.spec.ts`. App/Wiki request-lifetime tests cover target
+loss, capacity, effects, `202` handoff, failed cleanup, retirement before
+replacement and weakref non-accumulation through public entry points,
+controlled peers and real SQLite/files. These prove process-local offline
+ownership, not provider auth, crash recovery or deployment; a `202`, UI label
+or cancelled waiter is never a substitute for an effect/retirement receipt.
 
 Public publishing, application version rollback and permanent closure of retained
 development conversations are not part of this contract. Successful deletion

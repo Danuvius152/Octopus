@@ -1056,10 +1056,35 @@ async def test_acp_settles_log_shaped_mcp_receipt_from_complete_field_evidence(a
         with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored:
             assert verify_main(stored) == CURRENT_VERSION
 
+    # Replay every field sequence through settlement and the owner's post-shutdown history read.
+    assessment = await db.read_resume_facts(sid, proof=AcpResumeInputProof())
+    assert assessment.history_id == NATIVE_SESSION
+    assert not assessment.read_budget_exceeded
+    assert assessment.risk == (None if expected_receipt else "effects_unconfirmed")
+    if not expected_receipt:
+        assert assessment.blocking_request_id == frames[-1]["request_id"]
+        assert "effect_settlement" in assessment.missing_evidence
+
+    # Exercise both tool policies after restart for early, late and masked names,
+    # plus unnamed cutoffs and the matching correction before cutoff.
+    restart = unnamed or order in ("early", "after terminal", "masked last") or (
+        order == "clear before name" and not conflicting
+    )
+    if not restart:
+        return
+
+    wire_start = len(_wire(work))
     async with boot() as (_, address):
-        frames = await _turn(address, sid, "next", "fixture tools" if expected_receipt else "fixture old tools")
+        frames = await _turn(address, sid, "next", "fixture tools" if expected_receipt else "fixture probe tools")
         assert frames[-1]["content"]["status"] == "success"
         assert any(event.get("code") == "resume_tools_restricted" for event in frames) is not expected_receipt
+        wire = _wire(work)[wire_start:]
+        assert [(f["method"], f["session"]) for f in wire if f.get("method") in ("session/new", "session/resume")] == [
+            ("session/resume", NATIVE_SESSION),
+        ]
+        assert [(f["mcp"], f["accepted"]) for f in wire if "mcp" in f] == [
+            ("old missing token", False), ("old token", False), ("current tool", expected_receipt),
+        ]
         descriptions = [row["description"] for row in await db.list_bg_tasks_for_session(sid)]
         assert sorted(descriptions) == (["Object receipt", "current tool"] if expected_receipt else ["Object receipt"])
 
@@ -1260,12 +1285,11 @@ def _wire_reply(monkeypatch, response):
     return marker
 
 
+# test_ask_agent_route_admission covers the status matrix. Here each outcome
+# must survive a service restart with the same open database.
 @pytest.mark.parametrize("follow_up", [False, True], ids=["new", "follow-up"])
 @pytest.mark.parametrize(("status", "fault", "wire_status", "restricted"), [
-    (400, "rejected", 400, False), (401, "rejected", 401, False), (403, "rejected", 403, False),
-    (404, "rejected", 404, False), (409, "rejected", 409, False), (422, "rejected", 422, False),
-    (429, "rejected", 429, False),
-    (400, "uncertain", 503, True),
+    (409, "rejected", 409, False),
     (409, "uncertain", 503, True),
     (201, "invalid receipt", 201, True), (201, "invalid json", 201, True),
 ])

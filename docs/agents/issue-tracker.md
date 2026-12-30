@@ -103,12 +103,15 @@ one ticket at a time. Octo owns the tracker, integration and final delivery.
    existing claim, worktree, checks and delegations. Before claiming another
    ticket or starting final acceptance, use the previous ticket's handoff ID
    to check whether its continuation started and where to resume it.
-2. **Implement and pin.** Use `implement` and, where possible, `tdd` at the
-   agreed seams. Pin the baseline, execution checkout and recoverable
-   candidate, including new files and extra check inputs, as described in
-   [Fixed candidates and parallel acceptance](../testing.md#fixed-candidates-and-parallel-acceptance).
+2. **Implement and pin.** Use the [handbook](defensive-patterns.md) to trace
+   the promised effect back to its owner and the consumers most likely to
+   disagree. Use `implement` and, where possible, `tdd` at the agreed seams.
+   Choose [regression evidence](../testing.md#choosing-regression-evidence).
+   Pin the baseline, execution checkout and recoverable candidate, including
+   new files and extra check inputs, as described in
+   [Fixed candidates and parallel acceptance](#fixed-candidates-and-parallel-acceptance).
 3. **Review.** Follow [Ticket review](#ticket-review) and the order in
-   [Fixed candidates and parallel acceptance](../testing.md#fixed-candidates-and-parallel-acceptance).
+   [Fixed candidates and parallel acceptance](#fixed-candidates-and-parallel-acceptance).
    Record the checks and Vera's verdict against the same fixed candidate.
 4. **Accept.** Keep the ticket `claimed` until its criteria are met, its checks
    pass and Vera's independent review is complete for the accepted version.
@@ -181,27 +184,47 @@ one ticket at a time. Octo owns the tracker, integration and final delivery.
      delivery outcome, call `mcp__ask_agent__finish_ticket_batch` and confirm
      the close receipt before reporting completion.
 
+### Fixed candidates and parallel acceptance
+
+Pin a recoverable candidate in a dedicated execution checkout before formal review and focused checks, recording revision/snapshot, checkout/cwd paths and any extra inputs Git does not track. Keep inputs fixed throughout execution; before/after hashes detect drift.
+
+Use the same candidate for [ticket review](#ticket-review) and focused checks. Record which checks block review and which run in parallel.
+
+- Run affected Ruff, ESLint, docs indexes and `test-imports` (static dependencies on test case modules; separate from pytest collection) before formal review by default, reusing valid passing evidence. For docs-only edits, run [documentation checks](../testing.md#release-and-documentation-checks) and inspect real consumers.
+- Fix mechanical blockers before review (type errors, import/collection failures, contract mismatches affecting reviewed behavior).
+- Longer type checks, contract checks and behavior regressions may run alongside Vera when no known failure undermines review; record reason and executor in the acceptance record and finish before acceptance.
+
+Octo owns routine check results and briefs Vera with completed evidence plus pending check locations. Vera returns her verdict from available evidence while noting any judgments waiting on pending checks; Octo sends back only results that could change or resolve those judgments. Review and applicable checks must pass on the integrated candidate before the [full commit gate](../testing.md#full-checks-before-code-commits) or [release checks](../testing.md#release-and-documentation-checks).
+
 ### Ticket review
 
-Vera independently judges the candidate against the acceptance criteria and
-current repository standards. Formal review uses a
+Vera independently selects the relevant sections of the
+[development and review handbook](defensive-patterns.md) from the requirements
+and actual diff. Use its questions to find omitted consumers and its stopping
+conditions to bound the review. Apply the [verdict criteria](#verdict-and-evidence)
+to the ticket, current contracts and repository standards. An example in
+the guide cannot expand the promised behavior.
+
+Formal review uses a
 [named delegation](../implemented/agent-collaboration.md#invocation-and-identity)
 with `name="Vera"` and `purpose="ticket_review"` for the authorized, confirmed
 active ticket. Bind each round to its ticket/spec and the version or fixed
 reference for the applicable rules. Reassess obligations when requirements,
 rules, consumers or recovery paths change. Apply the agreed ticket and rules
 in force. Each round follows the
-[parallel acceptance handoff](../testing.md#fixed-candidates-and-parallel-acceptance).
+[parallel acceptance handoff](#fixed-candidates-and-parallel-acceptance).
 Drafts, retrospectives and personal preferences can inform discussion.
 
 #### Review stages
 
-1. **Early design review.** Vera reviews directly. When external behavior could
-   change the design, inspect source and existing evidence first. If needed,
-   isolate one variable in a minimal probe and report the assumption and
-   highest-risk cross-entry counterexample. Before a ticket is authorized and
-   confirmed active, use an ordinary consultation. Its purpose remains
-   consultation when the formal review opens.
+1. **Early design review.** For consequential decisions, Octo gives Vera the
+   open decision, the strongest counterexample and the applicable contract.
+   Vera reviews directly. Check sources first for uncertain external behavior.
+   If needed, isolate one variable in a minimal probe. Pause only work that depends on an
+   unresolved fact, responsibility or point of irreversible effect. Continue
+   independent work. Cite settled decisions without adding an approval step.
+   Before a ticket is authorized and confirmed active, use an ordinary
+   consultation. It stays separate from the ticket's formal review.
 2. **First formal review.** After the prerequisite checks pass, Octo gives Vera
    the requirements, applicable contracts and rules, baseline, fixed candidate,
    diff and a neutral coverage checklist. Include check results, pending checks
@@ -209,23 +232,34 @@ Drafts, retrospectives and personal preferences can inform discussion.
    entry points, consumers and public contract, covering applicable normal,
    failure, cancellation and recovery paths.
 
-   Keep the author's diagnosis and earlier audit findings separate from this
-   brief. Vera first inspects the candidate and diff, traces omitted consumers
-   and records independent findings and coverage gaps against the checklist.
-   If that pass finds no issues, say so. Only then does Vera compare the record
-   with the author's diagnosis and any prior audits, verify additional claims
-   against the same candidate and group blockers on the same path in one verdict.
-   A simple ticket can record both steps in a few lines.
-3. **Follow-up review.** Octo verifies findings and examines shared decisions
-   and neighboring consumers before fixing them. Preserve evidence and
-   [retire the old checks](../testing.md#retiring-a-candidates-checks) before
-   replacing the candidate. Wait for the prior round's terminal state, then
-   use its `delegation_id` and record the new `work_id`. Identify both fixed
-   candidates and provide the exact diff from the last reviewed version,
+   Keep the author's diagnosis, reasons for dropping tests and prior findings
+   separate from this brief. Vera first inspects the candidate and diff.
+   **Standards** checks ownership, failure handling, maintenance cost and
+   whether fixtures bypass the relevant boundary. **Spec** gives a result
+   for each promised behavior, including consumers missing from the brief.
+   Identify the assertion or other evidence for each result. Record gaps or
+   state that the independent pass found no issues.
+
+   Then compare with the author's reasoning and prior findings. Verify any
+   additional claims on the same candidate. After finding a blocker, finish
+   all other judgments the evidence permits, including adjacent paths that
+   rely on the same decision. Group findings by cause in one verdict,
+   with each affected path, distinct consequence and
+   any judgment still blocked. A simple ticket can cover both steps in a few lines.
+3. **Follow-up review.** Octo verifies each counterexample. Trace who creates,
+   uses, replaces, restores and clears the affected fact. Fix the common
+   decision and check each distinct adaptation. If the fix introduces a
+   writer, async step, persistent state or failure path, revisit the changed
+   responsibilities before resubmission. If the same assumption fails again,
+   reconsider the representation and ownership first.
+
+   Preserve evidence and [retire the old checks](../implemented/check-runner.md#retiring-a-candidates-checks)
+   before replacing the candidate. Identify both fixed candidates and
+   provide the exact diff from the last reviewed version,
    how the old counterexamples were closed and which evidence still applies.
-   Vera checks that diff against both versions and reviews the affected
-   behavior paths. Expand coverage for changed shared decisions, authorization,
-   persistence, ownership, or a discovered coverage gap. A redesign or substantial
+   Vera checks the fix, neighboring consumers and new risks against both
+   versions. Keep unaffected conclusions. Expand coverage for changed shared
+   decisions, authorization, persistence, ownership or a coverage gap. A redesign or substantial
    rewrite returns to first-review coverage and repeats both review axes.
    Rebuild missing context from the ticket's candidates, verdicts and coverage.
 4. **Optional fresh review before acceptance.** For high risk in persistence,
@@ -235,9 +269,12 @@ Drafts, retrospectives and personal preferences can inform discussion.
    reachable P0/P1 defects. Vera applies the normal verdict criteria to the
    main review and handles any verified blocker discovered later.
 
-Use the same formal `delegation_id` from early design through first review and
-follow-ups where it remains reusable. Open a replacement only after the
-authoritative record confirms the original cannot be reused, such as a deleted
+On the same active ticket, use the same formal `delegation_id` from early
+design through first review and follow-ups, including a review reset.
+Before continuing, wait for the preceding round to end and read its reply
+or error. Record missing judgments after an error. Each continuation opens a
+new round with a new `work_id` in the same child session. Open a replacement
+only after the authoritative record confirms the original cannot be reused, such as a deleted
 child or a binding to another ticket. Open it under the current authorized,
 confirmed ticket and reference the original delegation, candidate and verdict.
 If admission is unknown, reconcile the original identity first.
@@ -274,13 +311,6 @@ minimal probe to resolve factual disputes. Seek a targeted independent view
 when it would resolve the question. Escalate a new product or authorization
 decision to the user. Keep applying the verdict criteria to late findings.
 
-| Changed behavior or review signal | Where to start |
-| --- | --- |
-| Several entries decide the same fact, or use a delivered receipt as completion | Find the owner and trace the separate business result, notification and retirement through real consumers. See [original-request completion](../implemented/input-reliability.md#原请求完成与失败交接) and [execution observation](../implemented/input-reliability.md#原执行的观察). |
-| Retry, default, or replacement identity | Distinguish confirmed authority decisions from dependency failures, broken local invariants and unknown admission. Reconcile unknowns under the original identity. Keep presentation defaults presentation-only. For a fallback, identify its trigger, owner and preserved behavior, and a verifiable removal condition for a temporary branch. See [receipts](../implemented/input-reliability.md#receipts-and-results) and [delegation identity](../implemented/agent-collaboration.md#invocation-and-identity). |
-| Retired branch or historical data | Trace retained writers, stored data, imports, migrations, recovery and supported rollback. Retain rejection tests that prove current authorization, format admission or recovery behavior. See [format evolution](../implemented/current-storage-format.md#格式演进与资料保全) and [account export and import](../backup-and-migrate.md#account-export-and-import). |
-| One-time local data or resource operation | Identify the actual targets, concurrent writers, stop or drain condition, consistent backup and recoverable effects of interruption. Review the operation against those effects and its real consumers. See [installation lifecycle](../implemented/installation-lifecycle.md) and [consistent backups](../backup-and-migrate.md#take-a-consistent-copy). |
-
 #### Verify rule consumption
 
 When adopting revised review rules, verify what the participating Octo and Vera
@@ -290,16 +320,24 @@ load evidence or an explicit read of the changed sections, including in
 already-running sessions. Identify the version read and check its use in the
 ticket's review and acceptance record.
 
-For a workflow trial, use real ticket and check records. Observe a routine
-follow-up and a ticket that changes a shared decision or recovery boundary.
-Compare first candidate pin to acceptance and first formal dispatch to the
-final effective verdict. Keep raw elapsed time and mark pauses, outside wait
-and tool interruptions. Count dispatches, admitted rounds, effective verdicts,
-unknown or exited rounds without a verdict, and early design or inquiry
-separately. Track causes of rework, escaped defects and new recording or
-repeated-check costs. If follow-up scope missed an acceptance obligation,
-restore coverage of that behavior path. Simplify steps that add recording or
-repeat checks without helping the verdict.
+For a requested workflow comparison, use existing ticket and delivery records.
+Match routine follow-ups and shared decision or recovery changes separately
+by scope, risk, checks and delivery mode. From first formal review to ticket
+acceptance, count each revision resubmitted to address verified findings
+once. Identify repeated fixes to the same decision
+that missed an existing consumer or timing window. Separate newly introduced
+defects, check failures, scope changes, evidence-only replies and tool retries.
+
+Separate ticket rework from later omissions and fixes through the same batch
+or standalone delivery milestone. Count overlapping stages once. Compare
+dispatches, admitted rounds, verdicts, unknown or failed rounds and early
+consultations separately. Track time from first pin to acceptance and from
+first formal dispatch to final verdict, including pauses, external waits and
+interruptions. Include preparation, record keeping and repeated checks.
+Missing delivery records leave overall benefit unverified. Claim an improvement only for a
+comparable sample with fewer total revisions, preserved coverage, no increase
+in repeated fixes or missed defects and no cost shifted elsewhere. Restore
+missed coverage and remove unhelpful overhead. Round counts never limit review.
 
 ## Lifecycle
 

@@ -20,6 +20,7 @@
 | [Agent 自设计划工具](implemented/schedule-tool.md) | implemented | 按会话作用域创建、列出、改期和暂停所属 Agent 的计划。 |
 | [Agent 记忆：原生文件与内容归属](implemented/memory.md) | implemented | 每个 Agent 的持久 Markdown、角色专属偏好与少量项目入口。 |
 | [Agent 配置与所属会话](implemented/agent-refactor.md) | implemented | 账户所属 Agent 配置、会话继承与归档删除生命周期。 |
+| [Check runner, evidence ledgers and check retirement](implemented/check-runner.md) | implemented | Hermetic gate execution, whole-gate backend and Vitest ledgers, execution evidence schemas, failure re-verification and targeted check retirement for `scripts/check.sh`. |
 | [Codex：普通交互与无工具文本调用](implemented/codex-backend.md) | implemented | 普通 App Server 回合、有界恢复与订阅文本 worker。 |
 | [Connector：安装、启用与令牌归属](implemented/connectors.md) | implemented | 账户所属 OAuth 安装、Agent 启用范围与类型化 MCP 工具。 |
 | [Harness 凭据刷新与重新授权](implemented/harness-credential-reauth.md) | implemented | 原 owner 负责主动刷新和拒绝处置，重新授权保留凭据身份。 |
@@ -90,4 +91,4 @@
 | Claude stream-JSON | [当前字段与驱动消费](reference/claude-cli-protocol.md)；普通输入、工具、子任务与 compact 的协议入口。 |
 | Claude 原始 compact/context 帧 | [2.1.319 JSON](reference/claude-context-compact-2.1.319.json)；合成 loopback provider 的固定版本样本，包含失败，不证明真实模型或当前部署。 |
 | Codex 原始 compact/context 帧 | [JSON 取证样本](reference/context-meter-compact-g0.json)；版本、输入、原始回包和适用范围以样本元数据为准。 |
-| App Server schema 与子任务帧 | [0.166 schema](../tests/fixtures/codex-app-server-0.166-contracts.json)、[嵌套子任务样本](../tests/fixtures/codex-app-server-0.166-nested.json)；使用边界见 [fixture 政策](testing.md#native-protocol-fixture-scope)。 |
+| App Server schema 与子任务帧 | [0.166 schema](../tests/fixtures/codex-app-server-0.166-contracts.json)、[嵌套子任务样本](../tests/fixtures/codex-app-server-0.166-nested.json)；使用边界见 [fixture 政策](implemented/codex-backend.md#native-protocol-fixture-scope)。 |

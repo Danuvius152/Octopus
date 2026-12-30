@@ -75,7 +75,7 @@ from tests.agy_acp_support import acp_peer as acp_peer
 @pytest.mark.parametrize(("configuration", "pause"), [
     ("changed", "prepare"), ("aba", "prepare"), ("echo", "prepare"),
     ("changed", "send-marker"), ("aba", "send-marker"), ("echo", "send-marker"),
-    ("plugin", "send-marker"), ("removed-choice", "send-marker"), ("extension", "send-marker"),
+    ("plugin", "send-marker"),
 ])
 async def test_acp_steer_admission_projects_native_configuration_updates(
     acp_installation, monkeypatch, configuration, pause,
@@ -86,7 +86,7 @@ async def test_acp_steer_admission_projects_native_configuration_updates(
     capture = fork_helpers.capture_git_anchor
     record_input = db.record_native_input
     replace_config = AntigravityDriver._replace_config
-    unchanged = configuration in {"echo", "extension", "plugin"}
+    unchanged = configuration in {"echo", "plugin"}
     frame = "Correction after native configuration update"
     (work / "expect-steering-config").touch()
     plugin = work / ".agents/plugins/probe/plugin.json"
@@ -183,6 +183,62 @@ async def test_acp_steer_admission_projects_native_configuration_updates(
         assert messages[frame]["git_head"] == original_head
         if waiting is not None:
             assert messages["Second correction in original order"]["git_head"] == new_head
+
+
+@pytest.mark.parametrize("configuration", ["removed-choice", "extension"])
+async def test_acp_steer_rechecks_native_choices_at_send_marker(acp_peer, configuration):
+    from server.harness import RunConfig
+
+    run = get_harness(BACKEND).create_run(RunConfig(
+        session_id="original", model="fixture", reasoning_effort="low", mcp_servers=[],
+    ))
+    (acp_peer / "expect-steering-config").write_text("no-mcp")
+    update = acp_peer / "pending-config"
+    update.write_text(configuration)
+    observations = []
+
+    async def record(item, **kwargs):
+        if item.kind == "steer" and item.is_send_marker:
+            update.rename(acp_peer / "release-steering-config")
+            async for event in run.stream():
+                if event.type == "config_options":
+                    observations.append((event.raw["configOptions"], run.active_input_target))
+                    break
+
+    run.bind_tool_context("main", "attempt")
+    run.bind_input_recorder(record)
+    opening = "fixture steering reservation"
+    correction = "Correction after native configuration update"
+    try:
+        await run.start(opening, str(acp_peer))
+        target = run.active_input_target
+        assert target is not None
+        async with asyncio.timeout(3):
+            if configuration == "extension":
+                await run.steer(correction, input_id="correction", target=target)
+                while not any(row.get("prompt") == correction for row in _wire(acp_peer)):
+                    await asyncio.sleep(.01)
+            else:
+                with pytest.raises(SteerNotAccepted):
+                    await run.steer(correction, input_id="correction", target=target)
+            (options, current), = observations
+            controls = {option["id"]: option for option in options}
+            if configuration == "extension":
+                assert controls["show_details"]["currentValue"] is True
+                assert current == target
+            else:
+                assert controls["model"]["currentValue"] == "fixture"
+                assert "fixture" not in {choice["value"] for choice in controls["model"]["options"]}
+                assert current is None and run.steering_block == "configuration_changed"
+            (acp_peer / "release-steering").touch()
+            events = [event async for event in run.stream()]
+            assert events[-1].type == "result" and not events[-1].is_error
+    finally:
+        await run.stop()
+    prompts = [row for row in _wire(acp_peer) if "prompt" in row]
+    expected = [opening, correction] if configuration == "extension" else [opening]
+    assert [row["prompt"] for row in prompts] == expected
+    assert all(row["pid"] == prompts[0]["pid"] for row in prompts)
 
 
 async def test_acp_checks_binding_once_at_the_final_steer_write(acp_installation, monkeypatch):

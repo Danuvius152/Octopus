@@ -201,9 +201,9 @@ Use the [testing guide](docs/testing.md#test-coverage) for suite commands.
 Live pytest needs both `--run-real` and the appropriate
 [marker selection](docs/testing.md#markers-providers-and-isolation).
 `./scripts/check.sh` runs the [code-commit gates](docs/testing.md#full-checks-before-code-commits).
-For focused work, start with the [backend gate](docs/testing.md#completing-the-hermetic-backend-gate),
-[browser tests](docs/testing.md#browser-ownership-and-execution) or
-[protocol fixtures](docs/testing.md#shared-fixtures-and-protocol-evidence).
+For focused work, start with the [backend gate](docs/implemented/check-runner.md#completing-the-hermetic-backend-gate),
+[browser tests](docs/reference/test-fixtures.md#browser-ownership-and-execution) or
+[protocol fixtures](docs/reference/test-fixtures.md#shared-fixtures-and-protocol-evidence).
 Documentation-only work checks affected links, both generated indexes and
 `git diff --check`.
 
@@ -214,8 +214,8 @@ Install [lefthook](https://github.com/evilmartians/lefthook) and run
 does, scoped to what you staged: ruff + mypy + the hermetic pytest tier for
 Python, eslint + `tsc` + vitest for web, and the generated-contract and
 docs-index checks when they could have drifted. See
-[execution evidence](docs/testing.md#reading-execution-evidence) and
-[staged backend coverage](docs/testing.md#verifying-staged-backend-coverage)
+[execution evidence](docs/implemented/check-runner.md#reading-execution-evidence) and
+[staged backend coverage](docs/implemented/check-runner.md#verifying-staged-backend-coverage)
 to check which results apply to the active index.
 
 ## Architecture

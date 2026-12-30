@@ -807,6 +807,12 @@ reloads. These checks do not establish production deployment.
 from denied cleanup during cold recovery; neither case deletes the source or
 guesses an API-created identity.
 
+### Native protocol fixture scope
+
+- Ordinary App Server has no transport opt-in; `OCTOPUS_CODEX_APP_SERVER_BINARY` selects the [native executable](#opt-in-app-server-start-and-precise-resume). Live exec-origin history is seeded externally and resumed via product path (no ordinary exec fallback).
+- Both [native question tests](../../tests/test_codex_app_server_real.py) enable `features.default_mode_request_user_input` locally and ask Codex to find `message_user.request_user_input` through tool search if needed. This leaves product defaults unchanged. The live human question uses `isBlocking:false` to verify optional delivery. Keep separate coverage for HTTP MCP questions and for blocking and idle suspension in `test_work_interaction_policy.py`.
+- [`codex-app-server-0.166-contracts.json`](../../tests/fixtures/codex-app-server-0.166-contracts.json) comes from `app-server generate-json-schema --experimental`. Schema replay and pinned HTTP 503 probes are offline protocol/fault evidence, not live model calls or outages.
+
 `tests/test_codex_app_server_configuration.py` covers transport-aware saves,
 current defaults, Fast rejection, compatible upgrades across start/resume, required
 RPC incompatibility and UTF-8 refusal without sending input. MCP cleanup tests

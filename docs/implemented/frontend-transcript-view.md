@@ -633,3 +633,9 @@ Footer 按目标会话订阅根流文本和 native item。历史投影消费该�
 
 字体、全文晚到与历史前插分别核验可见段落。输入到下一 rAF、实际绘制和首次正文
 计算是不同指标，不把协议或断言耗时当作浏览器阻塞。
+
+## Math-rendering compatibility
+
+[`MarkdownMath.test.tsx`](../../web/src/components/MarkdownMath.test.tsx) tests inline/display math and inherited-trust rejection in both chat and file preview. Keep KaTeX pinned at `0.18.2` ([GHSA-238p-pmpm-9mq7](https://github.com/KaTeX/KaTeX/security/advisories/GHSA-238p-pmpm-9mq7)) via package override (upgrading `rehype-katex` and `micromark-extension-math`'s `0.16.x` dependency) until upstream ranges support it. [`math-rendering.spec.ts`](../../web/e2e/math-rendering.spec.ts) verifies browser math, layout and local fonts (file preview via `/showme`).
+
+Import shared JSON fixtures as data (never widen Vite filesystem roots for external `?raw`); `vite-filesystem` checks Vite rejects backend files outside web roots. Keep Vitest and its V8 provider pinned identically. After transitive security updates, audit every locked hoisted/nested copy, prefer compatible parent updates, and verify contract generation, frontend tests and production build.

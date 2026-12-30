@@ -1335,9 +1335,10 @@ def serve(*, offline_ui=False):
                     active = None
                     continue
                 if steering_mode == "reservation" and (ROOT / "expect-steering-config").exists():
-                    token = re.search(r"octopus_input_token=([0-9a-f]+)", params["prompt"][1]["text"])[1]
-                    bg = next(entry for entry in entries if entry["name"] == "bg")
-                    tools_http(bg, [("accepted echo control", token)], tool="list", tool_args={}, observe=False)
+                    if (ROOT / "expect-steering-config").read_text() != "no-mcp":
+                        token = re.search(r"octopus_input_token=([0-9a-f]+)", params["prompt"][1]["text"])[1]
+                        bg = next(entry for entry in entries if entry["name"] == "bg")
+                        tools_http(bg, [("accepted echo control", token)], tool="list", tool_args={}, observe=False)
                     send(id=identifier, result={"stopReason": "end_turn"})
                 elif steering_mode == "group-install":
                     install_members.append(params["prompt"])

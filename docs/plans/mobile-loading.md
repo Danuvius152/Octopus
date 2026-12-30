@@ -42,4 +42,4 @@
 | 登录、列表及恢复 | `loadIdentity.test.ts`、`sessionList.test.ts`、`SidebarAgents.reconnect.test.tsx`、`useWebSocket.lists.test.tsx`、`useWebSocket.receipts.test.tsx`、`useWebSocket.delivery.test.tsx`。核对延迟交错、前台与联网同时触发、撤权和回执未知 |
 | 详情、分页与渲染 | `tests/test_browser_messages.py`、`hydrateSession.test.ts`、`history-pagination.spec.ts`、`chat-presentation.spec.ts`、`chat-follow-output.spec.ts`。核对弱网下首批内容、迟到字体、长输出和辅助读取失败 |
 
-按[测试规则](../testing.md#browser-ownership-and-execution)选择受影响用例，功能回归与生产构建性能分开取证。代码交付前执行[完整检查](../testing.md#full-checks-before-code-commits)。测量明细留在验收报告。
+按[测试规则](../reference/test-fixtures.md#browser-ownership-and-execution)选择受影响用例，功能回归与生产构建性能分开取证。代码交付前执行[完整检查](../testing.md#full-checks-before-code-commits)。测量明细留在验收报告。

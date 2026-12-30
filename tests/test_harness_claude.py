@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -386,7 +387,12 @@ def test_all_namespaces_connected_produce_no_warning():
     assert out.diagnostics == []
 
 
-@pytest.mark.parametrize("bad_id", ["../escape", "a/b", ".hidden", "id*", "a\x00b", "a..b"])
+_LEADING_HYPHEN_IDS = ["-p", "--resume", "--dangerously-skip-permissions", "-abc", "-"]
+_UNSAFE_SESSION_IDS = ["../escape", "a/b", ".hidden", "id*", "a\x00b", *_LEADING_HYPHEN_IDS]
+_UNSAFE_RESUME_IDS = [*_UNSAFE_SESSION_IDS, "a..b"]
+
+
+@pytest.mark.parametrize("bad_id", _UNSAFE_RESUME_IDS)
 def test_build_turn_argv_rejects_unsafe_resume_id(tmp_path, bad_id):
     ctx = _assemble_ctx(prompt="hello", wd=tmp_path, resume=bad_id, credential=None)
     with pytest.raises(ValueError, match="Unsafe"):
@@ -394,7 +400,7 @@ def test_build_turn_argv_rejects_unsafe_resume_id(tmp_path, bad_id):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bad_id", ["../escape", "a/b", ".hidden", "id*", "a\x00b", "a..b"])
+@pytest.mark.parametrize("bad_id", _UNSAFE_RESUME_IDS)
 async def test_claude_driver_begin_input_rejects_unsafe_resume_id(bad_id):
     from server.harness.claude_code import ClaudeDriver
 
@@ -403,7 +409,7 @@ async def test_claude_driver_begin_input_rejects_unsafe_resume_id(bad_id):
         await driver.begin_input(None, bad_id, operation="message")  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("bad_id", ["../escape", "a/b", ".hidden", "id*", "a\x00b"])
+@pytest.mark.parametrize("bad_id", _UNSAFE_SESSION_IDS)
 def test_claude_driver_and_parser_reject_unsafe_session_id(bad_id):
     from server.harness.claude_code import ClaudeDriver
 
@@ -426,113 +432,48 @@ def test_claude_driver_and_parser_reject_unsafe_session_id(bad_id):
     assert len(p_res.events) == 1 and p_res.events[0].session_id is None
 
 
-@pytest.mark.parametrize("bad_id", ["../escape", "a/b", ".hidden", "id*", "a\x00b"])
-def test_claude_driver_installed_input_history_ignores_unsafe_session_id(tmp_path, monkeypatch, bad_id):
-    import json
-
+@pytest.fixture
+def history_project(tmp_path, monkeypatch):
     from server.harness import claude_code as cc
-    from server.harness.claude_code import ClaudeDriver
 
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     working_dir = "/proj/wd"
     proj = cc._claude_project_dir(working_dir)
     proj.mkdir(parents=True, exist_ok=True)
-    # Seed a matching file at the traversal target to prove it is never opened.
-    traversed = proj.parent / "escape.jsonl"
-    traversed.write_text(
+    return working_dir, proj
+
+
+def _write_input_history(path: Path, session_id: str) -> None:
+    import json
+
+    path.write_text(
         json.dumps({
             "type": "user",
             "uuid": "in-1",
-            "sessionId": bad_id,
+            "sessionId": session_id,
             "isSidechain": False,
             "message": {"role": "user", "content": "hello"},
         }) + "\n",
         encoding="utf-8",
     )
 
+
+@pytest.mark.parametrize("bad_id", _UNSAFE_SESSION_IDS)
+def test_claude_driver_installed_input_history_ignores_unsafe_session_id(history_project, bad_id):
+    from server.harness.claude_code import ClaudeDriver
+
+    working_dir, proj = history_project
+    if bad_id == "../escape":
+        _write_input_history(proj.parent / "escape.jsonl", bad_id)
     driver = ClaudeDriver(get_harness("claude-code").profile)
     driver._session_id = bad_id
     driver._history_opening = ("in-1", "hello", working_dir)
 
-    opened = False
-    real_open = Path.open
-
-    def guard_open(self, *args, **kwargs):
-        nonlocal opened
-        opened = True
-        return real_open(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "open", guard_open)
-    assert driver.installed_input_history() is None
-    assert opened is False
-
-
-_LEADING_HYPHEN_IDS = ["-p", "--resume", "--dangerously-skip-permissions", "-abc", "-"]
-
-
-@pytest.mark.parametrize("bad_id", _LEADING_HYPHEN_IDS)
-def test_build_turn_argv_rejects_leading_hyphen_resume_id(tmp_path, bad_id):
-    ctx = _assemble_ctx(prompt="hello", wd=tmp_path, resume=bad_id, credential=None)
-    with pytest.raises(ValueError, match="Unsafe"):
-        build_turn_argv(ctx)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("bad_id", _LEADING_HYPHEN_IDS)
-async def test_claude_driver_begin_input_rejects_leading_hyphen_resume_id(bad_id):
-    from server.harness.claude_code import ClaudeDriver
-
-    driver = ClaudeDriver(get_harness("claude-code").profile)
-    with pytest.raises(ValueError, match="Unsafe"):
-        await driver.begin_input(None, bad_id, operation="message")  # type: ignore[arg-type]
-
-
-@pytest.mark.parametrize("bad_id", _LEADING_HYPHEN_IDS)
-def test_claude_driver_and_parser_reject_leading_hyphen_session_id(bad_id):
-    from server.harness.claude_code import ClaudeDriver
-
-    driver = ClaudeDriver(get_harness("claude-code").profile)
-    init_frame = {"type": "system", "subtype": "init", "session_id": bad_id}
-    assert driver.receive(init_frame).events == []
-    assert driver._session_id is None
-
-    result_frame = {"type": "result", "subtype": "success", "session_id": bad_id, "result": "ok"}
-    assert driver.receive(result_frame).events == []
-    assert driver._session_id is None
-
-    parser = ClaudeEventParser()
-    assert parser.parse(init_frame).events == []
-    assert parser._captured_session_id is None
-    p_res = parser.parse(result_frame)
-    assert len(p_res.events) == 1 and p_res.events[0].session_id is None
-
-
-@pytest.mark.parametrize("bad_id", _LEADING_HYPHEN_IDS)
-def test_claude_driver_installed_input_history_ignores_leading_hyphen_id(tmp_path, monkeypatch, bad_id):
-    from server.harness import claude_code as cc
-    from server.harness.claude_code import ClaudeDriver
-
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
-    working_dir = "/proj/wd-hyphen"
-    proj = cc._claude_project_dir(working_dir)
-    proj.mkdir(parents=True, exist_ok=True)
-    driver = ClaudeDriver(get_harness("claude-code").profile)
-    driver._session_id = bad_id
-    driver._history_opening = ("in-1", "hello", working_dir)
-
-    opened = False
-    real_open = Path.open
-
-    def guard_open(self, *args, **kwargs):
-        nonlocal opened
-        opened = True
-        return real_open(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "open", guard_open)
-    assert driver.installed_input_history() is None
-    assert opened is False
+    # Missing files also return None, so check for an attempted open.
+    with patch("builtins.open", wraps=open) as opened:
+        assert driver.installed_input_history() is None
+    opened.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -554,7 +495,7 @@ async def test_claude_harness_run_start_refuses_leading_hyphen_without_spawn(tmp
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("good_id", ["_valid_id", "valid_id_123"])
-async def test_claude_accepts_underscore_session_ids(tmp_path, good_id):
+async def test_claude_accepts_underscore_session_ids(tmp_path, good_id, history_project):
     from server.harness.claude_code import ClaudeDriver
 
     ctx = _assemble_ctx(prompt="hello", wd=tmp_path, resume=good_id, credential=None)
@@ -565,6 +506,14 @@ async def test_claude_accepts_underscore_session_ids(tmp_path, good_id):
     driver = ClaudeDriver(get_harness("claude-code").profile)
     await driver.begin_input(None, good_id, operation="message")  # type: ignore[arg-type]
     assert driver._session_id == good_id
+
+    working_dir, proj = history_project
+    history = proj / f"{good_id}.jsonl"
+    _write_input_history(history, good_id)
+    driver._history_opening = ("in-1", "hello", working_dir)
+    with patch("builtins.open", wraps=open) as opened:
+        assert driver.installed_input_history() == good_id
+    assert any(call.args[0] == history for call in opened.call_args_list)
 
     parser = ClaudeEventParser()
     out = parser.parse({"type": "system", "subtype": "init", "session_id": good_id})

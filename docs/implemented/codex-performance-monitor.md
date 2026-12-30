@@ -308,8 +308,94 @@ Provider adapters, attribution, pricing, summary and quota tests live in
 `tests/test_*usage*.py`. The Codex native observation and App Server Monitor
 tests cover verified rollout identity and collection. `tests/test_monitor.py`,
 `web/e2e/monitor.spec.ts` and `web/e2e/usage.spec.ts` exercise diagnostics,
-health and account boundaries. See [live verification](../testing.md#usage-live-verification)
+health and account boundaries. See [live verification](#usage-live-verification)
 for the separate provider workflows.
+
+### Usage live verification
+
+The routine Codex browser case uses its two ordinary turns for Usage,
+administrator health and dedicated diagnostics. Keep the [login and network
+controls](../local-wsl.md#live-凭据与网络) in force. The following selections are
+separate live checks in isolated accounts. They require an authorized CLI and
+a private environment exposing only that provider's selected login.
+
+| Provider | Entry point from the checkout root | What to verify |
+| --- | --- | --- |
+| `codex` | Select a file-backed ChatGPT login and prefix the [Codex browser E2E command](../testing.md#test-coverage) with `OCTOPUS_E2E_USAGE_PROVIDER=codex` | Response usage, TPS, tier evidence and full subscription reads |
+| `claude-code` | Set `CLAUDE_CONFIG_DIR` and run `.venv/bin/python -m scripts.usage_live claude-code --output <new-directory>` | Two consecutive results, process totals, cache reads and writes, no Claude quota source |
+| `antigravity-cli` | Run `.venv/bin/python -m scripts.usage_live antigravity-cli --output <new-directory>` | Two different inputs with cold resume, `gemini-4-hydrogen` at `low`, shared quota windows |
+
+These commands require Linux and `bwrap`. Each launcher selects the spec,
+prepares the audit proxy and arranges a read-only login mount. Setting the
+provider alone permits Playwright collection only. Both the runner and the
+Playwright configuration check execution prerequisites before service startup.
+For direct runs the launcher owns the browser databases, account state and CLI
+homes under its private runtime until service descendants retire. A surrounding
+targeted check retains ownership of its own Playwright runtime. The global
+teardown hook runs before service shutdown and leaves both to their owners.
+The offline suite excludes all live cases. Its account switch test uses a
+controlled private quota and checks that the next account retains only shared
+sources in the API and on screen.
+
+#### Capture native evidence before cleanup
+
+The launchers keep `result.json`, the proxy audit (`network.jsonl`), the
+browser log and the Playwright report (`browser.json`) for completed runs.
+The report's JSON attachments contain API and screen observations. Direct
+runs discard the browser runtime after retirement, including Codex rollouts.
+For an independent field comparison, prepare the following **before launch**.
+
+1. Use a private workspace outside the checkout and runtime. Record the fixed
+   tree, CLI version, effective settings, login type and time range. Prepare
+   a per-run wrapper that invokes the selected launcher and then exports
+   evidence. Keep the proxy, read-only mounts and retirement checks intact.
+2. Arrange an observer at the test service's CLI boundary. Verify it runs
+   inside the isolated service environment. The launchers restrict inherited
+   variables. Save only allowlisted fields as frames arrive, using run-local
+   ordinals for process, connection, session, input and reply identities.
+   Exclude message content, credentials and raw identifiers.
+   - For Codex, match the account and full rate-limit replies on one
+     connection. Save identity and routing match results, window values
+     and receipt time.
+   - For Claude, bind each result to its input. Keep `usage` including
+     cache creation lifetimes, `model_usage_since_last_result` and cumulative
+     `modelUsage` separately.
+   - For AGY, capture the ACP peer version, resume and root prompt matches,
+     `result.usage` and separate `usage_update` notifications. Record quota
+     `command.data` windows, receipt time and turn counts. Start the reachable
+     control server and process tracing before the first quota read.
+3. Run the wrapper under the [coordinator](check-runner.md#retiring-a-candidates-checks)
+   with `.venv/bin/python -m scripts.targeted_check run "$control" -- "$wrapper"`.
+   Inside the wrapper, wait for the launcher and check that
+   `execution.browser.retired` is true in `result.json`. **Before the wrapper
+   exits**, read the runtime path from
+   `$OCTOPUS_TARGETED_CHECK_DIR/playwright-runtime.json`. Open the partition's
+   `metrics.db` read-only and export the matching `usage_observations` counts,
+   timing and pricing fields with request ordinals.
+   For Codex, also extract turn and response ordinals, timestamps, counts
+   and actual `token_usage_record.service_tier` when present from
+   `.codex/sessions/**/rollout-*.jsonl`. Keep the sanitized exports in the
+   workspace. Preserve the launcher's failure status and leave runtime
+   cleanup to the coordinator. Check `$control/retirement.json` after it exits.
+
+#### Reconcile the readings
+
+Decode the JSON attachment bodies from base64, starting with the initial
+readings. Compare sanitized native evidence to per-turn account
+summaries and visible backend, model and Agent rows. Recompute cache share and
+weighted speed over their respective valid pairs. Check latest time and price
+coverage. Confirm no double count on resume or reread, no new model turns on
+open or refresh, empty personal history after switching to the fresh admin,
+member 403 and the correct admin request counts.
+
+Compare quota windows against the same complete native reply, including
+remaining percentage, reset and receipt time. Check login continuity without
+saving credentials or provider identifiers. For AGY, verify control server
+reachability before and after the probe. Check process launches, connections
+and exits through the last descendant to exclude shared server use.
+Keep the browser verdict separate from this independent process evidence.
+Record unavailable branches and missing evidence explicitly. A skip or fixture
+cannot establish a live result.
 
 <a id="9-what-this-defers"></a>
 ## Metric boundaries

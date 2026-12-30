@@ -1,17 +1,26 @@
-"""Check delegation tool validation and loopback requests with HTTP doubles."""
+"""Check delegation tool validation, loopback requests and REST admission responses."""
 
 from __future__ import annotations
 
+from functools import partial
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from mcp.server.fastmcp import Context
 
-from server.delegations import DELEGATION_ADMISSION_HEADER, DELEGATION_CALL_ID_HEADER
+from server.database import Database
+from server.delegations import (
+    DELEGATION_ADMISSION_HEADER,
+    DELEGATION_CALL_ID_HEADER,
+    DelegationError,
+)
 from server.harness.tool_identity import decode_receipt
 from server.mcp_identity import observe_call_effect
 from server.mcp_servers.ask_agent import ask_agent
+from server.routers import delegations
+from tests.accounts import create_account
 
 
 def _successful_reply(status, request_headers, **fields):
@@ -399,6 +408,59 @@ async def test_ask_agent_continue_routes_to_follow_up_endpoint(monkeypatch):
     assert "agent-reply:Vera" in out
     receipt = decode_receipt("mcp__ask_agent__ask", out, False)
     assert receipt and receipt.delegation_id == "d1" and receipt.work_id == "second-work"
+
+
+@pytest.mark.parametrize("follow_up", [False, True], ids=["new", "follow-up"])
+@pytest.mark.parametrize(("status", "outcome", "new_status", "follow_up_status", "follow_up_header"), [
+    (400, "rejected", 400, 400, None),
+    (401, "rejected", 401, 401, None),
+    (403, "rejected", 403, 403, None),
+    (404, "rejected", 404, 404, "rejected"),
+    (409, "rejected", 409, 409, "rejected"),
+    (422, "rejected", 422, 422, None),
+    (429, "rejected", 429, 429, None),
+    (400, "unknown", 503, 503, None),
+    (404, "unknown", 503, 404, None),
+    (409, "unknown", 503, 409, None),
+])
+async def test_ask_agent_route_admission(
+    monkeypatch, follow_up, status, outcome, new_status, follow_up_status, follow_up_header,
+):
+    app = FastAPI()
+    app.include_router(delegations.router)
+    responses = []
+
+    async def observe(response):
+        responses.append(response)
+
+    client = partial(httpx.AsyncClient, transport=httpx.ASGITransport(app=app), event_hooks={"response": [observe]})
+    monkeypatch.setattr(httpx, "AsyncClient", client)
+    reason = "Fixture refused the round"
+    error = DelegationError(reason, status_code=status, admission_uncertain=outcome == "unknown")
+    method = "follow_up_delegation" if follow_up else "start_delegation"
+    monkeypatch.setattr(delegations.delegation_manager, method, AsyncMock(side_effect=error))
+    db = Database(":memory:")
+    try:
+        await db.initialize()
+        _, token = await create_account(db)
+        monkeypatch.setenv("OCTOPUS_API_BASE", "http://test")
+        monkeypatch.setenv("OCTOPUS_SESSION_ID", "s")
+        monkeypatch.setenv("OCTOPUS_AUTH_TOKEN", token)
+        mode = {"delegation_id": "d1"} if follow_up else {"name": "Vera"}
+        with observe_call_effect() as effect:
+            out = await ask_agent(ctx=Context(), request="r", **mode)
+    finally:
+        await db.close()
+
+    response, = responses
+    expected_status = follow_up_status if follow_up else new_status
+    assert response.status_code == expected_status
+    assert response.headers.get(DELEGATION_ADMISSION_HEADER) == (follow_up_header if follow_up else None)
+    assert effect.outcome == outcome
+    assert f"HTTP {expected_status}" in out
+    assert (reason in out) is (outcome == "rejected")
+    assert ("is unconfirmed" in out) is (outcome == "unknown")
+    assert decode_receipt("mcp__ask_agent__ask", out, False) is None
 
 
 async def test_ask_agent_continue_404_preserves_confirmed_rejection(monkeypatch):

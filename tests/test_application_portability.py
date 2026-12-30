@@ -11,6 +11,7 @@ import sys
 import zipfile
 from contextlib import closing
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -1335,23 +1336,35 @@ def _write_modified_archive(archive, manifest, members):
             package.writestr(name, content)
 
 
+def _assert_rejected_before_home_creation(archive, home, *, match, error=ValueError):
+    original = archive.read_bytes()
+    with pytest.raises(error, match=match):
+        import_account(archive, home=home)
+    assert archive.read_bytes() == original
+    assert not home.exists()
+    assert not list(home.parent.glob(".octopus-import-*"))
+
+
 @pytest.mark.parametrize("field", ["github_oauth_client_secret", "future_installation_setting"])
-def test_account_import_rejects_configuration_outside_the_allowlist(account_package, tmp_path, field):
-    archive, _, _, _ = account_package
+def test_account_import_rejects_configuration_outside_the_allowlist(account_package_copy, tmp_path, field):
+    archive, _, _, _ = account_package_copy
     with zipfile.ZipFile(archive) as package:
         members = {name: package.read(name) for name in package.namelist()}
     manifest = json.loads(members["manifest.json"])
     manifest["config"][field] = "must-not-be-imported"
     modified = tmp_path / "with-host-config.zip"
     _write_modified_archive(modified, manifest, members)
-    target = tmp_path / "refused"
-    with pytest.raises(ValueError, match="outside the account migration allowlist"):
-        import_account(modified, home=target)
-    assert not target.exists()
+    _assert_rejected_before_home_creation(
+        modified, tmp_path / "refused", match="outside the account migration allowlist",
+    )
 
 
 @pytest.fixture
 async def account_package(tmp_path, monkeypatch):
+    return await _build_account_package(tmp_path, monkeypatch)
+
+
+async def _build_account_package(tmp_path, monkeypatch):
     home = tmp_path / "source"
     home.mkdir()
     config, _ = installation_settings(home)
@@ -1393,8 +1406,40 @@ async def account_package(tmp_path, monkeypatch):
     return archive, Path(config.db_path).relative_to(home), owner["id"], agent["id"]
 
 
-def test_import_reserves_database_journal_and_metadata_before_inflating_files(tmp_path, account_package, monkeypatch):
-    archive, db_relative, _, _ = account_package
+_ACCOUNT_TEMPLATE = pytest.StashKey[tuple[bytes, Path, str, str]]()
+
+
+@pytest.fixture
+async def account_package_template(request, octopus_private_account, monkeypatch):
+    """Build under the first consumer's per-test isolation, cache only immutable data."""
+    from server import deps
+
+    stash = request.session.stash
+    if _ACCOUNT_TEMPLATE not in stash:
+        explicit = settings.model_fields_set.copy()
+        try:
+            with TemporaryDirectory(dir=octopus_private_account) as root, monkeypatch.context() as source:
+                # create_account binds a manager to the source database.
+                source.setattr(deps, "_user_manager", None)
+                archive, db_relative, owner, agent = await _build_account_package(Path(root), source)
+                template = archive.read_bytes(), db_relative, owner, agent
+        finally:
+            # Restoring values via setattr also marks defaults as explicitly configured.
+            settings.model_fields_set.intersection_update(explicit)
+        stash[_ACCOUNT_TEMPLATE] = template
+    return stash[_ACCOUNT_TEMPLATE]
+
+
+@pytest.fixture
+def account_package_copy(tmp_path, account_package_template):
+    content, db_relative, owner, agent = account_package_template
+    archive = tmp_path / "account.zip"
+    archive.write_bytes(content)
+    return archive, db_relative, owner, agent
+
+
+def test_import_reserves_database_journal_and_metadata_before_inflating_files(tmp_path, account_package_copy, monkeypatch):
+    archive, db_relative, _, _ = account_package_copy
     with zipfile.ZipFile(archive) as package:
         entries = json.loads(package.read("manifest.json"))["entries"]
     payload = sum(entry.get("size", 0) for entry in entries.values())
@@ -1408,16 +1453,14 @@ def test_import_reserves_database_journal_and_metadata_before_inflating_files(tm
         return original(package, member, *args, **kwargs)
 
     monkeypatch.setattr(zipfile.ZipFile, "open", only_manifest)
-    with pytest.raises(OSError, match="disk space"):
-        import_account(archive, home=tmp_path / "target")
-    assert not (tmp_path / "target").exists()
+    _assert_rejected_before_home_creation(archive, tmp_path / "target", error=OSError, match="disk space")
 
 
 @pytest.mark.parametrize("member", ["manifest.json", "files/main.db"])
-def test_import_rejects_hidden_inflated_tail(tmp_path, account_package, member):
+def test_import_rejects_hidden_inflated_tail(tmp_path, account_package_copy, member):
     import zlib
 
-    archive, _, _, _ = account_package
+    archive, _, _, _ = account_package_copy
     damaged = tmp_path / "tail.zip"
     with zipfile.ZipFile(archive) as source, zipfile.ZipFile(damaged, "w", zipfile.ZIP_DEFLATED) as target:
         for name in source.namelist():
@@ -1430,14 +1473,14 @@ def test_import_rejects_hidden_inflated_tail(tmp_path, account_package, member):
             target.writestr(name, data + bytes(2 << 20))
             target.getinfo(name).file_size = len(data)
             target.getinfo(name).CRC = zlib.crc32(data)
-    with pytest.raises((ValueError, zipfile.BadZipFile)):
-        import_account(damaged, home=tmp_path / "target")
-    assert not (tmp_path / "target").exists()
-    assert not list(tmp_path.glob(".octopus-import-*"))
+    _assert_rejected_before_home_creation(
+        damaged, tmp_path / "target", error=(ValueError, zipfile.BadZipFile),
+        match="Bad CRC-32|Archive file size mismatch|trailing DEFLATE stream",
+    )
 
 
-def test_import_rejects_missing_deflate_end_even_with_valid_bytes_and_crc(tmp_path, account_package):
-    archive, _, _, _ = account_package
+def test_import_rejects_missing_deflate_end_even_with_valid_bytes_and_crc(tmp_path, account_package_copy):
+    archive, _, _, _ = account_package_copy
     damaged = tmp_path / "truncated.zip"
     with zipfile.ZipFile(archive) as source, zipfile.ZipFile(damaged, "w", zipfile.ZIP_DEFLATED) as target:
         for name in source.namelist():
@@ -1455,20 +1498,17 @@ def test_import_rejects_missing_deflate_end_even_with_valid_bytes_and_crc(tmp_pa
                 target.writestr(name, data)
     with zipfile.ZipFile(damaged) as package:
         assert json.loads(package.read("manifest.json"))["format"] == 1
-    with pytest.raises(ValueError, match="incomplete"):
-        import_account(damaged, home=tmp_path / "target")
-    assert not (tmp_path / "target").exists()
+    _assert_rejected_before_home_creation(damaged, tmp_path / "target", match="incomplete")
 
 
 @pytest.mark.parametrize("limit", ["_DIRECTORY_BYTES", "_MEMBER_COUNT"])
-def test_import_rejects_oversized_zip_index_before_opening_members(tmp_path, account_package, monkeypatch, limit):
+def test_import_rejects_oversized_zip_index_before_opening_members(tmp_path, account_package_copy, monkeypatch, limit):
     from server import portability
 
-    archive, _, _, _ = account_package
+    archive, _, _, _ = account_package_copy
     monkeypatch.setattr(portability, limit, 1, raising=False)
     monkeypatch.setattr(zipfile.ZipFile, "open", lambda *a, **k: pytest.fail("read member of oversized ZIP"))
-    with pytest.raises(ValueError, match="directory"):
-        import_account(archive, home=tmp_path / "target")
+    _assert_rejected_before_home_creation(archive, tmp_path / "target", match="directory")
 
 
 def test_import_streams_large_current_database_once(tmp_path, account_package, monkeypatch):
@@ -1957,6 +1997,16 @@ def test_import_never_follows_a_replaced_physical_home(account_package, tmp_path
     assert not list(moved.glob(".octopus-import-*"))
 
 
+def test_account_package_copy_imports_without_source(tmp_path, account_package_copy):
+    archive, db_relative, owner, agent = account_package_copy
+    target = tmp_path / "restored"
+    restored = import_account(archive, home=target)
+    assert Path(restored.db_path) == target / db_relative
+    with closing(sqlite3.connect(restored.db_path)) as database:
+        assert database.execute("SELECT id FROM users").fetchall() == [(owner,)]
+        assert database.execute("SELECT id, user_id FROM agents").fetchall() == [(agent, owner)]
+
+
 @pytest.mark.parametrize(("damage", "diagnostic"), [
     ("old-format", "current storage format"),
     ("retired-server", "mcp_servers"),
@@ -1973,8 +2023,10 @@ def test_import_never_follows_a_replaced_physical_home(account_package, tmp_path
     ("large-history", "excluded messages"),
     ("missing-installation", "relationships"),
 ])
-async def test_account_import_rejects_database_outside_archive_contract(tmp_path, account_package, damage, diagnostic, monkeypatch):
-    archive, db_relative, owner, agent = account_package
+async def test_account_import_rejects_database_outside_archive_contract(
+    tmp_path, account_package_copy, damage, diagnostic, monkeypatch,
+):
+    archive, db_relative, owner, agent = account_package_copy
     with zipfile.ZipFile(archive) as package:
         members = {name: package.read(name) for name in package.namelist()}
     manifest = json.loads(members["manifest.json"])
@@ -2038,9 +2090,15 @@ async def test_account_import_rejects_database_outside_archive_contract(tmp_path
     assert not (target / (str(db_relative) + ".importing")).exists()
 
 
+@pytest.fixture
+def standalone_database_package(request, location):
+    # The lock race keeps its own source installation.
+    return request.getfixturevalue("account_package" if location == "target-after-lock" else "account_package_copy")
+
+
 @pytest.mark.parametrize("location", ["archive", "target", "target-after-lock"])
-def test_account_import_requires_a_standalone_primary_database(tmp_path, monkeypatch, account_package, location):
-    archive, db_relative, _, _ = account_package
+def test_account_import_requires_a_standalone_primary_database(tmp_path, monkeypatch, standalone_database_package, location):
+    archive, db_relative, _, _ = standalone_database_package
     sidecar = Path(str(db_relative) + "-wal")
     target = tmp_path / "refused"
     marker = target / (str(db_relative) + ".importing")
@@ -2068,14 +2126,20 @@ def test_account_import_requires_a_standalone_primary_database(tmp_path, monkeyp
             marker.write_bytes(b"another attempt's inventory")
 
         monkeypatch.setattr(InstallationOwner, "acquire_offline", attach_sidecar_after_lock)
+    original = archive.read_bytes()
     with pytest.raises(ValueError, match="SQLite sidecar"):
         import_account(archive, home=target)
+    assert archive.read_bytes() == original
+    assert not list(tmp_path.glob(".octopus-import-*"))
+    assert not list(target.glob(".octopus-import-*"))
     assert not (target / db_relative).exists()
     assert not (target / (str(db_relative) + ".import.env")).exists()
     if location != "archive":
         assert (target / sidecar).read_bytes() == sidecar_bytes
     if location == "target-after-lock":
         assert marker.read_bytes() == b"another attempt's inventory"
+    else:
+        assert not marker.exists()
 
 
 def _set_archived_application_address(manifest, members, db_relative, address):
