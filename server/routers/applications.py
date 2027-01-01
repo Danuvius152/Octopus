@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import mimetypes
 import os
+import re
 from collections.abc import AsyncGenerator, Callable
 from importlib.resources import files
 from urllib.parse import quote, unquote_to_bytes, urlencode
@@ -28,6 +29,7 @@ from fastapi.responses import (
     Response,
     StreamingResponse,
 )
+from starlette.convertors import PathConvertor, register_url_convertor
 from starlette.requests import ClientDisconnect
 from starlette.types import Message, Receive, Scope, Send
 
@@ -69,8 +71,15 @@ from .file_response import CheckedFileResponse
 router = APIRouter(prefix="/api/applications", tags=["applications"])
 static_router = APIRouter(tags=["applications"])
 
+
+class _ProxyPath(PathConvertor):
+    # Capture even a decoded newline so validation sees the entire suffix.
+    regex = r"(?s:.*)"
+
+
+register_url_convertor("app_proxy_path", _ProxyPath())
 APP_AGENT_CHAT_PATH = "/apps/{app_id}/agent/chat"
-APP_BACKEND_PROXY_PATH = "/apps/{app_id}/api/{path:path}"
+APP_BACKEND_PROXY_PATH = "/apps/{app_id}/api/{path:app_proxy_path}"
 APP_BACKEND_RESPONSE_STATE = "app_backend_response"
 
 # Injected at startup (mirrors the agents/connectors routers).
@@ -289,7 +298,8 @@ async def _application_for_request(request: Request, app_id: str, *, query: bool
     """
     scoped = request.headers.get("x-octopus-app-token") or _presented_token(request)
     user_id = None
-    if not is_app_scope_token(app_id, scoped):
+    app_token = is_app_scope_token(app_id, scoped)
+    if not app_token:
         allowed, user_id = await deps.scope_user_id_for(_presented_token(request))
         if not allowed:
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token")
@@ -298,8 +308,11 @@ async def _application_for_request(request: Request, app_id: str, *, query: bool
         row = await manager.get_application(app_id, user_id)
     except ApplicationError as error:
         raise _http_error(error)
-    if capture_owner and is_app_scope_token(app_id, scoped):
-        request.state.app_owner_access = await manager._require_db().capture_account_access(row.get("user_id"), None)
+    if capture_owner:
+        from ..users import token_digest
+
+        digest = None if app_token else token_digest(_presented_token(request))
+        request.state.app_owner_access = await manager._require_db().capture_account_access(row.get("user_id"), digest)
         available = request.state.app_owner_access is not None
     else:
         available = await owner_is_available(manager._require_db(), row.get("user_id"))
@@ -422,10 +435,25 @@ def _prepare_proxy_response(request: Request, upstream: httpx.Response, response
 
 
 def _backend_raw_path(request: Request, path: str) -> bytes:
+    suffix = _raw_proxy_suffix(request, path)
+    # Check each interpretation before HTTPX can remove dot segments. Preserve
+    # the original encoding for the backend, including literal percent signs.
+    current = suffix
+    while True:
+        if (re.search(r"[\\\x00-\x1f\x7f-\x9f]", current.decode("utf-8", "replace"))
+                or any(segment in (b".", b"..") for segment in current.split(b"/"))):
+            raise HTTPException(400, "Invalid application API path")
+        decoded = unquote_to_bytes(current)
+        if decoded == current:
+            return b"/api/" + suffix
+        current = decoded
+
+
+def _raw_proxy_suffix(request: Request, path: str) -> bytes:
     raw = request.scope.get("raw_path")
     if raw is None:
         # ASGI permits servers to omit raw_path. Encode literal path data once.
-        return b"/api/" + quote(path, safe="/").encode("ascii")
+        return quote(path, safe="/").encode("ascii")
     # Routing already selected this suffix from the decoded path. Everything
     # before it includes any mount/root prefix, whether stripped by the server
     # or present in both ASGI paths. Count decoded bytes to find its raw end.
@@ -436,7 +464,7 @@ def _backend_raw_path(request: Request, path: str) -> bytes:
         offset += 3 if token.startswith(b"%") and len(unquote_to_bytes(token)) == 1 else 1
     if unquote_to_bytes(raw[:offset]) != prefix:
         raise HTTPException(400, "raw path does not match the routed prefix")
-    return b"/api/" + raw[offset:]
+    return raw[offset:]
 
 
 @static_router.api_route(
@@ -478,6 +506,8 @@ async def proxy_application_api(request: Request, app_id: str, path: str):
         # Preserve pair order; the query token belongs only to Octopus.
         query = urlencode([(key, value) for key, value in request.query_params.multi_items() if key != "token"]).encode("ascii")
         upstream = httpx.Request(request.method, url.copy_with(query=query or None), headers=headers, content=request_body)
+        if not upstream.url.path.startswith("/api/"):
+            raise HTTPException(400, "Invalid application API path")
         use.require_running()
         managed = await forward(row, use, upstream)
         if managed is not None:

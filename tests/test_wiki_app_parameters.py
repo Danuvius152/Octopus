@@ -842,7 +842,7 @@ async def test_admitted_wiki_worker_continues_after_app_deletion(bound, monkeypa
         await worker.stop()
 
 
-@pytest.mark.parametrize("window", ["before-settlement", "after-settlement", "after-claim", "before-commit"])
+@pytest.mark.parametrize("window", ["before-settlement", "before-registration", "after-settlement", "after-claim", "before-commit"])
 async def test_verification_keeps_original_dispatch_across_retry(bound, monkeypatch, window):
     from server.wiki import jobs as module
     from tests.fake_run import capture_model_runs
@@ -873,7 +873,10 @@ async def test_verification_keeps_original_dispatch_across_retry(bound, monkeypa
     async def offload_commit(function, *args, **kwargs):
         if window == "before-commit" and getattr(function, "__func__", None) is WikiJobs._commit_verification:
             await pause()
-        return await offload(function, *args, **kwargs)
+        result = await offload(function, *args, **kwargs)
+        if window == "before-registration" and any(getattr(arg, "__func__", None) is WikiJobs._capture_dispatch for arg in args):
+            await pause()
+        return result
 
     monkeypatch.setattr(WikiJobs, "settle_cancelled", settlement)
     monkeypatch.setattr(module, "_io", offload_commit)
@@ -990,18 +993,23 @@ async def retired_execution(jobs, monkeypatch, phase):
     return session, running, runs
 
 
-@pytest.mark.parametrize(("window", "action"), [
-    ("owner", "retry"), ("write", "retry"), ("commit", "retry"),
-    ("commit", "readmit"), ("commit", "other-job"),
+@pytest.mark.parametrize(("window", "action", "failed"), [
+    ("owner", "retry", False), ("write", "retry", False), ("commit", "retry", False),
+    ("commit", "readmit", False), ("commit", "other-job", False),
+    ("owner", "retry", True), ("commit", "retry", True), ("commit", "other-job", True),
 ])
-async def test_verify_archive_is_scoped_to_original_dispatch(bound, monkeypatch, window, action):
+async def test_verify_archive_is_scoped_to_original_dispatch(bound, monkeypatch, window, action, failed):
     from server.db.transaction import Transaction
+    from tests.session_runtime import fail_destination_owner
 
     client, jobs, headers = bound
     manager = api.session_manager
     # Once verification records the terminal, an accepted, retired request
     # with unfinished work permits retry. An unknown item would still block it.
     session, job, runs = await retired_execution(jobs, monkeypatch, "accepted")
+    if failed:
+        owner = await fail_destination_owner(manager, session, monkeypatch)
+        await owner.state_cleanup
     target_id = job["id"]
     if action == "readmit":
         registry.configure(jobs.user_id, jobs.store.root, "new-curator", "parameters")
@@ -1064,7 +1072,8 @@ async def test_verify_archive_is_scoped_to_original_dispatch(bound, monkeypatch,
         assert response.status_code == 409, response.text
         assert closed == ([] if window == "owner" else [session.id])
         assert not archived and not receipt
-        assert manager.get_session(session.id) is session and not session._admission_closed
+        assert manager.get_session(session.id) is session
+        assert session._admission_closed is failed
 
 
 @pytest.mark.parametrize("change", ["rebind", "aba", "disable", "archive", "transition", "archive-write", "archive-owner",
@@ -1315,3 +1324,241 @@ async def test_job_control_body_contract_matches_without_rejected_effects(bound,
             )
             assert response.status_code == expected, (base, body, response.text)
             assert calls == expected_calls, (base, body, calls)
+
+
+@pytest.mark.parametrize("rebind", [False, True])
+async def test_app_batch_read_keeps_binding_across_body_wait(bound, rebind):
+    client, jobs, headers = bound
+    entered, release = asyncio.Event(), asyncio.Event()
+    body = {"items": [{"doc": "Library/note.md"}]}
+    url = "/apps/parameters/wiki/read-many"
+
+    async def delayed_body():
+        entered.set()
+        await release.wait()
+        yield json.dumps(body).encode()
+
+    async with api.entry(client) as (mcp, task):
+        mixed = {**mcp, "X-Octopus-App-Token": app_scope_token("parameters")}
+        pending = asyncio.create_task(client.post(url, headers=mixed, content=delayed_body()))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            args = jobs.user_id, jobs.store.root, jobs.registration["curator_agent_id"]
+            await asyncio.wait_for(asyncio.to_thread(registry.configure, *args, None), 3)
+            if rebind:
+                await asyncio.wait_for(asyncio.to_thread(registry.configure, *args, "parameters"), 3)
+        finally:
+            release.set()
+            response = await asyncio.wait_for(pending, 3)
+        assert response.status_code in {403, 409}, response.text
+        assert "Current words." not in response.text
+        assert not task.reads
+    if not rebind:
+        registry.configure(*args, "parameters")
+    fresh = await client.post(url, headers=headers, json=body)
+    assert fresh.status_code == 200 and "Current words." in fresh.text, fresh.text
+
+
+@pytest.mark.parametrize("operation", ["read", "maintenance-status", "config", "maintenance-selections"])
+@pytest.mark.parametrize("rebind", [False, True])
+async def test_app_get_keeps_original_binding(bound, monkeypatch, operation, rebind):
+    client, jobs, headers = bound
+    url = "/apps/parameters/wiki/" + operation
+    if operation == "maintenance-selections":
+        selection = await admission_body(client, headers, "maintain-batch")
+        url += "/" + selection["selection_id"]
+    params = {"doc": "Library/note.md"} if operation in ("read", "maintenance-status") else {}
+    entered, release = asyncio.Event(), asyncio.Event()
+    run = registry.run_sync
+
+    async def pause_dispatch(function, *args, **kwargs):
+        if function != registry.config and not entered.is_set():
+            entered.set()
+            await release.wait()
+        return await run(function, *args, **kwargs)
+
+    stable = await client.get(url, params=params, headers=headers)
+    assert stable.status_code == 200, stable.text
+    if operation == "maintenance-status":
+        assert stable.json()["items"][0]["current"]["path"] == "Library/note.md"
+    if operation == "maintenance-selections":
+        assert stable.json()["items"][0]["path"] == "Library/note.md"
+    async with api.entry(client) as (mcp, task):
+        mixed = {**mcp, "X-Octopus-App-Token": app_scope_token("parameters")}
+        monkeypatch.setattr(registry, "run_sync", pause_dispatch)
+        pending = asyncio.create_task(client.get(url, params=params, headers=mixed))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            args = jobs.user_id, jobs.store.root, jobs.registration["curator_agent_id"]
+            await asyncio.wait_for(asyncio.to_thread(registry.configure, *args, "other" if rebind else None), 3)
+            if rebind:
+                await asyncio.wait_for(asyncio.to_thread(registry.configure, *args, "parameters"), 3)
+        finally:
+            release.set()
+            response = await asyncio.wait_for(pending, 3)
+        assert response.status_code == (409 if rebind else 403), response.text
+        if rebind:
+            # The original caller rejects before a selection can check its own generation.
+            assert "retry with the current binding" in response.text
+        assert "Current words." not in response.text
+        assert not task.reads
+
+
+async def test_bound_app_ignores_unrelated_task(bound):
+    client, jobs, headers = bound
+    base = "/apps/parameters/wiki/"
+    doc = {"doc": "Library/note.md"}
+    async with api.entry(client) as (mcp, task):
+        mixed = {**mcp, "X-Octopus-App-Token": app_scope_token("parameters")}
+        for auth in (headers, client.headers, mixed):
+            read = await client.get(base + "read", params=doc, headers=auth)
+            assert read.status_code == 200 and "Current words." in read.text
+            batch = await client.post(base + "read-many", json={"items": [doc]}, headers=auth)
+            assert batch.status_code == 200 and "Current words." in batch.text
+            assert not task.reads
+        info = await client.get(base + "info", headers=mixed)
+        assert info.json()["mode"] == "human"
+        selection = await admission_body(client, mixed, "maintain-batch")
+        frozen = await client.get(base + "maintenance-selections/" + selection["selection_id"], headers=headers)
+        assert frozen.status_code == 200, frozen.text
+        status = await client.get(base + "maintenance-status", params=doc, headers=mixed)
+        assert status.status_code == 200, status.text
+        method, body = human_mutation(jobs, "document")
+        write = await client.request(method, base + "document", headers=mixed, json=body)
+        assert write.status_code == 200, write.text
+        history = await client.get(base + "history", params={"path": doc["doc"]}, headers=mixed)
+        latest = history.json()["items"][0]
+        assert latest["actor"] == "human" and latest["reason"] == body["reason"]
+        assert not task.reads
+        direct = await client.get("/api/wiki/read", params=doc, headers=mcp)
+        assert direct.status_code == 200 and task.reads
+        denied = await client.get("/api/wiki/config", headers=mcp)
+        assert denied.status_code == 403
+
+
+@pytest.mark.parametrize("kind", ["human", "app"])
+async def test_app_maintenance_uses_authenticated_actor(bound, monkeypatch, kind):
+    from server.wiki.jobs import worker
+
+    client, jobs, headers = bound
+    monkeypatch.setattr(worker, "wake", lambda *_: None)
+    auth = client.headers if kind == "human" else headers
+    selection = await admission_body(client, auth, "maintain-batch")
+    path = "maintenance-selections/" + selection["selection_id"]
+    human = await client.get("/api/wiki/" + path)
+    app = await client.get("/apps/parameters/wiki/" + path, headers=headers)
+    own, other = (human, app) if kind == "human" else (app, human)
+    assert own.status_code == 200 and own.json()["items"][0]["path"] == "Library/note.md", own.text
+    assert other.status_code == 403
+    accepted = await client.post("/apps/parameters/wiki/maintain", headers=auth,
+                                 json=await admission_body(client, auth, "maintain"))
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["payload"]["actor"] == ("human" if kind == "human" else "app:parameters")
+    with jobs.store.connect() as db:
+        rows = db.execute("SELECT kind, client_id FROM wiki_job_subscribers WHERE job_id=?",
+                          (accepted.json()["id"],)).fetchall()
+    assert list(map(tuple, rows)) == [(kind, "" if kind == "human" else "parameters")]
+
+
+async def test_app_read_rechecks_bearer_before_return(bound, monkeypatch):
+    from server import deps
+    from server.wiki import reading
+
+    client, _, _ = bound
+    original = reading.read
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+
+    def delayed(*args, **kwargs):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(reading, "read", delayed)
+    pending = asyncio.create_task(client.get("/apps/parameters/wiki/read", params={"doc": "Library/note.md"}))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        await deps.get_user_manager().revoke_token(client.headers["Authorization"].removeprefix("Bearer "))
+    finally:
+        release.set()
+        response = await asyncio.wait_for(pending, 5)
+    assert response.status_code == 401
+    assert "Current words." not in response.text
+
+
+async def test_app_image_returns_bytes_alongside_shared_reader(bound):
+    client, jobs, headers = bound
+    content = b"\x89PNG\r\n\x1a\noriginal"
+    jobs.store.path("Library/sample.png").write_bytes(content)
+    with WikiHistory(jobs.store).locked(shared=True):
+        pending = asyncio.create_task(client.get("/apps/parameters/wiki/image", headers=headers,
+                                                 params={"path": "Library/sample.png"}))
+        done, _ = await asyncio.wait([pending], timeout=3)
+    response = await asyncio.wait_for(pending, 3)
+    assert done and response.status_code == 200 and response.content == content
+
+
+@pytest.mark.parametrize("checked", [False, True])
+async def test_account_replays_app_attributed_request_without_new_subscription(bound, monkeypatch, checked):
+    from server.wiki.jobs import worker
+
+    client, jobs, headers = bound
+    wakes = []
+    monkeypatch.setattr(worker, "wake", wakes.append)
+    base = "/apps/parameters/wiki/"
+    body = await admission_body(client, headers, "maintain")
+    if checked:
+        selected = await client.post(base + "maintenance-selections", json={"limit": 1}, headers=headers)
+        item = selected.json()["items"][0]
+        body.update(idempotency_key=item["review"]["review_key"], review=item["review"],
+                    selection_id=selected.json()["id"], selection_ordinal=item["ordinal"])
+    # The previous App route persisted this same actor for both credentials.
+    original = await client.post(base + "maintain", headers=headers, json=body)
+    assert original.status_code == 200, original.text
+    assert wakes == [jobs.user_id]
+    wakes.clear()
+    before = admission_evidence(jobs)
+    replay = await client.post(base + "maintain", json=body)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["id"] == original.json()["id"]
+    assert replay.json()["payload"]["actor"] == "app:parameters"
+    if checked:
+        empty = await client.post(base + "maintain", json=body | {"target": ""})
+        assert empty.status_code == 200 and empty.json()["id"] == original.json()["id"], empty.text
+    changed = body | ({"review": body["review"] | {"path": "Library/other.md"}, "paths": ["Library/other.md"]}
+                      if checked else {"scope": "different intent"})
+    # An unmatched selection still belongs to the App. Ordinary key conflicts return 409.
+    assert (await client.post(base + "maintain", json=changed)).status_code == (403 if checked else 409)
+    assert (await client.post("/api/wiki/maintain", json=body)).status_code in {403, 409}
+    assert admission_evidence(jobs) == before
+    assert not wakes
+
+
+async def test_account_batch_replay_requires_every_original_selection_receipt(bound, monkeypatch):
+    from server.wiki.jobs import worker
+
+    client, jobs, headers = bound
+    wakes = []
+    monkeypatch.setattr(worker, "wake", wakes.append)
+    for name in ("second", "third"):
+        jobs.store.path(f"Library/{name}.md").write_text(f"# {name}\n")
+    jobs.store.refresh()
+    base = "/apps/parameters/wiki/"
+    selection = await client.post(base + "maintenance-selections", json={"limit": 3}, headers=headers)
+    assert selection.status_code == 200 and len(selection.json()["items"]) == 3, selection.text
+    body = {"selection_id": selection.json()["id"], "ordinals": [0, 1]}
+    url = base + "maintain-batch"
+    original = await client.post(url, headers=headers, json=body)
+    assert original.status_code == 200, original.text
+    assert wakes == [jobs.user_id]
+    wakes.clear()
+    before = admission_evidence(jobs)
+    mixed = await client.post(url, json=body | {"ordinals": [0, 2]})
+    assert mixed.status_code == 403 and mixed.json()["code"] == "selection_scope_mismatch"
+    assert admission_evidence(jobs) == before
+    assert not wakes
+    replay = await client.post(url, json=body)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["selected_items"] == [item | {"reused": True} for item in original.json()["selected_items"]]
+    assert admission_evidence(jobs) == before
+    assert not wakes

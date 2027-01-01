@@ -209,7 +209,7 @@ async def test_transports_accept_same_message_text_attachments_and_wiki_control(
     first = save_upload(session.id, "one.txt", b"one", user_id=session.user_id)
     second = save_upload(session.id, "two.txt", b"two", user_id=session.user_id)
     attachment_ids = [second.id, first.id]
-    content = " \t/wiki maintain  保留原文\n附加说明\t "
+    content = " \n\t/wiki maintain  保留原文\n附加说明\t "
     fields = {"content": content, "attachment_ids": attachment_ids, "wiki_mode": "auto"}
     endpoint = f"/api/sessions/{session.id}/submissions"
 
@@ -223,7 +223,7 @@ async def test_transports_accept_same_message_text_attachments_and_wiki_control(
                 return response.json()
             return await send({"session_id": session.id, **payload})
 
-        refused = await submit(first_transport, fields | {"content": " \n/wiki maintain  保留原文\t "})
+        refused = await submit(first_transport, fields | {"content": " \n/wiki maintain\n保留原文\t "})
         assert refused["accepted"] is False and "first line" in refused["message"]
         assert await db.get_client_submission(session.id, "same-input") is None
         assert starts.empty()

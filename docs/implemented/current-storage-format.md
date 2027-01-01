@@ -307,6 +307,15 @@ account isolation.
 
 ### Narrow session bindings
 
+A v20 bound rewind may have NULL `fork_metadata`. Restore matches that exact
+value with `IS`, initializing an object only to install the restore marker.
+Settlement preserves unrelated fields. An empty object is valid, while a
+missing match gives no authority to publish or compensate. Registration failure
+can rearchive only the settled binding and metadata. If the original cleanup
+App has been deleted and all four binding fields cleared, settlement can
+rearchive and remove the marker together. A surviving parent directory alone
+does not prove the original binding.
+
 File metadata and byte requests use the live session directory when available.
 For archived sessions, the lookup selects only `working_dir` by session ID,
 account and the archived flag. Absent and foreign rows both yield 404. File
@@ -873,7 +882,7 @@ OAuth reauthorization atomically updates the existing `auth_type` and secret fie
 Codex device login's original committer coordinates its staged `auth.json` and
 credential metadata under the short write transaction, with historical success
 only after that original COMMIT acknowledgment. Status reads perform no writes.
-Target reservations, cleanup tasks, deletion phase/proof and confirmed process-group
+Target reservations, cleanup tasks, confirmed row deletion and process-group
 exit are process-local ownership facts, not persistent revisions or new storage
 roots. Explicit deletion retries use the original confirmed row deletion to
 finish local cleanup; they do not repeat a DB write. No publication ledger,
@@ -1168,6 +1177,11 @@ Wiki dispatch generation, return admission and effect recovery belong to the
 identities without creating a second execution authority.
 
 ## Wiki 任务表示与恢复资料
+
+失败任务在终态事务中用条目 `worker_request.pending_archive_dispatch` 保留待归档的派发代次。
+恢复核对原任务、尝试、代次及会话，归档收尾按原派发清除标记。完整任务的条目与
+详情的 `execution` 可带该字段，核验输入的比较排除整个执行引用。账户导出与导入
+保留原 Wiki 台账和待办标记，迁入后仍可查回原派发。
 
 对已有文档，只有仍持有写入权的 History 在替换前核对目标或辅助导航引用源失败时，
 才可把本次准备记录的 `changes.status` 写为 `rejected`。保留原收据、提案和人工版本。

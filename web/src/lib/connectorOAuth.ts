@@ -1,4 +1,4 @@
-import { cancelConnectorOAuth, pollConnectorOAuth, startConnectorOAuth } from "../api/connectors";
+import { cancelConnectorOAuth, ConnectorLoginCapacityError, pollConnectorOAuth, startConnectorOAuth } from "../api/connectors";
 import type { ConnectorOAuthStatusResponse } from "../api";
 import { connectorCatalog } from "./connectorCatalog";
 import { connectorInstallations } from "./connectorInstallations";
@@ -155,6 +155,10 @@ export class ConnectorOAuthOperation {
       await this.terminal(result, result.status === "cancelled" && !this.stopping.signal.aborted
         ? "Timed out waiting for sign-in. Local connection cancelled; remote authorization is unchanged." : undefined);
     } catch (error) {
+      if (!loginKnown && error instanceof ConnectorLoginCapacityError) {
+        if (this.attached) this.update({ kind: "error", message: error.message });
+        return;
+      }
       if (this.attached) this.update({ kind: "error", message: `Connection outcome is unknown: ${(error as Error).message}. Inspect connections before starting again.` });
       if (loginKnown) await connectorInstallations.connectionCompleted(this.account);
     } finally {

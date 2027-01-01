@@ -1,31 +1,75 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import { downloadBlob, downloadUrl } from "../lib/downloadBlob";
-import { dataUrl, imageUrl, mediaType, needsIsolation, releaseImage } from "../lib/fileMedia";
+import { downloadBlob } from "../lib/downloadBlob";
+import { imageUrl, mediaType, releaseImage } from "../lib/fileMedia";
 import { FileTransferError, readPrivateFile, type FileTarget } from "../lib/privateFile";
+import { useSessionStore } from "../stores/sessionStore";
 
 type Action = "image" | "pdf" | "preview" | "download";
 
-// Once handed off, the new tab can reload and print independently of the
-// dialog. The creating page owns the URL until the tab closes or it unloads.
+// The creating page owns delivered URLs independently of the dialog.
+function watchPreview(tab: Window, src: string, hasLeft: () => boolean) {
+  const { accountGeneration } = useSessionStore.getState();
+  const unsubscribe = useSessionStore.subscribe(state => {
+    if (state.accountGeneration !== accountGeneration) release();
+  });
+  const timer = window.setInterval(() => {
+    if (tab.closed || hasLeft()) release();
+  }, 1000);
+  window.addEventListener("pagehide", release);
+
+  function release() {
+    window.clearInterval(timer);
+    window.removeEventListener("pagehide", release);
+    unsubscribe();
+    URL.revokeObjectURL(src);
+  }
+}
+
 function display(tab: Window, src: string, filename: string, pdf: boolean, fragment = "") {
   try {
     if (pdf) {
+      const blank = tab.document;
       tab.location.replace(src + fragment);
+      watchPreview(tab, src, () => {
+        try {
+          const url = tab.location.href.split("#", 1)[0];
+          if (url === "about:blank") return tab.document !== blank;
+          return url !== src;
+        } catch {
+          // Native viewers may hide the location. Keep watching for close or sign-out.
+          return false;
+        }
+      });
     } else {
       // Browsers restrict top-level data: navigation. An img also keeps SVG
       // in image mode when the user opens the original attachment.
-      const image = tab.document.createElement("img");
-      image.alt = filename;
-      image.src = src + fragment;
-      tab.document.title = filename;
-      tab.document.body.replaceChildren(image);
-    }
-    if (src.startsWith("blob:")) {
-      const timer = window.setInterval(() => {
-        if (!tab.closed) return;
-        window.clearInterval(timer);
-        URL.revokeObjectURL(src);
-      }, 1000);
+      function render(doc: Document) {
+        const image = doc.createElement("img");
+        image.alt = filename;
+        image.src = src + fragment;
+        doc.title = filename;
+        doc.body.replaceChildren(image);
+      }
+      let current = tab.document;
+      render(current);
+      if (!src.startsWith("blob:")) return;
+      // Reload clears about:blank's DOM. Only restore this particular preview.
+      const marker = "about:blank#preview-" + crypto.getRandomValues(new Uint32Array(4)).join("-");
+      tab.location.replace(marker);
+      watchPreview(tab, src, () => {
+        let doc: Document;
+        try {
+          doc = tab.document;
+        } catch (error) {
+          // The image preview always has a same-origin document.
+          return error instanceof DOMException && error.name === "SecurityError";
+        }
+        if (doc === current) return false;
+        if (tab.location.href !== marker) return true;
+        render(doc);
+        current = doc;
+        return false;
+      });
     }
   } catch (error) {
     releaseImage(src);
@@ -105,12 +149,9 @@ export function useFileTransfer(target: FileTarget | null | undefined, token: st
         }
         display(tab, src, name, pdf, fragment);
         tab = null;
-      } else if (needsIsolation(blob, request, responseUrl, filename, file.filename)) {
-        const src = await dataUrl(blob, signal);
-        file.check();
-        downloadUrl(src, name);
       } else {
         file.check();
+        if (tab && !ownsBlankTab()) return;
         downloadBlob(blob, name);
       }
     } catch (cause) {

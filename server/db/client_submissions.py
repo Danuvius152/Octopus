@@ -913,8 +913,9 @@ class ClientSubmissionsMixin(DatabaseBase):
                                    generation: str, backend: str, native_id: str | None,
                                    may_have_run: bool, *, require_live: ConfigurationGuard | None = None,
                                    replay_opening: AcpNativeInputEvidence | None = None,
-                                   members: dict[str, AcpHistoryInstallation] | None = None) -> None:
-        """Commit original input and replay consumption together, without an outcome."""
+                                   members: dict[str, AcpHistoryInstallation] | None = None) -> tuple[str, str | None] | None:
+        """Commit original input and replay consumption together, returning the installed replay binding."""
+        installed = None
         from ..fork_helpers import consumed_fork_metadata
         async with self.configuration_write(require_live) as tx:
             if require_live is not None:
@@ -932,17 +933,17 @@ class ClientSubmissionsMixin(DatabaseBase):
             conversation_opening = bool(row[10]) and backend == "claude-code"
             if (handoff or conversation_opening) and row[9] == "withdrawn":
                 if native_id is None and not may_have_run:
-                    return  # Original retirement repeats the already committed unsent evidence.
+                    return None  # Original retirement repeats the already committed unsent evidence.
                 raise ValueError("The original ticket handoff was withdrawn before sending" if handoff
                                  else "The original conversation opening was withdrawn before sending")
             if (not row[5] and not handoff and not conversation_opening) or (handoff and row[8] is not None):
-                return
+                return None
             if conversation_opening and row[11] == "confirmed":
-                return
+                return None
             if backend in NATIVE_INPUT_BACKENDS.values() and native_id is None and not may_have_run:
                 # Retirement only knows the in-memory write boundary. The native
                 # recorder owns any durable send intent and its rejection.
-                return
+                return None
             if native_id is not None:
                 if handoff and native_id == row[7]:
                     raise ValueError("Ticket handoff reused its original native history")
@@ -978,15 +979,17 @@ class ClientSubmissionsMixin(DatabaseBase):
                     await tx.execute("UPDATE client_submissions SET payload=json_set(payload,'$.fresh_native_id',?) "
                                      "WHERE session_id=? AND request_id=?", (native_id, session_id, request_id))
                 elif row[5]:
+                    installed = native_id, consumed_fork_metadata(row[6])
                     await tx.execute("UPDATE sessions SET claude_session_id=?,fork_needs_replay=0,fork_metadata=?, "
                                      "rewind_device=NULL,rewind_inode=NULL,app_device=NULL,app_inode=NULL WHERE id=?",
-                        (native_id, consumed_fork_metadata(row[6]), session_id))
+                        (*installed, session_id))
             delivery = "confirmed" if native_id else "unknown" if may_have_run else "none"
             await tx.execute(
                 "UPDATE client_submissions SET delivery_state=?,reason_code=?,state_version=state_version+1,updated_at=? "
                 "WHERE session_id=? AND request_id=?",
                 (delivery, "input_history_unconfirmed" if delivery == "unknown" else None,
                  datetime.now(UTC).isoformat(), session_id, request_id))
+        return installed
 
     async def confirm_acp_history_members(
         self, session_id: str, root: str, after_seq: int | None, observed: dict[str, AcpHistoryInstallation], *,

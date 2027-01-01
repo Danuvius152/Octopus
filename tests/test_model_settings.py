@@ -397,6 +397,9 @@ async def test_abandoned_probe_only_blocks_new_readers_and_deletion(
         await asyncio.gather(*readers, return_exceptions=True)
     assert readers[0].cancelled()
     assert not manager.drain_blockers() and not harness.drain_blockers()
+    assert selected_codex_home.is_dir() and await session_manager.db.get_credential("other")
+    assert (await client.delete("/api/credentials/other")).status_code == 204
+    assert not selected_codex_home.exists() and await session_manager.db.get_credential("other") is None
 
 
 @pytest.mark.parametrize("failed", [True, False])

@@ -378,3 +378,24 @@ it("reports a catalog verification error when custom authorize URL lookup fails"
   expect(window.open).not.toHaveBeenCalled();
   expect(cancels).toBe(1);
 });
+
+it.each(["capacity", "disconnect", "gateway"])("distinguishes OAuth start %s before opening a tab", async (failure) => {
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    const path = new URL(url).pathname;
+    if (!path.endsWith("/oauth/start")) return background(path);
+    if (failure === "disconnect") throw new Error("Connection lost");
+    return Response.json(failure === "capacity"
+      ? { code: "connector_login_capacity", detail: "Too many recent connection requests. Try again later." }
+      : { detail: "Gateway busy" }, { status: 429 });
+  }));
+  render(<ConnectorsPage onToggleSidebar={() => {}} />);
+  fireEvent.click(screen.getByRole("button", { name: "+ New Connector" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Connect" }));
+  if (failure === "capacity") {
+    await screen.findByText("Too many recent connection requests. Try again later.");
+    expect(screen.getByRole("dialog")).not.toHaveTextContent("outcome is unknown");
+  } else {
+    await screen.findByText(/Connection outcome is unknown/);
+  }
+  expect(window.open).not.toHaveBeenCalled();
+});

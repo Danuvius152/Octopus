@@ -1108,6 +1108,14 @@ async def test_partial_rewind_verifies_retained_members_and_typed_history_preser
                 "INSERT INTO client_submissions(session_id,client_id,payload_sha256,request_id,execution_owner) "
                 "VALUES (?,'new-local','',?,?)", (branch, first.request_id, first.request_id),
             )
+        # An unresolved local opening blocks replay, even with a copied ID.
+        blocked = await client.post(f"/api/sessions/{branch}/duplicate", json={})
+        assert blocked.status_code == 409 and blocked.json()["detail"]["reason"] == "input_history_unconfirmed"
+        async with db.transaction(write=True) as tx:
+            await tx.execute(
+                "UPDATE client_submissions SET execution_state='withdrawn' WHERE session_id=? AND client_id='new-local'",
+                (branch,),
+            )
         again = await client.post(f"/api/sessions/{branch}/duplicate", json={})
         assert again.status_code == 201, again.text
         copied_again = again.json()["id"]

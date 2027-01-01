@@ -75,7 +75,9 @@ def connect(path: Path, health: ServiceHealth, *, write: bool = True,
             raise
         yield db
     except BaseException as error:
-        if isinstance(error, sqlite3.Error):
+        # A mode=ro snapshot may have begun before its first read was
+        # refused. It cannot contain writes. Still require rollback and close.
+        if isinstance(error, sqlite3.Error) and (write or not is_busy_error(error)):
             check_error(error, db, health)
         try:
             db.rollback()
@@ -92,3 +94,18 @@ def connect(path: Path, health: ServiceHealth, *, write: bool = True,
             db.close()
         except BaseException as failure:
             health.fail(failure)
+
+
+@contextlib.contextmanager
+def wiki_connection(path: Path, health: ServiceHealth, *, write: bool = True,
+                    create: bool = False) -> Iterator[sqlite3.Connection]:
+    """Expose contention to Wiki callers only after confirmed connection end."""
+    from .store import WikiDatabaseBusy
+
+    try:
+        with connect(path, health, write=write, create=create) as db:
+            yield db
+    except sqlite3.OperationalError as error:
+        if is_busy_error(error) and health.cause is None:
+            raise WikiDatabaseBusy(f"Wiki database is busy; retry: {error}", 503) from error
+        raise

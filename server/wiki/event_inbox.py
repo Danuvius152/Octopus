@@ -94,7 +94,7 @@ class EventInbox:
 
     @contextlib.contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
-        with storage.connect(self.db_path, self.health) as db:
+        with storage.wiki_connection(self.db_path, self.health) as db:
             db.execute("BEGIN IMMEDIATE")
             yield db
 

@@ -68,9 +68,116 @@ def _credential(source: str, token: str) -> dict:
     # Explicit server-side cookie admission, independent of browser cookie Path.
     return {
         "query": {"params": {"token": token}},
-        "header": {"headers": _bearer(token)},
         "cookie": {"headers": {"Cookie": f"octopus_app_token={token}"}},
     }[source]
+
+
+_ADMIN_WRITES = {
+    ("POST", "/installation/quiesce"): {"request_id": "a5421ec0-ac46-4e1a-b429-d47fa571af90"},
+    ("POST", "/auth/users/{user_id}/workspace-edits"): {"flow_id": "edit"},
+    ("POST", "/auth/users/{user_id}/workspace-edits/confirm"): {
+        "flow_id": "edit", "service_generation": "first", "sequence": 1,
+    },
+    ("PUT", "/auth/users/{user_id}/extra-roots"): {
+        "flow_id": "edit", "service_generation": "first", "sequence": 1, "extra_roots": [],
+    },
+    ("POST", "/auth/invites"): {},
+    ("DELETE", "/auth/invites/{code}"): None,
+    ("POST", "/auth/users/{user_id}/disabled"): {"disabled": True},
+    ("PUT", "/connectors/{kind}/oauth-client"): {"client_id": "id", "client_secret": "secret"},
+    ("DELETE", "/connectors/{kind}/oauth-client"): None,
+    ("POST", "/connectors/custom"): {
+        "kind": "linear", "display_name": "Linear", "authorize_url": "https://l/auth",
+        "client_id": "id", "client_secret": "secret",
+        "token_url": "https://l/token", "api_base": "https://api.linear.app", "scopes": ["read"],
+    },
+    ("DELETE", "/connectors/custom/{kind}"): None,
+}
+_ACCOUNT_WRITES = {
+    ("POST", "/auth/logout"): None,
+    ("POST", "/auth/password"): {"current_password": "password1", "new_password": "password2"},
+    ("POST", "/schedules/{schedule_id}/active-fire/cancel"): {"fire_id": "fire", "request_id": "request"},
+}
+
+
+def test_sensitive_writes_do_not_advertise_query_tokens():
+    paths = app.openapi()["paths"]
+    for method, path in _ADMIN_WRITES | _ACCOUNT_WRITES:
+        operation = paths["/api" + path][method.lower()]
+        assert not any(p["name"] == "token" for p in operation.get("parameters", ())), path
+
+
+async def test_sensitive_writes_require_current_header_and_original_role(client):
+    c, users, db = client
+    admin = await users.create_user(username="operator", password="password1", is_admin=True)
+    member = await users.create_user(username="member", password="password1")
+    token = await users.issue_token(admin["id"])
+    other = await users.issue_token(member["id"])
+    activity = (await db.get_token_user(token_digest(other)))["last_seen_at"]
+    revoked = await users.issue_token(admin["id"])
+    await users.revoke_token(revoked)
+    invites = "/api/auth/invites"
+    created = await c.post(invites, headers=_bearer(token), json={})
+    assert (await db.get_token_user(token_digest(token)))["last_seen_at"] is not None
+    assert created.status_code == 200
+    code = created.json()["code"]
+    legacy = {"Cookie": f"octopus_app_token={token}"}
+    before = (await c.get(invites, headers=_bearer(token))).json()
+    for (method, path), payload in (_ADMIN_WRITES | _ACCOUNT_WRITES).items():
+        url = "/api" + path.format(user_id=member["id"], code=code, kind="linear", schedule_id="plan")
+        for options in (
+            {}, _credential("query", token), _credential("cookie", token),
+            {"headers": legacy | _bearer("invalid"), "params": {"token": token}},
+            {"headers": legacy | _bearer(revoked), "params": {"token": token}},
+        ):
+            response = await c.request(method, url, json=payload, **options)
+            assert response.status_code == 401, (method, path, response.status_code)
+        if (method, path) in _ADMIN_WRITES:
+            response = await c.request(method, url, json=payload, headers=legacy | _bearer(other),
+                                       params={"token": token})
+            assert response.status_code == 403, (method, path, response.status_code)
+            assert (await db.get_token_user(token_digest(other)))["last_seen_at"] == activity, path
+    assert (await c.get(invites, headers=_bearer(token))).json() == before
+    assert (await c.get("/api/auth/identity", headers=_bearer(other))).status_code == 200
+    assert (await c.post("/api/auth/login", json={"username": "operator", "password": "password1"})).status_code == 200
+    assert (await c.delete(f"{invites}/{code}", headers=_bearer(token))).status_code == 204
+    assert (await c.get(invites, headers=_bearer(token))).json() != before
+
+
+async def test_reads_keep_query_and_cookie_access_with_the_same_scope(client, tmp_path, monkeypatch):
+    from server.config import settings
+    from server.monitor import Event, MetricsStore
+
+    c, users, db = client
+    admin = await users.create_user(username="operator", password="password1", is_admin=True)
+    member = await users.create_user(username="member", password="password1")
+    token = await users.issue_token(admin["id"])
+    other = await users.issue_token(member["id"])
+    agent = await db.get_system_agent(member["id"])
+    session = await session_manager.create_session(agent["id"])
+    assert (await c.post("/api/auth/invites", headers=_bearer(token), json={})).status_code == 200
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "main.db"))
+    monkeypatch.setattr(settings, "metrics_db_path", str(tmp_path / "metrics.db"))
+    store = MetricsStore(settings.metrics_db_path, retention_days=30)
+    await store.initialize()
+    try:
+        store.record(Event(kind="turn", ok=False, error_code="test"))
+        await store.drain()
+        presence = f"/api/sessions/{session.id}/presence"
+        for path in ("/api/auth/invites", "/api/auth/users", "/api/monitor/overview", "/api/monitor/errors", presence):
+            for credential in (token, other):
+                expected = await c.get(path, headers=_bearer(credential))
+                if path == presence:
+                    assert expected.status_code == 200
+                    assert expected.json()["archived"] is (False if credential == other else None)
+                else:
+                    assert expected.status_code == (200 if credential == token else 403), path
+                for source in ("query", "cookie"):
+                    result = await c.get(path, **_credential(source, credential))
+                    assert result.status_code == expected.status_code, (path, source)
+                    assert result.json() == expected.json(), (path, source)
+    finally:
+        await store.stop()
 
 
 async def test_concurrent_password_changes_accept_only_one_old_password_proof(client):
@@ -803,8 +910,7 @@ async def test_login_rechecks_password_proof_when_committing_token(client, monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source", ["query", "header", "cookie"])
-async def test_logout_revokes_only_this_device(client, source):
+async def test_logout_revokes_only_this_device(client):
     c, users, _db = client
     user = await users.create_user(username="archer", password="password1")
     credentials = {"username": "archer", "password": "password1"}
@@ -815,15 +921,14 @@ async def test_logout_revokes_only_this_device(client, source):
     elsewhere = elsewhere_login.json()["token"]
     assert here != elsewhere
 
-    assert (await c.post("/api/auth/logout", **_credential(source, here))).status_code == 204
+    assert (await c.post("/api/auth/logout", headers=_bearer(here))).status_code == 204
     assert (await c.get("/api/auth/identity", headers=_bearer(here))).status_code == 401
     identity = await c.get("/api/auth/identity", headers=_bearer(elsewhere))
     assert identity.status_code == 200
     assert identity.json()["user_id"] == user["id"]
 
 
-@pytest.mark.parametrize("source", ["header", "query", "cookie"])
-async def test_logout_waits_for_revocation_commit_before_acknowledging(client, monkeypatch, source):
+async def test_logout_waits_for_revocation_commit_before_acknowledging(client, monkeypatch):
     c, users, db = client
     user = await users.create_user(username="archer", password="password1")
     token = await users.issue_token(user["id"])
@@ -847,7 +952,7 @@ async def test_logout_waits_for_revocation_commit_before_acknowledging(client, m
     with monkeypatch.context() as patch:
         patch.setattr(db.conn, "execute", observed_execute)
         patch.setattr(db.conn, "commit", gated_commit)
-        pending = asyncio.create_task(c.post("/api/auth/logout", **_credential(source, token)))
+        pending = asyncio.create_task(c.post("/api/auth/logout", headers=_bearer(token)))
         try:
             await asyncio.wait_for(entered.wait(), 2)
             assert not pending.done()
@@ -861,8 +966,7 @@ async def test_logout_waits_for_revocation_commit_before_acknowledging(client, m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source", ["query", "header", "cookie"])
-async def test_changing_a_password_needs_the_current_one(client, source):
+async def test_changing_a_password_needs_the_current_one(client):
     """An authenticated request is not enough: a bearer left on a shared
     machine must not be able to take the account over."""
     c, users, _db = client
@@ -872,7 +976,7 @@ async def test_changing_a_password_needs_the_current_one(client, source):
     wrong = await c.post(
         "/api/auth/password",
         json={"current_password": "nope", "new_password": "a-new-password"},
-        **_credential(source, token),
+        headers=_bearer(token),
     )
     assert wrong.status_code == 403
     assert (await c.get("/api/auth/identity", headers=_bearer(token))).status_code == 200
@@ -881,7 +985,7 @@ async def test_changing_a_password_needs_the_current_one(client, source):
     ok = await c.post(
         "/api/auth/password",
         json={"current_password": "password1", "new_password": "a-new-password"},
-        **_credential(source, token),
+        headers=_bearer(token),
     )
     assert ok.status_code == 204
     # The tab that changed it stays in; the password really changed.
@@ -899,22 +1003,26 @@ async def test_changing_a_password_needs_the_current_one(client, source):
 
 @pytest.mark.parametrize("operation", ["logout", "password"])
 @pytest.mark.parametrize("with_header", [True, False])
-async def test_credential_changes_use_the_highest_priority_presented_source(client, operation, with_header):
+async def test_credential_changes_require_the_header_even_with_other_credentials(client, operation, with_header):
     c, users, _db = client
     user = await users.create_user(username="archer", password="password1")
-    header, query, cookie, elsewhere = [await users.issue_token(user["id"]) for _ in range(4)]
+    header, elsewhere = [await users.issue_token(user["id"]) for _ in range(2)]
+    peers = [await users.create_user(username=name, password="password1") for name in ("second", "third")]
+    query, cookie = [await users.issue_token(peer["id"]) for peer in peers]
     headers = {"Cookie": f"octopus_app_token={cookie}"}
     if with_header:
         headers.update(_bearer(header))
-    selected = header if with_header else query
     payload = {"current_password": "password1", "new_password": "changed-password"}
     response = await c.post(
         f"/api/auth/{operation}", headers=headers, params={"token": query},
         json=payload if operation == "password" else None,
     )
-    assert response.status_code == 204 and response.content == b""
+    assert response.status_code == (204 if with_header else 401)
+    if with_header:
+        assert response.content == b""
     for token in (header, query, cookie, elsewhere):
-        remains_valid = token != selected if operation == "logout" else token == selected
+        revoked = header if operation == "logout" else elsewhere
+        remains_valid = not with_header or token != revoked
         identity = await c.get("/api/auth/identity", headers=_bearer(token))
         assert identity.status_code == (200 if remains_valid else 401)
 
@@ -1421,16 +1529,29 @@ async def test_an_extra_root_can_be_opened_and_closed_after_the_upgrade(
     token = await users.issue_token(admin["id"])
     repo = tmp_path / "a-new-repo"
     repo.mkdir()
-    flow = (await c.post(f"/api/auth/users/{admin['id']}/workspace-edits", json={"flow_id": "open-close"}, headers=_bearer(token))).json()
+    base = f"/api/auth/users/{admin['id']}"
+    edits = f"{base}/workspace-edits"
+    registration = {"flow_id": "open-close"}
+    legacy = _credential("query", token)
+    assert (await c.post(edits, json=registration, **legacy)).status_code == 401
+    # A refused registration must not reserve this ID against another target.
+    peer = await users.create_user(username="peer", password="password1")
+    other = await c.post(f"/api/auth/users/{peer['id']}/workspace-edits", json=registration, headers=_bearer(token))
+    assert other.status_code == 200
+    registration = {"flow_id": "repo"}
+    flow = (await c.post(edits, json=registration, headers=_bearer(token))).json()
     identity = {key: flow[key] for key in ("flow_id", "service_generation")}
-
-    opened = await c.put(
-        f"/api/auth/users/{admin['id']}/extra-roots",
-        json={**identity, "sequence": 1, "extra_roots": [str(repo)]},
-        headers=_bearer(token),
-    )
+    sequence = {**identity, "sequence": 1}
+    update = {**sequence, "extra_roots": [str(repo)]}
+    assert (await c.post(f"{edits}/confirm", json=sequence, **legacy)).status_code == 401
+    assert (await c.put(f"{base}/extra-roots", json=update, **legacy)).status_code == 401
+    receipt = (await c.post(edits, json=registration, headers=_bearer(token))).json()
+    assert receipt["sealed_through"] == 0 and receipt["workspace"]["extra_roots"] == []
+    opened = await c.put(f"{base}/extra-roots", json=update, headers=_bearer(token))
     assert opened.status_code == 200, opened.text
     assert opened.json()["extra_roots"] == [str(repo.resolve())]
+    confirmed = await c.post(f"{edits}/confirm", json=sequence, headers=_bearer(token))
+    assert confirmed.status_code == 200 and confirmed.json()["sealed_through"] == 1
 
     # And it is what `confine` now consults.
     from server.workspace import confine
@@ -1520,18 +1641,17 @@ async def test_percent_encoded_app_cookie_authenticates_account_routes(client, m
     from urllib.parse import quote
 
     c, users, _db = client
-    user = await users.create_user(username="cookie-user", password="password1")
+    user = await users.create_user(username="cookie-user", password="password1", is_admin=True)
     special_token = "tok@with+special=chars"
     monkeypatch.setattr("server.users.new_token", lambda: special_token)
     issued = await users.issue_token(user["id"])
     assert issued == special_token
 
-    res = await c.post(
-        "/api/auth/logout",
+    res = await c.get(
+        "/api/auth/invites",
         headers={"Cookie": f"octopus_app_token={quote(special_token, safe='')}"},
     )
-    assert res.status_code == 204, res.text
-    assert await users.resolve_token(special_token) is None
+    assert res.status_code == 200, res.text
 
 
 @pytest.mark.asyncio

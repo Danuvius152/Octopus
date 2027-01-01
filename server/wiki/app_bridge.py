@@ -8,6 +8,7 @@ import re
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from starlette.datastructures import QueryParams
@@ -144,18 +145,17 @@ class AppMutation:
                 for header in ("etag", "content-md5", "digest", "content-digest", "repr-digest"):
                     headers.pop(header, None)
             response = httpx.Response(response.status_code, headers=headers, content=content)
-            endpoint = request.url.path.removeprefix("/api/")
             receipt = None
-            if response.status_code == 202 or endpoint == "delete" and response.is_success:
+            if response.status_code == 202 or self.reason == "delete" and response.is_success:
                 try:
                     receipt = response.json()
                 except ValueError as error:
                     raise WikiError("Application returned an invalid mutation receipt", 502) from error
                 if not isinstance(receipt, dict):
                     raise WikiError("Application returned an invalid mutation receipt", 502)
-            if endpoint == "save" and response.status_code == 409:
+            if self.reason == "save" and response.status_code == 409:
                 await self.conflict(self.body)
-            if endpoint == "delete" and response.status_code == 200:
+            if self.reason == "delete" and response.status_code == 200:
                 await self.receipt(receipt)
             if response.status_code == 202:
                 job_id = receipt.get("id") if isinstance(receipt, dict) else None
@@ -380,7 +380,9 @@ async def begin(app_row, method, endpoint, query, body=b""):
 
 async def forward(app_row, use, request):
     """Return a loaded managed receipt, or leave ordinary forwarding to proxy."""
-    mutation = await begin(app_row, request.method, request.url.path.removeprefix("/api/"),
+    # Sapphire separates final-segment parameters but matches literal wire names.
+    path = urlparse(request.url.raw_path.decode("ascii")).path
+    mutation = await begin(app_row, request.method, path.removeprefix("/api/"),
                            QueryParams(request.url.query), request.content)
     if mutation is None:
         return None
@@ -396,14 +398,15 @@ async def _join_preparation(task):
     return await task
 
 
-def _bound_vault(app_row, query):
+def _bound_vault(app_row, query, ambiguous):
     user_id = app_row.get("user_id")
     state = registry.state(user_id)
     if not (state / "config.json").is_file():
         if protocols.external_pending(state):
             raise WikiError("Unconfirmed external change without a verifiable Wiki registration", 409)
         return None
-    config = registry.config(user_id)
+    # An offline Wiki must not block unrelated apps or independent vaults.
+    config = registry.config(user_id, require_root=False)
     if config.get("app_id") != app_row["id"]:
         return None
     # Sapphire's parse_qs drops blanks and selects the first remaining vault.
@@ -424,6 +427,10 @@ def _bound_vault(app_row, query):
             if expected.is_relative_to(root) or root.is_relative_to(expected):
                 raise WikiError("Application vault does not match its registration")
             return None
+        if not root.is_dir():
+            raise WikiError("Wiki vault root is unavailable", 503)
+        if ambiguous:
+            raise WikiError("Ambiguous Wiki application write path")
         trash_root = root.parent.parent.parent / "trash" / root.parent.name
         if trash_root.resolve() != trash_root:
             raise WikiError("Application vault trash path is not trusted")
@@ -433,12 +440,14 @@ def _bound_vault(app_row, query):
 
 
 async def _begin(app_row, method, endpoint, query, body=b""):
-    if method in {"GET", "HEAD", "OPTIONS"} or endpoint not in {
+    # Recognize encoded separators only for rejecting ambiguous write paths.
+    operation = re.sub("%2[fF]", "/", endpoint).strip("/")
+    if method in {"GET", "HEAD", "OPTIONS"} or operation not in {
         "save", "upload", "rename", "delete", "restore", "git",
     }:
         return None
     user_id = app_row.get("user_id")
-    binding = await registry.run_sync(_bound_vault, app_row, query)
+    binding = await registry.run_sync(_bound_vault, app_row, query, endpoint != operation)
     if binding is None:
         return None
     if _stopping or user_id in _blocked_owners:

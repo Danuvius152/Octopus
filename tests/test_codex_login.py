@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -56,8 +57,8 @@ async def owned_manager():
 
 
 @pytest.fixture
-async def client():
-    db = Database(":memory:")
+async def client(request, tmp_path):
+    db = Database(str(tmp_path / request.param) if hasattr(request, "param") else ":memory:")
     await db.initialize()
     _, bearer = await create_account(db)
     await session_manager.initialize(db)
@@ -943,6 +944,180 @@ async def test_deleted_committed_login_stays_historically_successful_without_rec
         assert await db.get_credential(login.credential_id) is None
 
 
+@pytest.fixture
+def binding_delete(client, monkeypatch):
+    _, db = client
+    delete = AsyncMock(wraps=db.delete_owned_credential)
+    monkeypatch.setattr(db, "delete_owned_credential", delete)
+    return delete
+
+
+@pytest.mark.parametrize("client", ["credentials.db"], indirect=True)
+@pytest.mark.parametrize("pending", ["login", "reader"])
+async def test_failed_delete_cannot_resume_on_shutdown(
+    client, authorization_barrier, tmp_path, monkeypatch, binding_delete, pending,
+):
+    import threading
+
+    c, db = client
+    manager = codex_login.codex_login_manager
+    login = await start_controlled(c, db, True)
+    target = login.credential_id
+    original = await db.get_credential(target)
+    history = Path(login.codex_home, "sessions", "original.jsonl")
+    history.parent.mkdir()
+    history.write_text("native history")
+    release = threading.Event()
+    reader = asyncio.get_running_loop().create_future()
+    remove = codex_login.shutil.rmtree
+
+    def held_staging(path, *args, **kwargs):
+        if str(path) == login._login_home:
+            release.wait(5)
+        return remove(path, *args, **kwargs)
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(codex_login, "_REAP_TIMEOUT_SECONDS", .5)
+            if pending == "login":
+                fault.setattr(codex_login.shutil, "rmtree", held_staging)
+                with pytest.raises(RuntimeError, match="did not confirm process exit"):
+                    await c.delete(f"/api/credentials/{target}")
+            else:
+                manager.track_catalog_read(target, reader)
+                response = await c.delete(f"/api/credentials/{target}")
+                assert response.status_code == 503 and response.json()["code"] == "exit_pending"
+            assert manager.drain_blockers()
+    finally:
+        release.set()
+        reader.set_result(None)
+        await manager.cancel(login.id)
+
+    assert not manager.drain_blockers()
+    assert manager.require_catalog_login(target)
+    await manager.shutdown()
+    await db.close()
+    reopened = Database(str(tmp_path / "credentials.db"))
+    await reopened.initialize()
+    try:
+        assert await reopened.get_credential(target) == original
+        assert history.read_text() == "native history"
+        binding_delete.assert_not_awaited()
+        assert not manager.drain_blockers()
+        fresh = codex_login.CodexLoginManager(reopened)
+        assert fresh.require_catalog_login(target)
+        try:
+            retry = await fresh.start("Retry", reauth_credential_id=target, user_id=login.user_id)
+            Path(retry._login_home, "authorize").touch()
+            await asyncio.wait_for(asyncio.shield(retry._task), 3)
+            assert retry.state == codex_login.CodexLoginState.success
+            assert history.read_text() == "native history"
+        finally:
+            await fresh.shutdown()
+    finally:
+        await reopened.close()
+
+
+async def test_shutdown_does_not_repeat_completed_cleanup_while_joining_another_delete(owned_manager):
+    manager, db, owner = owned_manager
+    first, second = asyncio.Event(), asyncio.Event()
+    entered = asyncio.Event()
+
+    async def delete(target, release):
+        async def remove():
+            entered.set()
+            await release.wait()
+            row, _ = await db.delete_owned_credential(target, owner)
+            return row
+
+        await manager.delete_credential(target, owner, remove)
+
+    tasks = []
+    try:
+        for target, release in (("first", first), ("second", second)):
+            await db.save_credential(target, "codex", target, "oauth", "old", "now", user_id=owner)
+            Path(codex_login.codex_home_for(target)).mkdir(parents=True)
+            entered.clear()
+            tasks.append(asyncio.create_task(delete(target, release)))
+            await asyncio.wait_for(entered.wait(), 3)
+        closing = asyncio.create_task(manager.shutdown())
+        await asyncio.sleep(0)
+        second.set()
+        await tasks[1]
+        replacement = Path(codex_login.codex_home_for("second"))
+        replacement.mkdir()
+        first.set()
+        await closing
+        assert replacement.is_dir()
+        assert not manager.drain_blockers()
+    finally:
+        first.set()
+        second.set()
+        await asyncio.gather(*tasks)
+
+
+@pytest.mark.parametrize("failure", [asyncio.CancelledError, RuntimeError])
+async def test_interrupted_binding_receipt_cannot_authorize_replay_or_home_cleanup(client, binding_delete, failure):
+    c, db = client
+    started = await c.post("/api/credentials/codex/start", json={"label": "Interrupted receipt"})
+    login = codex_login.codex_login_manager.get(started.json()["login_id"])
+    await asyncio.shield(login._task)
+    manager = codex_login.CodexLoginManager(db)
+
+    async def interrupted():
+        await db.delete_owned_credential(login.credential_id, login.user_id)
+        raise failure("deletion receipt interrupted")
+
+    with pytest.raises(failure):
+        await manager.delete_credential(login.credential_id, login.user_id, interrupted)
+    with pytest.raises(RuntimeError, match="deletion"):
+        await manager.shutdown()
+    binding_delete.assert_awaited_once()
+    assert manager.drain_blockers()
+    assert Path(login.codex_home, "auth.json").is_file()
+
+
+async def test_shutdown_joins_delete_after_http_disconnect(client, authorization_barrier, binding_delete, monkeypatch):
+    c, db = client
+    manager = codex_login.codex_login_manager
+    login = await start_controlled(c, db, True)
+    reader = asyncio.get_running_loop().create_future()
+    manager.track_catalog_read(login.credential_id, reader)
+    original = asyncio.get_running_loop().create_future()
+    joined = asyncio.Event()
+    closing = None
+    wait = asyncio.wait
+
+    async def observe_wait(tasks, **kwargs):
+        # Capture the original waiter before disconnect. Shutdown also waits
+        # for readers directly, which would not prove it joined the deletion.
+        if reader in tasks and not original.done():
+            original.set_result(asyncio.current_task())
+        if asyncio.current_task() is closing and original.result() in tasks:
+            joined.set()
+        return await wait(tasks, **kwargs)
+
+    monkeypatch.setattr(asyncio, "wait", observe_wait)
+    deleting = asyncio.create_task(c.delete(f"/api/credentials/{login.credential_id}"))
+    try:
+        deletion = await asyncio.wait_for(original, 3)
+        deleting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await deleting
+        closing = asyncio.create_task(manager.shutdown())
+        await asyncio.wait_for(joined.wait(), 3)
+        assert not closing.done() and not deletion.done()
+        binding_delete.assert_not_awaited()
+    finally:
+        reader.set_result(None)
+        if closing is not None:
+            await asyncio.wait_for(closing, 3)
+    binding_delete.assert_awaited_once()
+    assert await db.get_credential(login.credential_id) is None
+    assert not Path(login.codex_home).exists()
+    assert not manager.drain_blockers()
+
+
 async def test_credential_deletion_keeps_home_cleanup_when_its_http_observer_is_cancelled(client, monkeypatch):
     import threading
 
@@ -1012,7 +1187,8 @@ async def test_disable_while_delete_retires_login_refuses_formal_home_deletion(c
     assert not codex_login.codex_login_manager.drain_blockers()
 
 
-async def test_delete_retry_finishes_original_home_cleanup_after_confirmed_row_deletion(client, monkeypatch):
+@pytest.mark.parametrize("resume", ["retry", "shutdown"])
+async def test_finish_original_home_cleanup_after_confirmed_row_deletion(client, monkeypatch, binding_delete, resume):
     c, db = client
     started = await c.post("/api/credentials/codex/start", json={"label": "Retry cleanup"})
     login = codex_login.codex_login_manager.get(started.json()["login_id"])
@@ -1033,32 +1209,13 @@ async def test_delete_retry_finishes_original_home_cleanup_after_confirmed_row_d
         assert Path(login.codex_home).exists()
     finally:
         monkeypatch.setattr(codex_login.shutil, "rmtree", remove)
-    response = await c.delete(f"/api/credentials/{login.credential_id}")
-    assert response.status_code == 204, response.text
-    assert not Path(login.codex_home).exists()
-    assert not codex_login.codex_login_manager.drain_blockers()
-    assert (await c.get(f"/api/credentials/codex/{login.id}/status")).json()["state"] == "success"
-
-
-async def test_shutdown_finishes_original_deleted_credential_cleanup_after_transient_failure(client, monkeypatch):
-    c, db = client
-    started = await c.post("/api/credentials/codex/start", json={"label": "Shutdown cleanup"})
-    login = codex_login.codex_login_manager.get(started.json()["login_id"])
-    await asyncio.shield(login._task)
-    remove = codex_login.shutil.rmtree
-
-    def failed_home(path, *args, **kwargs):
-        if str(path) == login.codex_home:
-            raise OSError("formal home cleanup unavailable")
-        return remove(path, *args, **kwargs)
-
-    monkeypatch.setattr(codex_login.shutil, "rmtree", failed_home)
-    try:
-        with pytest.raises(OSError):
-            await c.delete(f"/api/credentials/{login.credential_id}")
-    finally:
-        monkeypatch.setattr(codex_login.shutil, "rmtree", remove)
-    await codex_login.codex_login_manager.shutdown()
+    if resume == "retry":
+        response = await c.delete(f"/api/credentials/{login.credential_id}")
+        assert response.status_code == 204, response.text
+        assert (await c.get(f"/api/credentials/codex/{login.id}/status")).json()["state"] == "success"
+    else:
+        await codex_login.codex_login_manager.shutdown()
+    binding_delete.assert_awaited_once()
     assert not Path(login.codex_home).exists()
     assert await db.get_credential(login.credential_id) is None
     assert not codex_login.codex_login_manager.drain_blockers()

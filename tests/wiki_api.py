@@ -3,14 +3,19 @@
 import asyncio
 import sqlite3
 import threading
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from server import deps
 from server.config import settings
 from server.database import Database
 from server.main import app
+from server.mcp_identity import mint
 from server.session_manager import SessionManager
+from server.wiki.tasks import tasks
 from tests.accounts import create_account
 
 session_manager = SessionManager()
@@ -91,3 +96,17 @@ def hold_wiki_sql(monkeypatch, predicate, *, committed=False):
 
     monkeypatch.setattr(sqlite3, "connect", connection)
     return entered, release
+
+
+@asynccontextmanager
+async def entry(client, mode="maintain", request="/wiki维护", agent="reader", knowledge=None):
+    owner = await deps.get_user_manager().resolve_token(
+        client.headers["Authorization"].removeprefix("Bearer "), touch=False,
+    )
+    assert owner is not None
+    session = SimpleNamespace(id="state-" + agent, user_id=owner["id"], agent_id=agent)
+    token = tasks.open(session, mode, request, knowledge=knowledge)
+    try:
+        yield {"Authorization": "Bearer " + mint(session.id, user_id=session.user_id, wiki_task_id=token)}, tasks.active[token]
+    finally:
+        tasks.close(token)

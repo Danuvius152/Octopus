@@ -791,6 +791,16 @@ async def test_transfer_keeps_settled_outcome_without_reconstructing_missing_ter
             job["items"][0].update(status="attention", worker_request=ref)
             jobs.update(job["id"], status="completed_with_attention", items=job["items"])
             ids[case] = job["id"]
+        failed = jobs.maintain("archive", "", "archive", ["original.md"], None, [], "human")
+        claim = jobs.claim_next()
+        assert claim.job_id == failed["id"]
+        failed["items"][0].update(status="attention", worker_request={
+            "attempt": claim.dispatch[0], "session_id": "pending-session", "request_id": "archive",
+            "retired": True, "phase": "unknown",
+        })
+        jobs.update(claim.job_id, items=failed["items"], session_id="pending-session")
+        jobs.update(claim.job_id, expected_status="running", dispatch=claim.dispatch, status="failed")
+        assert jobs.pending_archives() == [claim]
         archive = tmp_path / "jobs.zip"
         export_account(config, user, archive, home=home)
     finally:
@@ -803,6 +813,9 @@ async def test_transfer_keeps_settled_outcome_without_reconstructing_missing_ter
     await db.initialize()
     try:
         copied = WikiJobs(user, store=registry.store(user), registration=registry.config(user))
+        assert copied.pending_archives() == [claim]
+        copied.finish_archive(claim)
+        assert copied.pending_archives() == []
         manager = Curator(copied)
         manager.db = db
         assert await db.get_committed_terminal("retired-session", "settled") is None

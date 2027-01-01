@@ -1690,6 +1690,12 @@ class TurnsMixin(SessionManagerBase):
         if provider_failed and attempt.failure == "refused":
             return self._preparation_stop(attempt) if attempt.preparation_failed else _Decision.stop()
         if session.fork_needs_replay and attempt.backend.input_may_have_run:
+            # A pending projection cannot undo a deadline sealed before Stop.
+            # The interruption also rules out an idle retry.
+            if turn.settlement.interruption_cause == "user" and session._pending_input_history is not None:
+                timeout = await self._timeout_decision(session, turn, attempt)
+                if timeout is not None:
+                    return timeout
             return _Decision.stop({"code": "replay_installation_unknown", "message":
                 "History replay installation is unknown; inspect this original input and existing effects "
                 "before continuing. Automatic recovery was stopped."})

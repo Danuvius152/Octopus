@@ -13,7 +13,6 @@ from httpx import ASGITransport, AsyncClient
 from server import connector_manager
 from server.connector_manager import ConnectorError, ConnectorManager
 from server.connectors.custom import GenericOAuthProvider
-from server.connectors.oauth import ConnectorLoginManager
 from server.database import Database
 from server.oauth_providers import OAuthTokenSet
 from server.routers import connectors
@@ -31,7 +30,6 @@ async def custom_runtime(tmp_path, monkeypatch):
     second, second_bearer = await create_account(db, username="second-owner")
     manager = ConnectorManager(db)
     monkeypatch.setattr(connectors, "_manager", manager)
-    monkeypatch.setattr(connectors, "_login_mgr", ConnectorLoginManager())
 
     async def exchange(self, **kwargs):
         return OAuthTokenSet("access-" + kwargs["code"], "refresh", time.time() + 3600)
@@ -54,7 +52,7 @@ async def begin(client, kind="linear", headers=None, *, installation_id=None):
     response = await client.post("/api/connectors/oauth/start", json=body, headers=headers)
     assert response.status_code == 201, response.text
     login_id = response.json()["login_id"]
-    login = connectors._login_mgr.get(login_id)
+    login = connectors._require_manager().logins.get(login_id)
     return login_id, {"code": "original", "state": f"{login_id}:{login.state}"}
 
 
@@ -168,7 +166,7 @@ async def test_cancel_custom_creation_waiter_keeps_one_complete_state(custom_run
     assert (await manager.resolve_client_creds("linear")) == (("cid", "csec") if admitted else None)
 
 
-@pytest.mark.parametrize("fault", ["client_write", "before_commit", "after_commit"])
+@pytest.mark.parametrize("fault", ["client_write", "before_commit", "after_commit", "binding_before_commit", "binding_after_commit"])
 async def test_custom_creation_storage_failure_exits_before_success(tmp_path, fault):
     path = tmp_path / "custom-fault.db"
     program = """
@@ -183,7 +181,8 @@ from server.connector_manager import ConnectorManager
 from server.database import Database
 from server.routers import connectors
 from tests.accounts import create_account
-from tests.connector_runtime import connector_run
+from server.connectors.custom import GenericOAuthProvider
+from server.oauth_providers import OAuthTokenSet
 
 async def main():
     database = Database(sys.argv[1])
@@ -194,20 +193,22 @@ async def main():
     app.include_router(connectors.router)
     fault = sys.argv[2]
     execute, commit = database.conn.execute, database.conn.commit
-    writing_client = False
+    binding = fault.startswith("binding_")
+    statement = "INSERT INTO connector_installations" if binding else "INSERT INTO connector_oauth_clients"
+    writing = False
 
     async def faulty_execute(sql, parameters=()):
-        nonlocal writing_client
-        if sql.startswith("INSERT INTO connector_oauth_clients"):
-            writing_client = True
+        nonlocal writing
+        if sql.startswith(statement):
+            writing = True
             if fault == "client_write":
                 raise OSError("storage write failed")
         return await execute(sql, parameters)
 
     async def faulty_commit():
-        if not writing_client:
+        if not writing:
             return await commit()
-        if fault == "after_commit":
+        if fault.endswith("after_commit"):
             await commit()
         raise OSError("commit acknowledgment unavailable")
 
@@ -220,15 +221,28 @@ async def main():
             "token_url": "https://provider.test/token", "api_base": "https://provider.test/api",
             "client_id": "cid", "client_secret": "csec",
         })
-        if response.status_code == 201:
+        if binding:
+            assert response.status_code == 201
+            async def exchange(self, **kwargs):
+                return OAuthTokenSet("issued", "refresh", 2000000000)
+            GenericOAuthProvider.exchange_code = exchange
+            start = await client.post("/api/connectors/oauth/start", json={"kind": "linear"})
+            login = connectors._require_manager().logins.get(start.json()["login_id"])
+            state = f"{login.login_id}:{login.state}"
+            Path(sys.argv[4]).write_text(state)
+            page = await client.get("/api/connectors/oauth/callback", params={"code": "code", "state": state})
+            if login.status.value == "success" or "Connected" in page.text:
+                Path(sys.argv[3]).touch()
+        elif response.status_code == 201:
             Path(sys.argv[3]).touch()
     await database.close()
 
 asyncio.run(main())
 """
     success = tmp_path / "created-successfully"
+    old_link = tmp_path / "old-link"
     result = subprocess.run(
-        [sys.executable, "-c", program, str(path), fault, str(success)],
+        [sys.executable, "-c", program, str(path), fault, str(success), str(old_link)],
         cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=10,
     )
     assert result.returncode == 70, result.stderr
@@ -236,7 +250,17 @@ asyncio.run(main())
     db = Database(str(path))
     await db.initialize()
     try:
-        committed = fault == "after_commit"
+        committed = fault == "after_commit" or fault.startswith("binding_")
+        if fault.startswith("binding_"):
+            from server.connectors.oauth import ConnectorLoginError
+
+            manager = ConnectorManager(db)
+            with pytest.raises(ConnectorLoginError, match="Start a new connection"):
+                manager.logins.resolve_callback(old_link.read_text())
+            rows = await manager.list_installations()
+            assert len(rows) == int(fault == "binding_after_commit")
+            if rows:
+                assert await db.get_connector_secret(rows[0]["id"])
         assert (await db.get_custom_connector("linear") is not None) == committed
         assert (await db.get_connector_oauth_client("linear") is not None) == committed
     finally:
@@ -553,6 +577,10 @@ async def test_reconnect_cannot_recreate_deleted_target(custom_runtime, monkeypa
         assert "Connection failed" in page.text
         status = (await client.get(f"/api/connectors/oauth/status/{login_id}")).json()
         assert status["status"] == "error" and status["installation_id"] is None
+        cancelled = await client.post("/api/connectors/oauth/cancel", json={"login_id": login_id})
+        assert cancelled.json() == status
+        assert status["message"] == ("connector installation not found" if removed == "installation"
+                                     else "Custom connector definition was deleted; start a new connection")
         assert [row["id"] for row in (await client.get("/api/connectors")).json()] == (
             [other] if removed == "installation" else [])
         assert await manager.db.get_connector_secret(iid) is None
@@ -643,7 +671,7 @@ async def test_reconnect_waits_for_original_refresh_and_cancel_observes_committe
     try:
         await asyncio.wait_for(entered.wait(), 2)
         callback = asyncio.create_task(client.get("/api/connectors/oauth/callback", params=params))
-        login = connectors._login_mgr.get(login_id)
+        login = connectors._require_manager().logins.get(login_id)
         # The original binding has claimed cancellation ownership and is
         # waiting behind the actual refresh's installation lock.
         async with asyncio.timeout(2):

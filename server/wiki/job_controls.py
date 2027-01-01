@@ -29,7 +29,7 @@ async def control(user_id, job_id, action, options, *, effects, manager=None):
 
     async def execute():
         task = await _io(authorize)
-        requester = job_events.requester_for(user_id, task, caller.app_id)
+        requester = job_events.requester_for(user_id, task, caller.authenticated_app_id)
         if action == "cancel":
             result = await jobs.cancel(job_id, worker.manager, task=task, mcp_scope=caller.scope, effects=effects, **options)
         elif action == "verify":

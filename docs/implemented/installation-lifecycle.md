@@ -90,7 +90,11 @@ one-shot 在首次可能挂起前由原 Harness 登记，公共调用超时或�
 task.done() 不能代替退休成功，失败证据继续阻塞。quiesce 同步关闭各 Harness
 准入，shutdown 等待原退休 future；详细责任归[Harness 合同](harness-layer.md)。
 
-OAuth 登录从首次完成请求接管到完整凭据提交持有同一 task。等待者离开或登录
+连接器登录的未领取链接不阻塞排空，空闲检查不消耗链接。最终检查和关闭准入之间
+不让出执行权。封口后拒绝新链接和未领取的回调，需重新发起。已领取的回调即使
+显示取消也保留排空责任，关库前须等待原任务；未确认写入时保留数据库和阻塞原因。
+
+Harness OAuth 登录从首次完成请求接管到完整凭据提交持有同一 task。等待者离开或登录
 显示 cancelled 都不能释放仍在执行的 provider/提交责任；GC 不移除活 task。
 quiesce 同步关闭 OAuth 登录准入，正常 shutdown 在关闭数据库之前加入原 task。
 未确认退休仍保留 blocker，关闭失败按 writer 失败保留数据库，而不是清空登录表。

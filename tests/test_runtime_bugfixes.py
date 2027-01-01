@@ -139,16 +139,16 @@ async def test_stopped_blocked_worker_does_not_reopen_when_root_returns(jobs, mo
 async def test_shutdown_during_job_claim_records_interruption(jobs, monkeypatch):
     job = jobs.maintain("claim-cancellation", "# Claim\nKeep original.\n", "organize", [], None, [], "human")
     claimed, release = threading.Event(), threading.Event()
-    original = WikiJobs.next_queued
+    original = WikiJobs.claim_next
 
     def held_claim(self):
-        job_id = original(self)
-        if job_id:
+        claim = original(self)
+        if claim:
             claimed.set()
             assert release.wait(2)
-        return job_id
+        return claim
 
-    monkeypatch.setattr(WikiJobs, "next_queued", held_claim)
+    monkeypatch.setattr(WikiJobs, "claim_next", held_claim)
     worker = WikiWorker()
     try:
         await worker.start(test_wiki_jobs.wiki_api.session_manager)

@@ -327,6 +327,47 @@ async def test_dispatch_health_counts_messages_and_blocked_sessions_separately(d
     await manager.drain_turns()
 
 
+async def test_archive_waits_for_committed_correction_after_lost_receipt(dispatch, monkeypatch):
+    from server.sessions.owner import SessionOwnerUnavailable
+
+    manager, session, started, _ = dispatch
+    admit, read = manager.db.admit_client_submission, manager.db.ended_queue_inputs
+    reviewing, release = asyncio.Event(), asyncio.Event()
+
+    async def lose_receipt(*args, **kwargs):
+        await admit(*args, **kwargs)
+        raise asyncio.CancelledError
+
+    async def hold_review(*args):
+        reviewing.set()
+        await release.wait()
+        return await read(*args)
+
+    def revoked():
+        raise PermissionError("The superseded archive must skip its permission check")
+
+    async def authorize():
+        assert not manager.dispatch_snapshot(session.id)["items"]
+        release.set()
+        return revoked
+
+    monkeypatch.setattr(manager.db, "admit_client_submission", lose_receipt)
+    monkeypatch.setattr(manager.db, "ended_queue_inputs", hold_review)
+    try:
+        with pytest.raises(SessionOwnerUnavailable):
+            await manager.start_message(session.id, "Correction", request_id="later")
+        await asyncio.wait_for(reviewing.wait(), 2)
+        assert await manager.archive_session(
+            session.id, replace=False, only_request_id="original", authorize=authorize,
+        ) is None
+    finally:
+        release.set()
+    assert not (await manager.db.get_session_binding(session.id))["archived"]
+    assert (await manager.db.get_submission_for_request(session.id, "later"))["execution_state"] == "pending"
+    assert [item["request_id"] for item in manager.dispatch_snapshot(session.id)["items"]] == ["later"]
+    assert started.empty()
+
+
 async def test_dispatch_health_during_failed_owner_retirement(dispatch, monkeypatch, outcomes):
     manager, session, started, holds = dispatch
     await manager.interrupt(session.id)

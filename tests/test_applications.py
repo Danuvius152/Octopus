@@ -28,7 +28,7 @@ from collections import Counter
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
 from uuid import UUID, uuid4
 
 import pytest
@@ -63,6 +63,7 @@ from tests.accounts import create_account
 from tests.app_proxy import application, paused_observer, write_backend
 from tests.completion_models import CompletionModels
 from tests.fake_run import FakeRunBase, model_run_factory
+from tests.session_fork_support import run_git
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -291,11 +292,15 @@ async def test_archive_restore_preserves_concurrent_application_worktree_release
     assert (await mgr.unarchive_session(rewind.id, rewind.user_id)).id == rewind.id
 
 
-async def test_archive_restore_confirms_live_session_when_application_releases_settled_worktree(
-    am, db, mgr, sent, models, monkeypatch,
+@pytest.mark.parametrize("phase", ["marked", "settled"])
+async def test_archive_restore_when_application_releases_worktree(
+    am, db, mgr, sent, models, monkeypatch, phase,
 ):
     row = await _create_app(am, db)
     await models.emit(mgr, {"type": "result", "session_id": row["session_id"]})
+    if phase == "marked":
+        # Deleting the application leaves the bound Git root intact.
+        run_git(Path(row["app_dir"]).parent, "init", "-q")
     rewind = await mgr.fork_session(row["session_id"], 0)
     await mgr.archive_session(rewind.id, replace=False)
     settle = mgr._settle_rewind_restore
@@ -312,6 +317,9 @@ async def test_archive_restore_confirms_live_session_when_application_releases_s
 
     async def mark_settled(*args):
         nonlocal restore_writer
+        if phase == "marked":
+            restore_read.set()
+            await asyncio.wait_for(deletion_committed.wait(), 5)
         metadata = await settle(*args)
         restore_writer = asyncio.current_task()
         return metadata
@@ -339,8 +347,18 @@ async def test_archive_restore_confirms_live_session_when_application_releases_s
     try:
         await am.delete_application(row["id"])
     finally:
-        restored = await restoring
+        if phase == "marked":
+            with pytest.raises(SessionAdmissionClosed):
+                await restoring
+        else:
+            restored = await restoring
     [persisted] = await db.load_sessions(session_id=rewind.id, include_archived=True)
+    if phase == "marked":
+        assert persisted["archived"] and persisted["rewind_binding"] is None
+        assert json.loads(persisted["fork_metadata"]) == json.loads(rewind.fork_metadata)
+        assert mgr.get_session(rewind.id) is None and not events
+        assert (await mgr.unarchive_session(rewind.id, rewind.user_id)).id == rewind.id
+        return
     assert not persisted["archived"] and mgr.get_session(rewind.id) is restored
     assert persisted["rewind_binding"] is None and restored.rewind_binding is None
     assert restored.fork_metadata == persisted["fork_metadata"]
@@ -4780,7 +4798,10 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler).serve_fo
             # Real servers may supply the mounted prefix in path/raw_path;
             # stripped reverse-proxy paths are also supported by Starlette.
             for mount in dict.fromkeys(["", quote(root_path)]):
-                for raw in ["plain", "a%20b", "%E4%B8%AD%E6%96%87", "%23", "%3F", "%25", "%252F", "nested/api/%23"]:
+                for raw in [
+                    "plain", "a%20b", "%E4%B8%AD%E6%96%87", "%23", "%3F", "%25", "%252F", "nested/api/%23",
+                    ".config/v1.2/.../file..", "save/", "/save", "a%252Eb/",
+                ]:
                     response = await mounted.post(
                         f"{mount}/apps/{row['id']}/api/{raw}?tag=a&token=discard&x=1&tag=b",
                         content="正文 # ? %",
@@ -4789,6 +4810,33 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler).serve_fo
                     assert response.json() == {"target": f"/api/{raw}?tag=a&x=1&tag=b", "body": "正文 # ? %"}
     finally:
         await backend_supervisor.stop_all()
+
+
+@pytest.mark.parametrize("omit_raw_path", [False, True])
+async def test_proxy_rejects_invalid_segments_before_backend_acquisition(client, omit_raw_path):
+    from server.app_backends import backend_supervisor
+
+    row = await _api_create(client, name="Invalid Target")
+    prefix = f"/apps/{row['id']}/api/"
+
+    async def entry(scope, receive, send):
+        # Supply the original path before a client can remove dot segments.
+        scope["path"] = prefix + unquote(suffix)
+        if omit_raw_path:
+            scope.pop("raw_path", None)
+        else:
+            scope["raw_path"] = (prefix + suffix).encode("ascii")
+        await app(scope, receive, send)
+
+    async with AsyncClient(transport=ASGITransport(app=entry), base_url="http://test", headers=client.headers) as proxy:
+        for suffix in (
+            "a/../b", "./", "a/%2e", "%2E%2e/file", "a%252F%252E.%252fb",
+            "a\\b", "a%255cb", "%0A", "a%0Ab", "a%00", "a%257F", "%C2%85",
+        ):
+            response = await proxy.post("/target")
+            assert response.status_code == 400, (suffix, response.text)
+            assert backend_supervisor.get(row["id"]) is None
+    assert not backend_supervisor.drain_blockers()
 
 
 async def test_proxy_url_construction_failure_releases_backend_use_and_drain(client):

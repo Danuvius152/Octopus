@@ -37,6 +37,8 @@ logger = logging.getLogger(__name__)
 
 
 def _recovery_failure(error: BaseException) -> WikiError:
+    if isinstance(error, WikiDatabaseBusy):
+        return WikiDatabaseBusy(str(error), error.status)
     status = 409 if isinstance(error, WikiError) and error.status == 409 else 503
     return WikiError(f"Wiki recovery failed; durable evidence retained: {error}", status)
 
@@ -293,6 +295,7 @@ class WikiRegistry:
         app_id: str | None = None,
         *,
         authorize=None,
+        publication=contextlib.nullcontext,
     ) -> dict[str, Any]:
         self.health.require_healthy()
         account = self._account_lock(user_id)
@@ -314,7 +317,11 @@ class WikiRegistry:
                 with self._registration_lock(state, shared=False):
                     if authorize:
                         authorize()
-                    config = self._configure(state, root, curator_agent_id, app_id, authorize)
+                    with contextlib.ExitStack() as stack:
+                        def publish():
+                            stack.enter_context(publication())
+
+                        config = self._configure(state, root, curator_agent_id, app_id, authorize, publish)
         finally:
             try:
                 self._dispose(permit)
@@ -326,12 +333,15 @@ class WikiRegistry:
             raise WikiError("Wiki registration committed, but Store initialization failed; retry the same registration", 503) from exc
         return config
 
+    def dispatch_change(self, store, job_id):
+        """Subscribe under the account lock before handing work to the event loop."""
+        return self._dispatch_changes.setdefault((store.state.resolve(), job_id), threading.Event())
+
     def archive_changes(self, store, job_id):
-        """Subscribe inside registered(). Only live archive checks retain per-job signals."""
+        """Subscribe inside registered(). Only live checks retain per-job signals."""
         state = store.state.resolve()
         binding = self._binding_changes.setdefault(state, threading.Event())
-        dispatch = self._dispatch_changes.setdefault((state, job_id), threading.Event())
-        return binding, dispatch
+        return binding, self.dispatch_change(store, job_id)
 
     def invalidate_dispatch(self, store, job_id):
         # The same account lock orders subscription and requeue. Fence the
@@ -345,7 +355,7 @@ class WikiRegistry:
         if signal := self._binding_changes.pop(state, None):
             signal.set()
 
-    def _configure(self, state, root, curator_agent_id, app_id, authorize):
+    def _configure(self, state, root, curator_agent_id, app_id, authorize, publish):
         if not root.is_dir():
             raise WikiError("Vault root must be an existing directory")
         config_path = state / "config.json"
@@ -365,6 +375,10 @@ class WikiRegistry:
             uuid.UUID(vault_id)
         except (ValueError, TypeError, AttributeError) as exc:
             raise WikiError("Wiki ledger has an invalid vault binding; durable state retained", 503) from exc
+        # First registration binds the root before config.json exists. Order
+        # retirement before the first claim or after the whole publication.
+        if not old:
+            publish()
         try:
             guard_vault(settings, root, state, bind=True, health=self.health, authorize=authorize)
         except InstallationError as error:
@@ -403,6 +417,8 @@ class WikiRegistry:
                     json.dump(config, handle, ensure_ascii=False)
                     handle.flush()
                     os.fsync(handle.fileno())
+                if old:
+                    publish()
                 if authorize:
                     authorize()
                 self._invalidate_binding(state)

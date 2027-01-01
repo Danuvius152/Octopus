@@ -442,9 +442,11 @@ async def test_account_cancels_only_the_queued_fire_over_http(setup, monkeypatch
     from server.mcp_identity import mint
 
     manager, db, runner = setup
-    agent = await db.get_system_agent()
-    token = await UserManager(db).issue_token(agent["user_id"])
-    _, other_token = await create_account(db, username="other-owner")
+    users = UserManager(db)
+    other_token = await users.issue_token((await db.get_system_agent())["user_id"])
+    member = await users.create_user(username="planner", password="password1")
+    agent = await db.get_system_agent(member["id"])
+    token = await users.issue_token(member["id"])
     origin = await manager.create_session(agent["id"])
     await save_schedule(db, schedule_id="queued-cancel", agent_id=agent["id"], name="Reminder", prompt="Schedule",
                         interval_seconds=3600, origin_session_id=origin.id, created_at="2026-01-01T00:00:00+00:00")
@@ -463,6 +465,11 @@ async def test_account_cancels_only_the_queued_fire_over_http(setup, monkeypatch
             mcp_headers = {"Authorization": f"Bearer {mcp}"}
             read = await client.get("/api/schedules", headers=mcp_headers)
             assert read.status_code == 401
+            request = client.build_request("POST", "/api/schedules/queued-cancel/active-fire/cancel",
+                                           params={"token": token}, json={"fire_id": active["active_fire_id"],
+                                                                          "request_id": active["active_request_id"]})
+            del request.headers["Authorization"]
+            assert (await client.send(request)).status_code == 401
             with monkeypatch.context() as auth:
                 async def unexpected_cancel(*args, **kwargs):
                     pytest.fail("Unauthorised cancellation reached the session Owner")

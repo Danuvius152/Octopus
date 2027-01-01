@@ -65,6 +65,35 @@ class RevertState:
 REWIND_MATCH = "rewind_device IS ? AND rewind_inode IS ? AND app_device IS ? AND app_inode IS ?"
 
 
+@dataclass(frozen=True)
+class RestoreTarget:
+    """Original archive identity, independent of editable configuration."""
+
+    working_dir: str
+    user_id: str | None
+    agent_id: str | None
+    binding: RewindBinding | None
+    cleanup_app: str | None = None
+
+    @classmethod
+    def from_row(cls, row: dict[str, Any]) -> RestoreTarget:
+        return cls(row["working_dir"], row["user_id"], row["agent_id"], row["rewind_binding"])
+
+    def match(self, *, allow_release: bool = False) -> tuple[str, tuple[Any, ...]]:
+        binding = REWIND_MATCH
+        params: tuple[Any, ...] = self.binding.parameters() if self.binding else (None,) * 4
+        if allow_release and self.cleanup_app is not None:
+            binding = (
+                f"({binding}) OR (rewind_device IS NULL AND rewind_inode IS NULL "
+                "AND app_device IS NULL AND app_inode IS NULL AND NOT EXISTS (SELECT 1 FROM applications WHERE id=?))"
+            )
+            params = (*params, self.cleanup_app)
+        return (
+            f"fork_status='ready' AND working_dir=? AND user_id IS ? AND agent_id IS ? AND ({binding})",
+            (self.working_dir, self.user_id, self.agent_id, *params),
+        )
+
+
 # IS compares NULL and the original JSON bytes as well as each binding.
 # Only the typed phase determines which transition may be attempted.
 REVERT_MATCH = "origin='fork' AND " + " AND ".join(f"{field.name} IS ?" for field in fields(RevertState))

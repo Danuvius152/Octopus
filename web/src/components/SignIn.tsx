@@ -1,4 +1,4 @@
-import { accountFetch as fetch } from "../lib/accountFetch";
+import { accountFetch } from "../lib/accountFetch";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { LoginResponse } from "../api";
 import { browserLoginCleanupFailed, readBrowserToken, useSessionStore } from "../stores/sessionStore";
@@ -57,8 +57,8 @@ export function SignIn({
   }, []);
 
   useEffect(() => {
-    let alive = true;
-    fetch(`${API}/api/auth/state`)
+    const controller = new AbortController();
+    globalThis.fetch(`${API}/api/auth/state`, { signal: controller.signal })
       .then(async (r) => {
         if (!r.ok) throw new Error("Account state unavailable");
         const body = await r.json();
@@ -66,16 +66,14 @@ export function SignIn({
         return body.accounts_exist as boolean;
       })
       .then((d) => {
-        if (alive) changeMode(d ? "login" : "setup");
+        if (!controller.signal.aborted) changeMode(d ? "login" : "setup");
       })
-      .catch((error: unknown) => {
-        if (!alive || error instanceof DOMException && error.name === "AbortError") return;
+      .catch(() => {
+        if (controller.signal.aborted) return;
         changeMode("unavailable");
         setError("Could not load sign-in information.");
       });
-    return () => {
-      alive = false;
-    };
+    return () => controller.abort();
   }, [reload, changeMode]);
 
   const post = async (kind: "login" | "setup" | "register", body: object, proof?: string) => {
@@ -93,7 +91,7 @@ export function SignIn({
     setError(null);
     try {
       // Setup proof stays outside the store and accountFetch's bearer check.
-      const send = proof === undefined ? fetch : globalThis.fetch;
+      const send = proof === undefined ? accountFetch : globalThis.fetch;
       const res = await send(`${API}/api/auth/${kind}`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...(proof === undefined ? {} : { Authorization: `Bearer ${proof}` }) },

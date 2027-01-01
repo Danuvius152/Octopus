@@ -56,6 +56,10 @@ and publication handoff belong to [storage](implemented/current-storage-format.m
 ```
 
 An optional HTTPS tunnel sits in front of the server's browser/API port.
+Startup reads stdout and stderr independently under one deadline. EOF on one
+stream leaves the other eligible to supply the address. A ready address wins
+over simultaneous EOF. Both streams drain after startup. Timeout, cancellation
+or exhaustion without an address retires the readers and child.
 It is separate from model subprocess communication. Codex uses a dedicated
 worker for tool-free text calls and App Server for ordinary turns. The complete
 runtime boundaries are owned by [Harness](implemented/harness-layer.md) and

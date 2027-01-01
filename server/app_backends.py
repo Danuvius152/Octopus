@@ -30,7 +30,7 @@ import anyio
 import httpx
 
 from .aio import await_owned_task, complete_cleanup, drain_cancelled
-from .app_backend_sockets import owns_socket
+from .app_backend_sockets import Ownership, socket_ownership
 from .app_writers import EXIT_MESSAGE, WriterHandle
 from .applications import (
     app_scope_token,
@@ -229,8 +229,15 @@ class BackendUse:
             try:
                 await self._verify_connection(stream)
             except BaseException:
-                # HTTPcore has not adopted a stream when this hook raises.
-                self.add_cleanup(stream.aclose)
+                # HTTPcore never adopts a rejected stream. Close before the
+                # next poll, retaining the original receipt if close fails.
+                closing = asyncio.create_task(stream.aclose())
+
+                async def join_close() -> None:
+                    await await_owned_task(closing)
+
+                self.add_cleanup(join_close)
+                await complete_cleanup(self.release_cleanup(join_close))
                 raise
         if event in {"connection.connect_tcp.started", "http11.send_request_headers.started"}:
             self.require_running()
@@ -245,16 +252,17 @@ class BackendUse:
         self.require_running()
         process = self.target.process
         assert process is not None
+        ownership = Ownership.UNKNOWN
         client = stream.get_extra_info("client_addr")
         server = stream.get_extra_info("server_addr")
         if server == ("127.0.0.1", self.target.port) and client and client[0] == "127.0.0.1":
             deadline = time.monotonic() + READY_TIMEOUT_S
             while True:
-                owned = await asyncio.to_thread(owns_socket, process.pid, self.target.port, client_port=client[1])
+                ownership = await asyncio.to_thread(socket_ownership, process.pid, self.target.port, client_port=client[1])
                 self.require_running()
-                if owned:
+                if ownership is Ownership.OWNED:
                     return
-                if owned is False:
+                if ownership is not Ownership.PENDING:
                     break
                 if time.monotonic() >= deadline:
                     raise BackendCapacityError("Application backend has not accepted the connection")
@@ -262,7 +270,8 @@ class BackendUse:
         # Retire just the original group. The current request must still
         # release its use, so it cannot synchronously join full retirement.
         reason = f"Could not verify application connection on port {self.target.port}"
-        self.supervisor._fail_running(self.state, reason, time.monotonic())
+        if ownership is Ownership.CONFLICT:
+            self.supervisor._fail_running(self.state, reason, time.monotonic())
         raise BackendCapacityError(reason)
 
     def proxy_transport(self) -> httpx.AsyncHTTPTransport:
@@ -946,7 +955,7 @@ class BackendSupervisor:
                 await self._stop_state(st)
                 return
             if await asyncio.to_thread(_port_accepts, port) and proc.returncode is None:
-                if not await asyncio.to_thread(owns_socket, proc.pid, port):
+                if await asyncio.to_thread(socket_ownership, proc.pid, port) is not Ownership.OWNED:
                     st.state = FAILED
                     st.error = f"Could not verify the application listener on port {port}"
                     st.failed_at = time.monotonic()

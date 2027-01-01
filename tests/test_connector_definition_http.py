@@ -7,12 +7,13 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from server.connector_manager import ConnectorError, ConnectorManager
-from server.connectors.oauth import ConnectorLoginManager
+from server.connectors.errors import ConnectorTokenError
 from server.database import Database
 from server.oauth_providers import OAuthTokenSet
 from server.routers import connectors
@@ -22,6 +23,7 @@ from tests.accounts import create_account
 class ProviderPeer:
     def __init__(self, loop):
         self.requests = []
+        self.error_body = None
         self.entered = asyncio.Event()
         self.release = threading.Event()
         self.release.set()
@@ -36,11 +38,18 @@ class ProviderPeer:
                     self.send_error(504)
                     return
                 body = json.dumps({"access_token": "rotated", "refresh_token": "rotated-refresh", "expires_in": 3600}).encode()
-                self.send_response(200)
+                if peer.error_body is not None:
+                    body = peer.error_body
+                    self.send_response(400)
+                else:
+                    self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # The client can stop reading at its deadline or byte limit.
 
             def log_message(self, *args):
                 pass
@@ -66,7 +75,6 @@ async def http_definitions(tmp_path, monkeypatch):
     owner, bearer = await create_account(db)
     manager = ConnectorManager(db)
     monkeypatch.setattr(connectors, "_manager", manager)
-    monkeypatch.setattr(connectors, "_login_mgr", ConnectorLoginManager())
     old, replacement = (ProviderPeer(asyncio.get_running_loop()) for _ in range(2))
     app = FastAPI()
     app.include_router(connectors.router)
@@ -92,8 +100,115 @@ async def begin(client):
     response = await client.post("/api/connectors/oauth/start", json={"kind": "http-kind"})
     assert response.status_code == 201, response.text
     login_id = response.json()["login_id"]
-    login = connectors._login_mgr.get(login_id)
+    login = connectors._require_manager().logins.get(login_id)
     return login_id, {"code": "original", "state": f"{login_id}:{login.state}"}
+
+
+@pytest.mark.parametrize("failure", ["oversized", "timeout"])
+async def test_token_transport_failure_preserves_grant_and_allows_retry(http_definitions, monkeypatch, caplog, failure):
+    client, manager, owner, peer, _ = http_definitions
+    await create(client, peer, "old")
+    login_id, params = await begin(client)
+    installation = await manager.complete_install(kind="http-kind", user_id=owner["id"],
+        token_set=OAuthTokenSet("old-access", "old-refresh", time.time() - 1))
+    iid = installation["id"]
+    peer.error_body = b'{"error":"invalid_grant","error_description":"private-detail"}'
+    if failure == "oversized":
+        peer.error_body = peer.error_body.ljust(1024 * 1024 + 1)
+    else:
+        monkeypatch.setattr("server.connectors.custom._TIMEOUT", 0.5)
+        peer.release.clear()
+
+    page = await client.get("/api/connectors/oauth/callback", params=params)
+    assert "Connection failed" in page.text
+    receipt = await client.get(f"/api/connectors/oauth/status/{login_id}")
+    assert receipt.json()["status"] == "error"
+    with pytest.raises(ConnectorTokenError) as error:
+        await manager.get_access_token(iid, owner["id"])
+    assert error.value.kind == "temporary"
+    assert len(peer.requests) == 2
+    for secret in ("private-detail", "old-secret", "old-refresh"):
+        assert secret not in page.text + receipt.text + str(error.value) + caplog.text
+
+    peer.error_body = None
+    peer.release.set()
+    result = await asyncio.wait_for(manager.get_access_token(iid, owner["id"]), 3)
+    assert result["access_token"] == "rotated"
+    assert peer.requests[-1][1]["refresh_token"] == ["old-refresh"]
+    assert (await client.delete(f"/api/connectors/{iid}")).status_code == 204
+
+
+@pytest.fixture
+def held_token_response(monkeypatch):
+    reading = asyncio.Event()
+    requests = []
+
+    class HeldBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"error":"invalid_grant"}'
+            reading.set()
+            await asyncio.Event().wait()
+
+    response = httpx.Response(400, stream=HeldBody())
+
+    def respond(request):
+        requests.append(request)
+        return response
+
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: AsyncClient(transport=transport, **kw))
+    return reading, response, requests
+
+
+async def test_cancel_callback_during_token_read_consumes_state(http_definitions, held_token_response, monkeypatch):
+    client, manager, _, peer, _ = http_definitions
+    monkeypatch.setattr("server.connectors.custom._TIMEOUT", 0.5)
+    await create(client, peer, "old")
+    login_id, params = await begin(client)
+    reading, response, requests = held_token_response
+    callback = asyncio.create_task(client.get("/api/connectors/oauth/callback", params=params))
+    try:
+        await asyncio.wait_for(reading.wait(), 3)
+    finally:
+        callback.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await callback
+    assert manager.drain_blockers() and not response.is_closed
+    await asyncio.wait_for(manager.shutdown(), 3)
+    assert not manager.drain_blockers()
+    assert response.is_closed
+    assert (await client.get(f"/api/connectors/oauth/status/{login_id}")).json()["status"] == "error"
+    assert "Connection failed" in (await client.get("/api/connectors/oauth/callback", params=params)).text
+    assert len(requests) == 1
+    assert (await client.get("/api/connectors")).json() == []
+
+
+async def test_cancel_refresh_waiter_keeps_installation_locked_until_timeout(
+    http_definitions, held_token_response, monkeypatch,
+):
+    client, manager, owner, peer, _ = http_definitions
+    await create(client, peer, "old")
+    installation = await manager.complete_install(kind="http-kind", user_id=owner["id"],
+        token_set=OAuthTokenSet("old-access", "old-refresh", time.time() - 1))
+    iid = installation["id"]
+    original = await manager.db.get_connector_secret(iid)
+    assert original
+    reading, response, requests = held_token_response
+    monkeypatch.setattr("server.connectors.custom._TIMEOUT", 0.5)
+    waiter = asyncio.create_task(manager.get_access_token(iid, owner["id"]))
+    try:
+        await asyncio.wait_for(reading.wait(), 3)
+    finally:
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+    update = asyncio.create_task(manager.update_installation(iid, owner["id"], label="updated"))
+    await asyncio.sleep(0)
+    assert not update.done() and not response.is_closed
+    row = await asyncio.wait_for(update, 3)
+    assert response.is_closed and len(requests) == 1
+    assert row["label"] == "updated" and not row["needs_reconnect"]
+    assert await manager.db.get_connector_secret(iid) == original
 
 
 async def test_deleted_pending_never_posts_new_secret_to_old_http_provider(http_definitions):

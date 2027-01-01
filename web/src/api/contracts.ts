@@ -3058,7 +3058,7 @@ export interface paths {
         /**
          * Oauth Callback
          * @description Third-party browser redirect lands here. No bearer — `state` is the
-         *     CSRF anchor. Returns a small self-closing HTML page either way.
+         *     CSRF anchor. Leave invalid links open so restart guidance stays visible.
          */
         get: operations["oauth_callback_api_connectors_oauth_callback_get"];
         put?: never;
@@ -14729,9 +14729,7 @@ export interface operations {
     };
     cancel_schedule_fire_api_schedules__schedule_id__active_fire_cancel_post: {
         parameters: {
-            query?: {
-                token?: string | null;
-            };
+            query?: never;
             header?: never;
             path: {
                 schedule_id: string;
@@ -15372,9 +15370,7 @@ export interface operations {
     };
     logout_api_auth_logout_post: {
         parameters: {
-            query?: {
-                token?: string | null;
-            };
+            query?: never;
             header?: never;
             path?: never;
             cookie?: never;
@@ -15388,22 +15384,11 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
         };
     };
     change_password_api_auth_password_post: {
         parameters: {
-            query?: {
-                token?: string | null;
-            };
+            query?: never;
             header?: never;
             path?: never;
             cookie?: never;
@@ -15496,9 +15481,7 @@ export interface operations {
     };
     open_workspace_edit_api_auth_users__user_id__workspace_edits_post: {
         parameters: {
-            query?: {
-                token?: string | null;
-            };
+            query?: never;
             header?: never;
             path: {
                 user_id: string;
@@ -15533,9 +15516,7 @@ export interface operations {
     };
     confirm_workspace_edit_api_auth_users__user_id__workspace_edits_confirm_post: {
         parameters: {
-            query?: {
-                token?: string | null;
-            };
+            query?: never;
             header?: never;
             path: {
                 user_id: string;
@@ -15570,9 +15551,7 @@ export interface operations {
     };
     set_extra_roots_api_auth_users__user_id__extra_roots_put: {
         parameters: {
-            query?: {
-                token?: string | null;
-            };
+            query?: never;
             header?: never;
             path: {
                 user_id: string;
@@ -15638,9 +15617,7 @@ export interface operations {
     };
     create_invite_api_auth_invites_post: {
         parameters: {
-            query?: {
-                token?: string | null;
-            };
+            query?: never;
             header?: never;
             path?: never;
             cookie?: never;
@@ -15673,9 +15650,7 @@ export interface operations {
     };
     revoke_invite_api_auth_invites__code__delete: {
         parameters: {
-            query?: {
-                token?: string | null;
-            };
+            query?: never;
             header?: never;
             path: {
                 code: string;
@@ -15735,9 +15710,7 @@ export interface operations {
     };
     set_user_disabled_api_auth_users__user_id__disabled_post: {
         parameters: {
-            query?: {
-                token?: string | null;
-            };
+            query?: never;
             header?: never;
             path: {
                 user_id: string;
@@ -15836,9 +15809,7 @@ export interface operations {
     };
     set_oauth_client_api_connectors__kind__oauth_client_put: {
         parameters: {
-            query?: {
-                token?: string | null;
-            };
+            query?: never;
             header?: never;
             path: {
                 kind: string;
@@ -15873,9 +15844,7 @@ export interface operations {
     };
     delete_oauth_client_api_connectors__kind__oauth_client_delete: {
         parameters: {
-            query?: {
-                token?: string | null;
-            };
+            query?: never;
             header?: never;
             path: {
                 kind: string;
@@ -15904,9 +15873,7 @@ export interface operations {
     };
     create_custom_connector_api_connectors_custom_post: {
         parameters: {
-            query?: {
-                token?: string | null;
-            };
+            query?: never;
             header?: never;
             path?: never;
             cookie?: never;
@@ -15939,9 +15906,7 @@ export interface operations {
     };
     delete_custom_connector_api_connectors_custom__kind__delete: {
         parameters: {
-            query?: {
-                token?: string | null;
-            };
+            query?: never;
             header?: never;
             path: {
                 kind: string;
@@ -16634,9 +16599,7 @@ export interface operations {
     };
     quiesce_installation_api_installation_quiesce_post: {
         parameters: {
-            query?: {
-                token?: string | null;
-            };
+            query?: never;
             header?: never;
             path?: never;
             cookie?: never;
@@ -16650,15 +16613,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

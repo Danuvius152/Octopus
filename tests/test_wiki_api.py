@@ -9,6 +9,184 @@ from tests.wiki_api import client as client
 from tests.wiki_api import configure
 
 
+async def test_wiki_config_rechecks_selected_curator(client, tmp_path):
+    import asyncio
+
+    from server.agent_manager import AgentManager
+    from tests.accounts import create_account
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    original = await configure(client, vault)
+    manager = wiki_api.session_manager
+    owner = (await manager.db.get_system_agent())["user_id"]
+    selected = await AgentManager(manager.db).create_agent(name="Curator", user_id=owner)
+    body = {"root": str(vault), "curator_agent_id": selected["id"]}
+
+    async def reject(agent_id):
+        response = await client.put("/api/wiki/config", json={**body, "curator_agent_id": agent_id})
+        assert response.status_code == 404
+        assert (await client.get("/api/wiki/config")).json() == original
+
+    await manager.archive_agent(selected["id"], user_id=owner)
+    await reject(selected["id"])
+    await manager.unarchive_agent(selected["id"], owner)
+    other, _ = await create_account(manager.db, username="other-owner")
+    await reject((await manager.db.get_system_agent(other["id"]))["id"])
+    await reject("missing")
+
+    saved = await client.put("/api/wiki/config", json=body)
+    assert saved.status_code == 200
+    assert (await client.get("/api/wiki/config")).json()["curator_agent_id"] == selected["id"]
+    original = await configure(client, vault)
+
+    async def notified(_agent):
+        pass
+
+    # Keep deletion admitted but unable to mark the row archived yet.
+    try:
+        async with manager.agent_operation(selected["id"]):
+            deletion = asyncio.create_task(manager.delete_agent(selected["id"], owner, notify=notified))
+            async with asyncio.timeout(5):
+                while selected["id"] not in manager._agent_lifecycle_tasks and not deletion.done():
+                    await asyncio.sleep(0)
+                assert not deletion.done()
+                await reject(selected["id"])
+    finally:
+        await deletion
+    await reject(selected["id"])
+
+
+@pytest.mark.parametrize("phase", ["first", "queued", "replace", "ledger", "cancel", "app-queued", "app-replace"])
+async def test_curator_archive_during_config_save(client, tmp_path, monkeypatch, phase):
+    import asyncio
+    import fcntl
+    import os
+    import threading
+
+    from server.agent_manager import AgentManager
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    publishing = phase not in ("first", "queued", "app-queued")
+    cancelled = phase in ("cancel", "app-queued", "app-replace")
+    original = await configure(client, vault) if phase not in ("first", "ledger") else None
+    manager = wiki_api.session_manager
+    default = await manager.db.get_system_agent()
+    owner = default["user_id"]
+    agent = await AgentManager(manager.db).create_agent(name="Curator", user_id=owner)
+    body = {"root": str(vault), "curator_agent_id": agent["id"]}
+    if phase.startswith("app-"):
+        from datetime import UTC, datetime
+
+        from server.applications import ApplicationManager
+        from server.routers import applications as app_routes
+
+        applications = ApplicationManager()
+        applications.bind(session_mgr=manager, db=manager.db)
+        monkeypatch.setattr(app_routes, "_manager", applications)
+        now = datetime.now(UTC).isoformat()
+        await manager.db.save_application(
+            app_id="notes", name="notes", app_dir=str(tmp_path / "notes"), created_at=now,
+            updated_at=now, agent_id=default["id"], user_id=owner,
+        )
+        body["app_id"] = "notes"
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    replace, flock = os.replace, fcntl.flock
+
+    def pause():
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+
+    def hold_replace(source, target, **kwargs):
+        if str(target).endswith("/config.json"):
+            pause()
+        return replace(source, target, **kwargs)
+
+    def hold_lock(fd, mode):
+        if mode == fcntl.LOCK_EX and isinstance(fd, int) and not release.is_set():
+            pause()
+        return flock(fd, mode)
+
+    link = os.link
+
+    def hold_link(source, target, **kwargs):
+        result = link(source, target, **kwargs)
+        if str(target).endswith("/index.sqlite3"):
+            pause()
+        return result
+
+    if phase == "ledger":
+        monkeypatch.setattr(os, "link", hold_link)
+    elif publishing:
+        monkeypatch.setattr(os, "replace", hold_replace)
+    else:
+        monkeypatch.setattr(fcntl, "flock", hold_lock)
+    save = asyncio.create_task(client.put("/api/wiki/config", json=body))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        if publishing:
+            async with manager.agent_operation(default["id"], wait_for_lifecycle=False):
+                pass
+        if phase == "replace":
+            from server.bg_tasks import BgTaskRecord
+            from server.knowledge import AdmittedRequest, admit, derive, encode
+            from server.sessions.submission import SubmissionReceipt
+
+            async def no_model(*args, **kwargs):
+                raise FileNotFoundError("No model in offline delivery check")
+
+            monkeypatch.setattr(asyncio, "create_subprocess_exec", no_model)
+            session = await manager.create_session(default["id"], "Delivery", str(tmp_path))
+            request = admit(session_id=session.id, request_id="original", user_id=owner, prompt="Check")
+            receipt = await manager.deliver_bg_result(BgTaskRecord(
+                id="bg-curator", session_id=session.id, command="echo done", description=None,
+                working_dir=str(tmp_path), status="completed", exit_code=0, stdout="done", stderr="",
+                truncated=False, started_at="2026-01-01T00:00:00Z", completed_at="2026-01-01T00:00:05Z",
+                knowledge_context=encode(derive(AdmittedRequest(request.origin, request), "echo done")),
+            ))
+            assert isinstance(receipt, SubmissionReceipt) and receipt.accepted
+        if cancelled:
+            save.cancel()
+            await asyncio.sleep(0)
+        archive = asyncio.create_task(manager.archive_agent(agent["id"], user_id=owner))
+        if publishing:
+            async with asyncio.timeout(5):
+                while agent["id"] not in manager._agent_lifecycle_tasks and not archive.done():
+                    await asyncio.sleep(0)
+                assert not archive.done()
+                if cancelled:
+                    assert not save.done(), "HTTP cancellation released the active publication"
+        else:
+            await archive
+            await manager.unarchive_agent(agent["id"], owner)
+    finally:
+        release.set()
+        if cancelled and publishing:
+            with pytest.raises(asyncio.CancelledError):
+                await save
+        else:
+            response = await save
+    await archive
+    current = await client.get("/api/wiki/config")
+    if phase == "first":
+        assert response.status_code == current.status_code == 404
+        other = tmp_path / "other"
+        other.mkdir()
+        assert (await configure(client, other))["root"] == str(other)
+        return
+    actual = current.json()
+    if publishing:
+        if not cancelled:
+            assert response.status_code == 200
+        assert actual["curator_agent_id"] == agent["id"]
+        assert (await configure(client, vault))["curator_agent_id"] == default["id"]
+    else:
+        assert response.status_code == 404
+        assert actual == original
+
+
 @pytest.mark.parametrize("directory", ["", "metrics.db-wal", "metrics.db-journal/child"])
 async def test_vault_cannot_claim_instance_metrics(client, tmp_path, monkeypatch, directory):
     root = tmp_path / "installation"
@@ -1541,6 +1719,10 @@ async def test_bound_app_token_can_edit_only_its_registered_wiki(
             },
         )
         assert response.status_code == 200, response.text
+        repeated = await client.put("/api/wiki/config", json={
+            "root": str(vault), "curator_agent_id": config["curator_agent_id"], "app_id": "sapphire",
+        })
+        assert repeated.status_code == 200 and repeated.json() == response.json()
         app_headers = {"Authorization": f"Bearer {app_scope_token('sapphire')}"}
         article = (await client.get("/apps/sapphire/wiki/read?doc=consumer.md", headers=app_headers)).json()
         source = (await client.get("/apps/sapphire/wiki/read?doc=condition.html", headers=app_headers)).json()

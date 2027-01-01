@@ -75,6 +75,11 @@ an explicit label changes its name, otherwise it retains the parent's name.
 The parent is archived after successful branch creation. A rewind shares its
 working directory; full-copy `/fork` leaves the parent open and copies the tree.
 
+A pending history check after Stop must resolve before reserving the parent.
+Recheck deletion and delegation after that wait. If the original input was
+explicitly refused and replay is still required, preflight replay capacity
+without passing an uninstalled native thread as the parent's resume ID.
+
 The browser confirms successful creation in the session list even after the
 original dialog has ended. Entering the result requires that opening's surviving
 foreground intent as well as a current observation; leaving and returning does

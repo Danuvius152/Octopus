@@ -1250,6 +1250,33 @@ async def test_archiving_after_lost_iterate_receipt_rechecks_the_existing_entry(
             notifications.append(event["application"])
 
     manager.on_broadcast("archived-iterate", observe)
+    statements = []
+
+    def archive_started():
+        return any("UPDATE sessions SET archived" in sql for sql in statements)
+
+    def check():
+        if entry_exists or archive_started():
+            raise PermissionError("archive permission withdrawn")
+
+    permissions = iter((lambda: None, check))
+
+    async def authorize():
+        return next(permissions)
+
+    # Refuse before SQL with a live entry, and after the write otherwise.
+    # In either case the original build must remain recoverable.
+    await db.conn.set_trace_callback(statements.append)
+    try:
+        with pytest.raises(PermissionError, match="archive permission withdrawn"):
+            await manager.archive_session(sid, replace=False, authorize=authorize)
+    finally:
+        await db.conn.set_trace_callback(None)
+    assert archive_started() is not entry_exists
+    assert not (await db.get_session_binding(sid))["archived"]
+    assert (await db.get_submission_for_request(sid, rid))["execution_state"] == "pending"
+    assert (await apps.get_application(row["id"]))["status"] == "building"
+    assert not notifications
     if entry_exists:
         async with db.transaction(write=True) as tx:
             await tx.execute("CREATE TEMP TRIGGER refuse_reopen BEFORE UPDATE OF status ON applications "
@@ -1262,7 +1289,11 @@ async def test_archiving_after_lost_iterate_receipt_rechecks_the_existing_entry(
         assert not notifications
         async with db.transaction(write=True) as tx:
             await tx.execute("DROP TRIGGER refuse_reopen")
-    await manager.archive_session(sid, replace=False)
+    async def allow():
+        return lambda: None
+
+    await manager.archive_session(sid, replace=False, authorize=allow if entry_exists else None)
+    assert (await db.get_session_binding(sid))["archived"]
     archived = await apps.get_application(row["id"], include_latest_build=True)
     assert archived["latest_build"]["request_id"] == rid and archived["latest_build"]["state"] == "unconfirmed"
     assert archived["status"] == ("ready" if entry_exists else "failed")

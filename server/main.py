@@ -673,11 +673,11 @@ def _installation_blockers(request: Request, notices, journals) -> tuple[str, ..
 
 
 @app.post("/api/installation/quiesce")
-async def quiesce_installation(request: Request, user: deps.CurrentUser):
+async def quiesce_installation(request: Request, account: deps.AdminWriteAccount):
     """Seal an idle managed installation; the external owner then stops it."""
     from uuid import UUID
 
-    if not user["is_admin"]:
+    if not account.user["is_admin"]:
         return JSONResponse({"detail": "Installation maintenance requires an administrator"}, status_code=403)
     owner = request.app.state.installation_owner
     health = request.app.state.service_health

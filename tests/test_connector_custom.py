@@ -4,10 +4,13 @@ manager's create/delete."""
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
+import gzip
 import json
 import logging
 import time
+import zlib
 
 import httpx
 import pytest
@@ -57,8 +60,13 @@ def token_request(grant, monkeypatch):
     client = httpx.AsyncClient
     provider = CustomConnector(_row(token_url="https://provider.test/token?key=private-query")).oauth
 
-    async def send(response):
-        transport = httpx.MockTransport(lambda req: response)
+    async def send(response, *, header_delay=0):
+        async def respond(request):
+            if header_delay:
+                await asyncio.sleep(header_delay)
+            return response
+
+        transport = httpx.MockTransport(respond)
         monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(**kw, transport=transport))
         if grant == "refresh":
             return await provider.refresh(client_id="cid", client_secret="csec", refresh_token="old")
@@ -70,6 +78,81 @@ def token_request(grant, monkeypatch):
 
 
 # --- generic OAuth provider ------------------------------------------------
+
+
+@pytest.mark.parametrize("status", [200, 400])
+@pytest.mark.parametrize("encoding", ["identity", "gzip", "deflate"])
+async def test_token_response_decoded_limit(token_request, grant, status, encoding):
+    payload = b'{"access_token":"ok"}' if status == 200 else b'{"error":"invalid_grant"}'
+
+    def response(size):
+        data = payload.ljust(size)
+        if encoding == "gzip":
+            data = gzip.compress(data)
+        elif encoding == "deflate":
+            data = zlib.compress(data)
+        return httpx.Response(status, headers={"Content-Encoding": encoding}, stream=httpx.ByteStream(data))
+
+    limit = 1024 * 1024
+    if status == 200:
+        assert (await token_request(response(limit))).access_token == "ok"
+    else:
+        with pytest.raises(ConnectorTokenError) as refusal:
+            await token_request(response(limit))
+        assert refusal.value.kind == ("reconnect" if grant == "refresh" else "permission")
+
+    oversized = response(limit + 1)
+    with pytest.raises(ConnectorTokenError) as failure:
+        await token_request(oversized)
+    assert failure.value.kind == "temporary"
+    assert oversized.is_closed
+
+
+async def test_incomplete_gzip_refusal_is_temporary(token_request):
+    data = gzip.compress(b'{"error":"invalid_grant"}')[:-1]
+    response = httpx.Response(400, headers={"Content-Encoding": "gzip"}, stream=httpx.ByteStream(data))
+    with pytest.raises(ConnectorTokenError) as failure:
+        await token_request(response)
+    assert failure.value.kind == "temporary"
+    assert response.is_closed
+
+
+async def test_token_deadline_spans_headers_and_body(token_request, monkeypatch):
+    monkeypatch.setattr("server.connectors.custom._TIMEOUT", 0.2)
+
+    class SlowBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"access_token":'
+            await asyncio.sleep(0.13)
+            yield b'"ok"}'
+
+    fast = httpx.Response(200, stream=SlowBody())
+    assert (await token_request(fast)).access_token == "ok"
+    slow = httpx.Response(200, stream=SlowBody())
+    with pytest.raises(ConnectorTokenError) as failure:
+        await token_request(slow, header_delay=0.13)
+    assert failure.value.kind == "temporary"
+    assert slow.is_closed
+
+
+async def test_cancel_token_read_closes_response(token_request):
+    reading = asyncio.Event()
+
+    class HeldBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"access_token":'
+            reading.set()
+            await asyncio.Event().wait()
+
+    response = httpx.Response(200, stream=HeldBody())
+    task = asyncio.create_task(token_request(response))
+    try:
+        await asyncio.wait_for(reading.wait(), 2)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert response.is_closed
 
 
 def test_generic_authorize_url_pkce():

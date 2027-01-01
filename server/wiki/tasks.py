@@ -334,8 +334,12 @@ class WikiTasks:
             return  # Eligibility and the observation are checked under the admission lock.
         # Only the trusted request's first line selects existing files. Article
         # body, retrieved notes and model-supplied scope descriptions cannot.
-        first_line = next(iter(request.splitlines()), "")
-        _, selection = wiki_command(first_line)
+        lines = _command_text(request).splitlines()
+        mode, selection = wiki_command(lines[0] if lines else "")
+        if mode != "maintain":
+            # Explicit maintenance can also carry bare selectors. Keep their
+            # original first line, including an empty one, across restoration.
+            _, selection = wiki_command(next(iter(request.splitlines()), ""))
         selection = selection.strip()
         if store is None:
             words = _parse_targets(selection) or []
@@ -347,7 +351,7 @@ class WikiTasks:
             def permitted(db):
                 # Quotes can belong to an existing filename, even after a space.
                 words = _parse_targets(selection)
-                if words is None and len(_command_text(request).splitlines()) > 1:
+                if words is None and len(lines) > 1:
                     # The literal path admitted with a note cannot later
                     # fall back to another document's title or basename.
                     whole = exact_document(db, selection)
@@ -552,12 +556,13 @@ def _parse_command(message: str) -> tuple[str | None, str, str | None]:
     # Inspect only the leading tokens. Once the first line selects a target,
     # subsequent lines remain supporting material, never additional selectors.
     prefix = 1 if words[0] == "/wiki维护" else 2
-    line = _command_text(message.splitlines()[0])
+    lines = text.splitlines()
+    line = _command_text(lines[0])
     first = line.split(maxsplit=prefix)
     body = text.split(maxsplit=prefix)[-1] if len(words) > prefix else ""
     if len(first) < prefix or (body and len(first) == prefix):
         return "rewrite", body, None
-    if body and len(text.splitlines()) > 1 and _parse_targets(first[prefix]) is None:
+    if body and len(lines) > 1 and _parse_targets(first[prefix]) is None:
         selection = first[prefix]
         if selection.startswith(("'", '"')) or not selection.lower().endswith((".md", ".markdown")):
             return "rewrite", body, None

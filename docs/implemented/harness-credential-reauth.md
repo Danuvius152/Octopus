@@ -73,6 +73,12 @@ fail the current call with their exception context while retaining retryable
 credential state. Error text does not decide persistent invalidation. Directory
 credentials and the reactive CLI rejection path retain their separate contracts.
 
+Session errors identify the session override or Agent default. Only a current
+binding marked for reconnect directs the user to Manage → Harness → Re-authorize.
+An unavailable binding can be replaced. Temporary refresh failures retain the
+binding and a sanitized cause. A committed rejection keeps its original cause
+even though the new reconnect flag would now block normal use.
+
 <a id="3-detection-lives-behind-the-harness-contract"></a>
 ## Detection lives behind the harness contract
 
@@ -218,9 +224,14 @@ cleanup or nested public DB transaction runs inside this publication transaction
 | Retired | Release target only after the original task and cleanup have ended; TTL never discards unfinished responsibility. |
 
 Credential deletion is one owned operation through the Harness login driver.
-It reserves the same target, retires authorizing work or joins a publishing
-committer, then acquires the configuration/write boundary. That transaction
-checks current account/target ownership and deletes bindings. Only its confirmed
+It reserves the target, retires login work or joins its committer, and waits
+for credential readers before acquiring the configuration/write boundary.
+A failed pre-write wait releases the deletion registration. Login and reader
+retirement stay with their original owners. Disconnecting does not cancel the
+delete. Shutdown joins the original task and rechecks its identity before
+resuming cleanup. Only a fresh explicit DELETE may initiate another write.
+The transaction checks current account and target ownership, then deletes
+bindings. Only its confirmed
 removed row authorizes permanent-home cleanup. Refusal leaves existing auth,
 configuration and native history intact; an unpublished first login owns staging
 only. A confirmed row deletion followed by failed home cleanup retains the

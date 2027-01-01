@@ -35,7 +35,7 @@ import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import anyio.to_thread
 
@@ -152,6 +152,14 @@ _DUMMY_HASH = hash_password(secrets.token_urlsafe(16))
 # ---------------------------------------------------------------------------
 # Bearers
 # ---------------------------------------------------------------------------
+
+
+type TokenActivity = bool | Literal["admin"]
+
+
+def records_activity(touch: TokenActivity, user: dict[str, Any] | None) -> bool:
+    """A denied administrative write must not renew a member's activity."""
+    return touch is True or (touch == "admin" and user is not None and bool(user["is_admin"]))
 
 
 def new_token() -> str:
@@ -442,7 +450,7 @@ class UserManager:
             raise UserError("This account is unavailable", status_code=403)
         return token
 
-    async def resolve_token(self, token: str, *, touch: bool = True) -> dict[str, Any] | None:
+    async def resolve_token(self, token: str, *, touch: TokenActivity = True) -> dict[str, Any] | None:
         """The user this bearer belongs to, or None.
 
         None covers every way a bearer can be no good — unknown, revoked,
@@ -456,7 +464,7 @@ class UserManager:
         user = active_token_user(row)
         if user is None:
             return None
-        if touch:
+        if records_activity(touch, user):
             now = datetime.now(UTC)
             cutoff = now - timedelta(seconds=TOKEN_TOUCH_INTERVAL_SECONDS)
             last_seen_raw = row.get("last_seen_at") if row is not None else None

@@ -76,7 +76,21 @@ Runs without an input gate and standalone diagnostics retain the original
 MCP transport format. Diagnostics alone cannot claim a Run.
 Malformed/revoked tokens and disabled accounts remain refused.
 
-Account authentication selects the bearer once, in header → query → App-cookie
+For logout, password changes, scheduled fire cancellation and administrator
+writes (installation quiescence, workspace edits, invites, disabling or enabling
+users, OAuth client settings and custom connector definitions), send the
+account token in `Authorization: Bearer <account-token>`. For example, replace
+`POST /api/auth/logout?token=<account-token>` or a cookie-only logout with
+`POST /api/auth/logout` and that header. Keep the method, body and account
+permissions unchanged. For a running managed source, `export-account --token-file`
+already sends the administrator bearer this way. These writes require the
+header even when a valid query token or App cookie is present. Read access and special
+transports such as WebSockets retain their existing credential sources.
+Administrator writes use the same role check for cached and freshly resolved
+credentials before recording activity. A rejected non-admin request cannot
+advance the account's last-seen time through this check.
+
+On multi-source routes, authentication selects the bearer once in header → query → App-cookie
 order, and binds the resolved account to that bearer's digest. An explicit
 `Authorization: Bearer` header always wins across both framework dependencies
 and direct token extraction: an empty, whitespace-only or invalid Bearer value
@@ -87,12 +101,18 @@ and App-scoped credentials (`X-Octopus-App-Token`). Shared token
 extraction percent-decodes `octopus_app_token` across account and `/apps/*`
 routes, and a per-request cache keyed by manager instance and token digest
 avoids duplicate `auth_tokens` lookups while keeping overridden
-`get_user_manager` instances isolated. Routes requiring an account and a
+`get_user_manager` instances isolated. Routes requiring only the account ID and a
 Bearer header use `HeaderAccountId`. A query parameter or cookie cannot
 satisfy the header requirement. A selected invalid
 bearer fails authentication without trying a lower-priority source. `CurrentUser`
-projects the account from this same result; logout and self-service password
-change consume its credential digest instead of re-reading the header. Logout
+projects the account on multi-source routes.
+
+Sensitive account writes use `HeaderAccount`. For administrative writes,
+`AdminWriteAccount` records token activity only for administrators. `HeaderAdmin`
+enforces that role, except that installation quiescence checks it directly
+to return its maintenance-specific error.
+Logout and self-service password changes use the authenticated credential
+digest instead of re-reading the header. Logout
 returns 204 only after revocation commits, leaving other device tokens valid.
 Password change preserves this actual current credential while revoking the
 account's other tokens and shares the login route's failure throttle when

@@ -134,20 +134,19 @@ it("does not start automatic history from a top report whose viewport becomes ze
   });
   expect(viewport.scrollTop).toBe(600);
   expect(requests).toEqual([]);
-  await act(async () => {
-    viewport.scrollTop = 0;
-    fireEvent.scroll(viewport);
-    height = 0;
-  });
+  viewport.scrollTop = 0;
+  fireEvent.scroll(viewport);
+  expect(requests).toEqual([]);
+  // Collapse after the React root handles PageUp but before its effect.
+  document.addEventListener("keydown", () => { height = 0; }, { once: true });
+  fireEvent.keyDown(viewport, { key: "PageUp" });
+  fireEvent.keyUp(viewport, { key: "PageUp" });
   expect(height).toBe(0);
   expect(requests).toEqual([]);
-  // A fresh visible top report still permits an ordinary history request.
+  height = 600;
   await act(async () => {
-    height = 600;
-    viewport.scrollTop = 100; fireEvent.scroll(viewport);
-  });
-  await act(async () => {
-    viewport.scrollTop = 0; fireEvent.scroll(viewport);
+    fireEvent.keyDown(viewport, { key: "PageUp" });
+    fireEvent.keyUp(viewport, { key: "PageUp" });
   });
   expect(requests).toHaveLength(1);
 });

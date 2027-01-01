@@ -42,8 +42,8 @@ const DEFAULT_CHAT_ROW_HEIGHT = 48;
 
 /** A nested output pane can consume navigation or block scroll chaining.
  * Downward input at the physical boundary still belongs to the main list. */
-function canScrollChat(viewport: HTMLElement | null, target: EventTarget | null, up: boolean, from = viewport?.scrollTop ?? 0): boolean {
-  if (!viewport?.clientHeight || up && from <= 0) return false;
+function ownsChatScroll(viewport: HTMLElement | null, target: EventTarget | null, up: boolean): boolean {
+  if (!viewport?.clientHeight) return false;
   let element = target instanceof Element ? target : null;
   // The preparation surface overlays this same list while its layout stays
   // measurable. Navigation there has the same owner as navigation on the list.
@@ -57,6 +57,10 @@ function canScrollChat(viewport: HTMLElement | null, target: EventTarget | null,
   }
   return element === viewport;
 }
+
+// Native inertia can start more than 100 ms after touchend. A wheel
+// event can also trail the compositor movement that it reports.
+const PAGE_MOTION_QUIET_MS = 150;
 
 function sampleScroll(viewport: HTMLElement) {
   return { top: viewport.scrollTop, maximum: Math.max(0, viewport.scrollHeight - viewport.clientHeight) };
@@ -92,13 +96,18 @@ function changesScrollLayout(viewport: HTMLElement, records: MutationRecord[] = 
   });
 }
 
-function atLoadedStart(viewport: HTMLElement, first: Message | undefined): boolean {
-  if (viewport.scrollTop <= 4) return true;
-  if (!first || viewport.scrollTop > viewport.clientHeight) return false;
+function historyMargin(viewport: HTMLElement, first: Message | undefined, top = viewport.scrollTop): number | undefined {
+  if (top <= 0 || viewport.scrollHeight <= viewport.clientHeight) return 0;
+  if (!first) return;
   const row = viewport.querySelector<HTMLElement>("[data-message-key]");
-  if (row?.dataset.messageKey !== chatMessageKey(first)) return false;
-  const top = row.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
-  return top >= -2 && top < viewport.clientHeight;
+  if (row?.dataset.messageKey !== chatMessageKey(first)) return;
+  const remaining = viewport.getBoundingClientRect().top + viewport.clientTop - row.getBoundingClientRect().top;
+  return Math.max(0, remaining + (top - viewport.scrollTop));
+}
+
+function nearHistoryStart(viewport: HTMLElement, first: Message | undefined): boolean | undefined {
+  const margin = historyMargin(viewport, first);
+  return margin === undefined ? undefined : margin < viewport.clientHeight / 2;
 }
 
 interface ReadingAnchor {
@@ -107,8 +116,10 @@ interface ReadingAnchor {
   offset: number;
   activitySeq?: string;
   cardSelection?: { range: Range; offset: number };
+  line?: { path: number[]; index: number; offset: number; text: string };
   textOffset?: true;
-  selected?: { range: Range; restored?: Range; projected: ReturnType<typeof projectMarkdownOutput>; offset: number; backward: boolean };
+  selected?: { range: Range; restored?: Range; projected: Pick<ReturnType<typeof projectMarkdownOutput>, "text" | "spans">;
+    offset: number; backward: boolean; endBody?: { key: string; text: string; offset: number } };
 }
 
 function visibleReadingRow(viewport: HTMLElement) {
@@ -196,21 +207,153 @@ function captureTransferredSelection(body: HTMLElement, selection: Selection, vi
   return { range, source: { start, end: start + text.length }, offset: top - viewportTop, backward };
 }
 
-function transferredSelection(row: HTMLElement, selected: NonNullable<ReadingAnchor["selected"]>): Range | null {
+type PageContinuation = { wanted: boolean; frame?: number };
+
+function cancelContinuation(owner: { current: PageContinuation | null }) {
+  const frame = owner.current?.frame;
+  owner.current = null;
+  if (frame !== undefined) cancelAnimationFrame(frame);
+}
+
+// A long saved row may remount, and a late font can reflow paragraphs above
+// the reader. Keep the visible character's path within that message.
+function visibleCharacter(viewport: HTMLElement, row: HTMLElement): ReadingAnchor["line"] {
+  const port = viewport.getBoundingClientRect();
+  const box = row.getBoundingClientRect();
+  if (box.top >= port.top || box.bottom <= port.top) return;
+  const doc = row.ownerDocument;
+  const x = (port.left + port.right) / 2;
+  const y = (port.top + Math.min(port.bottom, box.bottom)) / 2;
+  if (!doc.caretPositionFromPoint && !doc.caretRangeFromPoint) return;
+  const center = characterAt(row, port, x, y);
+  if (center) return center;
+
+  // A diagram or a narrow column can leave the center without a text caret.
+  // Try actual line fragments nearest the reading point, including short lines.
+  const range = doc.createRange();
+  const walker = doc.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+  const points: { x: number; y: number }[] = [];
+  for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+    if (!text.textContent?.trim()) continue;
+    range.selectNodeContents(text);
+    for (const rect of range.getClientRects()) {
+      const left = Math.max(rect.left, port.left), right = Math.min(rect.right, port.right);
+      const top = Math.max(rect.top, port.top), bottom = Math.min(rect.bottom, port.bottom);
+      if (right > left && bottom > top) points.push({ x: (left + right) / 2, y: (top + bottom) / 2 });
+    }
+  }
+  points.sort((a, b) => Math.abs(a.y - y) - Math.abs(b.y - y));
+  for (const point of points) {
+    const line = characterAt(row, port, point.x, point.y);
+    if (line) return line;
+  }
+}
+
+function characterAt(row: HTMLElement, port: DOMRect, x: number, y: number): ReadingAnchor["line"] {
+  const doc = row.ownerDocument;
+  const caret = doc.caretPositionFromPoint?.(x, y);
+  const legacy = !caret && doc.caretRangeFromPoint?.(x, y);
+  const node = caret?.offsetNode ?? (legacy && legacy.startContainer);
+  if (!(node instanceof Text) || !node.length || !row.contains(node)) return;
+  const index = Math.min(node.length - 1, caret?.offset ?? (legacy ? legacy.startOffset : 0));
+  const range = doc.createRange();
+  range.setStart(node, index);
+  range.setEnd(node, index + 1);
+  const rect = range.getBoundingClientRect();
+  if (!rect.height || !rect.width || rect.bottom <= port.top || rect.top >= port.bottom ||
+      rect.right <= port.left || rect.left >= port.right) return;
+  const path: number[] = [];
+  for (let child: Node = node; child !== row; child = child.parentNode!) {
+    path.unshift(Array.prototype.indexOf.call(child.parentNode!.childNodes, child));
+  }
+  return { path, index, text: node.data, offset: rect.top - port.top };
+}
+
+function characterTop(row: HTMLElement, line: NonNullable<ReadingAnchor["line"]>) {
+  let node: Node = row;
+  for (const index of line.path) {
+    if (!node.childNodes[index]) return;
+    node = node.childNodes[index];
+  }
+  if (!(node instanceof Text) || node.data !== line.text) return;
+  const range = row.ownerDocument.createRange();
+  range.setStart(node, line.index);
+  range.setEnd(node, line.index + 1);
+  return range.getBoundingClientRect().top;
+}
+
+function capturePageAnchor(viewport: HTMLElement, selection: Selection | null): ReadingAnchor | null {
+  const range = selection?.rangeCount ? selection.getRangeAt(0) : undefined;
+  const element = range?.startContainer;
+  const body = (element instanceof Element ? element : element?.parentElement)?.closest<HTMLElement>(".msg-content");
+  const row = body?.closest<HTMLElement>("[data-message-key]");
+  if (selection && range && body && row && !selectedWork(selection)) {
+    const bounds = viewport.getBoundingClientRect();
+    const end = range.endContainer;
+    const last = (end instanceof Element ? end : end.parentElement)?.closest<HTMLElement>(".msg-content");
+    const key = last?.closest<HTMLElement>("[data-message-key]")?.dataset.messageKey;
+    const top = range.getClientRects()[0]?.top;
+    if (last && key && last !== body && top !== undefined && top >= bounds.top && top < bounds.bottom) {
+      const anchor = captureReadingAnchor(viewport, selection, row);
+      if (anchor) {
+        const prefix = document.createRange();
+        prefix.selectNodeContents(body);
+        prefix.setEnd(range.startContainer, range.startOffset);
+        const start = prefix.toString().length;
+        prefix.selectNodeContents(last);
+        prefix.setEnd(end, range.endOffset);
+        const text = body.textContent ?? "";
+        return { ...anchor, selected: { range, offset: top - bounds.top,
+          backward: selection.anchorNode === end && selection.anchorOffset === range.endOffset,
+          projected: { text, spans: [{ start, end: text.length }] },
+          endBody: { key, text: last.textContent ?? "", offset: prefix.toString().length } } };
+      }
+    }
+    const selected = captureTransferredSelection(body, selection, bounds.top);
+    if (selected && selected.offset >= 0 && selected.offset < bounds.height) {
+      // The saved body is already rendered. Reuse its DOM text coordinates
+      // directly, including the direction of a backwards selection.
+      const anchor = captureReadingAnchor(viewport, selection, row);
+      if (anchor) return { ...anchor, selected: { ...selected,
+        projected: { text: body.textContent ?? "", spans: [selected.source] } } };
+    }
+  }
+  const first = visibleReadingRow(viewport);
+  const anchor = captureReadingAnchor(viewport, selection, first);
+  if (!anchor || !first || anchor.activitySeq || anchor.cardSelection) return anchor;
+  return { ...anchor, line: visibleCharacter(viewport, first) };
+}
+
+function transferredSelection(viewport: HTMLElement, row: HTMLElement, selected: NonNullable<ReadingAnchor["selected"]>): Range | null {
   const body = row.querySelector(".msg-content");
   const text = body?.textContent;
   const { spans, text: rendered } = selected.projected;
   if (!body || !text?.endsWith(rendered) || !spans.length) return null;
   const prefix = text.length - rendered.length;
   const start = prefix + spans[0].start;
-  const end = prefix + spans[spans.length - 1].end;
+  const endpoint = selected.endBody;
+  const last = endpoint ? mountedReadingRow(viewport, endpoint.key)?.querySelector(".msg-content") : body;
+  if (!last || endpoint && last.textContent !== endpoint.text) return null;
+  const end = endpoint ? endpoint.offset : prefix + spans[spans.length - 1].end;
   const range = document.createRange();
   const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
   let offset = 0;
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     const next = offset + (node.textContent?.length ?? 0);
-    if (offset <= start && start < next) range.setStart(node, start - offset);
-    if (offset < end && end <= next) { range.setEnd(node, end - offset); return range; }
+    // At an interior seam prefer the next text node for a start, but
+    // the end of a message is itself a valid cross-message endpoint.
+    if (offset <= start && (start < next || start === next && next === text.length)) {
+      range.setStart(node, start - offset);
+      break;
+    }
+    offset = next;
+  }
+  if (!body.contains(range.startContainer)) return null;
+  const tail = document.createTreeWalker(last, NodeFilter.SHOW_TEXT);
+  offset = 0;
+  for (let node = tail.nextNode(); node; node = tail.nextNode()) {
+    const next = offset + (node.textContent?.length ?? 0);
+    if ((offset < end || end === 0) && end <= next) { range.setEnd(node, end - offset); return range; }
     offset = next;
   }
   return null;
@@ -289,7 +432,8 @@ function scrollDeltaForClientOffset(viewport: HTMLElement, offset: number) {
   return offset / (viewport.currentCSSZoom ?? 1);
 }
 
-function ChatRows(props: ListProps) {
+function ChatRows({ context, ...props }: ListProps & { context?: ChatListContext }) {
+  useLayoutEffect(() => { context?.onRowsLayout(); });
   return <div {...props} data-chat-rows />;
 }
 
@@ -319,6 +463,7 @@ interface ChatListContext {
   agentAvatar?: string | null;
   running: boolean;
   onLayout: () => void;
+  onRowsLayout: () => void;
 }
 
 function ChatHeader({ context }: { context?: ChatListContext }) {
@@ -443,20 +588,36 @@ type ViewportPosition = ViewportScope & {
 } & ({ kind: "initial" } |
   { kind: "restore"; handoff: ReadingHandoff; limit: number } |
   ({ kind: "history"; physicalTop: number; expectedTop?: number; alignedHeight?: number; alignOnMount?: true;
-    retainPageRows?: true } & ReadingAnchor));
+    page?: true; retainPageRows?: true } & ReadingAnchor));
+function resolveReadingIndex(operation: ReadingAnchor, rows: TranscriptRow[], grouped: ReturnType<typeof groupOrdinarySteps>) {
+  let index = rows.findIndex((message) => chatMessageKey(message) === operation.key);
+  if (index < 0 && operation.sourceSeq !== undefined) {
+    // A collapsed group replaces its member, or a split removes the old
+    // header. Resolve the old sequence against the new display only.
+    const { group } = grouped.positions.get(operation.sourceSeq) ?? {};
+    index = rows.findIndex((message: TranscriptRow) => group ? message.group === group : message.seq === operation.sourceSeq);
+    if (index >= 0) operation.key = chatMessageKey(rows[index]);
+  }
+  return index;
+}
+
 function alignReadingAnchor(operation: Extract<ViewportPosition, { kind: "history" }>, element: HTMLElement,
   writePosition: (viewport: HTMLElement, view: ChatViewportView, write: () => void) => boolean) {
   const { viewport } = operation;
-  const movedSelection = operation.selected && transferredSelection(element, operation.selected);
+  const movedSelection = operation.selected && transferredSelection(viewport, element, operation.selected);
   const selectedTop = movedSelection && Array.from(movedSelection.getClientRects())[0]?.top;
   const activity = operation.activitySeq && element.querySelector<HTMLElement>(`[data-activity-seq="${operation.activitySeq}"]`);
   const passage = operation.cardSelection;
   const current = passage && viewport.ownerDocument.getSelection();
   const passageTop = passage && current?.rangeCount && current.getRangeAt(0) === passage.range &&
     element.contains(passage.range.commonAncestorContainer) ? passage.range.getClientRects()[0]?.top : undefined;
-  const top = passageTop ?? (typeof selectedTop === "number" ? selectedTop : operation.textOffset ? transcriptTextTop(element) :
+  const lineTop = operation.line && characterTop(element, operation.line);
+  if (operation.page && (operation.line && lineTop === undefined || operation.activitySeq && !activity ||
+      passage && passageTop === undefined || operation.selected && typeof selectedTop !== "number")) return "missing";
+  const top = lineTop ?? passageTop ?? (typeof selectedTop === "number" ? selectedTop : operation.textOffset ? transcriptTextTop(element) :
     (activity || element).getBoundingClientRect().top);
-  const offset = passageTop !== undefined ? passage!.offset : typeof selectedTop === "number" ? operation.selected!.offset : operation.offset;
+  const offset = lineTop !== undefined ? operation.line!.offset : passageTop !== undefined ? passage!.offset :
+    typeof selectedTop === "number" ? operation.selected!.offset : operation.offset;
   const delta = top - viewport.getBoundingClientRect().top - offset;
   const before = viewport.scrollTop;
   const aligned = Math.abs(delta) <= 1;
@@ -465,7 +626,9 @@ function alignReadingAnchor(operation: Extract<ViewportPosition, { kind: "histor
   const selection = movedSelection && viewport.ownerDocument.getSelection();
   // Removing the preview collapses the original Range in place. A later
   // selection or an explicit clear has already taken ownership away from it.
-  if (movedSelection && selection && selection.rangeCount && selection.getRangeAt(0) === operation.selected?.range) {
+  if (movedSelection && selection && selection.rangeCount && operation.selected &&
+      selection.getRangeAt(0) === (operation.selected.restored ?? operation.selected.range) &&
+      !element.contains(selection.getRangeAt(0).startContainer)) {
     if (operation.selected.backward) {
       selection.setBaseAndExtent(movedSelection.endContainer, movedSelection.endOffset, movedSelection.startContainer, movedSelection.startOffset);
     } else {
@@ -517,9 +680,12 @@ interface NavigationContact {
   id: number;
   y: number;
   scrollbarStart?: number;
+  paging?: boolean;
+  origin: { x: number; y: number };
+  horizontal?: boolean;
   invalid: boolean;
   pointers: Map<number, string>;
-  touch: { id: number; y: number; multiple: boolean } | null;
+  touch: { id: number; y: number; multiple: boolean; held: Set<number> } | null;
 }
 
 interface ScrollNavigation extends ViewportScope {
@@ -530,7 +696,7 @@ interface ScrollNavigation extends ViewportScope {
   contact?: NavigationContact;
   upward?: "scrolled" | "history";
   downward?: "scrolled" | "bottom";
-  wasAwayFromTop?: boolean;
+
   writingPosition?: boolean;
 }
 
@@ -719,7 +885,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
   }, []);
   const position = useRef<ViewportPosition | null>(null);
   const [transferOverscan, setTransferOverscan] = useState(0);
-  const [pageOverscan, setPageOverscan] = useState(0);
+  const [pageOverscan, setPageOverscan] = useState<{ count: number; anchor: string; radius: number } | null>(null);
   const projectedMessages = useRef(chatMessages);
   const followFrame = useRef<(ViewportScope & { frame: number; time: number; prepend: boolean }) | null>(null);
   const reducedMotion = useRef<MediaQueryList | null>(null);
@@ -730,6 +896,9 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
   // the evidence ends at scrollend or 500ms without progress.
   const scrollNavigation = useRef<ScrollNavigation | null>(null);
   const navigationContact = useRef<NavigationContact | null>(null);
+  const lastPagingMotion = useRef(-Infinity);
+  const heldPagingKeys = useRef(new Set<string>());
+  const pageFontObserver = useRef<{ observer: ResizeObserver; range?: Range } | null>(null);
   const pendingWheel = useRef<PendingWheel | null>(null);
   const viewportInputHeld = useCallback(() => !!(navigationContact.current || pendingWheel.current), []);
   const selectedViewport = useRef<HTMLElement | null>(null);
@@ -766,9 +935,11 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     if (operation && operation.frame !== null) cancelAnimationFrame(operation.frame);
     if (operation) operation.frame = null;
     if (position.current === operation) {
+      pageFontObserver.current?.observer.disconnect();
+      pageFontObserver.current = null;
       if (operation?.kind === "history") {
         if (operation.textOffset) setTransferOverscan(0);
-        if (operation.retainPageRows) setPageOverscan(0);
+        if (operation.retainPageRows) setPageOverscan(null);
       }
       position.current = null;
     }
@@ -1025,12 +1196,21 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     owner.automaticReturn = false;
     recovery?.release();
   }, []);
+  // The first automatic read owns at most one decision after publication.
+  // A normal release ends motion, but leaves this identity alive.
+  const pagingMotion = useRef<{ top: number; maximum: number; height: number; until: number; origin?: number; confirmedTouchTop?: number; pendingMeasure?: boolean; ended?: boolean } | null>(null);
+  const consumed = useRef(false);
+  const lastWheel = useRef({ at: -Infinity, delta: 0 });
+  const [approach, setApproach] = useState<object | null>(null);
+  const continuation = useRef<PageContinuation | null>(null);
   const resumeVisibleFollowing = useCallback((reason?: "accepted-output") => {
     const view = currentView.current;
     if (!view?.sessionId || !currentViewportView(view) ||
       !hasTranscriptBaseline(useSessionStore.getState(), view.sessionId)) return;
     const owner = initialPresentation.current;
     retireRecovery(owner);
+    pagingMotion.current = null;
+    cancelContinuation(continuation);
     owner.automaticReturn = reason === "accepted-output";
     retirePosition(); cancelFollow(); retireWheel();
     scrollNavigation.current = null;
@@ -1156,6 +1336,65 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
       Object.assign(navigation, measured);
     }
   }, []);
+  // Scroll may arrive before Virtuoso commits the first row. Only remeasure
+  // an observed displacement, never turn a resize into a new navigation.
+  const remeasureApproach = useCallback(() => {
+    const motion = pagingMotion.current;
+    const node = scroller.current;
+    if (!motion?.pendingMeasure || !node?.clientHeight || node.scrollTop !== motion.top) return;
+    if (node.clientHeight !== motion.height ||
+        performance.now() > motion.until) {
+      pagingMotion.current = null;
+      return;
+    }
+    // After a validated displacement the virtual range may grow while
+    // mounting the first row. Measure both endpoints against that row.
+    const first = projectedMessages.current[0];
+    if (consumed.current) {
+      if (motion.origin === undefined) return;
+      const start = historyMargin(node, first, motion.origin);
+      if (start === undefined) return;
+      motion.origin = undefined;
+      if (start < motion.height / 2) {
+        motion.pendingMeasure = false;
+        return;
+      }
+      consumed.current = false;
+    }
+    const near = nearHistoryStart(node, first);
+    // A known distance consumes this sample, even outside the threshold.
+    // Only another upward displacement can qualify after that.
+    motion.pendingMeasure = near === undefined;
+    if (near) setApproach(motion);
+  }, []);
+  const reportPagingPosition = useCallback((viewport: HTMLElement) => {
+    const motion = pagingMotion.current;
+    if (!motion || motion.ended) return;
+    if ((!navigationContact.current && performance.now() > motion.until) ||
+        viewport.clientHeight !== motion.height || sampleScroll(viewport).maximum !== motion.maximum ||
+        viewport.scrollTop > motion.top) {
+      pagingMotion.current = null;
+      return;
+    }
+    if (viewport.scrollTop >= motion.top && viewport.scrollTop > 0) return;
+    motion.pendingMeasure = true;
+    motion.top = viewport.scrollTop;
+    motion.until = performance.now() + 500;
+    remeasureApproach();
+  }, [remeasureApproach]);
+  const pageInput = useCallback((viewport: HTMLElement, up: boolean, from: number, fresh: boolean) => {
+    if (!up) {
+      pagingMotion.current = null;
+      if (continuation.current) continuation.current.wanted = false;
+      return;
+    }
+    if (transcriptSelection(viewport)) { pagingMotion.current = null; return; }
+    if (fresh && (from <= 0 || from > viewport.clientHeight)) consumed.current = false;
+    const origin = consumed.current ? (fresh ? from : pagingMotion.current?.origin) : undefined;
+    pagingMotion.current = { top: from, origin, height: viewport.clientHeight,
+      maximum: sampleScroll(viewport).maximum, until: performance.now() + 500 };
+    reportPagingPosition(viewport);
+  }, [reportPagingPosition]);
   const observeUpwardScroll = useCallback((viewport: HTMLElement, view: ChatViewportView,
     sample = sampleScroll(viewport), source: "scroll" | "measure" | "home" = "scroll") => {
     const navigation = scrollNavigation.current;
@@ -1176,24 +1415,52 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
       rebaseContactAfterLayout(viewport, sample);
       return;
     }
-    if ((source !== "home" && maximum !== navigation.maximum) || (source !== "measure" && top > navigation.top)) {
+    if (source !== "home" && maximum !== navigation.maximum) {
       if (scrollbar) rebaseContactAfterLayout(viewport, sample);
       else scrollNavigation.current = null;
       return;
     }
     if (source === "measure" || top === navigation.top) return;
+    const from = navigation.top;
+    if (scrollbar && navigation.contact && !navigation.contact.invalid) {
+      // The same layout-checked displacement drives both paging and follow.
+      // Keep tracking a held thumb through a reversal, even without pointermove.
+      pageInput(viewport, top < from, from, !navigation.contact.paging);
+      // A thumb has no inertia. Further movement must pass this same
+      // layout check, even while the first row is still mounting.
+      if (pagingMotion.current) pagingMotion.current.ended = true;
+      if (top < from) navigation.contact.paging = true;
+    }
+    if (top > from) {
+      if (scrollbar) navigation.top = top;
+      else scrollNavigation.current = null;
+      return;
+    }
     navigation.top = top;
     navigation.until = performance.now() + 500;
     if (maximum - top <= 4) return;
-    scrollNavigation.current = null;
-    if (scrollbar || following.current) pauseFollowing();
+    if (!held) scrollNavigation.current = null;
+    if (held) pauseForScrollbar(navigation.contact!);
+    else if (scrollbar || following.current) pauseFollowing();
     setScrolledIntoHistory(true);
-  }, [currentViewportView, pauseFollowing, rebaseContactAfterLayout]);
-  const navigate = useCallback((up: boolean, from: number, atBottom = false) => {
+  }, [currentViewportView, pageInput, pauseFollowing, pauseForScrollbar, rebaseContactAfterLayout]);
+  const navigate = useCallback((up: boolean, from: number, atBottom: boolean, input: boolean | WheelEvent) => {
     const viewport = scroller.current;
     const view = currentView.current;
     if (!viewport?.clientHeight || document.hidden || !view || !currentViewportView(view)) return false;
-    if (viewport.scrollTop > 0) setPagingReady(true);
+    const now = performance.now();
+    if (up && from <= 0 && (!view.sessionId || !useSessionStore.getState().hasMoreMessages[view.sessionId])) return false;
+    let fresh: boolean;
+    if (typeof input === "boolean") fresh = !input;
+    else {
+      // WheelEvent has no gesture id. A decaying pixel tail may arrive
+      // after the quiet interval used to settle a page.
+      const prior = lastWheel.current;
+      const gap = now - prior.at;
+      fresh = gap > PAGE_MOTION_QUIET_MS && (gap > 500 || prior.delta >= 0 || input.deltaY <= prior.delta);
+      lastWheel.current = { at: now, delta: input.deltaY };
+    }
+    pageInput(viewport, up, from, fresh);
     pauseFollowing();
     const { top, maximum } = sampleScroll(viewport);
     const observation = { view, viewport, top: from, maximum, until: performance.now() + 500 };
@@ -1205,7 +1472,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
       resumeVisibleFollowing();
     } else scrollNavigation.current = { ...observation, direction: "down" };
     return true;
-  }, [pauseFollowing, currentViewportView, observeUpwardScroll, resumeVisibleFollowing]);
+  }, [pauseFollowing, currentViewportView, observeUpwardScroll, resumeVisibleFollowing, pageInput]);
   const sampleHeldContact = useCallback((viewport: HTMLElement, view: ChatViewportView, sample: ReturnType<typeof sampleScroll>,
     confirmMovement: boolean) => {
     const navigation = scrollNavigation.current;
@@ -1215,8 +1482,8 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     if (confirmMovement && !layoutChanged) {
       const movedUp = navigation.direction === "up" && sample.top < navigation.top;
       const movedDown = navigation.direction === "down" && sample.top > navigation.top;
-      if (movedUp || movedDown) navigation.wasAwayFromTop ||= navigation.top > 4 || sample.top > 4;
       if (movedUp) {
+        if (pagingMotion.current) pagingMotion.current.confirmedTouchTop = sample.top;
         navigation.upward = sample.maximum - sample.top > 4 ? "history" : navigation.upward ?? "scrolled";
       }
       if (movedDown) navigation.downward = sample.maximum - sample.top <= 4 ? "bottom" : "scrolled";
@@ -1232,7 +1499,10 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     contentObserver.current?.observe(viewport, { subtree: true, childList: true, characterData: true,
       attributes: true, attributeFilter: ["style", "class", "hidden", "open"] });
   }, []);
-  const considerContactNavigation = (contact: NavigationContact, target: EventTarget, up: boolean) => {
+  const considerContactNavigation = (contact: NavigationContact, target: EventTarget, up: boolean, x: number, y: number) => {
+    // Lock the axis for this contact. A sideways swipe may end in vertical jitter.
+    contact.horizontal ??= Math.abs(x - contact.origin.x) >= Math.abs(y - contact.origin.y);
+    if (contact.horizontal) return;
     const viewport = scroller.current;
     const view = currentView.current;
     if (contact.invalid || !viewport?.clientHeight || !view || !currentViewportView(view) || document.hidden) return;
@@ -1240,7 +1510,12 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     const current = scrollNavigation.current;
     const from = up && current?.contact === contact && current.direction === "up" && current.maximum === sample.maximum
       ? Math.max(sample.top, current.top) : sample.top;
-    const direction = canScrollChat(viewport, target, up, from) ? up ? "up" : "down" : "idle";
+    const owned = ownsChatScroll(viewport, target, up);
+    if (owned) {
+      pageInput(viewport, up, from, !contact.paging);
+      contact.paging = true;
+    }
+    const direction = owned && (!up || from > 0) ? up ? "up" : "down" : "idle";
     const navigation = current?.contact === contact
       ? sampleHeldContact(viewport, view, sample, true)
       : undefined;
@@ -1255,50 +1530,55 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     }
   };
   const invalidateNavigationContact = useCallback((contact: NavigationContact) => {
+    cancelContinuation(continuation);
+    pagingMotion.current = null;
     contact.invalid = true;
     if (scrollNavigation.current?.contact === contact) {
       scrollNavigation.current = null;
       contentObserver.current?.disconnect();
     }
   }, []);
-  const startNavigationContact = useCallback((source: NavigationContact["source"], id: number, y: number, pointerType?: string) => {
+  const startNavigationContact = useCallback((source: NavigationContact["source"], id: number, x: number, y: number, pointerType?: string) => {
     const viewport = scroller.current;
     const view = currentView.current;
     if (!viewport?.clientHeight || document.hidden || !view || !currentViewportView(view)) return;
     retireWheel();
     suspendViewportMotion();
+    // A new drag can reach any row before the next correction frame.
+    // Return the virtual list to its normal range before it can move.
+    const correction = position.current;
+    if (correction?.kind === "history" && correction.retainPageRows) {
+      // Publish the actual offset before shrinking the list: its native
+      // scroll report may still be pending from the first alignment.
+      correction.expectedTop = viewport.scrollTop;
+      virtuoso.current?.scrollTo({ top: viewport.scrollTop, behavior: "auto" });
+      correction.retainPageRows = undefined;
+      setPageOverscan(null);
+    }
     // Contact suspends writes. The current reading decision remains with the
     // opening, including any input that arrives during this contact.
     const sample = sampleScroll(viewport);
-    const contact: NavigationContact = { source, id, y, scrollbarStart: source === "scrollbar" ? sample.top : undefined,
+    const contact: NavigationContact = { source, id, y, origin: { x, y }, scrollbarStart: source === "scrollbar" ? sample.top : undefined,
       invalid: false, pointers: new Map(pointerType === undefined ? [] : [[id, pointerType]]),
       touch: null, sessionId: view.sessionId, account: view.account };
     navigationContact.current = contact;
+    pagingMotion.current = null;
     // Both a thumb drag and a track click can move up without another pointer event.
     scrollNavigation.current = { view, viewport, ...sample, direction: source === "scrollbar" ? "up" : "idle", until: 0, contact };
     observeContactLayout(viewport);
     preparationBudget();
   }, [currentViewportView, observeContactLayout, preparationBudget, retireWheel, suspendViewportMotion]);
-  // Automatic paging needs a genuine departure from the physical top.
-  // Settling or cancelling an initial target at mount-time 0 does not grant it.
-  const [pagingReady, setPagingReady] = useState(false);
-  const [atTop, setAtTop] = useState(false);
-  // Failure stops automatic retries at the same top. The manual entry stays usable.
+  // A failed read requires a successful manual retry in this window.
   const [olderStalled, setOlderStalled] = useState(false);
-  const reportPagingPosition = useCallback((viewport: HTMLElement) => {
-    if (viewport.scrollHeight <= viewport.clientHeight) {
-      setAtTop(false);
-      return;
-    }
-    const atStart = atLoadedStart(viewport, projectedMessages.current[0]);
-    setAtTop(atStart);
-    if (!atStart) setOlderStalled(false);
-    if (!position.current && viewport.scrollTop > 4) setPagingReady(true);
-  }, []);
   const yieldPositionToContact = useCallback((navigation: ScrollNavigation) => {
     retirePosition();
     readingHandoff.current = null;
-    if (navigation.wasAwayFromTop) setPagingReady(true);
+    // Virtual rows can reflow before release. Accept a new extent only at
+    // the same offset reached by the finger, never at a layout-clamped top.
+    const motion = pagingMotion.current;
+    if (motion && motion.confirmedTouchTop === navigation.viewport.scrollTop) {
+      motion.maximum = sampleScroll(navigation.viewport).maximum;
+    }
     reportPagingPosition(navigation.viewport);
   }, [retirePosition, reportPagingPosition]);
   const observeReleasedContactScroll = useCallback((viewport: HTMLElement, view: ChatViewportView,
@@ -1310,7 +1590,6 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     const now = performance.now();
     const rangeChanged = navigation.maximum !== sample.maximum;
     if (now <= navigation.until && !rangeChanged && !hasUnmeasuredLayout && sample.top > navigation.top) {
-      navigation.wasAwayFromTop ||= navigation.top > 4 || sample.top > 4;
       navigation.top = sample.top;
       navigation.until = now + 500;
       yieldPositionToContact(navigation);
@@ -1479,23 +1758,19 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
         return false;
       };
       if (!canCorrect()) return;
-      let index = rows.findIndex((message) => chatMessageKey(message) === operation.key);
-      if (index < 0 && operation.sourceSeq !== undefined) {
-        // A collapsed group replaces its member, or a split removes the old
-        // header. Resolve the old sequence against the new display only.
-        const { group } = committed.current.grouped.positions.get(operation.sourceSeq) ?? {};
-        index = rows.findIndex((message: TranscriptRow) => group ? message.group === group : message.seq === operation.sourceSeq);
-        if (index >= 0) operation.key = chatMessageKey(rows[index]);
-      }
-      if (index < 0) {
+      const index = resolveReadingIndex(operation, rows, committed.current.grouped);
+      const lostAnchor = () => {
         const top = Math.max(0, Math.min(operation.physicalTop, viewport.scrollHeight - viewport.clientHeight));
         if (!writePosition(viewport, operation.view, () => { viewport.scrollTop = top; })) return;
         setReadingBoundary(true);
-        finish(); return;
-      }
+        if (operation.page) cancelContinuation(continuation);
+        finish();
+      };
+      if (index < 0) return lostAnchor();
       const element = mountedReadingRow(viewport, operation.key);
       if (element) {
         const result = alignReadingAnchor(operation, element, writePosition);
+        if (result === "missing") return lostAnchor();
         if (result === "superseded") return;
         if (operation.selected && result !== "moved" && element.parentElement && virtuoso.current) {
           const height = element.parentElement.getBoundingClientRect().height;
@@ -1512,7 +1787,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
           // Releasing the temporary range can change Virtuoso's estimates.
           // Confirm the offset in the normal range before retiring the anchor.
           operation.retainPageRows = undefined;
-          setPageOverscan(0);
+          setPageOverscan(null);
           schedulePosition();
           return;
         }
@@ -1525,6 +1800,37 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
         }
         const fonts = element.ownerDocument.fonts;
         const selected = operation.selected;
+        if (operation.page && (operation.line || selected) && fonts?.status === "loading") {
+          // Unrelated fonts may load indefinitely. Release the positioning
+          // slot now and only revisit this same, undisturbed passage.
+          finish();
+          let top = viewport.scrollTop;
+          const range = selected?.restored ?? selected?.range;
+          const remeasure = () => {
+            if (pageFontObserver.current?.observer !== observer) return;
+            if (position.current || viewport !== scroller.current || !currentViewportView(operation.view) ||
+                document.hidden || !viewport.clientHeight || viewportInputHeld() || top !== viewport.scrollTop ||
+                !viewport.contains(element) || transcriptSelection(viewport)?.getRangeAt(0) !== range) {
+              observer.disconnect();
+              pageFontObserver.current = null;
+              return;
+            }
+            if (alignReadingAnchor(operation, element, writePosition) === "moved") {
+              top = viewport.scrollTop;
+              readingHandoff.current = { view: operation.view, anchor: captureReadingAnchor(viewport) };
+              measurePausedOutput();
+            }
+          };
+          const observer = new ResizeObserver(remeasure);
+          pageFontObserver.current = { observer, range };
+          observer.observe(element);
+          void fonts.ready.then(() => {
+            remeasure();
+            observer.disconnect();
+            if (pageFontObserver.current?.observer === observer) pageFontObserver.current = null;
+          });
+          return;
+        }
         const restored = selected?.restored;
         if (selected && restored && fonts?.status === "loading") {
           const { view } = operation;
@@ -1586,9 +1892,11 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
       return;
     }
     const physical = handoff?.physical;
+    // A replacement scroller in the same opening and window can inherit
+    // the last physical offset even if the detached row has lost geometry.
+    const saved = physical && (physical.viewport === viewport || handoff?.view === view) ? physical : undefined;
     // A visible pane may get its viewport box before the old list extent.
-    if (handoff && !handoff.anchor && physical?.viewport === viewport && handoff.view.window === view.window &&
-      physical.top > maxTop) {
+    if (handoff && !handoff.anchor && saved && handoff.view.window === view.window && saved.top > maxTop) {
       if (!pending) {
         position.current = { kind: "restore", view, viewport, frame: null, handoff, limit: maxTop };
       }
@@ -1599,17 +1907,18 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     readingHandoff.current = null;
     if (handoff?.anchor) {
       position.current = { kind: "history", view, viewport, ...handoff.anchor, frame: null,
-        physicalTop: physical?.viewport === viewport ? physical.top : 0,
+        physicalTop: saved?.top ?? 0,
         expectedTop: guard ? viewport.scrollTop : undefined };
       positionMeasuredOutput();
-    } else if (physical?.viewport === viewport) {
-      if (restorePhysicalReading(view, viewport, Math.min(physical.top, maxTop)) && handoff?.view.window !== view.window) setReadingBoundary(true);
+    } else if (saved) {
+      if (restorePhysicalReading(view, viewport, Math.min(saved.top, maxTop)) && handoff?.view.window !== view.window) setReadingBoundary(true);
     } else {
       if (restorePhysicalReading(view, viewport, 0)) setReadingBoundary(true);
     }
   }, [currentViewportView, positionMeasuredOutput, reportPagingPosition, restorePhysicalReading,
     retirePosition, viewportInputHeld]);
   const measuredOutput = useCallback(() => {
+    remeasureApproach();
     preparationBudget();
     const viewport = scroller.current;
     if (!viewport?.clientHeight || document.hidden) {
@@ -1631,7 +1940,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     consumeTimeoutRecovery();
     measurePausedOutput();
     followMeasuredOutput();
-  }, [cancelPausedOutputMeasurement, consumeTimeoutRecovery, positionMeasuredOutput, followMeasuredOutput, measurePausedOutput, observeUpwardScroll,
+  }, [remeasureApproach, cancelPausedOutputMeasurement, consumeTimeoutRecovery, positionMeasuredOutput, followMeasuredOutput, measurePausedOutput, observeUpwardScroll,
     preparationBudget, restoreReading, sampleHeldContact, suspendViewportMotion]);
   const onItemsRendered = useCallback(() => {
     positionMeasuredOutput();
@@ -1674,6 +1983,11 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
       const viewport = scroller.current;
       const view = currentView.current;
       if (!viewport || !view || !currentViewportView(view)) return;
+      const pending = pageFontObserver.current;
+      if (pending && transcriptSelection(viewport)?.getRangeAt(0) !== pending.range) {
+        pending.observer.disconnect();
+        pageFontObserver.current = null;
+      }
       if (selectionPaused(viewport)) {
         cancelFollow();
         preparationBudget();
@@ -1692,15 +2006,26 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     if (scroller.current !== wheel.viewport || !currentViewportView(wheel.view)) return;
     if (!wheel.event.defaultPrevented) {
       const { top, maximum } = sampleScroll(wheel.viewport);
-      if (navigate(wheel.event.deltaY < 0, maximum === wheel.maximum ? wheel.from : top, wheel.atBottom)) return;
+      const up = wheel.event.deltaY < 0;
+      // An explicit downward wheel at the captured bottom already earned
+      // follow permission, even if output grew before dispatch finished.
+      if (maximum === wheel.maximum || (!up && wheel.atBottom)) {
+        if (navigate(up, maximum === wheel.maximum ? wheel.from : top, wheel.atBottom, wheel.event)) return;
+      } else if (!up) {
+        // A changed range invalidates displacement, not the direction of
+        // an uncancelled input already attributed to the main list.
+        pageInput(wheel.viewport, false, wheel.from, false);
+      }
     }
     measuredOutput();
-  }, [currentViewportView, measuredOutput, navigate, retireWheel]);
+  }, [currentViewportView, measuredOutput, navigate, pageInput, retireWheel]);
   const releaseNavigationContact = useCallback((contact: NavigationContact, y: number) => {
     if (navigationContact.current !== contact) return;
     settleWheel();
     if (navigationContact.current !== contact) return;
+    lastPagingMotion.current = performance.now();
     const until = performance.now() + 500;
+    if (pagingMotion.current) pagingMotion.current.until = until;
     const heldNavigation = scrollNavigation.current;
     if (heldNavigation?.contact === contact) heldNavigation.until = until;
     const viewport = scroller.current;
@@ -1753,6 +2078,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     const directed = navigation?.viewport === viewport && navigation.view === view;
     const downward = directed && navigation.direction === "down" && !navigation.contact;
     const { top, maximum } = sampleScroll(viewport);
+    if (contact.scrollbarStart !== undefined && top > contact.scrollbarStart) cancelContinuation(continuation);
     const movedDown = downward && top >= navigation.top;
     // Native thumb drags may omit pointermove.
     const returned = (!contact.invalid && contact.scrollbarStart !== undefined && y > contact.y &&
@@ -1792,7 +2118,9 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     };
     const touchStart = (event: TouchEvent) => {
       const contact = navigationContact.current;
-      if (contact?.touch && event.touches.length > 1) {
+      if (!contact?.touch) return;
+      for (const touch of Array.from(event.touches)) contact.touch.held.add(touch.identifier);
+      if (contact.touch.held.size > 1) {
         contact.touch.multiple = true;
         invalidateNavigationContact(contact);
       }
@@ -1800,15 +2128,24 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     const touchEnd = (event: TouchEvent) => {
       const contact = navigationContact.current;
       if (!contact?.touch) return;
-      const { id, multiple } = contact.touch;
-      const touch = Array.from(event.changedTouches).find((item) => item.identifier === id);
-      if (!touch && !multiple) return;
-      if (event.type === "touchcancel" || event.touches.length) invalidateNavigationContact(contact);
-      if (!event.touches.length) {
+      // A late end from a retired scroller can have an empty touches list.
+      // Only the identifiers that actually ended can release this opening.
+      const { held } = contact.touch;
+      const before = held.size;
+      for (const touch of Array.from(event.changedTouches)) held.delete(touch.identifier);
+      if (held.size === before) return;
+      if (event.type === "touchcancel" || held.size) invalidateNavigationContact(contact);
+      if (!held.size) {
         contact.touch = null;
         if (!contact.pointers.size) releaseNavigationContact(contact, contact.y);
       }
     };
+    const keys = heldPagingKeys.current;
+    const releaseKey = (event: KeyboardEvent) => { keys.delete(event.code || event.key); };
+    const releaseKeys = () => keys.clear();
+    window.addEventListener("keyup", releaseKey, true);
+    window.addEventListener("blur", releaseKeys);
+    document.addEventListener("visibilitychange", releaseKeys);
     window.addEventListener("pointerdown", pointerDown, true);
     window.addEventListener("pointerup", pointerEnd, true);
     window.addEventListener("pointercancel", pointerEnd, true);
@@ -1816,6 +2153,9 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     window.addEventListener("touchend", touchEnd, true);
     window.addEventListener("touchcancel", touchEnd, true);
     return () => {
+      window.removeEventListener("keyup", releaseKey, true);
+      window.removeEventListener("blur", releaseKeys);
+      document.removeEventListener("visibilitychange", releaseKeys);
       window.removeEventListener("pointerdown", pointerDown, true);
       window.removeEventListener("pointerup", pointerEnd, true);
       window.removeEventListener("pointercancel", pointerEnd, true);
@@ -1826,6 +2166,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
   }, [invalidateNavigationContact, pauseFollowing, releaseNavigationContact]);
   useEffect(() => {
     const visibilityChanged = () => {
+      if (document.hidden) { cancelContinuation(continuation); pagingMotion.current = null; }
       // A hidden page may stop delivering frames altogether. Retire now;
       // returning starts from the current extent and a fresh execution clock.
       measuredOutput();
@@ -1885,8 +2226,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     const next = element instanceof HTMLElement ? element : null;
     const previous = scroller.current;
     if (previous === next) return;
-    setPagingReady(false);
-    setOlderStalled(false);
+    pagingMotion.current = null;
     const view = currentView.current;
     if (previous && view && currentViewportView(view)) {
       const keepReading = !following.current || navigationContact.current?.source === "scrollbar";
@@ -1947,7 +2287,12 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     const view = currentView.current;
     const viewport = scroller.current;
     // Even a batched departure and return retires the old reader keys.
-    if (state.connected !== before.connected) expansion.reuse.disconnect();
+    if (state.connected !== before.connected) {
+      cancelContinuation(continuation);
+      pagingMotion.current = null;
+      retireWheel();
+      expansion.reuse.disconnect();
+    }
     if (!sameOpening || windowChanged || state.identity?.user_id !== before.identity?.user_id ||
         state.token !== before.token || state.dispatchGeneration !== before.dispatchGeneration) {
       setExpansion(newExpansion());
@@ -2034,7 +2379,8 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
             const retainPageRows = keepReadingRows(viewport, selected);
             position.current = { kind: "history", view, viewport, frame: null, ...anchor,
               physicalTop: viewport.scrollTop, alignOnMount: true, retainPageRows };
-            if (retainPageRows) setPageOverscan(nextIndex - index + 1);
+            if (retainPageRows) setPageOverscan({ count: nextIndex - index + 1, anchor: anchor.key,
+              radius: viewport.querySelectorAll("[data-message-key]").length });
           }
         }
       }
@@ -2044,7 +2390,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     // departure and return into identical selected values.
     pausePreparation(initialPresentation.current);
     if (!sameOpening || windowChanged) {
-      setPagingReady(false);
+      consumed.current = false;
       setOlderStalled(false);
     }
     if (!sameOpening) {
@@ -2067,6 +2413,8 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     }
     retireSelection(viewport);
     resetPausedOutput(sameOpening && !following.current);
+    pagingMotion.current = null;
+    cancelContinuation(continuation);
     currentView.current = null;
     cancelFollow(); retirePosition(); retireWheel();
     scrollNavigation.current = null;
@@ -2080,7 +2428,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     cancelFollow();
     retirePosition();
     setLoadingOlder(false);
-    setAtTop(false);
+    setApproach(null);
     const viewport = scroller.current;
     if (viewport) lastScroll.current = sampleScroll(viewport);
     const phase = initialPresentation.current.phase;
@@ -2089,10 +2437,13 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
       else if (phase === "preparing" || phase === "revealing") startInitialPosition(viewport);
       measuredOutput();
     }
+    const keys = heldPagingKeys.current;
     return () => {
+      keys.clear();
       cancelFollow(viewportView);
-      if (position.current?.view === viewportView) retirePosition(position.current);
+      if (!position.current || position.current.view === viewportView) retirePosition();
       if (currentView.current === viewportView) {
+        cancelContinuation(continuation);
         pausePreparation(initialPresentation.current);
         retireWheel();
         currentView.current = null;
@@ -2102,31 +2453,79 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
       }
     };
   }, [viewportView, cancelFollow, retirePosition, retireWheel, startInitialPosition, restoreReading, measuredOutput]);
-  const loadOlder = useCallback(() => {
+  const requestPage = useCallback(function requestPage(kind: "manual" | "first" | "second") {
     const sid = activeSessionId;
     const view = currentView.current;
     if (!sid || !view || view.sessionId !== sid || !currentViewportView(view) || olderRead.current?.current()) return;
     pauseFollowing();
-    setAtTop(false);
+    cancelContinuation(continuation);
+    const intent: PageContinuation | null = kind === "first" ? { wanted: true } : null;
+    continuation.current = intent;
+    const requested = useSessionStore.getState().oldestSeq[sid];
+    let accepted: number | undefined;
+    consumed.current = kind !== "manual";
+    pagingMotion.current = null;
+    setApproach(null);
     setLoadingOlder(true);
     let mergedPosition: ViewportPosition | null = null;
-    const read = observeOlderMessages(sid, (pageSize) => {
-      if (!currentViewportView(view)) return;
-      setAtTop(false);
-      const element = scroller.current;
-      if (!element?.clientHeight) return;
-      // The incoming page may commit before an existing scroll is reported.
-      if (!settleContactBeforeLayout(element, view) && !following.current) scrollNavigation.current = null;
-      if (following.current && !selectionPaused(element)) return;
-      const selected = transcriptSelection(element);
-      const anchor = captureReadingAnchor(element, selected);
-      retirePosition();
-      const top = element.scrollTop;
-      const retainPageRows = anchor ? keepReadingRows(element, selected) : undefined;
-      mergedPosition = anchor ? { kind: "history", view, viewport: element, ...anchor, frame: null, physicalTop: top,
-        expectedTop: navigationContact.current?.source === "scrollbar" ? top : undefined, retainPageRows } : null;
-      position.current = mergedPosition;
-      if (retainPageRows) setPageOverscan(pageSize);
+    let readyNode: HTMLElement | null = null;
+    const read = observeOlderMessages(sid, {
+      ready: (signal, current) => new Promise<boolean>((resolve) => {
+        let frame = 0;
+        let previous: HTMLElement | null = null;
+        let top = 0;
+        let stable = 0;
+        const stop = () => {
+          cancelAnimationFrame(frame);
+          signal.removeEventListener("abort", stop);
+          document.removeEventListener("visibilitychange", stop);
+          resolve(readyNode !== null);
+        };
+        const sample = () => {
+          if (document.hidden || !current() || !currentViewportView(view)) return stop();
+          const node = scroller.current;
+          if (!node?.clientHeight || heldPagingKeys.current.size || viewportInputHeld() || pendingReadingHandoff(readingHandoff.current, view, node) ||
+              position.current?.kind === "history") {
+            previous = null;
+          } else {
+            // Contact can end without a scrollend, or launch native inertia.
+            // Require repeated physical samples after release or a node swap.
+            stable = previous === node && top === node.scrollTop ? stable + 1 : 0;
+            const quiet = performance.now() - lastPagingMotion.current >= PAGE_MOTION_QUIET_MS;
+            if (following.current || (quiet && stable >= 3)) {
+              readyNode = node;
+              return stop();
+            }
+            previous = node;
+            top = node.scrollTop;
+          }
+          frame = requestAnimationFrame(sample);
+        };
+        signal.addEventListener("abort", stop);
+        document.addEventListener("visibilitychange", stop);
+        sample();
+      }),
+      beforeMerge: (pageSize, cursor) => {
+        accepted = cursor;
+        const element = scroller.current;
+        if (!element?.clientHeight || element !== readyNode || document.hidden || heldPagingKeys.current.size || viewportInputHeld() ||
+            !currentViewportView(view)) return false;
+        pagingMotion.current = null;
+        // The incoming page may commit before an existing scroll is reported.
+        if (!settleContactBeforeLayout(element, view) && !following.current) scrollNavigation.current = null;
+        if (following.current && !selectionPaused(element)) return true;
+        const selected = transcriptSelection(element);
+        const anchor = capturePageAnchor(element, selected);
+        retirePosition();
+        const top = element.scrollTop;
+        const retainPageRows = anchor ? keepReadingRows(element, selected) : undefined;
+        mergedPosition = anchor ? { kind: "history", view, viewport: element, ...anchor, frame: null, physicalTop: top,
+          page: true, retainPageRows } : null;
+        position.current = mergedPosition;
+        if (retainPageRows && anchor) setPageOverscan({ count: pageSize, anchor: anchor.key,
+          radius: element.querySelectorAll("[data-message-key]").length });
+        return true;
+      },
     });
     olderRead.current = read;
     void read.done.then((result) => {
@@ -2136,24 +2535,91 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
       if (olderRead.current !== read || !currentViewportView(view)) return;
       olderRead.current = null;
       setLoadingOlder(false);
-      if (!read.current() || result.state === "obsolete") {
+      if (!read.current() || result.state !== "merged") {
         retirePosition(mergedPosition);
-        setOlderStalled(true);
+        if (read.current() && result.state === "failed") setOlderStalled(true);
         return;
       }
-      // Even an empty last page removes the header above the reading anchor.
-      if (result.state === "failed" || result.state === "in_flight" ||
-          result.state === "merged" && !result.added && !result.replaced && useSessionStore.getState().hasMoreMessages[sid]) {
-        retirePosition(mergedPosition);
-        setOlderStalled(true);
-      }
+      if (kind === "manual") setOlderStalled(false);
+      if (!intent || continuation.current !== intent || requested == null || accepted == null || accepted >= requested) return;
+      // Even a zero-addition page may have no anchor operation. Confirm
+      // the normal range on the current node after any correction finishes.
+      let previous: HTMLElement | null = null;
+      let top = 0;
+      let height = 0;
+      let visibleHeight = 0;
+      let margin: number | undefined;
+      const decide = () => {
+        intent.frame = undefined;
+        // The frame can beat a cancelable wheel's deferred dispatch check.
+        settleWheel();
+        if (continuation.current !== intent || !currentViewportView(view) || !read.current() || document.hidden) return;
+        const state = useSessionStore.getState();
+        if (!state.hasMoreMessages[sid] || state.oldestSeq[sid] !== accepted) return;
+        const node = scroller.current;
+        if (!node?.clientHeight || viewportInputHeld() || position.current || pendingReadingHandoff(readingHandoff.current, view, node)) {
+          previous = null;
+        } else {
+          const above = historyMargin(node, projectedMessages.current[0]);
+          if (previous === node && top === node.scrollTop && height === node.scrollHeight &&
+              visibleHeight === node.clientHeight && margin === above) {
+            cancelContinuation(continuation);
+            if (intent.wanted && above !== undefined && above < visibleHeight / 2) requestPage("second");
+            return;
+          }
+          previous = node;
+          top = node.scrollTop;
+          height = node.scrollHeight;
+          visibleHeight = node.clientHeight;
+          margin = above;
+        }
+        intent.frame = requestAnimationFrame(decide);
+      };
+      intent.frame = requestAnimationFrame(decide);
     });
-  }, [activeSessionId, pauseFollowing, retirePosition, currentViewportView, selectionPaused, settleContactBeforeLayout]);
+  }, [activeSessionId, pauseFollowing, retirePosition, currentViewportView, selectionPaused, settleContactBeforeLayout, settleWheel, viewportInputHeld]);
+
+  const loadOlder = useCallback(() => requestPage("manual"), [requestPage]);
+  const alignPage = useCallback(() => {
+    const operation = position.current;
+    if (operation?.kind !== "history" || !operation.page || !currentPosition(operation) || document.hidden) return;
+    const { viewport } = operation;
+    const held = viewportInputHeld();
+    const navigation = scrollNavigation.current;
+    // Releasing the temporary range can change the measured offset while
+    // the finger is still. Only finish that layout at the untouched position.
+    if (!viewport.clientHeight || held && (pendingWheel.current || navigation?.direction !== "idle" ||
+        navigation.contact !== navigationContact.current || operation.expectedTop !== viewport.scrollTop)) return;
+    const index = resolveReadingIndex(operation, chatMessages, grouped);
+    if (index < 0) return;
+    const row = mountedReadingRow(viewport, operation.key);
+    if (row) {
+      alignReadingAnchor(operation, row, writePosition);
+      return;
+    }
+    if (held) return;
+    // Ask for the range containing the anchor before the browser paints
+    // the old range with the new data. Its committed DOM supplies the offset.
+    virtuoso.current?.scrollIntoView({ index, calculateViewLocation: ({ itemTop }) => {
+      if (currentPosition(operation)) {
+        writePosition(viewport, operation.view, () => {
+          if (Math.abs(viewport.scrollTop - itemTop) > 1) viewport.scrollTop = itemTop;
+          // Synchronize the virtual range with the clamped physical position
+          // now, without waiting for the native scroll event.
+          virtuoso.current?.scrollTo({ top: viewport.scrollTop, behavior: "auto" });
+        });
+      }
+      return null;
+    } });
+  }, [chatMessages, grouped, currentPosition, viewportInputHeld, writePosition]);
 
   useLayoutEffect(() => {
     const previous = committed.current;
     committed.current = { messages, subagentSnapshots, activeRequestId, pendingQuestions, grouped, expansion };
     projectedMessages.current = chatMessages;
+    // Virtuoso has now received the new data length. The child layout can
+    // run earlier, while an index beyond the old tail is still unreachable.
+    alignPage();
     positionMeasuredOutput();
     measurePausedOutput();
     // Older rows shift the existing tail. Animating that displacement would
@@ -2164,7 +2630,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
       followMeasuredOutput(true);
     }
   }, [messages, subagentSnapshots, activeRequestId, pendingQuestions, chatMessages, grouped, expansion, loadingOlder, transcriptBaseline,
-    positionMeasuredOutput, measurePausedOutput, followMeasuredOutput]);
+    alignPage, positionMeasuredOutput, measurePausedOutput, followMeasuredOutput]);
 
   useLayoutEffect(() => {
     const request = focusReading.current;
@@ -2213,8 +2679,6 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     }
     pausePreparation(owner);
     publishPresentation(owner, "ready");
-    setAtTop(atLoadedStart(viewport, projectedMessages.current[0]));
-    setPagingReady(viewport.scrollTop > 4);
     positionMeasuredOutput();
   }, [preparation, presentation, chatMessages, currentPosition, publishPresentation, positionMeasuredOutput]);
 
@@ -2223,12 +2687,23 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
   useEffect(() => {
     const viewport = scroller.current;
     const view = currentView.current;
-    if (atTop && pagingReady && hasOlder && !loadingOlder && !olderStalled && !position.current &&
-        view && viewport && viewport.clientHeight > 0 && !pendingReadingHandoff(readingHandoff.current, view, viewport) &&
-        atLoadedStart(viewport, projectedMessages.current[0])) {
-      loadOlder();
+    const motion = pagingMotion.current;
+    if (!motion || approach !== motion) return;
+    pagingMotion.current = null;
+    if (!viewport?.clientHeight || viewport.scrollTop !== motion.top ||
+        motion.top > 0 && viewport.clientHeight !== motion.height) return;
+    if (hasOlder && !olderStalled && !position.current &&
+        (presentation.phase === "ready" || presentation.phase === "reading") &&
+        view && !pendingReadingHandoff(readingHandoff.current, view, viewport) &&
+        nearHistoryStart(viewport, projectedMessages.current[0])) {
+      if (loadingOlder) {
+        // Reverse then return during the same read replaces its intent.
+        // A manual or second page never owns a continuation.
+        consumed.current = true;
+        if (continuation.current) continuation.current.wanted = true;
+      } else requestPage("first");
     }
-  }, [atTop, pagingReady, hasOlder, loadingOlder, olderStalled, loadOlder]);
+  }, [approach, presentation.phase, hasOlder, loadingOlder, olderStalled, requestPage]);
 
   const { formPrompts } = mounts;
 
@@ -2352,6 +2827,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
 
   const commitRow = useCallback((row: HTMLDivElement, msg: TranscriptRow) => {
     renderedMessages.set(row, msg);
+    if (msg === projectedMessages.current[0]) remeasureApproach();
     alignCommittedReadingRow(row);
     // An equal-height replacement can commit after the projection effect
     // without triggering a resize.
@@ -2363,10 +2839,19 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     const operation = position.current;
     if (msg === projectedMessages.current.at(-1) && operation?.kind === "initial" &&
         (operation.frame === null || initialPresentation.current.phase === "ready")) positionMeasuredOutput();
-  }, [alignCommittedReadingRow, measurePausedOutput, positionMeasuredOutput]);
+  }, [alignCommittedReadingRow, measurePausedOutput, positionMeasuredOutput, remeasureApproach]);
 
+  // Virtuoso needs a contiguous range to keep the focused or selected DOM
+  // connected. Give distant slots only their estimated height until the
+  // normal range takes over, without mounting an entire page of messages.
+  const retainedIndex = useMemo(() => pageOverscan
+    ? chatMessages.findIndex(row => chatMessageKey(row) === pageOverscan.anchor) : -1, [chatMessages, pageOverscan]);
   const renderMessage = useCallback(
     (index: number, msg: Message) => {
+      if (pageOverscan && retainedIndex >= 0 && chatMessages[index] === msg &&
+          Math.abs(index - retainedIndex) > pageOverscan.radius) {
+        return <div aria-hidden="true" style={{ height: `calc(${DEFAULT_CHAT_ROW_HEIGHT}px - 0.75rem)` }} />;
+      }
       const body = msg.type === "question_request" && !pendingQuestions.some((question) => matchesPendingQuestion(msg, question))
         ? <MessageDetails sessionId={activeSessionId!} message={msg}>{(full) => full === msg
           ? renderMessageBody(index, msg)
@@ -2376,7 +2861,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
       return <ChatMessageRow message={msg} member={msg.seq !== undefined && grouped.positions.has(msg.seq)}
         onCommit={commitRow}>{body}</ChatMessageRow>;
     },
-    [renderMessageBody, pendingQuestions, activeSessionId, commitRow, grouped]
+    [renderMessageBody, pendingQuestions, activeSessionId, commitRow, grouped, pageOverscan, retainedIndex, chatMessages]
   );
 
   // The store can remove the last page button before the read promise settles.
@@ -2393,8 +2878,8 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
   const listContext = useMemo<ChatListContext>(() => ({
     hasOlder, loadingOlder, loadOlder, olderButton,
     sessionId: activeSessionId, running: isRunning, agentName: activeAgent?.name,
-    agentAvatar: activeAgent?.avatar, onLayout: measuredOutput,
-  }), [hasOlder, loadingOlder, loadOlder, olderButton, activeSessionId, isRunning, activeAgent?.name, activeAgent?.avatar, measuredOutput]);
+    agentAvatar: activeAgent?.avatar, onLayout: measuredOutput, onRowsLayout: alignPage,
+  }), [hasOlder, loadingOlder, loadOlder, olderButton, activeSessionId, isRunning, activeAgent?.name, activeAgent?.avatar, measuredOutput, alignPage]);
 
   const showReadingNotice = readingBoundary || presentation.showTimeoutNotice;
   const showJumpToLatest = showReadingNotice || (scrolledIntoHistory || outputOutside) && transcriptBaseline && !transcriptDamaged;
@@ -2434,8 +2919,10 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
           // its passive capture event. Keep the pre-scroll bound as evidence.
           const up = event.deltaY < 0;
           const from = up ? Math.max(viewport.scrollTop, lastScroll.current.top) : Math.min(viewport.scrollTop, lastScroll.current.top);
-          if (!canScrollChat(viewport, event.target, up, from)) return;
-          if (!event.cancelable) { navigate(up, from); return; }
+          if (Math.abs(event.deltaX) >= Math.abs(event.deltaY) || event.shiftKey ||
+              !ownsChatScroll(viewport, event.target, up)) return;
+          lastPagingMotion.current = performance.now();
+          if (!event.cancelable) { navigate(up, from, false, event.nativeEvent); return; }
           // The native event is still in dispatch. A descendant may cancel
           // it after capture, including after a microtask in a trusted event.
           const { top, maximum } = sampleScroll(viewport);
@@ -2450,19 +2937,26 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
           if (event.defaultPrevented || event.altKey || event.metaKey || event.ctrlKey && !["Home", "End"].includes(event.key)) return;
           const up = ["ArrowUp", "PageUp", "Home"].includes(event.key) || event.key === " " && event.shiftKey;
           const down = ["ArrowDown", "PageDown", "End"].includes(event.key) || event.key === " " && !event.shiftKey;
-          if ((!up && !down) || !canScrollChat(scroller.current, event.target, up)) return;
+          if ((!up && !down) || event.shiftKey && event.key !== " " || !ownsChatScroll(scroller.current, event.target, up)) return;
           const target = event.target instanceof HTMLElement ? event.target : null;
           if (target?.isContentEditable || target?.closest("input, textarea, select, [role=textbox]")) return;
           if (event.key === " " && target?.closest("button, a[href], summary, [role=button]")) return;
           const viewport = scroller.current!;
           const view = currentView.current;
-          if (!navigate(up, viewport.scrollTop)) return;
+          if (!navigate(up, viewport.scrollTop, false, event.repeat)) return;
+          // A held key can outlast the quiet interval before system repeat.
+          heldPagingKeys.current.add(event.code || event.key);
           if (event.key === "Home" && virtuoso.current) {
             // Native Home animates across estimated rows and can be interrupted
             // when Virtuoso measures them. Open the loaded start directly.
             event.preventDefault();
             virtuoso.current.scrollTo({ top: 0, behavior: "instant" });
-            if (view && viewport === scroller.current) observeUpwardScroll(viewport, view, sampleScroll(viewport), "home");
+            if (view && viewport === scroller.current && currentViewportView(view)) {
+              observeUpwardScroll(viewport, view, sampleScroll(viewport), "home");
+              // Home writes the destination directly. Mounting the first
+              // rows may change the extent before the native scroll report.
+              if (viewport.scrollTop === 0) pageInput(viewport, true, 0, false);
+            }
           }
         }}
         onPointerDownCapture={(event) => {
@@ -2471,7 +2965,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
           const touchOrPen = event.pointerType === "touch" || event.pointerType === "pen";
           let scrollbar = false;
           if (viewport && !touchOrPen && event.button === 0 && event.target === viewport &&
-            (canScrollChat(viewport, viewport, true) || canScrollChat(viewport, viewport, false))) {
+            viewport.clientHeight > 0) {
             const left = viewport.getBoundingClientRect().left + viewport.clientLeft;
             scrollbar = event.clientX < left || event.clientX >= left + viewport.clientWidth;
           }
@@ -2499,7 +2993,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
           }
           scrollNavigation.current = null;
           if (event.isPrimary && (touchOrPen || scrollbar)) {
-            startNavigationContact(scrollbar ? "scrollbar" : "pointer", event.pointerId, event.clientY, event.pointerType);
+            startNavigationContact(scrollbar ? "scrollbar" : "pointer", event.pointerId, event.clientX, event.clientY, event.pointerType);
           }
         }}
         onPointerMoveCapture={(event) => {
@@ -2509,17 +3003,20 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
             if (event.clientY !== pointer.y) pauseForScrollbar(pointer);
             return;
           }
-          if (event.clientY === pointer.y) return;
+          if (event.clientY === pointer.y) {
+            if (event.clientX !== pointer.origin.x) pointer.horizontal ??= true;
+            return;
+          }
           const up = event.clientY > pointer.y;
           pointer.y = event.clientY;
-          considerContactNavigation(pointer, event.target, up);
+          considerContactNavigation(pointer, event.target, up, event.clientX, event.clientY);
         }}
         onTouchStartCapture={(event) => {
           settleWheel();
           const viewport = scroller.current;
           if (!viewport || !event.touches.length) return;
           const touch = event.touches[0];
-          if (!navigationContact.current) startNavigationContact("touch", touch.identifier, touch.clientY);
+          if (!navigationContact.current) startNavigationContact("touch", touch.identifier, touch.clientX, touch.clientY);
           const contact = navigationContact.current;
           if (!contact) return;
           if (!contact.touch) {
@@ -2528,7 +3025,8 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
             if (contact.source === "pointer" && contact.pointers.get(contact.id) === "touch") {
               contact.source = "touch";
             } else if (contact.source !== "touch") contact.invalid = true;
-            contact.touch = { id: touch.identifier, y: touch.clientY, multiple: false };
+            contact.touch = { id: touch.identifier, y: touch.clientY, multiple: false,
+              held: new Set(Array.from(event.touches, item => item.identifier)) };
             for (const [id, type] of contact.pointers) {
               if (type === "touch") contact.pointers.delete(id);
             }
@@ -2548,19 +3046,23 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
           }
           const touch = event.touches[0];
           const gesture = contact.touch;
-          if (gesture.multiple || touch.identifier !== gesture.id || touch.clientY === gesture.y) return;
+          if (gesture.multiple || touch.identifier !== gesture.id) return;
+          if (touch.clientY === gesture.y) {
+            if (touch.clientX !== contact.origin.x) contact.horizontal ??= true;
+            return;
+          }
           const up = touch.clientY > gesture.y;
           gesture.y = touch.clientY;
-          if (contact.source === "touch") considerContactNavigation(contact, event.target, up);
+          if (contact.source === "touch") considerContactNavigation(contact, event.target, up, touch.clientX, touch.clientY);
         }}
       >
       <TranscriptExpansion.Provider value={reader}>
       <TranscriptOutputLayout.Provider value={measurePausedOutput}>
       <RestoreTranscriptPosition.Provider value={restoreDetailPosition}>
       <Virtuoso
-        // Apply the first row measurements within their layout cycle. A
-        // deferred range update can otherwise move the tail after reveal.
-        skipAnimationFrameInResizeObserver={presentation.phase === "preparing" || presentation.phase === "revealing"}
+        // Measure during reveal and paging in the same layout cycle. A
+        // stale range can hide the reading row for a frame after a prepend.
+        skipAnimationFrameInResizeObserver={loadingOlder || presentation.phase === "preparing" || presentation.phase === "revealing"}
         style={{ visibility: presentation.phase === "preparing" || presentation.phase === "incomplete" ? "hidden" : undefined }}
         inert={presentation.phase === "preparing" || presentation.phase === "incomplete" ? true : undefined}
         aria-hidden={presentation.phase === "preparing" || presentation.phase === "incomplete" ? true : undefined}
@@ -2576,6 +3078,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
         onScrollEnd={(event) => {
           const view = currentView.current;
           if (navigationContact.current || event.currentTarget !== scroller.current || !view || !currentViewportView(view)) return;
+          if (pagingMotion.current) pagingMotion.current.ended = true;
           scrollNavigation.current = null;
           contentObserver.current?.disconnect();
         }}
@@ -2585,6 +3088,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
           if (viewport !== scroller.current || !viewport.clientHeight || !view || !currentViewportView(view)) return;
           settleWheel();
           if (viewport !== scroller.current || !currentViewportView(view)) return;
+          lastPagingMotion.current = performance.now();
           const sample = sampleScroll(viewport);
           const { top } = sample;
           const bottom = sample.maximum - top <= 4;
@@ -2630,7 +3134,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
         totalListHeightChanged={measuredOutput}
         followOutput={false}
         increaseViewportBy={{ top: 400 + transferOverscan, bottom: 400 }}
-        minOverscanItemCount={{ top: 0, bottom: pageOverscan }}
+        minOverscanItemCount={{ top: 0, bottom: pageOverscan?.count ?? 0 }}
         components={{ Header: ChatHeader, List: ChatRows, Footer: ChatFooter }}
         context={listContext}
       />

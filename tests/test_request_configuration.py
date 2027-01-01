@@ -17,6 +17,7 @@ from server.agent_manager import AgentManager
 from server.codex_login import codex_home_for
 from server.database import Database
 from server.db.base import DatabaseBusy
+from server.db.forks import RestoreTarget
 from server.deps import get_session_manager
 from server.harness import get_harness
 from server.harness.claude_code import ClaudeDriver
@@ -197,7 +198,9 @@ async def test_restore_registers_the_configuration_after_concurrent_credential_d
         # The committed restore marker survived application cleanup and this
         # session is still absent from the live map.
         assert await manager.db.begin_bound_archive_restore(
-            session.id, session.fork_metadata, "restoring", binding=session.rewind_binding, require_current_directory=lambda: None,
+            session.id, session.fork_metadata, "restoring",
+            target=RestoreTarget(session.working_dir, session.user_id, session.agent_id, session.rewind_binding),
+            require_current_directory=lambda: None,
         )
         restoring = asyncio.create_task(manager.release_application_writers([session.id], rewind_updates=set()))
     else:
@@ -718,10 +721,12 @@ async def test_backend_default_change_preserves_old_session_and_explains_its_inh
     assert failed.outcome.status == 'failed' and not effects.exists()
     assert 'codex' in failed.outcome.message
     assert ('credential_id' if setting == 'credential' else 'tool_deny') in failed.outcome.message
-    assert 'Agent settings' in failed.outcome.message
     if setting == 'credential':
+        assert 'Agent default' in failed.outcome.message
+        assert 'Choose a compatible credential' in failed.outcome.message
         repaired = await client.patch(f'/api/sessions/{session.id}', json={"expected_backend": "codex", "expected_configuration_version": session.configuration_version, 'credential_id': credential_ids[0]})
     else:
+        assert 'Agent settings' in failed.outcome.message
         repaired = await client.patch(agent_path, json={'tool_deny': ''})
     assert repaired.status_code == 200, repaired.text
     receipt = await manager.start_message(session.id, 'Continue this same conversation after correction')

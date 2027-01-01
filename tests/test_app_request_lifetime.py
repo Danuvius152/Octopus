@@ -6,6 +6,7 @@ import signal
 import socket
 import subprocess
 from contextlib import nullcontext
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import anyio
@@ -16,7 +17,7 @@ from fastapi import HTTPException
 from starlette.requests import ClientDisconnect, Request
 
 from server import app_backends
-from server.app_backend_sockets import owns_socket
+from server.app_backend_sockets import Ownership, socket_ownership
 from server.app_backends import BackendCapacityError, BackendSupervisor
 from server.routers import applications as route
 from tests.app_proxy import application, write_backend
@@ -112,6 +113,89 @@ async def test_unrelated_pid_cannot_disqualify_a_child_server(child_proxy, monke
         await supervisor.shutdown()
 
 
+async def test_closed_peer_preserves_concurrent_request(proxy, monkeypatch):
+    supervisor, directory = proxy
+    write_backend(directory, r"""
+import os, socket, time
+from pathlib import Path
+with socket.socket() as listener:
+    listener.bind(("127.0.0.1", int(os.environ["PORT"])))
+    listener.listen()
+    listener.accept()[0].close()  # readiness probe
+    with listener.accept()[0] as active:
+        data = b""
+        while not data.endswith(b"original effect"):
+            chunk = active.recv(4096)
+            if not chunk:
+                raise RuntimeError("request aborted")
+            data += chunk
+        Path("active").touch()
+        listener.accept()[0].close()
+        while not Path("release").exists():
+            time.sleep(.01)
+        active.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+    time.sleep(60)
+""")
+    connect = anyio.connect_tcp
+    sends = []
+
+    async def closed_before_verification(**kwargs):
+        stream = await connect(**kwargs)
+        with pytest.raises(anyio.EndOfStream):
+            await stream.receive()
+        stream.send = AsyncMock(wraps=stream.send)
+        sends.append(stream.send)
+        return stream
+
+    active = asyncio.create_task(post_effect())
+    try:
+        async with asyncio.timeout(5):
+            while not (directory / "active").exists():
+                await asyncio.sleep(.01)
+            leader = supervisor.get("a").process
+            monkeypatch.setattr(anyio, "connect_tcp", closed_before_verification)
+            with pytest.raises(HTTPException) as refused:
+                await post_effect()
+            assert refused.value.status_code == 503
+            (send,) = sends
+            send.assert_not_called()
+            (directory / "release").touch()
+            await active
+            assert supervisor.get("a").process is leader and leader.returncode is None
+    finally:
+        active.cancel()
+        await asyncio.gather(active, return_exceptions=True)
+        await supervisor.shutdown()
+
+
+async def test_ipv4_proxy_without_ipv6_table(proxy, monkeypatch):
+    supervisor, directory = proxy
+    original = Path.open
+    fault = FileNotFoundError
+
+    def open_table(path, *args, **kwargs):
+        if path == Path("/proc/net/tcp6"):
+            raise fault()
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_table)
+    try:
+        state = await supervisor.ensure_running("a", str(directory))
+        assert state.state == app_backends.RUNNING, state.error
+        leader = state.process
+        fault = PermissionError
+        with pytest.raises(HTTPException) as refused:
+            await post_effect()
+        assert refused.value.status_code == 503
+        assert not (directory / "received").exists()
+        fault = FileNotFoundError
+        await post_effect()
+        assert (directory / "received").read_bytes() == b"original effect"
+        assert supervisor.get("a").process is leader and leader.returncode is None
+    finally:
+        await supervisor.shutdown()
+
+
 @pytest.mark.parametrize("unreadable", ["table", "owner"])
 async def test_unverified_connection_closes_before_dispatch_and_allows_recovery(child_proxy, monkeypatch, unreadable):
     supervisor, directory = child_proxy
@@ -150,14 +234,105 @@ async def test_unverified_connection_closes_before_dispatch_and_allows_recovery(
         (raw, send), = connections
         send.assert_not_called()
         assert raw.fileno() == -1
-        await asyncio.wait_for(leader.wait(), 3)
-        assert state.state == app_backends.FAILED
+        assert leader.returncode is None
+        assert state.state == app_backends.RUNNING
         assert not (directory / "received").exists()
         await post_effect()
         assert (directory / "received").read_bytes() == b"original effect"
-        assert supervisor.get("a").process is not leader
+        assert supervisor.get("a").process is leader
     finally:
         await supervisor.shutdown()
+
+
+@pytest.mark.parametrize("fault", [FileNotFoundError, PermissionError, ProcessLookupError])
+def test_inherited_socket_requires_positive_group_evidence(monkeypatch, fault):
+    with socket.socket() as listener, socket.socket() as client:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        client.connect(listener.getsockname())
+        port = listener.getsockname()[1]
+        local = client.getsockname()[1]
+        with listener.accept()[0] as peer, peer.dup() as duplicate, subprocess.Popen(
+            ["sleep", "30"], pass_fds=(peer.fileno(), duplicate.fileno()), start_new_session=True,
+        ) as leader:
+            try:
+                getpgid, readlink = os.getpgid, os.readlink
+                with monkeypatch.context() as patch:
+                    patch.setattr(os, "getpgid", lambda pid: os.getpgrp() if pid == leader.pid else getpgid(pid))
+                    assert socket_ownership(leader.pid, port, client_port=local) is Ownership.UNKNOWN
+
+                links = {f"/proc/{leader.pid}/fd/{fd}" for fd in (peer.fileno(), duplicate.fileno())}
+                visited = set()
+                deny_all = True
+
+                def read(path, *args, **kwargs):
+                    if path in links:
+                        visited.add(path)
+                        if deny_all or len(visited) == 1:
+                            raise fault()
+                    return readlink(path, *args, **kwargs)
+
+                monkeypatch.setattr(os, "readlink", read)
+                assert socket_ownership(leader.pid, port, client_port=local) is Ownership.UNKNOWN
+                assert visited == links
+                deny_all = False
+                visited.clear()
+                assert socket_ownership(leader.pid, port, client_port=local) is Ownership.OWNED
+                assert visited == links
+            finally:
+                leader.terminate()
+
+
+def test_worker_disappearing_during_recheck_does_not_hide_another_holder(monkeypatch):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        with subprocess.Popen(["sleep", "30"], process_group=0) as leader:
+            worker = {"process_group": leader.pid, "pass_fds": (listener.fileno(),)}
+            with subprocess.Popen(["sleep", "30"], **worker) as first, subprocess.Popen(
+                ["sleep", "30"], **worker,
+            ) as second:
+                getpgid = os.getpgid
+                seen = set()
+                failed = False
+
+                def lookup(pid):
+                    nonlocal failed
+                    if pid in (first.pid, second.pid):
+                        if pid in seen and not failed:
+                            failed = True
+                            raise ProcessLookupError()
+                        seen.add(pid)
+                    return getpgid(pid)
+
+                try:
+                    monkeypatch.setattr(os, "getpgid", lookup)
+                    assert socket_ownership(leader.pid, listener.getsockname()[1]) is Ownership.OWNED
+                    assert failed and seen == {first.pid, second.pid}
+                finally:
+                    first.terminate()
+                    second.terminate()
+                    leader.terminate()
+
+
+@pytest.mark.skipif(not Path("/proc/net/tcp6").exists(), reason="Requires an IPv6 listener")
+def test_ipv6_only_listener_cannot_accept_deferred_ipv4_connection():
+    with socket.socket() as listener, socket.socket(socket.AF_INET6) as other:
+        listener.setsockopt(socket.IPPROTO_TCP, socket.TCP_DEFER_ACCEPT, 30)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        other.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        other.bind(("::", port))
+        other.listen()
+        with subprocess.Popen(["sleep", "30"], pass_fds=(other.fileno(),), start_new_session=True) as foreign:
+            other.close()
+            try:
+                with socket.create_connection(listener.getsockname()) as client:
+                    local = client.getsockname()[1]
+                    assert socket_ownership(os.getpgrp(), port, client_port=local) is Ownership.OWNED
+            finally:
+                foreign.terminate()
 
 
 def test_same_port_listener_does_not_prove_connection_ownership():
@@ -168,9 +343,9 @@ def test_same_port_listener_does_not_prove_connection_ownership():
         address = first.getsockname()
         client.connect(address)
         port, local = address[1], client.getsockname()[1]
-        assert owns_socket(os.getpgrp(), port, client_port=local) is None
+        assert socket_ownership(os.getpgrp(), port, client_port=local) is Ownership.PENDING
         with first.accept()[0]:
-            assert owns_socket(os.getpgrp(), port, client_port=local) is True
+            assert socket_ownership(os.getpgrp(), port, client_port=local) is Ownership.OWNED
             # Add a second group only after accept so the exact peer is deterministic.
             second.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
             second.setsockopt(socket.IPPROTO_TCP, socket.TCP_DEFER_ACCEPT, 30)
@@ -179,13 +354,13 @@ def test_same_port_listener_does_not_prove_connection_ownership():
             with subprocess.Popen(["sleep", "30"], pass_fds=(second.fileno(),), start_new_session=True) as other:
                 second.close()
                 try:
-                    assert owns_socket(other.pid, port) is True
-                    assert owns_socket(other.pid, port, client_port=local) is False
+                    assert socket_ownership(other.pid, port) is Ownership.OWNED
+                    assert socket_ownership(other.pid, port, client_port=local) is Ownership.UNKNOWN
                     first.setsockopt(socket.IPPROTO_TCP, socket.TCP_DEFER_ACCEPT, 30)
                     with socket.create_connection(address) as delayed:
                         pending = delayed.getsockname()[1]
-                        assert owns_socket(other.pid, port, client_port=pending) is False
-                        assert owns_socket(os.getpgrp(), port, client_port=pending) is False
+                        assert socket_ownership(other.pid, port, client_port=pending) is Ownership.UNKNOWN
+                        assert socket_ownership(os.getpgrp(), port, client_port=pending) is Ownership.UNKNOWN
                 finally:
                     other.terminate()
 

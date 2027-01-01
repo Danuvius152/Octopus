@@ -245,6 +245,7 @@ async def test_first_refusal_retains_cleanup_across_busy_proof_and_delete(
     admit, proof, delete = db.admit_client_submission, db.session_has_inputs, db.delete_session_and_unbind_applications
     refused = []
     busy = asyncio.Event()
+    input_admitted = asyncio.Event()
     attempts = []
 
     async def refuse_first(session_id, *args, **kwargs):
@@ -268,11 +269,24 @@ async def test_first_refusal_retains_cleanup_across_busy_proof_and_delete(
     monkeypatch.setattr(db, "admit_client_submission", refuse_first)
     monkeypatch.setattr(db, "session_has_inputs", busy_proof)
     monkeypatch.setattr(db, "delete_session_and_unbind_applications", busy_delete)
+    if competing_input:
+        delete_session = mgr.delete_session
+
+        async def ordered_delete(session_id, **kwargs):
+            # Hold the retry outside the Owner so Submit can run even when
+            # file preparation outlasts the cleanup backoff.
+            if refused == [session_id] and busy.is_set():
+                await asyncio.wait_for(input_admitted.wait(), 3)
+            return await delete_session(session_id, **kwargs)
+
+        monkeypatch.setattr(mgr, "delete_session", ordered_delete)
     turn = asyncio.create_task(aam.begin_turn(row, message="first"))
     try:
         await asyncio.wait_for(busy.wait(), 3)
         if competing_input:
             other = await mgr.start_message(refused[0], "Keep this human input")
+            assert other.disposition == "accepted"
+            input_admitted.set()
             await asyncio.wait_for(other.wait(), 3)
         with pytest.raises(AppAgentError) as error:
             await asyncio.wait_for(turn, 3)
@@ -284,6 +298,7 @@ async def test_first_refusal_retains_cleanup_across_busy_proof_and_delete(
         assert [run.session_id for run in runs if run.session_id in refused] == expected
         assert not aam.drain_blockers()
     finally:
+        input_admitted.set()
         await asyncio.gather(turn, return_exceptions=True)
 
 
@@ -356,7 +371,7 @@ async def test_app_rejects_multiline_wiki_command_before_registration(aam, am, d
     row = await _make_app(am, db)
     turns.prompts.clear()
     with pytest.raises(AppAgentError, match="first line") as refused:
-        await aam.ask(row, message="\n/wiki maintain Library/A.md")
+        await aam.ask(row, message="\n/wiki\nmaintain Library/A.md")
     assert refused.value.status_code == 422
     assert not turns.prompts
     await aam.ask(row, message="Question", context="/wiki\nmaintain Library/A.md")

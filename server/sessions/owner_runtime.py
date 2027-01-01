@@ -35,7 +35,7 @@ from ..conversation_handoff import (
     check_opening_handoff,
     conversation_handoff_source,
 )
-from ..credential_bindings import CredentialBindingError
+from ..credential_bindings import CredentialBindingError, CredentialReconnectRequired
 from ..db.applications import (
     ApplicationDeleting,
     BuildAdmission,
@@ -50,6 +50,7 @@ from ..db.schedules import (
     ScheduleFire,
 )
 from ..db.sessions import (
+    PendingInputHistory,
     SavedTerminal,
     TerminalConflict,
     TerminalInsertRejected,
@@ -330,6 +331,11 @@ class ReleaseApplication:
 
 
 @dataclass(frozen=True)
+class CheckRewindHistory:
+    pass
+
+
+@dataclass(frozen=True)
 class ReserveFork:
     reserve: bool
 
@@ -426,7 +432,7 @@ class ExecutionPublication:
 
 
 RuntimeCommand = (Submit | Resume | Interrupt | CancelRequest | Reset | ReadContext | UpdateConfiguration | CloseWork | RetireProcess | RetireHeldProcess
-                  | CloseExecution | ReleaseApplication | ReserveFork | OwnForkProcess | OwnHistoryProbe | ReleaseHistoryProbe
+                  | CloseExecution | ReleaseApplication | CheckRewindHistory | ReserveFork | OwnForkProcess | OwnHistoryProbe | ReleaseHistoryProbe
                   | ReleaseArchive | AutoArchive | FinishAutoArchive
                   | IdleEvent | CorrelatedControl | RecoveryDismissed | RegisterTicketBatch | FinishTicketBatch | ApplyTicketBatchInstruction
                   | CommitBatchReturn | StartTicketHandoff)
@@ -652,6 +658,8 @@ class Execution:
     committed_inline_proofs: deque[tuple[str, Literal["accepted", "rejected"]]] = field(default_factory=deque)
     input_history: asyncio.Task[tuple[str | None, bool, str | None, RewindBinding | None] | None] | None = None
     input_history_dirty: bool = False
+    installed_replay: tuple[str, str | None] | None = None
+    stop_history_checked: bool = False
     completion_reason: Literal["expired", "handoff_authorization_changed"] | None = None
     schedule_stop_reason: str | None = None
     app_write_holder: Any = None
@@ -1151,9 +1159,7 @@ class OwnerRuntime:
                     self.changed()
                     raise ForkError("A fork or archive is still using this session; retry deletion when it completes",
                                     reason="session_lifecycle_busy", status_code=409)
-                if not self.can_close_request(command.only_request_id):
-                    return False
-                if command.may_close is not None and not command.may_close():
+                if not self.can_close_request(command):
                     return False
                 if command.reservation is not None:
                     if session._archive_reservation is not None or session._admission_closed:
@@ -1209,19 +1215,25 @@ class OwnerRuntime:
                 command.observation.revoked = True
                 self._history_probe = None
             return True
+        if isinstance(command, CheckRewindHistory):
+            await self._require_fork_history()
+            return True
         if isinstance(command, ReserveFork):
             if command.reserve:
                 from ..delegations import delegation_manager
                 from ..harness import BackendForkNotSupported
                 if not get_harness(session.backend).can_fork:
                     raise BackendForkNotSupported(session.backend)
-                if (session._admission_closed or session._archive_reservation is not None
-                        or manager.sessions.get(session.id) is not session or manager.session_deleting(session.id)):
-                    raise ForkError("Parent session admission is closed", reason="fork_blocked_parent_turn_active", status_code=409)
                 if session._dispatch_paused:
                     raise ForkError("Parent session dispatch is paused; resume it before forking", reason="fork_blocked_parent_turn_active", status_code=409)
                 if self.busy or session._dispatch_paused or session._pending_queue or session._forking:
                     raise ForkError("Parent session has active work", reason="fork_blocked_parent_turn_active", status_code=409)
+                await self._require_fork_history()
+                # Deletion and delegation can gain admission during the read.
+                # Reserve without yielding after checking their current state.
+                if (session._admission_closed or session._archive_reservation is not None
+                        or manager.sessions.get(session.id) is not session or manager.session_deleting(session.id)):
+                    raise ForkError("Parent session admission is closed", reason="fork_blocked_parent_turn_active", status_code=409)
                 if delegation_manager.has_active_delegation_for_parent(session.id):
                     raise ForkError("Parent session has an active delegation", reason="fork_blocked_parent_turn_active", status_code=409)
                 session._forking = True
@@ -1300,13 +1312,15 @@ class OwnerRuntime:
             if not waiter.cancelled() and waiter.exception() is None and waiter.result():
                 lock.release()
 
-    def can_close_request(self, request_id: str | None) -> bool:
-        """The same original-input boundary survives a failed writer."""
+    def can_close_request(self, command: CloseExecution) -> bool:
+        """A superseded close is a no-op even if its permission was revoked."""
         session = self.owner.session
-        return request_id is None or all(request.request_id == request_id for request in (
+        if command.only_request_id is not None and any(request.request_id != command.only_request_id for request in (
             *session._pending_queue, *session._steer_queue,
             *((session._run.request,) if session._run.request is not None else ()),
-        ))
+        )):
+            return False
+        return command.may_close is None or command.may_close()
 
     def owns_work(self, work_id: str) -> bool:
         """Retain ownership until original resource cleanup is proven.
@@ -1702,6 +1716,8 @@ class OwnerRuntime:
                 raise CompactUnavailable("This native environment does not advertise compaction.")
             if self.current is not None and self.current.request.source == "handoff" and not confirmed_handoff_history:
                 raise CompactUnavailable("Wait for the ticket handoff's new native history before compacting.")
+            if reason := await self._reconcile_input_history():
+                raise CompactUnavailable(reason)
             if not session.claude_session_id or session.fork_needs_replay:
                 raise CompactUnavailable("No resumable native history is available to compact.")
             request.native_session_id = session.claude_session_id
@@ -3146,11 +3162,43 @@ class OwnerRuntime:
     def flush_ready(self) -> None:
         self._flush()
 
+    def _closing_history(self, execution: Execution) -> bool:
+        return self.owner.manager._admission_closed or execution.settlement.interruption_cause == "shutdown"
+
+    async def _require_fork_history(self) -> None:
+        if reason := await self._reconcile_input_history(fork=True):
+            raise ForkError(reason, reason="input_history_unconfirmed", status_code=409)
+
+    async def _reconcile_input_history(self, *, stopping: bool = False, fork: bool = False) -> str | None:
+        session = self.owner.session
+        original = session._pending_input_history
+        if original is None and not (fork and session.fork_needs_replay):
+            return None
+        manager = self.owner.manager
+        database = manager.input_database()
+        # One transient refusal must not decide a stopped timeout. Later
+        # consumers can surface contention immediately and retain the original.
+        while True:
+            try:
+                result = await database.session_input_history(
+                    session.id, original.request_id if original else None, check_replay=original is None, stopped=original)
+                break
+            except ValueError as error:
+                return str(error)
+            except (DatabaseBusy, DatabaseAdmissionExpired):
+                database.health.require_healthy()
+                if not stopping or manager._admission_closed:
+                    return "Native history is temporarily unavailable. Try again after storage is available."
+                stopping = False
+        if manager.sessions.get(session.id) is not session or session._pending_input_history is not original:
+            return "The original session changed while checking input history."
+        session.claude_session_id, session.fork_needs_replay, session.fork_metadata, session.rewind_binding = result
+        session._pending_input_history = None
+        return None
+
     def _defer_input_history(self, execution: Execution) -> None:
         self.owner.manager.input_database()
-        # Selecting an outcome does not end ownership. A retiring backend
-        # can still confirm installation before this execution completes.
-        if execution.interrupted:
+        if self._closing_history(execution):
             execution.input_history_dirty = False
             return
         # The same execution owns either one read or its wakeup. Coalesce
@@ -3164,10 +3212,18 @@ class OwnerRuntime:
             execution.input_changed.clear()
             execution.apply_inline_proofs()
             execution.input_history_dirty = True
+            if execution.installed_replay is not None:
+                native_id, metadata = execution.installed_replay
+                if session.fork_needs_replay and session.claude_session_id in (None, native_id):
+                    session.claude_session_id, session.fork_metadata = native_id, metadata
+                    session.fork_needs_replay, session.rewind_binding = False, None
             # Saved-input observers follow the committed evidence. The history
             # read refreshes the Owner's projection independently.
             self.changed()
         history = execution.input_history
+        # Join a pre-Stop projection without publishing it. The retired
+        # writer's receipt or the bounded read below owns the final binding.
+        stopping = execution.interrupted and not self._closing_history(execution)
         if history is not None:
             if not history.done():
                 return
@@ -3175,11 +3231,14 @@ class OwnerRuntime:
             try:
                 result = history.result()
             except DatabaseBusy:
-                self._defer_input_history(execution)
+                if stopping:
+                    self.owner.manager.input_database()
+                else:
+                    self._defer_input_history(execution)
                 return
-            if result is not None and not execution.input_history_dirty:
+            if result is not None and not stopping and not execution.input_history_dirty:
                 session.claude_session_id, session.fork_needs_replay, session.fork_metadata, session.rewind_binding = result
-        if execution.input_history_dirty:
+        if execution.input_history_dirty and not stopping:
             execution.input_history_dirty = False
             if database is not None:
                 request_id = execution.request.request_id
@@ -3411,6 +3470,11 @@ class OwnerRuntime:
             execution.phase = "input"
             if self.owner.stop_waiting or await self._overall_expired(execution):
                 return
+            if session._pending_input_history is not None:
+                if reason := await self._reconcile_input_history():
+                    await self._failed(execution, HarnessPreparationError(reason), "replay_installation_unknown")
+                    return
+                configured = capture_configuration(session)
             execution.operation = self.task(self._prepare_input(configured, request, execution),
                                             f"request-input-{request.request_id}")
             self._arm_deadline(execution)
@@ -3835,10 +3899,10 @@ class OwnerRuntime:
             credential = await manager._resolve_credential(configured, agent, harness)
         except CredentialBindingError as error:
             source = 'session override' if configured.credential_id else 'Agent default'
-            entry = 'Sign-in in the conversation settings'
-            if not configured.credential_id:
-                entry = f'Agent settings or {entry}'
-            raise ValueError(f'{configured.backend}: credential_id from {source}. {error} Use {entry}.') from error
+            message = f'{configured.backend}: credential_id from {source}. {error}'
+            if isinstance(error, CredentialReconnectRequired):
+                message += ' Go to Manage → Harness → Re-authorize.'
+            raise ValueError(message) from error
         diagnostic.credential = credential
         if not harness.profile.validates_model_on_connection:
             effective = effective_settings(configured, agent)
@@ -3987,6 +4051,7 @@ class OwnerRuntime:
         # Any previous retirement was joined before preparing this attempt.
         execution.retirement = None
         execution.attempt = attempt
+        execution.installed_replay = None
         execution.diagnostic.backend = backend
         backend.bind_tools(prepared.tools)
         # A session PATCH can commit during preparation or resume before there
@@ -4199,12 +4264,14 @@ class OwnerRuntime:
                 return
             if native_id is not None and backend.requires_live_history_commit:
                 opening, members = backend.installed_acp_history
-                await database.record_input_history(session.id, request_id, history_attempt_id,
+                installed = await database.record_input_history(session.id, request_id, history_attempt_id,
                     generation, backend_name, native_id, may_have_run,
                     require_live=live_history_guard(native_id), members=members, replay_opening=opening)
             else:
-                await database.record_input_history(session.id, request_id, history_attempt_id,
+                installed = await database.record_input_history(session.id, request_id, history_attempt_id,
                     generation, backend_name, native_id, may_have_run)
+            if installed is not None and execution.attempt is attempt:
+                execution.installed_replay = installed
             input_changed.set()
             wake()
 
@@ -4732,7 +4799,8 @@ class OwnerRuntime:
         elif attempt.conversation_id is not None:
             turn.continuation_id = attempt.conversation_id
         if (session.fork_needs_replay and manager.db is not None
-                and not overall_timeout_before_input and not execution.interrupted):
+                and not overall_timeout_before_input and not self._closing_history(execution)
+                and not execution.stop_history_checked):
             # A retry needs the committed installation fact too. Its generic
             # continuation cannot stand in for the original replay input.
             try:
@@ -4981,6 +5049,24 @@ class OwnerRuntime:
             execution.retirement.result()
         if self._retirement_pending(execution):
             return
+        # Retirement can deliver the last installation while advance awaits output.
+        if execution.input_changed.is_set():
+            self._refresh_input_history(execution)
+        if execution.interrupted and not execution.stop_history_checked and not self._closing_history(execution):
+            if execution.input_history is not None:
+                return
+            execution.stop_history_checked = True
+            session = self.owner.session
+            attempt = execution.attempt
+            installed = (execution.installed_replay == (session.claude_session_id, session.fork_metadata)
+                         and session.rewind_binding is None and not session.fork_needs_replay)
+            if attempt is not None and not installed and (
+                attempt.backend.input_may_have_run if session.fork_needs_replay else execution.input_history_dirty
+            ):
+                session._pending_input_history = PendingInputHistory(
+                    execution.request.request_id, self.owner.manager._dispatch_generation, attempt.backend.profile.backend,
+                    attempt.attempt_id if session.fork_needs_replay else None)
+                await self._reconcile_input_history(stopping=True)
         if (execution.interrupted and execution.request.started and execution.settlement.outcome is None
                 and execution.attempt is not None and execution.attempt.timeout is not None):
             await self._decide(execution)

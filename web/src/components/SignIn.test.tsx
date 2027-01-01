@@ -1,5 +1,6 @@
 /** Setup proof is exchanged outside account state; unknown state stays closed. */
 
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
@@ -38,6 +39,25 @@ function stubFetch({
 }
 
 describe("SignIn", () => {
+
+  it("retires superseded reads and ignores a late result after retry", async () => {
+    const late = deferred<Response>();
+    const request = vi.fn<typeof fetch>()
+      .mockReturnValueOnce(late.promise)
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(Response.json({ accounts_exist: true }));
+    vi.stubGlobal("fetch", request);
+    const view = render(<StrictMode><SignIn onSignedIn={vi.fn()} /></StrictMode>);
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    await screen.findByLabelText("Username");
+    await act(async () => late.resolve(Response.json({ accounts_exist: false })));
+    expect(screen.queryByLabelText("Setup token")).toBeNull();
+    expect(screen.getByLabelText("Username")).toBeEnabled();
+    const signals = request.mock.calls.map(([, init]) => init?.signal);
+    expect(signals.map(signal => signal?.aborted)).toEqual([true, true, false]);
+    view.unmount();
+    expect(signals[2]?.aborted).toBe(true);
+  });
   beforeEach(() => {
     useSessionStore.getState().setToken("");
     stubFetch({ accountsExist: false });
@@ -224,6 +244,15 @@ describe("SignIn", () => {
     expect(screen.queryByLabelText("Setup token")).toBeNull();
     expect(screen.queryByLabelText("Username")).toBeNull();
     expect(screen.getByRole("status")).toBeTruthy();
+  });
+
+  it("allows retry after an unexpected abort while still mounted", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new DOMException("Interrupted", "AbortError")));
+    render(<SignIn onSignedIn={vi.fn()} />);
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    stubFetch({ accountsExist: true });
+    fireEvent.click(retry);
+    expect(await screen.findByLabelText("Username")).toBeEnabled();
   });
 
   it("requires an explicit retry when the server can't be reached", async () => {

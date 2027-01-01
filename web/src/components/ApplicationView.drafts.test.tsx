@@ -61,6 +61,7 @@ it.each(["current", "reconnected"])("bounds headers and body together and checks
   await act(() => vi.advanceTimersByTimeAsync(1_000));
   expect(screen.getByText(/Outcome unknown.*original build session/)).toBeVisible();
   expect(box().value).toBe("request");
+  expect(sessionStorage.getItem('octopus.text-draft.v1:["draft-account","application","a"]')).toBeNull();
   expect(screen.getByLabelText("Send the change request")).not.toBeDisabled();
   expect(reads()).toBeGreaterThan(beforeTimeout);
   fireEvent.keyDown(document, { key: "Escape" });
@@ -111,7 +112,51 @@ it("keeps an explicitly refused change with the server reason", async () => {
   open(); edit("change"); send();
   expect(await screen.findByText("Original agent archived")).toBeVisible();
   expect(box().value).toBe("change");
+  expect(sessionStorage.getItem('octopus.text-draft.v1:["draft-account","application","a"]')).toBe("change");
   expect(screen.queryByText(/Outcome unknown/)).toBeNull();
+});
+
+it("does not restore a missing App's submitted text before its deletion event arrives", async () => {
+  const refresh = deferred<Response>();
+  transport.mockImplementation((url: unknown) => String(url).endsWith("/a/build")
+    ? Promise.resolve(json({ detail: "Application not found" }, 404)) : refresh.promise);
+  render(<ApplicationView onToggleSidebar={() => {}} />);
+  open(); edit("old request"); send();
+  expect(await screen.findByText("Application not found")).toBeVisible();
+  const key = 'octopus.text-draft.v1:["draft-account","application","a"]';
+  expect(sessionStorage.getItem(key)).toBeNull();
+  await act(async () => refresh.resolve(json([app("b")])));
+  await waitFor(() => expect(useSessionStore.getState().applications.map(row => row.id)).toEqual(["b"]));
+  expect(sessionStorage.getItem(key)).toBeNull();
+  expect(transport.mock.calls.filter(([url]) => String(url).endsWith("/a/build"))).toHaveLength(1);
+});
+
+it.each([408, 503])("keeps the submitted text only in memory after HTTP %s", async status => {
+  transport.mockImplementation(async (url: unknown) => String(url).endsWith("/a/build")
+    ? json({ detail: "Unavailable" }, status) : json(rows));
+  render(<ApplicationView onToggleSidebar={() => {}} />);
+  open(); edit("check first"); send();
+  expect(await screen.findByText(/Outcome unknown.*original build session/)).toBeVisible();
+  expect(box().value).toBe("check first");
+  expect(sessionStorage.getItem('octopus.text-draft.v1:["draft-account","application","a"]')).toBeNull();
+  expect(transport.mock.calls.filter(([url]) => String(url).endsWith("/a/build"))).toHaveLength(1);
+});
+
+it.each([true, false])("restores a refusal after closing the panel (writable: %s)", async writable => {
+  const build = deferred<Response>();
+  transport.mockImplementation((url: unknown) => String(url).endsWith("/a/build") ? build.promise : Promise.resolve(json(rows)));
+  render(<ApplicationView onToggleSidebar={() => {}} />);
+  open(); edit("  change  "); send();
+  fireEvent.keyDown(document, { key: "Escape" });
+  const key = 'octopus.text-draft.v1:["draft-account","application","a"]';
+  expect(sessionStorage.getItem(key)).toBeNull();
+  if (!writable) vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new DOMException("denied"); });
+  await act(async () => build.resolve(json({ detail: "Busy" }, 409)));
+  expect(sessionStorage.getItem(key)).toBe(writable ? "  change  " : null);
+  if (!writable) expect(screen.getByText(/Text draft could not be saved/)).toBeVisible();
+  open();
+  expect(box().value).toBe("  change  ");
+  expect(screen.getByText("Busy")).toBeVisible();
 });
 
 it("keeps B's draft and dialog when A's build is acknowledged, and still adopts A's result", async () => {
@@ -178,7 +223,7 @@ it.each(["valid", "wrong App"])("keeps restored text across identity refresh and
   expect(sessionStorage.getItem(key)).toBe(box().value);
 });
 
-it("clears a confirmed deletion despite a competing list change and retires the old submission record", async () => {
+it.each([409, 503])("retires the deleted record before a late HTTP %s build response", async status => {
   const build = deferred<Response>(), deletion = deferred<Response>(), list = deferred<Response>();
   transport.mockImplementation((url: unknown, init?: RequestInit) => {
     if (init?.method === "DELETE") return deletion.promise;
@@ -193,8 +238,9 @@ it("clears a confirmed deletion despite a competing list change and retires the 
   expect(sessionStorage.getItem('octopus.text-draft.v1:["draft-account","application","a"]')).toBeNull();
   view.unmount();
   render(<ApplicationView onToggleSidebar={() => {}} />); open(); edit("fresh record");
-  await act(async () => build.resolve(json({ detail: "old build failed" }, 503)));
+  await act(async () => build.resolve(json({ detail: "old build failed" }, status)));
   expect(box().value).toBe("fresh record");
+  expect(sessionStorage.getItem('octopus.text-draft.v1:["draft-account","application","a"]')).toBe("fresh record");
   expect(screen.queryByText(/old build failed/)).toBeNull();
   expect(screen.getByLabelText("Send the change request")).not.toBeDisabled();
 });
@@ -228,6 +274,7 @@ it("retains a failed A request and error only on A, including after unmount", as
   expect(screen.queryByText(/Outcome unknown/)).toBeNull();
   select("a"); open();
   expect(box().value).toBe("unconfirmed A");
+  expect(sessionStorage.getItem('octopus.text-draft.v1:["draft-account","application","a"]')).toBeNull();
   expect(screen.getByText(/Outcome unknown/)).toBeVisible();
   expect(screen.getByLabelText("Send the change request")).not.toBeDisabled();
 });
@@ -297,7 +344,7 @@ it("clears event-confirmed deletion of an unopened App without treating archive 
   expect(sessionStorage.getItem(key)).toBeNull();
 });
 
-it("does not let an old account's acknowledgment clear a new account's draft after ABA", async () => {
+it.each([200, 409])("ignores the prior login’s HTTP %s build response after account ABA", async status => {
   const build = deferred<Response>();
   transport.mockImplementation((url: unknown) => String(url).endsWith("/a/build") ? build.promise : Promise.resolve(json(rows)));
   render(<ApplicationView onToggleSidebar={() => {}} />); open(); edit("old account"); send();
@@ -309,7 +356,8 @@ it("does not let an old account's acknowledgment clear a new account's draft aft
     useSessionStore.setState({ applications: rows, activeApplicationId: "a" });
   });
   open(); edit("new login draft");
-  await act(async () => build.resolve(json(app("a", { status: "building" }))));
+  await act(async () => build.resolve(status === 409 ? json({ detail: "Refused" }, status) : json(app("a", { status: "building" }))));
+  expect(sessionStorage.getItem('octopus.text-draft.v1:["draft-account","application","a"]')).toBe("new login draft");
   expect(box().value).toBe("new login draft");
   expect(screen.queryByText(/earlier connection/)).toBeNull();
   expect(screen.getByLabelText("Send the change request")).not.toBeDisabled();

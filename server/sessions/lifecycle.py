@@ -12,6 +12,7 @@ import asyncio
 import json
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from concurrent.futures import Future
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -33,7 +34,7 @@ from ..conversation_handoff import (
 from ..credential_bindings import validate_credential_binding
 from ..db.applications import ApplicationDeleting, application_deletion_blocks_session
 from ..db.base import ConfigurationGuard, DatabaseBusy
-from ..db.forks import RewindBinding
+from ..db.forks import RestoreTarget
 from ..db.schedules import ScheduleFire, ScheduleFireDeletionPending
 from ..db.sessions import prepare_imported_message_rows, transcript_result_content
 from ..db.users import owner_is_available as owner_is_available_in_transaction
@@ -218,11 +219,9 @@ class LifecycleMixin(SessionManagerBase):
                     or command.reason in {"deleted", "application_deleted"} and session._archive_reservation is not None):
                 raise ForkError("A fork or archive is still using this session; retry deletion when it completes",
                                 reason="session_lifecycle_busy", status_code=409)
-            if command.only_request_id is not None:
+            if command.only_request_id is not None or command.may_close is not None:
                 await self._join_session_owner_commands(session)
-                if command.may_close is not None and not command.may_close():
-                    return False
-                if not owner.runtime.can_close_request(command.only_request_id):
+                if not owner.runtime.can_close_request(command):
                     return False
             if command.reservation is not None:
                 if (session._archive_reservation not in {None, command.reservation}
@@ -302,13 +301,18 @@ class LifecycleMixin(SessionManagerBase):
                     has_inputs = await db.session_has_inputs(session_id)
                     if marker is None and not binding_released:
                         return None
-                    settled = await self._settle_rewind_restore(db, original, marker) if marker is not None else None
+                    target = RestoreTarget.from_row(rows[0])
+                    settled = await self._settle_rewind_restore(db, session_id, target, marker) if marker is not None else None
 
                     async def register(
                         expected_agent: str | None = agent_id, sequence_state: tuple[int, int, int] = message_state,
+                        expected: RestoreTarget | None = target if settled is not None else None,
+                        confirmed: str | None = settled,
                     ) -> Session | None:
                         async with db.configuration_lock:
-                            current = await db.load_session_for_restore(session_id)
+                            current = await db.load_session_for_restore(
+                                session_id, None, expected, confirmed,
+                            )
                             if (current is None or current["archived"] or current["fork_status"] != "ready"
                                     or current["agent_id"] != expected_agent):
                                 return None
@@ -320,7 +324,7 @@ class LifecycleMixin(SessionManagerBase):
                             self.reopen_application_session_work(session_id)
                             return session
 
-                    session = await self._register_settled_rewind(db, session_id, settled, original.rewind_binding, register)
+                    session = await self._register_settled_rewind(db, session_id, settled, target, register)
                     if session is None:
                         return None
                     await self._publish_lifecycle({
@@ -335,14 +339,14 @@ class LifecycleMixin(SessionManagerBase):
                 return None
 
     async def _register_settled_rewind[T](
-        self, db: Database, session_id: str, metadata: str | None, binding: RewindBinding | None,
+        self, db: Database, session_id: str, metadata: str | None, target: RestoreTarget,
         register: Callable[[], Awaitable[T]],
     ) -> T:
         try:
             return await self._retry_rewind_restore(register)
         except (WorktreeChanged, ApplicationDeleting):
             if metadata is None or await self._retry_rewind_restore(
-                lambda: db.rearchive_confirmed_bound_restore(session_id, metadata, binding),
+                lambda: db.rearchive_confirmed_bound_restore(session_id, metadata, target),
             ):
                 raise
         # Application cleanup can detach the worktree after this restore's
@@ -418,6 +422,26 @@ class LifecycleMixin(SessionManagerBase):
         """Let queued resource creation observe the original deletion decision."""
         while (preflight := self._session_deletion_preflights.get(session_id)) is not None:
             await preflight.wait()
+
+    @asynccontextmanager
+    async def agent_binding_admission(self, agent_id: str, user_id: str | None) -> AsyncIterator[Future[None]]:
+        """Retirement cancels queued writes and joins only publications that won the race."""
+        binding: Future[None] = Future()
+        async with self._agent_lifecycle_lock:
+            change = self._agent_lifecycle_tasks.get(agent_id)
+            if agent_id in self._closed_agents or (change and change[0] == "delete"):
+                raise SessionAdmissionClosed("Agent admission is closed")
+            agent = await self.input_database().get_agent_identity(agent_id, user_id)
+            if agent is None or agent["user_id"] != user_id or agent["archived"]:
+                raise SessionAdmissionClosed("Agent not found or archived")
+            bindings = self._agent_bindings.setdefault(agent_id, set())
+            bindings.add(binding)
+        try:
+            yield binding
+        finally:
+            bindings.discard(binding)
+            if not bindings and self._agent_bindings.get(agent_id) is bindings:
+                del self._agent_bindings[agent_id]
 
     async def require_active_agent(self, agent_id: str | None) -> None:
         if agent_id in self._closed_agents:
@@ -609,11 +633,15 @@ class LifecycleMixin(SessionManagerBase):
                     already_closed = agent_id in self._closed_agents or agent["archived"]
                     if action == "archive" or (action == "restore" and agent["archived"]):
                         self._closed_agents.add(agent_id)
+                    pending = tuple(self._agent_operations.get(agent_id, ())) if action != "restore" else ()
                     if action in ("archive", "delete"):
                         admission = self._agent_admissions.pop(agent_id, None)
                         if admission is not None:
                             admission.set()
-                    pending = tuple(self._agent_operations.get(agent_id, ())) if action != "restore" else ()
+                        pending += tuple(
+                            asyncio.wrap_future(binding) for binding in self._agent_bindings.get(agent_id, ())
+                            if not binding.cancel()
+                        )
                     task = asyncio.create_task(finish(pending), name=f"{action}-agent-{agent_id}")
                     self._agent_lifecycle_tasks[agent_id] = (action, task, agent["user_id"])
                     self._own_task(task)
@@ -1154,14 +1182,17 @@ class LifecycleMixin(SessionManagerBase):
             await self._settle_session_schedule_fires(session.id, session, user_id=session.user_id)
             updated_app = None
             if self.db:
+                write_check = await authorize() if authorize is not None else None
                 if owner.failed and session.origin == "application" and session.app_id and owner.ended_input_ids:
                     if self._application_manager is not None and session.user_id is not None:
                         updated_app = await self._application_manager.archive_retired_builder(
                             session.id, session.app_id, session.user_id, owner.ended_input_ids, self._dispatch_generation,
+                            archive_check=write_check,
                         )
                     else:
                         await self.db.archive_retired_builder(
                             session.id, session.app_id, owner.ended_input_ids, self._dispatch_generation,
+                            archive_check=write_check,
                         )
                 elif archive is not None:
                     try:
@@ -1172,10 +1203,9 @@ class LifecycleMixin(SessionManagerBase):
                         if not archive.write_started:
                             archive.refusal = error
                         raise
-                elif authorize is not None:
-                    check = await authorize()
-                    await self.db.update_session_field(session.id, archived=True, before_update=check,
-                                                       verify_configuration=ConfigurationGuard(check))
+                elif write_check is not None:
+                    await self.db.update_session_field(session.id, archived=True, before_update=write_check,
+                                                       verify_configuration=ConfigurationGuard(write_check))
                 else:
                     await self.db.update_session_field(session.id, archived=True)
             if decision is not None:
@@ -1654,10 +1684,12 @@ class LifecycleMixin(SessionManagerBase):
 
         async def install() -> Session:
             expected_archived = match["archived"] if marker is None else False
+            target = None
+            settled = None
 
             async def register() -> Session:
                 async with db.configuration_lock:
-                    current = await db.load_session_for_restore(session_id, user_id)
+                    current = await db.load_session_for_restore(session_id, user_id, target, settled)
                     if current is None or current["archived"] != expected_archived:
                         raise SessionAdmissionClosed("The original archive restore was superseded")
                     session = _session_from_row(current)
@@ -1678,15 +1710,14 @@ class LifecycleMixin(SessionManagerBase):
                 if marker is None:
                     session = await register()
                 else:
-                    original = _session_from_row(match)
-                    assert original.rewind_binding is not None
-                    if not await db.begin_bound_archive_restore(
-                        session_id, original_metadata, marker, binding=original.rewind_binding, was_archived=match["archived"],
+                    target = await db.begin_bound_archive_restore(
+                        session_id, original_metadata, marker, target=RestoreTarget.from_row(match), was_archived=match["archived"],
                         require_current_directory=require_directory,
-                    ):
+                    )
+                    if target is None:
                         raise SessionAdmissionClosed("The original archive restore was superseded")
-                    settled = await self._settle_rewind_restore(db, original, marker)
-                    session = await self._register_settled_rewind(db, session_id, settled, original.rewind_binding, register)
+                    settled = await self._settle_rewind_restore(db, session_id, target, marker)
+                    session = await self._register_settled_rewind(db, session_id, settled, target, register)
             except (WorktreeChanged, ApplicationDeleting) as error:
                 raise SessionAdmissionClosed(str(error)) from error
             from .owner_runtime import ReadContext

@@ -12,6 +12,7 @@ from server.harness import codex_rpc, get_harness
 from server.oauth_providers import get_provider
 from server.sessions import ForkError
 from server.sessions.client_submissions import submit_client_message
+from server.sessions.fork_directory import fork_copy_root
 from server.submission_models import CodexNativeInputEvidence
 from server.users import UserManager
 from server.workspace import paths_for
@@ -20,6 +21,24 @@ from tests.claude_runtime import inputs
 from tests.native_app_server import codex_catalog_peer as codex_catalog_peer
 from tests.native_app_server import native_runtime as native_runtime
 from tests.session_runtime import wait_dispatch_idle
+
+
+async def test_full_copy_without_native_thread_reserves_new_input(native_runtime, monkeypatch, tmp_path):
+    manager, db, parent, _, _, _ = native_runtime
+    work = tmp_path / "work"
+    work.mkdir()
+    parent = await manager.create_session(parent.agent_id, "Imported", str(work), backend="codex")
+    await db.append_message(parent.id, 0, "user", "text", "Imported context")
+    parent.restore_message_state(1, 1, 0)
+    before = await db.load_sessions(include_archived=True)
+    root = fork_copy_root(parent.user_id)
+    before_paths = set(root.glob("*"))
+    monkeypatch.setattr(codex_rpc, "FRAME_LIMIT_BYTES", 4096)
+    with pytest.raises(ForkError) as refused:
+        await manager.duplicate_session(parent.id)
+    assert refused.value.reason == "replay_capacity_exceeded"
+    assert set(root.glob("*")) == before_paths
+    assert await db.load_sessions(include_archived=True) == before
 
 
 async def test_700_chinese_messages_refuse_before_child_revert_archive_and_spawn(native_runtime, tmp_path):

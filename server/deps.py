@@ -36,7 +36,7 @@ from .mcp_identity import verify as verify_mcp_scope
 from .question_resolution import AnswerSource
 from .sessions import SessionManager
 from .sessions import session_manager as _singleton
-from .users import UserManager, token_digest
+from .users import TokenActivity, UserManager, records_activity, token_digest
 from .workspace import decode_extra_roots
 
 
@@ -169,7 +169,7 @@ async def _resolve_account_token(
     manager: UserManager,
     token: str,
     *,
-    touch: bool = True,
+    touch: TokenActivity = True,
 ) -> dict[str, Any] | None:
     if not token:
         return None
@@ -184,11 +184,11 @@ async def _resolve_account_token(
         cached = cache.get(key)
         if cached is not None and cached[2] is manager:
             user, touched, _ = cached
-            if not touch or touched:
+            if touched or not records_activity(touch, user):
                 return user
     user = await manager.resolve_token(token, touch=touch)
     if cache is not None and key is not None:
-        cache[key] = (user, touch, manager)
+        cache[key] = (user, records_activity(touch, user), manager)
     return user
 
 
@@ -212,14 +212,27 @@ async def authenticated_account(
     expired, belonging to a disabled account — because a reply that
     distinguished them would tell an attacker which.
     """
-    presented = _presented(request, creds, token)
-    user = await _resolve_account_token(request, manager, presented)
+    return await _authenticate_account(request, manager, _presented(request, creds, token))
+
+
+async def _authenticate_account(
+    request: Request, manager: UserManager, presented: str, *, touch: TokenActivity = True,
+) -> AccountAuthentication:
+    user = await _resolve_account_token(request, manager, presented, touch=touch)
     if user is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token")
     return AccountAuthentication(user, token_digest(presented))
 
 
 AuthenticatedAccount = Annotated[AccountAuthentication, Depends(authenticated_account)]
+
+
+async def header_account(request: Request, manager: UserMgr, creds: _BearerCreds) -> AccountAuthentication:
+    """Bind a write to the account credential explicitly sent in Authorization."""
+    return await _authenticate_account(request, manager, _explicit_bearer_token(request, creds) or "")
+
+
+HeaderAccount = Annotated[AccountAuthentication, Depends(header_account)]
 
 
 async def current_user(authentication: AuthenticatedAccount) -> dict[str, Any]:
@@ -395,6 +408,22 @@ async def require_admin(user: CurrentUser) -> dict[str, Any]:
 
 
 AdminUser = Annotated[dict, Depends(require_admin)]
+
+
+async def admin_write_account(request: Request, manager: UserMgr, creds: _BearerCreds) -> AccountAuthentication:
+    """Resolve the header without recording member activity. The caller must enforce the role."""
+    return await _authenticate_account(request, manager, _explicit_bearer_token(request, creds) or "", touch="admin")
+
+
+AdminWriteAccount = Annotated[AccountAuthentication, Depends(admin_write_account)]
+
+
+async def header_admin(authentication: AdminWriteAccount) -> AccountAuthentication:
+    await require_admin(authentication.user)
+    return authentication
+
+
+HeaderAdmin = Annotated[AccountAuthentication, Depends(header_admin)]
 
 
 async def read_only_account(request: Request, manager: UserMgr, creds: _BearerCreds) -> AccountAuthentication:

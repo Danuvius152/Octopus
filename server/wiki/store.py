@@ -709,18 +709,12 @@ class WikiStore:
 
     @contextlib.contextmanager
     def connect(self):
-        with self.operation():
-            try:
-                with storage.connect(self.db_path, self.health, create=self._create_database) as db:
-                    if self._schema_ready:
-                        from . import recovery_state
+        with self.operation(), storage.wiki_connection(self.db_path, self.health, create=self._create_database) as db:
+            if self._schema_ready:
+                from . import recovery_state
 
-                        recovery_state.access(db, self.root, self.vault_id, self._recovery, health=self.health)
-                    yield db
-            except sqlite3.OperationalError as error:
-                if storage.is_busy_error(error) and self.health.cause is None:
-                    raise WikiDatabaseBusy(f"Wiki database is busy; retry: {error}", 503) from error
-                raise
+                recovery_state.access(db, self.root, self.vault_id, self._recovery, health=self.health)
+            yield db
 
     def path(self, relative: str) -> Path:
         return vault_path(self.root, relative)

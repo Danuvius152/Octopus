@@ -25,7 +25,7 @@ from server.conversation_handoff import handoff_snapshot
 from server.crypto import master_key
 from server.database import Database
 from server.db.base import DatabaseBusy
-from server.db.forks import RevertState, RewindBinding
+from server.db.forks import RestoreTarget, RevertState, RewindBinding
 from server.db.portability import snapshot_account, verify_account_archive_rows
 from server.db.sessions import MessageExportError
 from server.db.transaction import Transaction
@@ -39,6 +39,7 @@ from server.sessions.configuration import SessionConfigurationError
 from server.sessions.owner_runtime import ReserveFork
 from server.sessions.publication import WorkPublication
 from server.sessions.runtime_types import SessionAdmissionClosed
+from server.storage_verification import verify_main_layout_and_facts
 from tests.accounts import create_account
 from tests.fake_run import FakeRunBase, model_run_factory
 from tests.installation_settings import installation_settings
@@ -1206,6 +1207,140 @@ async def test_prepared_rewind_binding_survives_an_attachment_wait_and_blocks_a_
     assert manager.get_session(child.id) is child
 
 
+@pytest.mark.parametrize("metadata", [None, '{"prefilled_prompt":"continue"}'])
+@pytest.mark.parametrize("boundary", ["normal", "restart", "before-settle", "after-settle", "superseded"])
+async def test_unarchive_bound_rewind_with_optional_metadata(manager, tmp_path, monkeypatch, metadata, boundary):
+    parent, repo = await _rewind_repository(manager, tmp_path, "a.py")
+    child = await manager.fork_session(parent.id, 0)
+    await manager.archive_session(child.id, replace=False)
+    db = manager.db
+    async with db.transaction() as tx:
+        await tx.execute("UPDATE sessions SET fork_metadata=? WHERE id=?", (metadata, child.id))
+
+    async def verify_storage():
+        with closing(sqlite3.connect(":memory:", check_same_thread=False)) as snapshot:
+            await db.conn.backup(snapshot)
+            verify_main_layout_and_facts(snapshot)
+
+    await verify_storage()
+    begin = db.begin_bound_archive_restore
+    settle = db.settle_bound_archive_restore
+    expected = json.loads(metadata or "{}")
+
+    def replace_directory():
+        repo.rename(tmp_path / "original")
+        repo.mkdir()
+
+    async def after_begin(session_id, original, marker, **kwargs):
+        started = await begin(session_id, original, marker, **kwargs)
+        assert started
+        [pending] = await db.load_sessions(session_id=child.id)
+        assert json.loads(pending["fork_metadata"]) == {**expected, "rewind_restore_pending": marker}
+        if boundary == "restart":
+            raise RuntimeError("interrupted restore")
+        if boundary == "before-settle":
+            replace_directory()
+        if boundary == "superseded":
+            async with db.transaction() as tx:
+                await tx.execute("UPDATE sessions SET fork_metadata=? WHERE id=?", ('{"new":true}', child.id))
+        return started
+
+    async def after_settle(*args, **kwargs):
+        result = await settle(*args, **kwargs)
+        if boundary == "after-settle" and result is not None:
+            replace_directory()
+        return result
+
+    with monkeypatch.context() as fault:
+        fault.setattr(db, "begin_bound_archive_restore", after_begin)
+        fault.setattr(db, "settle_bound_archive_restore", after_settle)
+        if boundary == "restart":
+            with pytest.raises(RuntimeError, match="interrupted restore"):
+                await manager.unarchive_session(child.id, child.user_id)
+            assert manager.get_session(child.id) is None
+            manager = SessionManager()
+            await manager.initialize(db)
+            restored = manager.get_session(child.id)
+        elif boundary == "normal":
+            restored = await manager.unarchive_session(child.id, child.user_id)
+        else:
+            superseded = boundary == "superseded"
+            with pytest.raises(SessionAdmissionClosed, match="superseded" if superseded else "reserved Git worktree"):
+                await manager.unarchive_session(child.id, child.user_id)
+            [saved] = await db.load_sessions(session_id=child.id, include_archived=True)
+            assert manager.get_session(child.id) is None
+            assert saved["archived"] is (not superseded)
+            assert saved["rewind_binding"] == child.rewind_binding
+            assert json.loads(saved["fork_metadata"]) == ({"new": True} if superseded else expected)
+            return
+
+    await verify_storage()
+    [saved] = await db.load_sessions(session_id=child.id, include_archived=True)
+    assert manager.get_session(child.id) is restored
+    assert not saved["archived"] and restored.working_dir == str(repo)
+    assert saved["rewind_binding"] == restored.rewind_binding == child.rewind_binding
+    assert child.rewind_binding is not None
+    assert saved["fork_metadata"] == restored.fork_metadata == (metadata or "{}")
+
+
+@pytest.mark.parametrize("phase", ["marked", "settled", "compensating"])
+@pytest.mark.parametrize("change", ["release", "rebind"])
+async def test_unarchive_does_not_publish_or_modify_a_replacement(manager, tmp_path, monkeypatch, phase, change):
+    parent, repo = await _rewind_repository(manager, tmp_path, "a.py")
+    child = await manager.fork_session(parent.id, 0)
+    await manager.archive_session(child.id, replace=False)
+    db = manager.db
+    settle = db.settle_bound_archive_restore
+    events = []
+
+    async def observe(event):
+        events.append(event)
+
+    async def replace():
+        identity = (None, None)
+        if change == "rebind":
+            repo.rename(tmp_path / "original")
+            repo.mkdir()
+            _git(repo, "init", "-q")
+            identity = fork_git.worktree_for(str(repo)).identity
+        async with db.transaction() as tx:
+            await tx.execute("UPDATE sessions SET rewind_device=?,rewind_inode=? WHERE id=?", (*identity, child.id))
+        [row] = await db.load_sessions(session_id=child.id)
+        return row
+
+    replacement = None
+
+    async def replace_during_restore(*args, **kwargs):
+        nonlocal replacement
+        if phase == "marked" and replacement is None:
+            replacement = await replace()
+        result = await settle(*args, **kwargs)
+        if phase == "settled" and replacement is None:
+            replacement = await replace()
+        if phase == "compensating":
+            repo.rename(tmp_path / "displaced")
+            repo.mkdir()
+        return result
+
+    compensate = db.rearchive_confirmed_bound_restore
+
+    async def replace_before_compensation(*args):
+        nonlocal replacement
+        assert phase == "compensating"
+        replacement = await replace()
+        return await compensate(*args)
+
+    manager.on_broadcast("replacement", observe, user_id=child.user_id)
+    monkeypatch.setattr(db, "settle_bound_archive_restore", replace_during_restore)
+    monkeypatch.setattr(db, "rearchive_confirmed_bound_restore", replace_before_compensation)
+    with pytest.raises(SessionAdmissionClosed):
+        await manager.unarchive_session(child.id, child.user_id)
+    [saved] = await db.load_sessions(session_id=child.id, include_archived=True)
+    assert saved == replacement
+    assert manager.get_session(child.id) is None
+    assert not any(event["type"] == "session_unarchived" for event in events)
+
+
 async def test_unarchive_retries_busy_compensation_after_a_post_commit_directory_change(manager, tmp_path, monkeypatch):
     parent, repo = await _rewind_repository(manager, tmp_path, "a.py")
     child = await manager.fork_session(parent.id, 0)
@@ -1770,11 +1905,11 @@ async def test_replay_decision_retries_busy_history_without_resending(manager, m
     busy = asyncio.Event()
     read = manager.db.session_input_history
 
-    async def busy_at_decision(sid, request_id, *, check_replay=True):
+    async def busy_at_decision(sid, request_id, *, check_replay=True, **kwargs):
         if not check_replay and asyncio.current_task() is manager._session_owners[id(fork)].task and not busy.is_set():
             busy.set()
             raise DatabaseBusy("replay decision read")
-        return await read(sid, request_id, check_replay=check_replay)
+        return await read(sid, request_id, check_replay=check_replay, **kwargs)
 
     def run(*args, **kwargs):
         runs.append(_FakeRun())
@@ -1794,6 +1929,16 @@ async def test_replay_decision_retries_busy_history_without_resending(manager, m
     assert await manager.db.get_committed_terminal(fork.id, receipt.request_id) == completion.outcome.model_dump()
     assert (await manager.db.read_session_result(fork.id, receipt.request_id)).missing == "input_unconfirmed"
     assert fork.fork_needs_replay
+    if stop:
+        await manager.resume_dispatch(fork.id)
+        with pytest.raises(ForkError, match="installation is unknown"):
+            await manager.fork_preview(fork.id, 0)
+        from server.sessions.runtime_types import PreviousWriterUnconfirmed
+
+        with pytest.raises(PreviousWriterUnconfirmed):
+            await manager.start_message(fork.id, "Do not resend")
+        assert len(runs) == 1
+        assert (await manager.db.read_session_result(fork.id, receipt.request_id)).missing == "input_unconfirmed"
 
 
 @pytest.mark.asyncio
@@ -1900,8 +2045,9 @@ async def test_rewind_directory_replaced_during_cursor_cleanup_rolls_back(manage
     def guard():
         tree.require_current(str(repo))
 
+    target = RestoreTarget(str(repo), parent.user_id, parent.agent_id, RewindBinding(tree.identity, None))
     if step == "settle":
-        assert await db.begin_bound_archive_restore("bound", metadata, "marker", binding=RewindBinding(tree.identity, None),
+        assert await db.begin_bound_archive_restore("bound", metadata, "marker", target=target,
                                                  require_current_directory=guard)
     if step == "admission":
         pending = await db.finish_fork_revert(original, result, require_current_directory=guard)
@@ -1916,10 +2062,10 @@ async def test_rewind_directory_replaced_during_cursor_cleanup_rolls_back(manage
     with monkeypatch.context() as patch, pytest.raises(fork_git.WorktreeChanged):
         patch.setattr(Transaction, "finish", swap)
         if step == "begin":
-            await db.begin_bound_archive_restore("bound", metadata, "marker", binding=RewindBinding(tree.identity, None),
+            await db.begin_bound_archive_restore("bound", metadata, "marker", target=target,
                                                  require_current_directory=guard)
         elif step == "settle":
-            await db.settle_bound_archive_restore("bound", "marker", archived=False, require_current_directory=guard)
+            await db.settle_bound_archive_restore("bound", "marker", archived=False, target=target, require_current_directory=guard)
         elif step == "revert":
             await db.finish_fork_revert(original, result, require_current_directory=guard)
         elif step == "admission":

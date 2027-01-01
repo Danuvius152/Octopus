@@ -314,6 +314,15 @@ def check_item(db, selection_id, ordinal, review, registration, user_id, actor):
     return selected
 
 
+def accepted_all(db, selection_id, ordinals, actor):
+    require(db)
+    return all(db.execute(
+        "SELECT 1 FROM job_selection_evidence e JOIN maintenance_selections s ON s.id=e.selection_id "
+        "WHERE e.selection_id=? AND e.selection_ordinal=? AND s.actor=?",
+        (selection_id, ordinal, actor),
+    ).fetchone() for ordinal in ordinals)
+
+
 def accept(db, job_id, selection_id, ordinal, review):
     if not db.in_transaction:
         raise ValueError("Selection provenance must commit with job admission")

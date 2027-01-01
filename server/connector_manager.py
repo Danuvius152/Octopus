@@ -35,6 +35,7 @@ from .connectors.grants import (
     GrantDisposition,
     grant_stamp,
 )
+from .connectors.oauth import ConnectorLoginManager
 from .connectors.registry import all_connectors, get_connector
 from .crypto import decrypt_async, encrypt, master_key
 from .database import Database
@@ -192,28 +193,32 @@ class ConnectorManager:
         self._definitions: dict[str, object] = {}
         self._binding_lock = asyncio.Lock()
         self._binding_operations: dict[uuid.UUID, _BindingOperation] = {}
+        self.logins = ConnectorLoginManager()
         self._closing = False
         db.add_close_hook(self.shutdown)
 
     def drain_blockers(self) -> tuple[str, ...]:
-        return tuple(f"connector token operation {iid}" for iid in self._token_tasks)
+        tokens = tuple(f"connector token operation {iid}" for iid in self._token_tasks)
+        callbacks = self.logins.active_callbacks()
+        return tokens + ((f"{len(callbacks)} OAuth callbacks",) if callbacks else ())
 
     def begin_shutdown(self) -> None:
         self._closing = True
+        self.logins.begin_shutdown()
 
     async def shutdown(self) -> None:
-        """Join owned rotations before DB close, without cancelling their save."""
+        """Join callbacks and rotations before DB close, without cancelling their save."""
         self.begin_shutdown()
-        tasks = tuple(operation.task for operation in self._token_tasks.values())
+        tasks = tuple(operation.task for operation in self._token_tasks.values()) + self.logins.active_callbacks()
         if not tasks:
             return
         done, pending = await asyncio.wait(tasks, timeout=_REFRESH_SHUTDOWN_SECONDS)
         if pending:
-            raise TimeoutError(f"{len(pending)} connector token operations have not retired")
+            raise TimeoutError(f"{len(pending)} connector operations have not retired")
         failures = [task.exception() for task in done if not task.cancelled()]
         if any(error is not None and not isinstance(error, ConnectorError) for error in failures):
             # Only the task's retirement callback can redact the original exception.
-            raise RuntimeError("Connector token operation failed during shutdown")
+            raise RuntimeError("Connector operation failed during shutdown")
 
     async def get(self, kind: str) -> ConnectorBase | None:
         """A connector by kind — built-in (code) or custom (DB), else None."""

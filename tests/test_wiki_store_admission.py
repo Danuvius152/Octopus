@@ -1,8 +1,12 @@
 """A candidate is private until the same owner finishes its recovery pipeline."""
 
 import asyncio
+import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+
+import pytest
 
 from server.wiki import job_execution
 from server.wiki.history import WikiHistory
@@ -43,6 +47,55 @@ def test_simultaneous_borrow_cannot_escape_unfinished_recovery(registered, monke
     assert one is two is candidates[0]
     try:
         assert one.search("Preserved")["items"]
+    finally:
+        registry.close()
+
+
+@pytest.mark.parametrize("stage", ["registration", "inbox"])
+def test_cold_open_waiter_observes_the_same_transient_contention(registered, monkeypatch, stage):
+    from server.service_health import ServiceHealth
+    from server.wiki import protocols
+    from server.wiki.events import VaultEvents
+    from server.wiki.store import WikiDatabaseBusy
+
+    original, _, _ = registered
+    original.close()
+    registry = WikiRegistry()
+    registry.bind_health(ServiceHealth(exit_process=lambda code: pytest.fail(f"unexpected storage exit {code}")))
+    entered, waiting = threading.Event(), threading.Event()
+    target, name = (protocols, "registration_preflight") if stage == "registration" else (VaultEvents, "bind_journal")
+    original_open, connect = getattr(target, name), sqlite3.connect
+
+    def short_timeout(*args, **kwargs):
+        return connect(*args, **(kwargs | {"timeout": 0}))
+
+    def busy(*args, **kwargs):
+        entered.set()
+        assert waiting.wait(3)
+        with closing(connect(registry.state(None) / "index.sqlite3")) as peer:
+            peer.execute("BEGIN EXCLUSIVE" if stage == "registration" else "BEGIN IMMEDIATE")
+            return original_open(*args, **kwargs)
+
+    try:
+        with monkeypatch.context() as patch, ThreadPoolExecutor(2) as pool:
+            patch.setattr(sqlite3, "connect", short_timeout)
+            patch.setattr(target, name, busy)
+            first = pool.submit(registry.store, None)
+            assert entered.wait(3)
+            finished = next(iter(registry._constructing)).finished
+            wait = finished.wait
+
+            def observe_wait(timeout):
+                waiting.set()
+                return wait(timeout)
+
+            patch.setattr(finished, "wait", observe_wait)
+            second = pool.submit(registry.store, None)
+            for result in (first, second):
+                with pytest.raises(WikiDatabaseBusy):
+                    result.result(timeout=5)
+        assert registry.health.cause is None
+        assert registry.store(None).search("Preserved")["items"]
     finally:
         registry.close()
 

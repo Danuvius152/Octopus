@@ -342,7 +342,6 @@ async def test_quiesce_retry_and_lifespan_join_the_same_collection_before_store_
     path = "/api/installation/quiesce"
     app.add_middleware(main.InstallationAdmission)
     app.add_api_route(path, main.quiesce_installation, methods=["POST"])
-    app.dependency_overrides[main.deps.current_user] = lambda: {"is_admin": True}
     loop = asyncio.get_running_loop()
     entered, release, finished = asyncio.Event(), threading.Event(), threading.Event()
     close_states = []
@@ -378,9 +377,10 @@ async def test_quiesce_retry_and_lifespan_join_the_same_collection_before_store_
                 patch.setattr(ws_delivery, "shutdown_connections", close_connections)
                 patch.setattr(app.state.installation_owner, "profile", object())
                 request = {"request_id": str(uuid4())}
-                await create_account(service.db, extra_roots=[tmp_path])
+                _, token = await create_account(service.db, extra_roots=[tmp_path])
                 agent = await service.db.get_system_agent()
                 async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                    client.headers["Authorization"] = f"Bearer {token}"
                     async with service.agent_operation(agent["id"]):
                         assert (await client.post(path, json=request)).status_code == 409
                         assert not sampler.cancelling() and not app.state.sampling_stop.is_set()

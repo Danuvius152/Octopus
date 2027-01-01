@@ -1,3 +1,4 @@
+import { writeFile } from "node:fs/promises";
 import { antigravityCatalogFixture, backendCatalogFixture } from "../src/test-support/backendCatalog";
 import { deferred } from "../src/test-support/deferred";
 import projections from "../src/lib/browserProjectionReplay.json" with { type: "json" };
@@ -1254,7 +1255,70 @@ test("a late saved Read keeps selected preview text available to copy", async ({
   }
 });
 
-test("selected saved step survives paging into a group beside a pending question", async ({ page }) => {
+test("a disconnected history read releases the button before its late response", async ({ page }) => {
+  const pages = await mockHistoryPages(page);
+  const snapshot = { messages: Array.from({ length: 60 }, (_, i): Message => ({
+    role: "assistant", type: "text", seq: i + 200, content: `Tail ${i + 200}`,
+  })), next_message_seq: 260, oldest_loaded_seq: 200, has_more_messages: true };
+  const { scroller, replaceOnReconnect } = await openChat(page, snapshot);
+  await expect(scroller.getByText("Tail 259")).toBeInViewport();
+  await scroller.press("Home");
+  await expect.poll(() => pages.length).toBe(1);
+  const failed = page.waitForEvent("requestfailed", request => request.url() === pages[0].request().url());
+  replaceOnReconnect(snapshot);
+  await failed;
+  const button = scroller.getByRole("button", { name: "Load earlier messages" });
+  await expect(button).toBeEnabled();
+  await expect(page.locator(".conn-status.on")).toBeVisible();
+  await button.click();
+  await expect.poll(() => pages.length).toBe(2);
+  await pages[0].fulfill({ json: { messages: [{ role: "assistant", type: "text", seq: 199, content: "Retired page" }],
+    oldest_loaded_seq: 199, has_more_messages: false } });
+  await observeFrames(scroller);
+  await expect(scroller.getByText("Retired page")).toHaveCount(0);
+  await expect(scroller.getByRole("button", { name: "Loading earlier messages…" })).toHaveAttribute("aria-disabled", "true");
+  await pages[1].fulfill({ json: { messages: [{ role: "assistant", type: "text", seq: 199, content: "Current page" }],
+    oldest_loaded_seq: 199, has_more_messages: false } });
+  await expect(scroller.getByText("Current page")).toBeVisible();
+});
+
+test("a standalone step hands its reading position to a new collapsed group on the first frame", async ({ page }) => {
+  const pages = await mockHistoryPages(page);
+  const row = (seq: number): Message => ({ role: "assistant", type: "text", seq, content: `Tail ${seq}` });
+  const { scroller } = await openChat(page, {
+    messages: [...savedRead(200), ...Array.from({ length: 58 }, (_, i) => row(202 + i))],
+    oldest_loaded_seq: 200, next_message_seq: 260, has_more_messages: true,
+  }, [], { backend: "claude-code" });
+  await expect(scroller.getByText("Tail 259")).toBeInViewport();
+  await scroller.press("Home");
+  await expect.poll(() => pages.length).toBe(1);
+  await expect(scroller.getByRole("button", { name: /Read.*notes\/200/ })).toBeInViewport();
+  const measure = await scroller.evaluateHandle(viewport => {
+    const samples: (number | null)[] = [];
+    let frame = 0;
+    const sample = () => {
+      const button = [...viewport.querySelectorAll("button")].find(node =>
+        node.getAttribute("aria-label") === "Read 2" || node.textContent?.includes("notes/200"));
+      const rect = button?.closest("[data-message-key]")?.getBoundingClientRect();
+      samples.push(rect ? rect.top - viewport.getBoundingClientRect().top : null);
+      frame = requestAnimationFrame(sample);
+    };
+    sample();
+    return () => { cancelAnimationFrame(frame); return samples; };
+  });
+  await pages[0].fulfill({ json: { messages: [...Array.from({ length: 198 }, (_, i) => row(i)), ...savedRead(198)],
+    oldest_loaded_seq: 0, has_more_messages: false } });
+  await expect(scroller.getByRole("button", { name: "Read 2" })).toBeInViewport();
+  await observeFrames(scroller);
+  await observeFrames(scroller);
+  const offsets = await measure.evaluate(stop => stop());
+  expect(offsets).not.toContain(null);
+  expect(Math.max(...offsets.map(y => Math.abs(y! - offsets[0]!)))).toBeLessThanOrEqual(2);
+});
+
+for (const phase of ["none", "waiting", "stationary", "drag"]) test(phase !== "none" ?
+  `a touch during step regrouping preserves content before release (${phase})` :
+  "selected saved step survives paging into a group beside a pending question", async ({ page }) => {
   const pages = await mockHistoryPages(page);
   const row = (seq: number): Message => ({ role: "assistant", type: "text", seq, content: `Tail ${seq}` });
   const [call, result] = savedRead(199);
@@ -1284,15 +1348,112 @@ test("selected saved step survives paging into a group beside a pending question
   });
   const top = () => page.evaluate(() => document.getSelection()?.getRangeAt(0).getBoundingClientRect().top ?? -1);
   const before = await top();
+  // Start contact during the publication commit, before correction frames.
+  const contact = phase !== "none" ? await scroller.evaluateHandle((viewport, { phase, before }) => {
+    const touch = (clientY: number) => new Touch({ identifier: 17, target: viewport, clientX: 100, clientY });
+    const snapshot = () => {
+      const selection = document.getSelection();
+      return { scroll: viewport.scrollTop, slots: viewport.querySelectorAll("[data-index]").length,
+        text: selection?.toString(), top: selection?.rangeCount ? selection.getRangeAt(0).getBoundingClientRect().top : null };
+    };
+    let began: ReturnType<typeof snapshot> | undefined;
+    const begin = () => {
+      if (began || phase !== "waiting" && !viewport.querySelector('[data-index="190"]')) return;
+      const point = snapshot();
+      if (phase === "drag" && (point.scroll < 5000 || point.top === null || Math.abs(point.top - before) > 2)) return;
+      began = point;
+      observer.disconnect();
+      const finger = touch(80);
+      viewport.dispatchEvent(new TouchEvent("touchstart", { bubbles: true, touches: [finger], changedTouches: [finger] }));
+    };
+    const observer = new MutationObserver(begin);
+    observer.observe(viewport, { childList: true, subtree: true, attributes: true, attributeFilter: ["style", "data-index"] });
+    viewport.addEventListener("scroll", begin);
+    if (phase === "waiting") begin();
+    return {
+      started: () => began,
+      snapshot,
+      move() {
+        if (!began) throw new Error("Contact missed temporary range");
+        const finger = touch(580);
+        viewport.dispatchEvent(new TouchEvent("touchmove", { bubbles: true, touches: [finger], changedTouches: [finger] }));
+        // Synthetic touch events do not perform the browser's scroll.
+        viewport.scrollTop = 0;
+      },
+      release() {
+        observer.disconnect();
+        viewport.removeEventListener("scroll", begin);
+        viewport.dispatchEvent(new TouchEvent("touchend", { bubbles: true, touches: [], changedTouches: [touch(phase === "drag" ? 580 : 80)] }));
+      },
+    };
+  }, { phase, before }) : null;
+  const trace = await scroller.evaluateHandle(viewport => {
+    const samples: { at: number; mounted: number; slots: number; top: number | null; scroll: number }[] = [];
+    let frame = 0;
+    const sample = () => {
+      const selection = document.getSelection();
+      const rect = selection?.toString() === "Selected" ? selection.getRangeAt(0).getBoundingClientRect() : null;
+      samples.push({ at: performance.now(), slots: viewport.querySelectorAll("[data-index]").length,
+        mounted: viewport.querySelectorAll("[data-message-key]").length,
+        top: rect?.top ?? null, scroll: viewport.scrollTop });
+      frame = requestAnimationFrame(sample);
+    };
+    sample();
+    return () => { cancelAnimationFrame(frame); return samples; };
+  });
   await pages[0].fulfill({ json: { messages: [...Array.from({ length: 192 }, (_, i) => row(i)),
     ...savedRead(192), ...savedRead(194),
     { role: "assistant", type: "question_request", seq: 196, tool_use_id: "between", tool_input: question },
     ...savedRead(197), call], oldest_loaded_seq: 0, has_more_messages: false } });
+  if (contact) {
+    try {
+      await expect.poll(() => contact.evaluate(control => control.started())).toBeDefined();
+      const started = await contact.evaluate(control => control.started());
+      if (phase === "waiting") expect(started!.scroll).toBe(0);
+      else expect(started!.slots).toBeGreaterThan(100);
+      if (phase === "drag") {
+        await contact.evaluate(control => control.move());
+        await expect(scroller.getByText("Tail 0", { exact: true })).toBeInViewport();
+      } else {
+        await observeFrames(scroller);
+        await observeFrames(scroller);
+        expect(await page.evaluate(() => document.getSelection()?.toString())).toBe("Selected");
+        expect(Math.abs((await top()) - before)).toBeLessThanOrEqual(2);
+      }
+    } finally {
+      const held = await contact.evaluate(control => ({ started: control.started(), latest: control.snapshot() }));
+      const samples = await trace.evaluate(stop => stop());
+      await writeFile(test.info().outputPath("held.json"), JSON.stringify({ before, held, samples }));
+      await page.screenshot({ path: test.info().outputPath("held.png") });
+      await contact.evaluate(control => control.release());
+      if (phase !== "drag") {
+        expect(samples.filter(s => s.top === null || Math.abs(s.top - before) > 2)).toEqual([]);
+      }
+    }
+    if (phase === "drag") {
+      await observeFrames(scroller);
+      await expect(scroller.getByText("Tail 0", { exact: true })).toBeInViewport();
+    } else {
+      await expect(scroller.getByRole("button", { name: "Read 2", exact: true })).toHaveCount(2);
+      await observeFrames(scroller);
+      expect(Math.abs((await top()) - before)).toBeLessThanOrEqual(2);
+    }
+    return;
+  }
   const groups = scroller.getByRole("button", { name: "Read 2", exact: true });
   await expect(groups).toHaveCount(2);
   await expect(groups.last()).toHaveAttribute("aria-expanded", "true");
   await expect(scroller.getByRole("button", { name: /Read.*notes\/199/ })).toHaveAttribute("aria-expanded", "true");
   await observeFrames(scroller);
+  await observeFrames(scroller);
+  const samples = await trace.evaluate(stop => stop());
+  await writeFile(test.info().outputPath("selected-step-frames.json"), JSON.stringify(samples));
+  const layout = await page.evaluate(start => performance.getEntriesByType("long-animation-frame")
+    .filter(entry => entry.startTime >= start).map(entry => entry.toJSON()), samples[0].at);
+  await writeFile(test.info().outputPath("selected-step-layout.json"), JSON.stringify(layout));
+  expect(samples.filter(sample => sample.top === null || Math.abs(sample.top - before) > 2)).toEqual([]);
+  expect(Math.max(...samples.map(sample => sample.mounted))).toBeLessThan(60);
+  expect(samples.at(-1)!.mounted).toBeLessThan(60);
   expect(await node.evaluate(text => {
     const selection = document.getSelection();
     return text.isConnected && selection?.anchorNode === text && selection.focusNode === text && selection.toString();
@@ -3894,7 +4055,7 @@ test("touch release hands ongoing forward scroll evidence to the viewport until 
     const emit = (type: string, touches: Touch[], changedTouches = touches) => element.dispatchEvent(new TouchEvent(type, { bubbles: true, touches, targetTouches: touches, changedTouches }));
     const start = performance.now();
     try {
-      element.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 7, pointerType: "touch", isPrimary: true, clientY: 400 }));
+      element.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 7, pointerType: "touch", isPrimary: true, clientX: 400, clientY: 400 }));
       emit("touchstart", [point(400)]);
       emit("touchmove", [point(300)]);
       element.dispatchEvent(new PointerEvent("pointercancel", { bubbles: true, pointerId: 7, pointerType: "touch", isPrimary: true }));
@@ -4481,7 +4642,7 @@ test("touch reading survives a stationary range change before the next scroll", 
   } finally { await touch.dispose(); }
 });
 
-test("touch reading survives a scroll reported after history page merge", async ({ page }) => {
+test("touch reading survives a scroll reported after history page arrival", async ({ page }) => {
   const pages = await mockHistoryPages(page);
   const { scroller, replaceOnReconnect } = await openChat(page);
   const row = (seq: number): Message => ({ role: "assistant", type: "text", seq, content: `History ${seq}` });
@@ -4508,18 +4669,22 @@ test("touch reading survives a scroll reported after history page merge", async 
     });
     expect(moved).toBeGreaterThan(100);
     const height = await scroller.evaluate((viewport) => viewport.scrollHeight);
+    const passage = scroller.getByText("History 205", { exact: true });
+    await expect(passage).toBeInViewport();
+    const offset = (await passage.boundingBox())!.y;
     await pages[0].fulfill({ json: { messages: Array.from({ length: 15 }, (_, index) => row(index + 185)),
       oldest_loaded_seq: 185, has_more_messages: false } });
-    await expect(scroller.getByRole("button", { name: /Load earlier|Loading earlier/ })).toHaveCount(0);
-    await expect.poll(() => scroller.evaluate((viewport) => viewport.scrollHeight)).toBeGreaterThan(height);
-    const readingTop = await touch.evaluate(({ viewport, emit }) => {
-      const top = viewport.scrollTop;
+    await observeFrames(scroller);
+    await expect(scroller.getByRole("button", { name: "Loading earlier messages…" })).toBeDisabled();
+    expect(await scroller.evaluate(viewport => viewport.scrollHeight)).toBe(height);
+    await touch.evaluate(({ viewport, emit }) => {
       viewport.dispatchEvent(new Event("scroll"));
       emit("touchend", 500);
-      return top;
     });
     await scrollGate.evaluate((gate) => gate.release());
-    await observeScrollPosition(scroller, readingTop);
+    await expect.poll(() => scroller.evaluate(viewport => viewport.scrollHeight)).toBeGreaterThan(height);
+    await observeFrames(scroller);
+    expect(Math.abs((await passage.boundingBox())!.y - offset)).toBeLessThanOrEqual(2);
     await expect(page.getByRole("button", { name: "Jump to latest" })).toBeVisible();
   } finally {
     await scrollGate.evaluate((gate) => gate.release());

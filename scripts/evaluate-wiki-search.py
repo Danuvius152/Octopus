@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts.wiki_byte_reads import byte_read_hooks
 from scripts.wiki_eval_corpus import CASES, populate
-from server.wiki import protocols
+from server.wiki import protocols, store
 from server.wiki.store import WikiError, WikiStore
 
 
@@ -49,8 +49,9 @@ def observe_file_reads(tracked: Callable[[Path], bool], record: Callable[[Path, 
         if tracked(path):
             record(path, len(raw))
 
-    open_file, open_descriptor = byte_read_hooks(after=observe)
-    with patch.object(Path, "open", open_file), patch.object(os, "fdopen", open_descriptor):
+    open_file, open_descriptor, check_file = byte_read_hooks(after=observe)
+    with (patch.object(Path, "open", open_file), patch.object(os, "fdopen", open_descriptor),
+          patch.object(store, "check_public_file", check_file)):
         yield
 
 

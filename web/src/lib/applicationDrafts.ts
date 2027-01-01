@@ -1,5 +1,5 @@
 import { createStore } from "zustand/vanilla";
-import { InvalidBuildReceipt } from "../api/applications";
+import { ApplicationHttpError, InvalidBuildReceipt } from "../api/applications";
 import { applications } from "./applicationList";
 import { ListWriteError } from "./listState";
 import { textDrafts, type TextDraft } from "./textDrafts";
@@ -38,8 +38,13 @@ class ApplicationDraft {
       try {
         await applications.build(this.id, text.trim());
       } catch (error) {
-        if (error instanceof InvalidBuildReceipt && sameText()) this.text.restoreConsumed(version);
-        if (error instanceof ListWriteError && error.outcome !== "refused") {
+        // A build 404 can precede the deletion event for this App.
+        if (error instanceof ApplicationHttpError && error.status === 404) throw error;
+        if (!(error instanceof ListWriteError)) throw error;
+        if ((error.outcome === "refused" || error instanceof InvalidBuildReceipt) && sameText()) {
+          this.text.restoreConsumed(version);
+        }
+        if (error.outcome !== "refused") {
           throw new Error("Outcome unknown. Refresh applications and check the original build session before sending again.");
         }
         throw error;

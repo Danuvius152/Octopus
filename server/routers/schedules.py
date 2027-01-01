@@ -15,7 +15,7 @@ from ..db.schedules import (
     ScheduleFire,
     ScheduleNotFound,
 )
-from ..deps import AuthenticatedAccount, CurrentUser, ScopeUser, SessionMgr
+from ..deps import AuthenticatedAccount, HeaderAccount, ScopeUser, SessionMgr
 from ..knowledge import (
     AdmittedRequest,
     KnowledgeContext,
@@ -421,15 +421,15 @@ async def delete_schedule(
 
 @router.post("/{schedule_id}/active-fire/cancel", status_code=status.HTTP_204_NO_CONTENT)
 async def cancel_schedule_fire(
-    session_manager: SessionMgr, user: CurrentUser, schedule_id: str, req: CancelScheduleFireRequest,
+    session_manager: SessionMgr, account: HeaderAccount, schedule_id: str, req: CancelScheduleFireRequest,
 ) -> None:
     try:
-        row = await _get_db().get_schedule_definition(schedule_id, user_id=user["id"])
+        row = await _get_db().get_schedule_definition(schedule_id, user_id=account.user["id"])
         if row is None:
             raise HTTPException(404, "Schedule not found")
         fire = ScheduleFire.from_active(row)
         if (fire is not None and (fire.fire_id, fire.request_id) == (req.fire_id, req.request_id)
-                and session_manager.get_session(row["active_session_id"], user["id"]) is not None
+                and session_manager.get_session(row["active_session_id"], account.user["id"]) is not None
                 and await session_manager.cancel_request(row["active_session_id"], fire.request_id, schedule_fire=fire)):
             return
     except (DatabaseBusy, ScheduleCancellationBusy) as exc:

@@ -143,7 +143,11 @@ async def test_cancelled_waiters_leave_refresh_owned_until_database_close(refres
     assert calls == ["first"]
 
 
-async def test_refresh_exception_chain_is_safe_before_run_creation(refreshing, monkeypatch, caplog):
+@pytest.mark.parametrize("permanent", [False, True])
+async def test_refresh_exception_chain_is_safe_before_run_creation(refreshing, monkeypatch, caplog, permanent):
+    from server.credential_bindings import CredentialBindingError
+    from server.oauth_errors import OAuthRefreshError, RefreshErrorCode
+
     db, manager, owner, key, resolve, *_ = refreshing
     credential = "refreshing"
     access, refresh = "synthetic-expired-access", "synthetic-old-refresh"
@@ -152,11 +156,20 @@ async def test_refresh_exception_chain_is_safe_before_run_creation(refreshing, m
     }), key), "now", user_id=owner["id"])
 
     async def refused(token):
+        if permanent:
+            raise OAuthRefreshError(
+                f"Refresh refused {token}", RefreshErrorCode.refresh_token_invalidated, reconnect=True,
+            ) from ValueError(f"Old access {access}")
         raise RuntimeError(f"Refresh refused {token}") from ValueError(f"Old access {access}")
 
     monkeypatch.setattr(get_provider("claude-code"), "refresh_access_token", refused)
-    with pytest.raises(ValueError) as caught:
+    with pytest.raises(CredentialBindingError) as caught:
         await resolve(credential)
+    cause = caught.value.__cause__
+    assert cause is not None and "Refresh refused" in str(cause)
+    if permanent:
+        assert isinstance(cause, OAuthRefreshError) and cause.reconnect
+        assert "Reconnect" in str(caught.value)
     detail = caplog.text + "".join(traceback.format_exception(caught.value))
     assert "Refresh refused" in detail and "Old access" in detail and "ValueError" in caplog.text
     assert access not in detail and refresh not in detail

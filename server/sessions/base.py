@@ -7,6 +7,7 @@ import uuid
 import weakref
 from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
+from concurrent.futures import Future
 from contextlib import AbstractAsyncContextManager, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -22,8 +23,8 @@ from ..credential_use import CredentialUse
 from ..database import Database
 from ..db.applications import ApplicationDeleting
 from ..db.base import DatabaseBusy, DatabaseLockAdmission
-from ..db.forks import RewindBinding
-from ..db.sessions import live_fork_metadata
+from ..db.forks import RestoreTarget, RewindBinding
+from ..db.sessions import PendingInputHistory, live_fork_metadata
 from ..db.tool_grants import ToolGrant
 from ..diagnostics import exception_diagnostic
 from ..fork_git import (
@@ -506,6 +507,7 @@ class Session:
     forked_from_session_id: str | None = None
     fork_after_seq: int | None = None
     fork_needs_replay: bool = False
+    _pending_input_history: PendingInputHistory | None = None
     fork_metadata: str | None = None
     fork_revert_record: str | None = None
     fork_status: str | None = None
@@ -988,6 +990,7 @@ class SessionManagerBase:
         self._closed_agents: set[str] = set()
         # Model previews and independent returns observe the same Agent seal.
         self._agent_admissions: weakref.WeakValueDictionary[str | None, asyncio.Event] = weakref.WeakValueDictionary()
+        self._agent_bindings: dict[str, set[Future[None]]] = {}
         self._agent_operations: dict[str | None, set[asyncio.Future[None]]] = {}
         self._agent_lifecycle_tasks: dict[str, tuple[Literal["archive", "restore", "delete"],
                                                     asyncio.Task[dict[str, Any]], str | None]] = {}
@@ -1015,18 +1018,22 @@ class SessionManagerBase:
     def set_schedule_runner(self, runner: Any) -> None:
         self._schedule_runner = runner
 
-    async def _settle_rewind_restore(self, db: Database, session: Session, marker: str | bool) -> str:
+    async def _settle_rewind_restore(
+        self, db: Database, session_id: str, target: RestoreTarget, marker: str | bool,
+    ) -> str:
         """Settle the original operation before projecting a restored session."""
 
         def require_directory() -> None:
-            require_rewind_worktree(session.working_dir, session.rewind_binding)
+            require_rewind_worktree(target.working_dir, target.binding)
 
         try:
             metadata = await self._retry_rewind_restore(lambda: db.settle_bound_archive_restore(
-                session.id, marker, archived=False, require_current_directory=require_directory,
+                session_id, marker, archived=False, target=target, require_current_directory=require_directory,
             ))
         except (WorktreeChanged, ApplicationDeleting):
-            await self._retry_rewind_restore(lambda: db.settle_bound_archive_restore(session.id, marker, archived=True))
+            await self._retry_rewind_restore(lambda: db.settle_bound_archive_restore(
+                session_id, marker, archived=True, target=target,
+            ))
             raise
         if metadata is None:
             raise SessionAdmissionClosed("The original archive restore was superseded")
@@ -1105,6 +1112,10 @@ class SessionManagerBase:
             admission.set()
         self._agent_admissions.clear()
         self._wiki_dispatch_locks.clear()
+        for bindings in self._agent_bindings.values():
+            for binding in bindings:
+                binding.cancel()
+        self._agent_bindings.clear()
         self._agent_operations.clear()
         self._agent_lifecycle_tasks.clear()
         self._archived_dispatch.clear()
@@ -1169,12 +1180,13 @@ class SessionManagerBase:
                             self.sessions.pop(session.id, None)
                             continue
                         else:
-                            settled = await self._settle_rewind_restore(db, session, marker)
+                            restore_target = RestoreTarget.from_row(row)
+                            settled = await self._settle_rewind_restore(db, session.id, restore_target, marker)
                             try:
                                 require_rewind_worktree(session.working_dir, session.rewind_binding)
                             except WorktreeChanged:
                                 await self._retry_rewind_restore(
-                                    partial(db.rearchive_confirmed_bound_restore, session.id, settled, session.rewind_binding),
+                                    partial(db.rearchive_confirmed_bound_restore, session.id, settled, restore_target),
                                 )
                                 raise
                             session.fork_metadata = settled

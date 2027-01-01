@@ -6,7 +6,7 @@ while processing an input, rather than while waiting for the next input.
 
 from __future__ import annotations
 
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, PlainTextResponse
 
 
 class InstallationAdmission:
@@ -30,6 +30,11 @@ class InstallationAdmission:
         if phase in {"starting", "stopping", "fatal"} and not control:
             if scope["type"] == "websocket":
                 await send({"type": "websocket.close", "code": 1013})
+            elif scope.get("path") == "/api/connectors/oauth/callback":
+                await PlainTextResponse(
+                    "Service unavailable. Start a new connection when the service is ready.",
+                    status_code=503, headers={"Cache-Control": "no-store"},
+                )(scope, receive, send)
             else:
                 detail = "Installation is starting" if phase == "starting" else "Installation is stopping"
                 response = JSONResponse({"detail": detail}, status_code=503, headers={"Cache-Control": "no-store"})

@@ -247,6 +247,7 @@ it("does not page from a temporary top while a reading handoff is pending", asyn
   browser.notifyViewportResize();
   expect(browser.viewport.scrollTop).toBe(300);
   await act(async () => {
+    fireEvent.wheel(browser.viewport, { deltaY: -300 });
     browser.viewport.scrollTop = 0;
     fireEvent.scroll(browser.viewport);
   });
@@ -265,6 +266,7 @@ it("does not treat a clamped reading restoration as navigation to the top", asyn
   browser.notifyViewportResize();
   expect(browser.viewport.scrollTop).toBe(300);
   await act(async () => {
+    fireEvent.wheel(browser.viewport, { deltaY: -300 });
     browser.viewport.scrollTop = 0;
     fireEvent.scroll(browser.viewport);
   });
@@ -306,6 +308,7 @@ it.each([1, 4])("does not page when an application scroll notification in a %spx
   await act(async () => fireEvent.scroll(browser.viewport));
   expect(reads).toEqual([]);
   await act(async () => {
+    fireEvent.wheel(browser.viewport, { deltaY: -300 });
     browser.viewport.scrollTop = 0;
     fireEvent.scroll(browser.viewport);
   });
@@ -326,7 +329,7 @@ it("settles an actually short list without restoring an old offset on later outp
   expect(browser.viewport.scrollTop).toBe(0);
 });
 
-it("uses the only top report when a late scrollbar scroll supersedes the restored anchor", async () => {
+it("yields to late scrollbar motion without reviving paging after leaving chat", async () => {
   const browser = timedOutViewport();
   const reads = observeEarlierPages();
   browser.viewport.scrollTop = 200;
@@ -344,7 +347,10 @@ it("uses the only top report when a late scrollbar scroll supersedes the restore
     fireEvent.scroll(browser.viewport);
   });
   browser.settle();
+  await act(async () => {});
   expect(browser.viewport.scrollTop).toBe(0);
+  expect(reads).toEqual([]);
+  await act(async () => fireEvent.keyDown(browser.viewport, { key: "Home" }));
   expect(reads).toEqual([expect.stringContaining("before_seq=50")]);
 });
 
@@ -378,11 +384,10 @@ it.each(["before the frame", "after the frame"])("yields a short-range restorati
   expect(reads).toEqual([expect.stringContaining("before_seq=50")]);
 });
 
-it("consumes the first page's top report and accepts a new one after correction", async () => {
+it("continues a short page once after correction and key release", async () => {
   const browser = timedOutViewport();
   browser.viewport.scrollTop = 200;
   const moveAnchor = moveReadingAnchor(browser.viewport);
-  fireEvent.keyDown(browser.viewport, { key: "PageUp" });
   const first = deferred<Response>();
   const reads: string[] = [];
   vi.stubGlobal("fetch", vi.fn(async (input: string) => {
@@ -393,6 +398,7 @@ it("consumes the first page's top report and accepts a new one after correction"
     });
   }));
   act(() => useSessionStore.setState({ token: "viewport-test", connected: true, hasMoreMessages: { cold: true } }));
+  fireEvent.keyDown(browser.viewport, { key: "PageUp" });
   await act(async () => {
     browser.viewport.scrollTop = 0;
     fireEvent.scroll(browser.viewport);
@@ -401,16 +407,19 @@ it("consumes the first page's top report and accepts a new one after correction"
   await act(async () => first.resolve(Response.json({
     messages: [{ role: "assistant", type: "text", seq: 49, content: "Earlier" }], oldest_loaded_seq: 49, has_more_messages: true,
   })));
+  browser.settle();
+  await act(async () => {});
+  expect(useSessionStore.getState().oldestSeq.cold).toBe(50);
+  fireEvent.keyUp(browser.viewport, { key: "PageUp" });
+  browser.settle();
+  await act(async () => {});
+  expect(useSessionStore.getState().oldestSeq.cold).toBe(49);
   moveAnchor(80);
   browser.frame();
   expect(browser.viewport.scrollTop).toBe(80);
   fireEvent.scroll(browser.viewport);
   browser.settle();
-  expect(reads).toHaveLength(1);
-  await act(async () => {
-    browser.viewport.scrollTop = 0;
-    fireEvent.scroll(browser.viewport);
-  });
+  await act(async () => fireEvent.scroll(browser.viewport));
   expect(reads).toEqual([expect.stringContaining("before_seq=50"), expect.stringContaining("before_seq=49")]);
 });
 
@@ -815,6 +824,7 @@ it("uses a touch's only top report when it supersedes a queued history correctio
   fireEvent.scroll(viewport);
   await act(async () => fireEvent.touchEnd(viewport, { touches: [], changedTouches: [touch(500)] }));
   browser.settle();
+  await act(async () => {});
   expect(viewport.scrollTop).toBe(0);
   expect(reads).toEqual([expect.stringContaining("before_seq=49")]);
 });
@@ -892,7 +902,7 @@ it.each(["only measures", "writes a quantized no-op"] as const)("keeps released 
 });
 
 it.each([["before", "reading"], ["after", "reading"], ["after", "following"]] as const)(
-  "keeps touch %s the same-window history merge with %s intent", async (delivery, intent) => {
+  "keeps touch scroll reported %s page arrival with %s intent through deferred merge", async (delivery, intent) => {
   const browser = timedOutViewport();
   const { viewport } = browser;
   viewport.scrollTop = 320;
@@ -920,7 +930,10 @@ it.each([["before", "reading"], ["after", "reading"], ["after", "following"]] as
     messages: [{ role: "assistant", type: "text", seq: 49, content: "Earlier history" }],
     oldest_loaded_seq: 49, has_more_messages: false,
   }));
-  expect(screen.getByText("Earlier history")).toBeVisible();
+  browser.settle();
+  await act(async () => {});
+  expect(screen.queryByText("Earlier history")).toBeNull();
+  expect(useSessionStore.getState().oldestSeq.cold).toBe(50);
   if (delivery === "after") fireEvent.scroll(viewport);
   moveAnchor(120);
   fireEvent.touchEnd(viewport, { touches: [], changedTouches: [touch(y)] });
@@ -928,6 +941,10 @@ it.each([["before", "reading"], ["after", "reading"], ["after", "following"]] as
     browser.grow(100);
     act(() => useSessionStore.getState().appendStreamingText("cold", "Output after history merge and touch return"));
   }
+  browser.settle();
+  await act(async () => {});
+  expect(useSessionStore.getState().messages.cold.map((m) => m.seq)).toEqual([49, 50]);
+  if (!returns) expect(screen.getByText("Earlier history")).toBeVisible();
   browser.settle();
   expect(viewport.scrollTop).toBe(returns ? 1100 : 145);
   if (returns) expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
@@ -1009,7 +1026,7 @@ it.each([
   expect(browser.writes).toEqual([]);
 });
 
-it("does not restore a pagination anchor captured during native contact after the reader moves", async () => {
+it("drops a page held during a scrollbar drag when a newer window takes over", async () => {
   const browser = timedOutViewport();
   browser.viewport.scrollTop = 200;
   const moveAnchor = moveReadingAnchor(browser.viewport);
@@ -1026,12 +1043,16 @@ it("does not restore a pagination anchor captured during native contact after th
   scrollbarPointer(browser.viewport, "pointerdown");
   await act(async () => page.resolve({ messages: [{ role: "assistant", type: "text", seq: 49, content: "Earlier page" }],
     oldest_loaded_seq: 49, has_more_messages: false }));
-  expect(useSessionStore.getState().messages.cold.map((message) => message.seq)).toEqual([49, 50]);
+  browser.settle();
+  await act(async () => {});
+  expect(useSessionStore.getState().messages.cold.map((message) => message.seq)).toEqual([50]);
   moveAnchor(80);
   browser.viewport.scrollTop = 100;
   act(() => replaceReadingWindow(48));
   scrollbarPointer(browser.viewport, "pointerup");
   browser.settle();
+  await act(async () => {});
+  expect(useSessionStore.getState().messages.cold.map((message) => message.seq)).toEqual([48, 50]);
   expect(browser.viewport.scrollTop).toBe(100);
   expect(browser.writes).toEqual([]);
 });

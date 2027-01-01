@@ -211,7 +211,7 @@ describe("SchedulesPage run history", () => {
     const post = vi.fn();
     vi.mocked(fetch).mockImplementation(async (url, init) => {
       if (init?.method !== "POST") return Response.json([stored]);
-      post(new URL(String(url)).pathname, JSON.parse(String(init.body)));
+      post(new URL(String(url)).pathname, JSON.parse(String(init.body)), new Headers(init.headers).get("Authorization"));
       if (status === 409) {
         stored = { ...original, active_fire_id: "next-fire", active_request_id: "next-request",
           active_session_id: "next-session", active_fired_at: "2026-01-03T09:00:00Z" };
@@ -229,7 +229,7 @@ describe("SchedulesPage run history", () => {
     fireEvent.click(within(screen.getByLabelText("Active fire")).getByRole("button", { name: "Cancel fire" }));
     expect(post).toHaveBeenCalledExactlyOnceWith("/api/schedules/sch1/active-fire/cancel", {
       fire_id: "clicked-fire", request_id: "clicked-request",
-    });
+    }, "Bearer tok");
 
     if (status === 409) {
       expect((await screen.findByRole("alert")).textContent).toBe("This fire is no longer active.");

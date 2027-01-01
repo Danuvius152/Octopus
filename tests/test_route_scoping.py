@@ -42,6 +42,12 @@ SCOPE_MARKERS = (
     "read_only_account",
     "ReadOnlyAdmin",
     "read_only_admin",
+    "HeaderAccount",
+    "header_account",
+    "HeaderAdmin",
+    "AdminWriteAccount",
+    "admin_write_account",
+    "header_admin",
     "AuthenticatedAccount",
     "authenticated_account",
     "AdminUser",
@@ -51,6 +57,7 @@ SCOPE_MARKERS = (
 )
 
 SCOPE_GUARDS = (
+    deps.header_account, deps.header_admin, deps.admin_write_account,
     deps.scope_user_id, deps.authenticated_account, deps.current_user, deps.require_admin,
     deps.current_user_without_query_token, deps.read_only_account, deps.read_only_admin,
     deps.viewer_user_id,
@@ -90,11 +97,10 @@ UNSCOPED_BY_DESIGN: dict[tuple[str, str], str] = {
     # would refuse the app's own credential.
     ("GET", "/apps/{app_id}"): "scoped by `_viewer`",
     ("GET", "/apps/{app_id}/{path}"): "scoped by `_viewer`",
-    ("GET", "/apps/{app_id}/api/{path}"): "scoped by `_viewer`",
-    ("POST", "/apps/{app_id}/api/{path}"): "scoped by `_viewer`",
-    ("PUT", "/apps/{app_id}/api/{path}"): "scoped by `_viewer`",
-    ("PATCH", "/apps/{app_id}/api/{path}"): "scoped by `_viewer`",
-    ("DELETE", "/apps/{app_id}/api/{path}"): "scoped by `_viewer`",
+    **{
+        (method, "/apps/{app_id}/api/{path:app_proxy_path}"): "scoped by `_application_for_request`"
+        for method in ("GET", "POST", "PUT", "PATCH", "DELETE")
+    },
     ("GET", "/apps/{app_id}/agent/agents"): "scoped by `_viewer`",
     ("GET", "/apps/{app_id}/agent/client.js"): (
         "scoped by `_application_for_request`: app token or account lookup, with current owner availability"

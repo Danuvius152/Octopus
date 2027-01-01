@@ -84,6 +84,7 @@ async def test_worker_controls_only_own_job_and_gets_bounded_result(jobs, client
     finally:
         tasks.close(token)
         tasks.unassign(session.id)
+    await jobs.settle_cancelled(job["id"], wiki_api.session_manager)
 
 
 @pytest.mark.parametrize("failure", ["tool_withdrawn", "rollback"])
@@ -110,14 +111,14 @@ async def test_self_cancel_checks_tool_and_commits_before_closing_worker(jobs, c
     try:
         with monkeypatch.context() as patch:
             if failure == "tool_withdrawn":
-                mark = WikiJobs.mark_cancelled
+                mark = WikiJobs._commit_cancel
 
                 def pause(*args, **kwargs):
                     entered.set()
                     assert release.wait(5)
                     return mark(*args, **kwargs)
 
-                patch.setattr(WikiJobs, "mark_cancelled", pause)
+                patch.setattr(WikiJobs, "_commit_cancel", pause)
                 pending = asyncio.create_task(client.post(url, headers=headers, json=body))
                 try:
                     assert await asyncio.to_thread(entered.wait, 3)
@@ -153,6 +154,8 @@ async def test_self_cancel_checks_tool_and_commits_before_closing_worker(jobs, c
         revoke_run(lease)
         tasks.close(token)
         tasks.unassign(session.id)
+    job_execution.transition(jobs, job["id"], ref, "unknown", retired=True)
+    await jobs.settle_cancelled(job["id"], wiki_api.session_manager)
 
 
 async def test_each_queued_cancellation_finishes_without_a_settlement_poller(jobs):

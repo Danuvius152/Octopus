@@ -11,6 +11,10 @@ class CredentialBindingError(ValueError):
     """A caller selected a credential that cannot be bound."""
 
 
+class CredentialReconnectRequired(CredentialBindingError):
+    """The selected credential is marked for in-place reauthorization."""
+
+
 def require_storable_credential(backend: str) -> None:
     from .harness import get_harness, has_backend
 

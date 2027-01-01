@@ -525,6 +525,7 @@ interface SessionStore {
     oldestSeq: number | null,
     hasMore: boolean,
     basis: MessagePageBasis,
+    beforePublish?: (pageSize: number, cursor: number) => boolean,
   ) => MessagePageResult;
 
   // Installed snapshot coverage, never advanced by individual WS rows.
@@ -1526,7 +1527,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     if (start.accountGeneration !== s.accountGeneration || s.transcriptReadErrors[sessionId] === (error ?? undefined)) return s;
     return { transcriptReadErrors: error ? { ...s.transcriptReadErrors, [sessionId]: error } : dropKey(s.transcriptReadErrors, sessionId) };
   }),
-  prependMessages: (sessionId, msgs, oldestSeq, hasMore, basis) => {
+  prependMessages: (sessionId, msgs, oldestSeq, hasMore, basis, beforePublish) => {
     let result: MessagePageResult = { state: "obsolete" };
     set((cur) => {
       if (cur.messageWindows[sessionId] !== basis.window || cur.oldestSeq[sessionId] !== basis.beforeSeq) return cur;
@@ -1538,10 +1539,13 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         result = { state: "failed", error: "Invalid versioned record in history page." }; return cur;
       }
       const page = msgs.filter((message) => message.seq! < basis.beforeSeq).sort((a, b) => a.seq! - b.seq!);
-      if (page.length && oldestSeq !== null && oldestSeq !== page[0].seq) {
+      // Filtering can remove an entirely overlapping final page. Its
+      // declared cursor must still describe the rows we received.
+      const firstSeq = page[0]?.seq ?? (msgs.length ? Math.min(...msgs.map(row => row.seq!)) : basis.beforeSeq);
+      if (oldestSeq !== null && oldestSeq !== firstSeq) {
         result = { state: "failed", error: "History page cursor does not match its rows." }; return cur;
       }
-      if (page.length === 0 && hasMore) {
+      if (hasMore && (!page.length || page[0].seq === 0)) {
         result = { state: "failed", error: "History page did not extend the window." }; return cur;
       }
       const previous = cur.messages[sessionId] || [];
@@ -1566,6 +1570,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       }
       const root = cur.streamingText[sessionId];
       const closed = hasTerminalFor(page, root?.attempt) || fresh.some(row => sameBlock(row.root_text, root?.root_text));
+      // The old DOM is still authoritative here. Only a validated page may
+      // arm its viewport correction. The callback must not write to the store.
+      if (beforePublish && !beforePublish(msgs.length, page[0]?.seq ?? basis.beforeSeq)) return cur;
       rememberSavedBlocks(cur.activeAttempts[sessionId], fresh);
       result = { state: "merged", added: additions.length, ...(replaced.size && { replaced: true as const }) };
       return {

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -190,6 +191,82 @@ def test_private_evaluation_imports_metadata_before_indexing_and_counts_all_evid
         assert query["chapter_file_reads"] == query["samples"][-1]["chapter_file_reads"]
     assert {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
     assert (state / "index.sqlite3").read_bytes() == source_bytes
+
+
+def test_measure_keeps_verified_name_when_deleted_marker_is_a_hard_link(evaluation, tmp_path, monkeypatch):
+    from server.wiki import store
+
+    note = tmp_path / "note.md"
+    note.write_bytes(b"abc")
+    alias = tmp_path / "note.md (deleted)"
+    alias.hardlink_to(note)
+    check = store.check_public_file
+
+    def replace_after_validation(path, fd):
+        info = check(path, fd)
+        note.unlink()
+        note.write_bytes(b"replacement")
+        return info
+
+    monkeypatch.setattr(store, "check_public_file", replace_after_validation)
+    with work_counts([tmp_path]) as counts:
+        raw, _, metrics = evaluation.measure(SimpleNamespace(root=tmp_path), lambda: read_document_bytes(note))
+    assert raw == b"abc"
+    assert metrics == {"file_reads": ["note.md"], "file_bytes": 3}
+    assert (counts["file_reads"], counts["file_bytes"]) == (1, 3)
+    assert store.check_public_file is replace_after_validation
+
+
+def test_probe_closes_owned_descriptors_when_evidence_is_incomplete(evaluation, tmp_path, monkeypatch):
+    note = tmp_path / "note.md"
+    note.write_bytes(b"abc")
+    errors = []
+
+    def unavailable(path):
+        raise OSError("fd path unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "readlink", unavailable)
+        initial = len(os.listdir("/proc/self/fd"))
+        for _ in range(32):
+            try:
+                with evaluation.observe_file_reads(lambda p: True, lambda p, n: pytest.fail("unexpected read")):
+                    with os.fdopen(os.open(note, os.O_RDONLY), "rb") as stream:
+                        stream.read()
+            except (OSError, RuntimeError) as error:
+                errors.append(error)  # Keep tracebacks alive to exclude GC cleanup.
+        assert len(os.listdir("/proc/self/fd")) == initial
+    assert len(errors) == 32
+    assert all("incomplete" in str(error) for error in errors)
+
+
+def test_probe_rejects_unresolved_regular_file_but_preserves_borrowed_fd(evaluation, tmp_path, monkeypatch):
+    note = tmp_path / "note.md"
+    note.write_bytes(b"abc")
+    with note.open("rb") as owner:
+        monkeypatch.setattr(os, "readlink", lambda path: "unknown")
+        with evaluation.observe_file_reads(lambda p: True, lambda p, n: pytest.fail("unexpected read")):
+            with pytest.raises(RuntimeError, match="incomplete"):
+                os.fdopen(owner.fileno(), "rb", closefd=False)
+        assert owner.read() == b"abc"
+
+
+@pytest.mark.parametrize("name", ["note.md", "note.md (deleted)"])
+@pytest.mark.parametrize("change", ["keep", "unlink", "replace"])
+def test_probe_counts_open_original_even_with_deleted_marker(evaluation, tmp_path, name, change):
+    note = tmp_path / name
+    note.write_bytes(b"abc")
+    reads = []
+    with evaluation.observe_file_reads(lambda p: p.is_relative_to(tmp_path), lambda p, n: reads.append((p, n))):
+        fd = os.open(note, os.O_RDONLY)
+        if change != "keep":
+            note.unlink()
+        if change == "replace":
+            note.write_bytes(b"replacement")
+            (tmp_path / (name + " (deleted)")).write_bytes(b"literal marker")
+        with os.fdopen(fd, "rb") as stream:
+            assert stream.read() == b"abc"
+    assert reads == [(note, 3)]
 
 
 def test_evaluation_counts_only_in_scope_reads_and_restores_hooks_on_error(evaluation, tmp_path):

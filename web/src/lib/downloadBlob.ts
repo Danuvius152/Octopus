@@ -7,10 +7,6 @@ export function downloadBlob(blob: Blob, filename: string): void {
   // document-capable media type on a same-origin object URL.
   const url = URL.createObjectURL(blob.slice(0, blob.size, "application/octet-stream"));
   window.setTimeout(() => URL.revokeObjectURL(url), BLOB_REVOKE_DELAY_MS);
-  downloadUrl(url, filename);
-}
-
-export function downloadUrl(url: string, filename: string): void {
   const link = document.createElement("a");
   link.href = url;
   link.download = filename;

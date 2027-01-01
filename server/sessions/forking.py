@@ -63,7 +63,12 @@ from .fork_directory import (
     remove_copy,
 )
 from .fork_git_layout import GitLayoutError, require_independent_git_layout
-from .owner_runtime import OwnForkProcess, ReserveFork, RetireProcess
+from .owner_runtime import (
+    CheckRewindHistory,
+    OwnForkProcess,
+    ReserveFork,
+    RetireProcess,
+)
 from .runtime_types import SessionOwnerUnavailable
 
 if TYPE_CHECKING:
@@ -446,7 +451,6 @@ class ForkingMixin(SessionManagerBase):
 
         async def rewind() -> Session:
             worktree = worktree_for(parent.working_dir)
-            require_rewind_worktree(parent.working_dir, parent.rewind_binding, worktree=worktree)
             with ExitStack() as relationship:
                 async with worktree_lock(worktree):
                     if await worktree_blocked(self.input_database(), worktree):
@@ -550,6 +554,7 @@ class ForkingMixin(SessionManagerBase):
         rewind_holder: Any = None
         fork_id = uuid.uuid4().hex[:12]
         try:
+            require_rewind_worktree(source.working_dir, source.rewind_binding, worktree=worktree)
             assert self.db is not None  # The reservation retains its database binding.
             try:
                 app = await _rewind_application(self.db, parent.id, writing=revert_files)
@@ -884,8 +889,12 @@ class ForkingMixin(SessionManagerBase):
                 "copy_layout": location.layout, "copy_creation": creation, "copy_delivery_pending": True,
             }
             unverified = await verify_reserved_acp_history(self, owner, source, last_seq)
+            # A rejected opening may have allocated a thread without ever
+            # installing the copied transcript. Such a thread is not a source.
+            parent_resume_id = None if source.fork_needs_replay else source.claude_session_id
             replay_snapshot = None
-            if harness.profile.fork_copy is None:
+            if (harness.profile.fork_copy is None or source.fork_needs_replay
+                    or (not parent_resume_id and harness.profile.preflight_fork_without_native_id)):
                 replay_snapshot = await self.db.snapshot_fork_messages(parent_id, last_seq)
                 if (retained := replay_snapshot.acp_history_unverified) is not None:
                     unverified = retained
@@ -984,7 +993,7 @@ class ForkingMixin(SessionManagerBase):
                 native_started = True
                 artifact = await harness.prepare_fork_copy(
                     parent_working_dir=parent.working_dir,
-                    parent_resume_id=parent.claude_session_id,
+                    parent_resume_id=parent_resume_id,
                     parent_credential=parent_cred,
                     dest_working_dir=dest,
                     new_resume_id=resume_id_hint,
@@ -1074,6 +1083,8 @@ class ForkingMixin(SessionManagerBase):
             )
         M = rewind_to_msg_seq
         target = await self._rewind_target(parent, M, preview=True)
+        if parent._pending_input_history is not None or parent.fork_needs_replay:
+            await self._session_owner(parent).call_runtime(CheckRewindHistory())
         summary = await fork_helpers.classify_side_effects(self.db, parent_id, M, backend=parent.backend)
         try:
             worktree = worktree_for(parent.working_dir)

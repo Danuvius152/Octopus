@@ -254,3 +254,44 @@ async def test_cancelled_worker_preserves_the_original_commit_and_finishes_clean
     assert cancelled["items"][0]["status"] == "done" and cancelled["items"][0]["index_complete"] is True
     assert runtime.manager.get_session(scope.session_id) is None
     await require_following_job(runtime)
+
+
+@pytest.mark.parametrize("stage", ["before", "after", "correction"])
+async def test_cancel_during_failed_projection_archive(completion_worker, monkeypatch, stage):
+    runtime = completion_worker
+    job, original = original_job(runtime, "cancel-archive")
+    operation, scope, gate, output = await publish_original(runtime, job)
+    if stage == "correction":
+        correction = await runtime.manager.start_message(scope.session_id, "Keep this later input.", request_id="later-human")
+        assert correction.accepted
+    entered, release = asyncio.Event(), asyncio.Event()
+    archive = runtime.manager.archive_session
+
+    async def pause(*args, **kwargs):
+        if stage == "after":
+            await archive(*args, **kwargs)
+        entered.set()
+        await release.wait()
+        if stage != "after":
+            return await archive(*args, **kwargs)
+
+    monkeypatch.setattr(runtime.manager, "archive_session", pause)
+    gate.touch()
+    await asyncio.wait_for(runtime.projection_entered.wait(), 3)
+    runtime.projection_release.set()
+    await asyncio.wait_for(entered.wait(), 4)
+    try:
+        cancelled = await runtime.jobs.cancel(job["id"], runtime.manager)
+        key = WikiWorker.cancellation_key(runtime.jobs, cancelled)
+        cleanup = WikiWorker.cancellations[key]
+    finally:
+        release.set()
+    await asyncio.wait_for(operation, 4)
+    assert await cleanup
+    assert key not in WikiWorker.cancellations
+    assert runtime.jobs.get(job["id"])["settlement_phase"] == "confirmed"
+    await require_original_facts(runtime, job, original, output)
+    if stage == "correction":
+        assert [item["request_id"] for item in runtime.manager.dispatch_snapshot(scope.session_id)["items"]] == [correction.request_id]
+    elif stage == "after":
+        assert runtime.manager.get_session(scope.session_id) is None

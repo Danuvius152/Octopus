@@ -21,11 +21,11 @@ export function mediaType(blob: Blob) {
   return blob.type.split(";", 1)[0].trim().toLowerCase();
 }
 
-export function needsIsolation(blob: Blob, request: string, response: string, ...names: (string | undefined)[]) {
-  return /[+/]xml$/.test(mediaType(blob)) || names.some(name => name && svgName(name)) || svgPath(request) || svgPath(response);
+export function isXmlImage(type: string, ...names: (string | undefined)[]) {
+  return /[+/]xml$/i.test(type.split(";", 1)[0].trim()) || names.some(name => name && svgName(name));
 }
 
-export function dataUrl(blob: Blob, signal: AbortSignal): Promise<string> {
+function dataUrl(blob: Blob, signal: AbortSignal): Promise<string> {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -43,7 +43,7 @@ export function dataUrl(blob: Blob, signal: AbortSignal): Promise<string> {
 
 export function imageUrl(image: Blob, signal: AbortSignal, request: string, response: string, ...names: (string | undefined)[]) {
   signal.throwIfAborted();
-  if (needsIsolation(image, request, response, ...names)) {
+  if (isXmlImage(image.type, ...names) || svgPath(request) || svgPath(response)) {
     return dataUrl(image.slice(0, image.size, "image/svg+xml"), signal);
   }
   // Only known raster formats may become same-origin documents via the

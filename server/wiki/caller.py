@@ -26,6 +26,14 @@ class WikiCaller:
     def app_id(self) -> str | None:
         return self.app_binding.app_id if self.app_binding else None
 
+    @property
+    def authenticated_app_id(self) -> str | None:
+        # Account bearers also traverse bound routes. Only the App credential
+        # captures owner access without an account token digest.
+        if self.account is not None and self.account.token_hash is None:
+            return self.app_id
+        return None
+
     def require_binding(self, registration: dict) -> None:
         self.require_access()
         if self.app_binding is None:

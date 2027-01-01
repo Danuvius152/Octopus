@@ -132,6 +132,27 @@ test.describe("Applications UI", () => {
     expect(builds).toBe(0);
   });
 
+  test("refresh after a refused App build restores only the original text", async ({ page }) => {
+    await draftApps(page);
+    let builds = 0;
+    await page.route("**/api/applications/draft-a/build", route => {
+      builds++;
+      return route.fulfill({ status: 409, json: { detail: "Original agent archived" } });
+    });
+    await login(page);
+    const original = "  keep this spacing  ";
+    await (await openDraft(page, "A")).fill(original);
+    const send = page.getByLabel("Send the change request");
+    await send.click();
+    const error = page.locator(".application-compose-error");
+    await expect(error).toContainText("Original agent archived");
+    await page.reload();
+    await expect(await openDraft(page, "A")).toHaveValue(original);
+    await expect(send).toBeEnabled();
+    await expect(error).toHaveCount(0);
+    expect(builds).toBe(1);
+  });
+
   test("refresh after an invalid App receipt restores the text without resubmitting", async ({ page }) => {
     await draftApps(page);
     let builds = 0;

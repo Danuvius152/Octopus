@@ -10,6 +10,7 @@ import threading
 import uuid
 import weakref
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import anyio
 import httpx
@@ -83,7 +84,11 @@ http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler).serve_fo
 """)
     supervisor = BackendSupervisor()
 
-    async def authorized(*args, **kwargs):
+    async def authorized(request, *args, **kwargs):
+        from server.db.base import AccountAccess
+
+        if kwargs.get("capture_owner"):
+            request.state.app_owner_access = AccountAccess(row["user_id"], None)
         return row
 
     monkeypatch.setattr(route, "backend_supervisor", supervisor)
@@ -120,6 +125,41 @@ async def wait_until(predicate):
     async with asyncio.timeout(4):
         while not predicate():
             await asyncio.sleep(.01)
+
+
+async def test_rejected_poll_closes_before_retry(bridge, monkeypatch):
+    _, row, _ = bridge
+    directory = Path(row["app_dir"])
+    connect, getpgid = anyio.connect_tcp, os.getpgid
+    streams = []
+    closed_before_retry = []
+    rejected_sends = []
+
+    async def capture(**kwargs):
+        if len(streams) == 2:
+            closed_before_retry.append(streams[-1].fileno() == -1)
+        stream = await connect(**kwargs)
+        streams.append(stream.extra(anyio.abc.SocketAttribute.raw_socket))
+        if len(streams) == 2:
+            stream.send = AsyncMock(wraps=stream.send)
+            rejected_sends.append(stream.send)
+        return stream
+
+    def lookup(pid):
+        if len(streams) == 2:
+            raise PermissionError()
+        return getpgid(pid)
+
+    monkeypatch.setattr(anyio, "connect_tcp", capture)
+    monkeypatch.setattr(os, "getpgid", lookup)
+    (directory / "complete").touch()
+    assert (await dispatch(row)).status_code == 202
+    await wait_until(lambda: closed_before_retry)
+    assert closed_before_retry == [True]
+    (send,) = rejected_sends
+    send.assert_not_called()
+    await wait_until(lambda: (directory / "polls").exists() and not app_bridge.drain_blockers())
+    assert (directory / "mutations").read_text() == "once\n"
 
 
 @pytest.mark.parametrize("poll", [False, True], ids=["mutation", "poll"])
@@ -1307,3 +1347,28 @@ async def test_cold_crash_between_send_intent_and_headers_never_owns_foreign_edi
         assert conflict.value.status == 409
     assert not history.store.path("new.md").exists()
     assert path.read_bytes() == b"unrelated edit" and journal.read_bytes() == at_crash
+
+
+async def test_app_job_metadata_available_during_managed_202(bridge):
+    from server.routers.wiki import app_wiki
+    from server.wiki.jobs import WikiJobs
+
+    supervisor, row, _ = bridge
+    directory = Path(row["app_dir"])
+    job = WikiJobs(row["user_id"]).maintain("queued", "", "Review", ["note.md"], None, [], "human")
+    assert (await dispatch(row)).status_code == 202
+    await wait_until(lambda: (directory / "polls").exists())
+
+    async def query(operation):
+        request = Request({"type": "http", "method": "GET", "path": "/apps/sapphire/wiki/" + operation,
+                           "query_string": b"", "headers": []})
+        return await app_wiki(request, row["id"], operation, None)
+
+    pending = asyncio.gather(query("jobs"), query("jobs/" + job["id"]))
+    try:
+        listing, detail = await asyncio.wait_for(asyncio.shield(pending), 3)
+        assert listing["items"][0]["id"] == detail["id"] == job["id"]
+        assert supervisor.drain_blockers() and app_bridge.drain_blockers()
+    finally:
+        (directory / "complete").touch()
+        await pending

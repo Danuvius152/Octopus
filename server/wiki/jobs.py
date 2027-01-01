@@ -13,10 +13,11 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..aio import complete_cleanup
 from ..config import settings
+from ..db.base import DatabaseAdmissionExpired, DatabaseBusy
 from ..mcp_identity import McpScope, close_work
 from ..sessions.runtime_types import SessionOwnerUnavailable
 from . import (
@@ -33,7 +34,10 @@ from .formats import MARKDOWN_SQL, is_markdown_maintenance, require_markdown_mai
 from .history import WikiHistory
 from .maintenance_contract import MAINTENANCE_OPERATIONS
 from .registry import registry
-from .store import WikiError, asset_reason
+from .store import WikiDatabaseBusy, WikiError, asset_reason
+
+if TYPE_CHECKING:
+    from ..sessions import SessionManager
 
 logger = logging.getLogger(__name__)
 DUPLICATE_ITEM_CONFLICT = "Duplicate maintenance items disagree on their observation or retained evidence"
@@ -48,6 +52,13 @@ async def _io(function, *args, **kwargs):
 class JobOwner:
     entered_attempt: int | None = None
     retired: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+@dataclass(frozen=True)
+class JobClaim:
+    job_id: str
+    vault_id: str
+    dispatch: tuple[int, int]
 
 
 class WikiJobs:
@@ -105,6 +116,30 @@ class WikiJobs:
             return self.get(previous["id"], db=db)
         return None
 
+    def app_replay_actor(self, actor):
+        """Old App routes recorded both credentials as the bound App.
+
+        Only an authenticated owner on that route can recover an exact receipt.
+        Never use this actor for a new admission, alias or subscription.
+        """
+        caller = self.caller
+        if (caller is None or caller.app_id is None or caller.account is None
+                or caller.account.token_hash is None or actor != "human"):
+            return None
+        from .maintenance_contract import actor_for
+
+        return actor_for(None, caller.app_id)
+
+    def app_replay_request(self, db, key, request):
+        actor = self.app_replay_actor(request.get("actor"))
+        if actor is None:
+            return None
+        original = request | {"actor": actor}
+        if db.execute("SELECT 1 FROM job_requests WHERE request_key=? AND request_hash=?",
+                      (key, self.request_hash(original))).fetchone():
+            return original
+        return None
+
     def subscribe(self, db, job_id, requester):
         if requester is not None and requester.owner != self.user_id:
             raise WikiError("Maintenance notifications belong to the original account", 403)
@@ -131,13 +166,16 @@ class WikiJobs:
             from .tasks import tasks
 
             tasks.require_submission(task, request, self.store, db, mcp_scope, self.registration)
-            previous = self.previous_request(key, request, db=db)
+            original = self.app_replay_request(db, key, request)
+            previous = self.previous_request(key, original or request, db=db)
             new_alias = previous is None and alias_job is not None
             if new_alias:
                 previous = self.get(alias_job, db=db)
             if previous is not None:
                 tasks.require_submission(task, request, self.store, db, mcp_scope, self.registration,
                                          actual_paths=self.effect_paths(db, previous))
+            if original is not None:
+                return previous
             if new_alias and previous["status"] in {"queued", "running", "interrupted"}:
                 payload = previous["payload"]
                 if (payload["scope"] != request["scope"]
@@ -348,7 +386,7 @@ class WikiJobs:
             worker.wake(self.user_id)
         return self.get(job_id)
 
-    def update(self, job_id, *, expected_status=None, **fields):
+    def update(self, job_id, *, expected_status=None, dispatch=None, **fields):
         permitted = {"status", "items", "error", "session_id"}
         if set(fields) - permitted:
             raise ValueError("Invalid job update")
@@ -357,6 +395,25 @@ class WikiJobs:
             fields["items"] = job_items.encode(fields["items"])
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            if dispatch is not None and job_events.dispatch_identity(db, job_id) != dispatch:
+                return self.get(job_id, db=db)
+            if (dispatch is not None and expected_status == "running"
+                    and fields.get("status") in {"failed", "completed_with_attention"}):
+                # A live worker can prove no request was prepared for these
+                # paths. Cold recovery of a running job cannot make that claim.
+                row = db.execute("SELECT items,session_id FROM jobs WHERE id=? AND status='running'", (job_id,)).fetchone()
+                if row is not None:
+                    items = job_items.decode(row["items"])
+                    pending = [item for item in items if self._pending_creation(item)]
+                    for item in pending:
+                        item["worker_request"] = {"attempt": dispatch[0], "phase": "rejected",
+                                                  "disposition": "not_admitted"}
+                    for item in items:
+                        ref = item.get("worker_request")
+                        if (fields["status"] == "failed" and ref and ref.get("request_id") and ref.get("attempt") == dispatch[0]
+                                and row["session_id"] and ref.get("session_id") == row["session_id"]):
+                            ref["pending_archive_dispatch"] = dispatch[1]
+                    fields["items"] = job_items.encode(items)
             retained_error = (",attempt_errors=CASE WHEN error IS NULL THEN attempt_errors ELSE json_set(attempt_errors,"
                               "'$.\"'||(SELECT attempt FROM wiki_job_state WHERE job_id=jobs.id)||'\"',error) END"
                               if "error" in fields else "")
@@ -573,7 +630,11 @@ class WikiJobs:
                 or expected_vault_id is not None and expected_vault_id != self.registration["vault_id"]):
             raise WikiError("The displayed maintenance attempt or vault changed; review current state before controlling it", 409)
 
-    def mark_cancelled(self, job_id, *, expected_attempt=None, expected_vault_id=None, operation_id=None, task=None, mcp_scope=None):
+    def mark_cancelled(self, job_id, **options):
+        job, _ = self._commit_cancel(job_id, **options)
+        return job
+
+    def _commit_cancel(self, job_id, *, expected_attempt=None, expected_vault_id=None, operation_id=None, task=None, mcp_scope=None):
         control = job_controls.identity(operation_id, "cancel", {
             "expected_attempt": expected_attempt, "expected_vault_id": expected_vault_id,
         })
@@ -581,12 +642,16 @@ class WikiJobs:
             with self.admission_write() as db:
                 self.require_job_caller(job_id, task, mcp_scope, db=db)
                 if job_controls.replay(db, job_id, control):
-                    return self.get(job_id, db=db)
+                    return self.get(job_id, db=db), None
                 self.require_control(self.get(job_id, db=db), expected_attempt, expected_vault_id)
-                db.execute(
+                changed = db.execute(
                     "UPDATE jobs SET status='cancelled',updated_at=? WHERE id=? AND status NOT IN ('completed','completed_with_attention','cancelled')",
                     (datetime.now(UTC).isoformat(), job_id),
-                )
+                ).rowcount
+                if changed:
+                    # Fence an in-flight archive before commit. Subscribers
+                    # re-read under the account lock after commit or rollback.
+                    registry.invalidate_dispatch(self.store, job_id)
                 job = self.get(job_id, db=db)
                 job_controls.record(db, job_id, control)
             # Close the captured Work only after cancellation commits, including
@@ -595,15 +660,16 @@ class WikiJobs:
                 for item in job["items"]:
                     if work_id := item.get("worker_request", {}).get("work_id"):
                         close_work(work_id)
-        return self.get(job_id)
+            # A retry can be cancelled again before claim advances the attempt.
+            return job, registry.dispatch_change(self.store, job_id)
 
     async def cancel(self, job_id, manager, *, expected_attempt=None, expected_vault_id=None, operation_id=None, task=None, mcp_scope=None,
                      effects=None):
         async def mark_and_transfer():
-            job = await _io(self.mark_cancelled, job_id, expected_attempt=expected_attempt, expected_vault_id=expected_vault_id,
-                            operation_id=operation_id, task=task, mcp_scope=mcp_scope)
-            return (WikiWorker.cancel_attempt(self, job, manager)
-                    if job["status"] == "cancelled" and job["settlement_phase"] != "confirmed" else None)
+            job, redispatched = await _io(self._commit_cancel, job_id, expected_attempt=expected_attempt,
+                                          expected_vault_id=expected_vault_id, operation_id=operation_id, task=task, mcp_scope=mcp_scope)
+            if redispatched is not None and job["status"] == "cancelled" and job["settlement_phase"] != "confirmed":
+                return WikiWorker.cancel_attempt(self, job, manager, redispatched=redispatched)
 
         async def begin():
             return await registry.dispatch(mark_and_transfer)
@@ -616,22 +682,28 @@ class WikiJobs:
                 stopping.result()
         return await _io(self.get, job_id)
 
+    def _capture_dispatch(self, job_id, claim=None):
+        with registry.registered(self.user_id, self.store, self.registration, caller=self.caller):
+            job = self.claimed_job(claim) if claim is not None else self.get(job_id)
+            return job, registry.dispatch_change(self.store, job_id)
+
     async def settle_cancelled(self, job_id, manager, *, io=_io):
         """Explicit evidence verification joins the same original cancellation."""
-        job = await io(self.get, job_id)
+        job, redispatched = await io(self._capture_dispatch, job_id)
         if job["status"] != "cancelled":
             return
         if self.caller is not None:
             self.caller.require_access()
-        cleanup = WikiWorker.cancel_attempt(self, job, manager, verify=True, io=io)
+        cleanup = WikiWorker.cancel_attempt(self, job, manager, verify=True, io=io, redispatched=redispatched)
         if cleanup is not None:
             await asyncio.shield(cleanup)
 
-    async def _finish_cancelled(self, job, manager, *, unprepared=False, io=_io):
+    async def _finish_cancelled(self, job, manager, *, unprepared=False, io=_io, retry=None) -> bool:
+        """Report cleanup completion independently of evidence awaiting human review."""
         job_id = job["id"]
         job = await io(self.get, job_id)
         if job["settlement_phase"] == "confirmed" and not self.unconfirmed(job):
-            return
+            return True
         try:
             await io(self.require_retired, job, manager=manager)
         except WikiError as error:
@@ -639,7 +711,7 @@ class WikiJobs:
                 refs = job_items.references(job["items"])
                 if refs and any(not ref.get("retired") and ref.get("phase") != "rejected" for ref in refs):
                     await io(self._record_cancellation_phase, job, "attention", manager=manager)
-                return
+                return False
             raise
         refs = job_items.references(job["items"])
         unprepared = unprepared or not refs and not job["session_id"] and job["attempt"] == 0
@@ -649,7 +721,8 @@ class WikiJobs:
             if ref.get("phase") == "rejected" and ref.get("disposition") in {"closed", "not_admitted"}:
                 confirmed.append(True)
                 continue
-            outcome = await self.original_terminal(manager, ref)
+            read = partial(self.original_terminal, manager, ref)
+            outcome = await retry(read) if retry else await read()
             confirmed.append(outcome is not None)
             if confirmed[-1] and job_execution.is_current(job, ref):
                 await io(job_execution.transition, self, job_id, ref, "settled", recording_state="committed", terminal=outcome)
@@ -670,7 +743,7 @@ class WikiJobs:
         # A confirmed cancellation includes release of its unused creation paths;
         # callers must not observe completion before this owner's cleanup ends.
         await io(self.release_unused, job_id)
-        await io(self._record_cancellation_phase, job, phase, manager=manager)
+        return await io(self._record_cancellation_phase, job, phase, manager=manager)
 
     def _not_admitted(self, job, unprepared):
         """Require owner proof or an exact framework write before session creation."""
@@ -696,15 +769,23 @@ class WikiJobs:
             db.execute("UPDATE jobs SET items=? WHERE id=?", (job_items.encode(current["items"]), current["id"]))
             return unprepared
 
-    def _record_cancellation_phase(self, job, phase, *, manager=None):
+    def _record_cancellation_phase(self, job, phase, *, manager=None) -> bool:
         if phase == "confirmed":
             self.require_retired(job, manager=manager)
         with registry._account_lock(self.user_id), registry.registration_lock(self.user_id), self.admission_write() as db:
             if registry.config(self.user_id) != self.registration:
                 raise WikiError("Wiki registration changed before cancellation confirmation", 409)
+            # A zero release count can mean a skipped write. Prepared paths
+            # retain their evidence, but untouched reservations still need cleanup.
+            reserved = db.execute(
+                "SELECT 1 FROM wiki_path_reservations WHERE job_id=? AND state='reserved' LIMIT 1", (job["id"],),
+            ).fetchone()
+            if reserved and phase == "confirmed":
+                return False
             job_events.settlement(db, job["id"], job["attempt"], phase)
+            return reserved is None
 
-    def release_unused(self, job_id):
+    def release_unused(self, job_id, *, dispatch=None):
         """Release only unstarted paths after the stopped execution has retired."""
         if registry.config(self.user_id) != self.registration:
             return 0
@@ -726,6 +807,8 @@ class WikiJobs:
             if registry.config(self.user_id) != self.registration:
                 return 0
             with self.admission_write() as db:
+                if dispatch is not None and job_events.dispatch_identity(db, job_id) != dispatch:
+                    return 0
                 current = db.execute("SELECT status,session_id,updated_at FROM jobs WHERE id=?", (job_id,)).fetchone()
                 if (current["status"], current["session_id"], current["updated_at"]) != (job["status"], job["session_id"], job["updated_at"]):
                     return 0
@@ -810,7 +893,53 @@ class WikiJobs:
                     if error.status != 409:
                         raise
 
+    def pending_archives(self) -> Sequence[JobClaim]:
+        with self.store.connect() as db:
+            rows = db.execute("""SELECT j.id,s.attempt,s.dispatch_generation
+                FROM jobs j JOIN wiki_job_state s ON s.job_id=j.id
+                WHERE j.status='failed' AND j.session_id IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM json_each(j.items) i
+                    WHERE json_extract(i.value,'$.worker_request.pending_archive_dispatch')=s.dispatch_generation
+                    AND json_extract(i.value,'$.worker_request.attempt')=s.attempt
+                    AND json_extract(i.value,'$.worker_request.session_id')=j.session_id)""")
+            return [JobClaim(row[0], self.registration["vault_id"], (row[1], row[2])) for row in rows]
+
+    def finish_archive(self, claim):
+        with self.admission_write() as db:
+            if job_events.dispatch_identity(db, claim.job_id) != claim.dispatch:
+                return
+            row = db.execute("SELECT items FROM jobs WHERE id=? AND status='failed'", (claim.job_id,)).fetchone()
+            if row is None:
+                return
+            items = job_items.decode(row[0])
+            changed = False
+            for item in items:
+                ref = item.get("worker_request", {})
+                if (ref.get("attempt"), ref.get("pending_archive_dispatch")) == claim.dispatch:
+                    del ref["pending_archive_dispatch"]
+                    changed = True
+            if changed:
+                db.execute("UPDATE jobs SET items=? WHERE id=?", (job_items.encode(items), claim.job_id))
+
+    def capture_claim(self, job_id) -> JobClaim:
+        with self.store.connect() as db:
+            return JobClaim(job_id, self.registration["vault_id"], job_events.dispatch_identity(db, job_id))
+
+    def claimed_job(self, claim: JobClaim):
+        if claim.vault_id != self.registration["vault_id"]:
+            return None
+        with self.store.connect() as db:
+            db.execute("BEGIN")
+            if job_events.dispatch_identity(db, claim.job_id) != claim.dispatch:
+                return None
+            return self.get(claim.job_id, db=db)
+
     def next_queued(self):
+        claim = self.claim_next()
+        return claim.job_id if claim else None
+
+    def claim_next(self) -> JobClaim | None:
+        """Read the resulting attempt and generation in the claim transaction."""
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             grants.block_ungranted(db, self.registration)
@@ -821,7 +950,9 @@ class WikiJobs:
                 WHERE id=(SELECT id FROM jobs WHERE status IN ('queued','interrupted') ORDER BY created_at LIMIT 1)
                   AND status IN ('queued','interrupted') RETURNING id"""
             ).fetchone()
-        return row[0] if row else None
+            if row is None:
+                return None
+            return JobClaim(row[0], self.registration["vault_id"], job_events.dispatch_identity(db, row[0]))
 
     def prepare_claimed_items(self, job):
         """Coalesce identical entries, or identify the keys too ambiguous to recover."""
@@ -1207,8 +1338,9 @@ class WikiJobs:
             if self.caller is not None:
                 self.caller.require_access()
             WikiWorker.retire_confirmed(self, job)
+        else:
+            registry.invalidate_dispatch(self.store, job["id"])
         job_events.next_dispatch(db, job["id"])
-        registry.invalidate_dispatch(self.store, job["id"])
 
     def _retry(self, job_id, control=None, *, requester=None, task=None, mcp_scope=None):
         job = self.get(job_id)
@@ -1536,6 +1668,8 @@ class WikiJobs:
                     raise WikiError("Published output or its cited sources changed; review the existing publication", 409)
                 with self.admission_write() as db:
                     self.settle_index(db, job_id, output)
+            except WikiDatabaseBusy:
+                raise
             except WikiError as exc:
                 item.update(status="attention", index_complete=False,
                             output_revision=published["output_revision"],
@@ -1626,6 +1760,8 @@ class WikiJobs:
                     if receipt is None or output["id"] != row["document_id"]:
                         raise WikiError("The created identity or its recorded output changed; verify without recreating it", 409)
                     self.settle_index(db, job_id, output)
+            except WikiDatabaseBusy:
+                raise
             except WikiError as exc:
                 item.update(status="attention" if row["state"] == "bound" else "unknown", index_complete=False, error=str(exc))
                 return True
@@ -1648,6 +1784,12 @@ class WikiJobs:
                 raise WikiError("The target or its current source chain needs repair before maintenance", 409)
 
     def reread(self, job_id, item, error, *, attempt):
+        finish = self.begin_reread(job_id, item, error, attempt=attempt)
+        if finish is not None:
+            finish()
+
+    def begin_reread(self, job_id, item, error, *, attempt):
+        """Return the remaining operation only after the budget charge commits."""
         history = WikiHistory(self.store)
         with history.locked():
             key = job_execution.item_key(item)
@@ -1676,36 +1818,51 @@ class WikiJobs:
                     persisted["retry_count"] = item["retry_count"]
                     db.execute("UPDATE jobs SET items=?,updated_at=? WHERE id=?",
                                (job_items.encode(fresh["items"]), datetime.now(UTC).isoformat(), job_id))
+        return partial(self._finish_reread, job_id, item, error, attempt, persisted, retrying)
+
+    def _finish_reread(self, job_id, item, error, attempt, persisted, retrying):
+        history = WikiHistory(self.store)
+        with history.locked():
             try:
                 snapshot = self.store.read_snapshot(item["doc"], length=1)
+            except WikiDatabaseBusy:
+                raise
             except WikiError as exc:
                 item.update(status="attention", error=str(exc))
                 job_execution.save_progress(self, job_id, attempt, [item])
                 return
             # Cancellation takes the same registration lock. Keep the spent
             # budget but never attach a proposal to a stopped or replaced item.
-            with registry.registered(self.user_id, self.store, self.registration, caller=self.caller):
-                active = self.get(job_id)
+            with registry.registered(self.user_id, self.store, self.registration, caller=self.caller), self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                active = self.get(job_id, db=db)
                 if (active["status"] != "running" or active["attempt"] != attempt
                         or persisted not in active["items"]):
                     return
+                # Proposal and item progress commit together. A failed attempt
+                # must leave the caller's item unchanged for the next retry.
+                updated = copy.deepcopy(item)
                 current, raw = snapshot.document, snapshot.raw
-                candidate = history.record(current["path"], raw, raw, "curator-worker", error, "conflict", document_id=current["id"], proposal={
+                candidate = history.record(current["path"], raw, raw, "curator-worker", error, "conflict", document_id=current["id"], transaction=db, proposal={
                     "job_id": job_id, "source_doc": current["id"], "source_path": current["path"], "expected_revision": item["revision"],
                     "source_revision": current["revision"],
                     "operation": "reread-and-organize", "reason": error,
                 })
-                item.setdefault("candidate_changes", []).append(candidate["id"])
-                item.setdefault("input_revision", item["revision"])
-                item["path"] = current["path"]
+                updated.setdefault("candidate_changes", []).append(candidate["id"])
+                updated.setdefault("input_revision", item["revision"])
+                updated["path"] = current["path"]
                 if not retrying:
-                    item.update(status="attention", error=error + "; retained candidate for review")
+                    updated.update(status="attention", error=error + "; retained candidate for review")
                 else:
                     if current["revision"] != item["revision"]:
-                        item.setdefault("previous_revisions", []).append(item["revision"])
-                    item.update(status="pending", revision=current["revision"], quality=current["quality"], retry_reason=error)
-                    item.pop("error", None)
-                job_execution.save_progress(self, job_id, attempt, [item])
+                        updated.setdefault("previous_revisions", []).append(item["revision"])
+                    updated.update(status="pending", revision=current["revision"], quality=current["quality"], retry_reason=error)
+                    updated.pop("error", None)
+                active["items"][active["items"].index(persisted)] = updated
+                db.execute("UPDATE jobs SET items=?,updated_at=? WHERE id=?",
+                           (job_items.encode(active["items"]), datetime.now(UTC).isoformat(), job_id))
+            item.clear()
+            item.update(updated)
 
 
 class WikiWorker:
@@ -1716,8 +1873,8 @@ class WikiWorker:
     # Dispatch runs in a thread. Only the event loop observes Task outcomes.
     _cancellation_lock = threading.Lock()
     _settling: set[tuple[str, str, int]] = set()
-    # A temporary verification can displace a failed committed cleanup.
-    # Keep its original evidence until the same attempt is confirmed.
+    # Verification can displace an incomplete cleanup, including a normal
+    # return with retirement still unproven. Keep it until cleanup succeeds.
     _verifying: dict[asyncio.Task, asyncio.Task | None] = {}
 
     @staticmethod
@@ -1739,11 +1896,19 @@ class WikiWorker:
         with cls._cancellation_lock:
             if key in cls._settling:
                 raise WikiError("Wait for the original cancellation cleanup before retry", 409)
-            cls.cancellations.pop(key, None)
+            # Invalidate delayed handoffs under the same lock as registration.
+            # Once registered, _settling excludes requeue through the final write.
+            registry.invalidate_dispatch(jobs.store, job["id"])
+            if retired := cls.cancellations.pop(key, None):
+                cls._verifying.pop(retired, None)
 
     @classmethod
-    def cancel_attempt(cls, jobs, job, manager, *, verify=False, owner=None, io=_io):
+    def cancel_attempt(cls, jobs, job, manager, *, verify=False, owner=None, io=_io, redispatched=None):
         with cls._cancellation_lock:
+            if redispatched is not None and redispatched.is_set():
+                if verify:
+                    raise WikiError("The original maintenance dispatch changed during verification", 409)
+                return None
             return cls._register_cancellation(jobs, job, manager, verify=verify, owner=owner, io=io)
 
     @classmethod
@@ -1760,32 +1925,38 @@ class WikiWorker:
         if stopping is None or previous is not None or verify and stopping.done():
             failed = cls._verifying[previous] if previous is not None else None
             if (stopping is not None and previous is None
-                    and (stopping.cancelled() or stopping.exception() is not None)):
+                    and (stopping.cancelled() or stopping.exception() is not None or not stopping.result())):
                 failed = stopping
             owner = owner or cls.executing.get(key[:2])
             stopping = registry.dispatch(partial(cls._cancel_attempt, verify=verify, io=io, previous=previous), jobs, job, manager, owner,
                                          name=f"wiki-cancel-{job['id']}-{job['attempt']}")
             cls.cancellations[key] = stopping
+            if previous is not None:
+                cls._verifying.pop(previous)
             cls._settling.add(key)
             if verify:
                 cls._verifying[stopping] = failed
             # Retrieve failures even if every HTTP waiter disconnects. Evidence
             # stays pending and an explicit verification can report the error.
             def observed(task):
-                cls._verifying.pop(task, None)
                 if (not task.cancelled() and (error := task.exception()) is not None
                         and not (verify and cls._verification_refused(error))):
                     logger.error("Wiki cancellation failed for job=%s", job["id"],
                                  exc_info=(type(error), error, error.__traceback__))
-                confirmed = not task.cancelled() and task.exception() is None and task.result()
+                cleaned = not task.cancelled() and task.exception() is None and task.result()
                 with cls._cancellation_lock:
                     if cls.cancellations.get(key) is not task:
                         return
                     cls._settling.discard(key)
-                    if not confirmed and failed is not None:
+                    if not cleaned and failed is not None:
                         cls.cancellations[key] = failed
-                    elif verify or confirmed:
+                    elif cleaned or (verify and not task.cancelled() and cls._verification_refused(task.exception())):
                         cls.cancellations.pop(key)
+                    else:
+                        # Keep a failed verifier identifiable until replaced. A
+                        # new cancellation must not inherit its request failure.
+                        return
+                    cls._verifying.pop(task, None)
             stopping.add_done_callback(observed)
         return stopping
 
@@ -1800,14 +1971,24 @@ class WikiWorker:
             # it no longer borrows the HTTP request's application identity.
             jobs = copy.copy(jobs)
             jobs.caller = None
+        unavailable = None
         try:
             if not verify and manager is not None:
-                await job_execution.cancel_requests(manager, job_items.references(job["items"]))
+                unavailable = await job_execution.cancel_requests(manager, job_items.references(job["items"]))
         finally:
             if isinstance(owner, JobOwner) and owner.entered_attempt in (None, job["attempt"]):
                 await owner.retired.wait()
+        if not verify:
+            # Keep the committed cancellation's original registration while
+            # waiting. Rejoining a failed task cannot advance its cleanup.
+            submit = io
+
+            async def retry_io(function, *args, **kwargs):
+                return await worker._retry_busy(partial(submit, function, *args, **kwargs))
+
+            io = retry_io
         if jobs.caller is None:
-            jobs = await _io(job_execution.control_jobs, jobs)
+            jobs = await (io if not verify else _io)(job_execution.control_jobs, jobs)
         current = await io(jobs.get, job["id"])
         # Another waiter can finish the same cancellation and requeue the
         # job before this committed handoff resumes. Only a confirmed attempt
@@ -1816,18 +1997,27 @@ class WikiWorker:
                            or current["attempt"] == job["attempt"] and current["status"] == "queued"):
             return True
         jobs.require_control(current, job["attempt"], jobs.registration["vault_id"])
+        if unavailable:
+            await io(jobs.require_retired, current, manager=manager)
+            refs = {job_execution.coordinates(ref): ref for ref in job_items.references(current["items"])}
+            for identity, failure in unavailable.items():
+                ref = refs.get(identity)
+                if not ref or not ref.get("retired") or not await worker._retry_busy(
+                    partial(jobs.original_terminal, manager, ref)
+                ):
+                    raise failure
         unprepared = (isinstance(owner, JobOwner) and owner.entered_attempt == current["attempt"]
                       and not job_items.references(current["items"]))
-        await jobs._finish_cancelled(current, manager, unprepared=unprepared, io=io)
-        settled = await _io(jobs.get, job["id"])
-        return settled["settlement_phase"] == "confirmed"
+        return await jobs._finish_cancelled(current, manager, unprepared=unprepared, io=io,
+                                            retry=None if verify else worker._retry_busy)
 
     def __init__(self) -> None:
-        self.manager = None
+        self.manager: SessionManager | None = None
         self.loop = None
         self.tasks: dict[str | None, asyncio.Task] = {}
         self.pending: set[str | None] = set()
         self._stopping = False
+        self._shutdown = asyncio.Event()
         self.notice_task: asyncio.Task | None = None
 
     async def recover(self):
@@ -1848,6 +2038,7 @@ class WikiWorker:
         if self.notice_task is not None:
             raise RuntimeError("Wiki notification receiver is already running")
         self._stopping = False
+        self._shutdown = asyncio.Event()
         await self.recover()
         self.manager = manager
         self.loop = asyncio.get_running_loop()
@@ -1891,6 +2082,7 @@ class WikiWorker:
     def begin_shutdown(self) -> None:
         """Seal wakes and issue curator cancellation before execution is drained."""
         self._stopping = True
+        self._shutdown.set()
         self.pending.clear()
         for task in self.tasks.values():
             if not task.done() and not task.cancelling():
@@ -1929,9 +2121,10 @@ class WikiWorker:
                 if error is not None and not (task in verifying and self._verification_refused(error)):
                     raise RuntimeError("Wiki curator teardown remains unconfirmed") from error
             with self._cancellation_lock:
-                if cancellations.issuperset(self.cancellations.values()):
-                    self.cancellations.clear()
+                if not self.cancellations:
                     break
+                if not self._settling and cancellations.issuperset(self.cancellations.values()):
+                    raise RuntimeError("Wiki curator teardown remains unconfirmed: cancellation cleanup")
             tasks.clear()
         self.tasks.clear()
         self.notice_task = None
@@ -1942,39 +2135,53 @@ class WikiWorker:
     async def run(self, user_id):
         retry_delay = self.RETRY_INITIAL_SECONDS
         unfinished = None
+        recovering = True
         while not self._stopping:
             self.pending.discard(user_id)
             try:
                 # Control-plane state must use the live registration. Content
                 # processing below keeps its captured Store and grants.
                 jobs = await _io(WikiJobs, user_id)
+                if recovering:
+                    for pending in await _io(jobs.pending_archives):
+                        if self._stopping:
+                            return
+                        await self._finish_claim(jobs, pending)
+                    recovering = False
                 if unfinished is not None:
                     await self._finish_failed_job(user_id, *unfinished)
                     unfinished = None
-                job_id = await self._claim_job(jobs)
-            except WikiError:
-                logger.exception("Wiki worker blocked for account=%s; inspect its registration and recovery diagnostics", user_id)
-                return
-            except Exception:
+                agent = await self._curator(jobs)
+                if self._stopping:
+                    return
+                claim = await self._claim_job(jobs)
+            except Exception as exc:
+                registry.health.require_healthy()
+                if self._stopping and isinstance(exc, WikiDatabaseBusy):
+                    logger.warning("Wiki worker stopped during contention for account=%s; startup recovery required", user_id)
+                    return
+                if isinstance(exc, WikiError) and not isinstance(exc, WikiDatabaseBusy):
+                    logger.exception("Wiki worker blocked for account=%s; inspect its registration and recovery diagnostics", user_id)
+                    return
                 logger.exception("Wiki worker unavailable for account=%s; retrying in %.1fs", user_id, retry_delay)
                 await asyncio.sleep(retry_delay)
                 retry_delay = min(retry_delay * 2, self.RETRY_MAX_SECONDS)
                 continue
             retry_delay = self.RETRY_INITIAL_SECONDS
-            if job_id is None:
+            if claim is None:
                 if user_id in self.pending:
                     continue
                 return
             try:
-                await self.process(jobs, job_id)
+                await self.process(jobs, claim.job_id, claim, agent)
             except asyncio.CancelledError:
                 try:
-                    await self._finish_failed_job(user_id, job_id, "interrupted", "Worker stopped; retry resumes unfinished items")
+                    await self._finish_failed_job(user_id, claim, "interrupted", "Worker stopped; retry resumes unfinished items")
                 except Exception:
-                    logger.exception("Wiki interruption recording unavailable for account=%s job=%s; startup recovery required", user_id, job_id)
+                    logger.exception("Wiki interruption recording unavailable for account=%s job=%s; startup recovery required", user_id, claim.job_id)
                 raise
             except Exception as exc:
-                unfinished = (job_id, "interrupted" if self._stopping else "failed", f"{type(exc).__name__}: {exc}")
+                unfinished = (claim, "interrupted" if self._stopping else "failed", f"{type(exc).__name__}: {exc}")
                 if self._stopping:
                     await self._finish_failed_job(user_id, *unfinished)
                     raise
@@ -1982,27 +2189,32 @@ class WikiWorker:
     async def _claim_job(self, jobs):
         # A cancelled thread join still has to retain the committed claim's
         # identity. Otherwise shutdown can leave a job permanently running.
-        claim = asyncio.create_task(_io(jobs.next_queued))
+        claim = asyncio.create_task(_io(jobs.claim_next))
         try:
             return await asyncio.shield(claim)
         except asyncio.CancelledError:
             async def settle_claim():
-                job_id = await claim
-                if job_id is not None:
-                    await self._finish_failed_job(jobs.user_id, job_id, "interrupted", "Worker stopped while claiming this job; retry resumes unfinished items")
+                captured = await claim
+                if captured is not None:
+                    await self._finish_failed_job(jobs.user_id, captured, "interrupted", "Worker stopped while claiming this job; retry resumes unfinished items")
             try:
                 await complete_cleanup(settle_claim())
             except Exception:
                 logger.exception("Wiki claim interruption recording unavailable for account=%s; startup recovery required", jobs.user_id)
             raise
 
-    async def _finish_failed_job(self, user_id, job_id, status, error):
+    async def _finish_failed_job(self, user_id, claim: JobClaim, status, error):
         jobs = await _io(WikiJobs, user_id)
-        job = await _io(jobs.get, job_id)
-        # A cancellation already committed through the current Store wins.
-        if job["status"] == "running":
-            await _io(jobs.update, job_id, expected_status="running", status=status, error=error)
-        if job["session_id"]:
+        await self._write_terminal(jobs, claim, status=status, error=error)
+        await self._finish_claim(jobs, claim)
+
+    async def _finish_claim(self, jobs, claim):
+        job = await _io(jobs.claimed_job, claim)
+        if job is None:
+            return
+        if job["session_id"] and job["status"] != "cancelled":
+            if self.manager is None:
+                raise RuntimeError("Wiki worker cannot retire a session without its manager")
             session = self.manager.get_session(job["session_id"])
             if session is not None:
                 await complete_cleanup(self.manager._await_backend_retirement(session))
@@ -2012,49 +2224,160 @@ class WikiWorker:
                 # A legacy job without an exact original request cannot
                 # safely retire a session now used by a human correction.
                 if len(original) == 1:
-                    await self.manager.archive_session(session.id, replace=False, only_request_id=original.pop())
-        await _io(jobs.release_unused, job_id)
+                    await self._archive_execution(jobs, claim, session, original.pop(), recovering=True)
+            if job["status"] == "failed":
+                await self._retry_busy(partial(_io, jobs.finish_archive, claim))
+        await self._retry_busy(partial(self._settle_claim, jobs, claim))
 
-    async def process(self, jobs, job_id):
+    async def _archive_execution(self, jobs, claim, session, request_id, *, recovering=False, interrupted_owner=False):
+        manager = self.manager
+        assert manager is not None
+
+        def capture():
+            current = job_execution.control_jobs(jobs)
+            with registry.registered(current.user_id, current.store, current.registration):
+                job = current.claimed_job(claim)
+                if job is None or job["session_id"] != session.id:
+                    return None
+                if job["status"] == "cancelled" and not interrupted_owner:
+                    return None
+                return registry.archive_changes(current.store, claim.job_id)
+
+        async def archive():
+            signals = await _io(capture)
+            if signals is None or recovering and manager.get_session(session.id) is not session:
+                return True
+
+            def check():
+                if any(signal.is_set() for signal in signals):
+                    raise WikiError("Wiki binding or dispatch changed before session archive", 409)
+
+            async def authorize():
+                return check
+
+            try:
+                await manager.archive_session(session.id, replace=False, only_request_id=request_id,
+                                              authorize=authorize)
+            except WikiError:
+                if not any(signal.is_set() for signal in signals):
+                    raise
+                return False
+            return True
+
+        # Early invalidation also covers a requeue that subsequently rolled
+        # back. Only the next snapshot can release the archive obligation.
+        while not await self._retry_busy(archive):
+            if self._stopping:
+                raise asyncio.CancelledError("shutdown")
+
+    async def _settle_claim(self, jobs, claim, owner=None):
+        jobs = await _io(job_execution.control_jobs, jobs)
+        current, redispatched = await _io(jobs._capture_dispatch, claim.job_id, claim)
+        if current is None:
+            return
+        if current["status"] == "cancelled":
+            async def finish_cancellation():
+                cleanup = self.cancel_attempt(jobs, current, self.manager, owner=owner, redispatched=redispatched)
+                if cleanup is not None:
+                    await asyncio.shield(cleanup)
+            await complete_cleanup(finish_cancellation())
+        elif current["status"] != "running":
+            try:
+                await _io(jobs.release_unused, claim.job_id, dispatch=claim.dispatch)
+            except WikiDatabaseBusy:
+                registry.health.require_healthy()
+                if not self._stopping or current["status"] not in {"completed", "completed_with_attention", "failed"}:
+                    raise
+                # recover_jobs scans committed terminal rows before opening the queue.
+                logger.warning("Startup must resume reservation release for job=%s", claim.job_id)
+
+    async def process(self, jobs, job_id, claim=None, agent=None):
         key = (str(jobs.store.state), job_id)
         if key in self.executing:
             raise WikiError("The previous maintenance execution has not retired", 409)
         owner = JobOwner()
         self.executing[key] = owner
         try:
-            owner.entered_attempt = (await _io(jobs.get, job_id))["attempt"]
-            return await self._process(jobs, job_id)
+            if claim is None:
+                claim = await self._retry_io(jobs.capture_claim, job_id)
+            elif await self._retry_io(jobs.claimed_job, claim) is None:
+                return
+            owner.entered_attempt = claim.dispatch[0]
+            return await self._process(jobs, claim, agent)
         finally:
             if self.executing.get(key) is owner:
                 self.executing.pop(key)
             owner.retired.set()
-            jobs = await _io(job_execution.control_jobs, jobs)
-            current = await _io(jobs.get, job_id)
-            if current["status"] == "cancelled":
-                async def finish_cancellation():
-                    await asyncio.shield(self.cancel_attempt(jobs, current, self.manager, owner=owner))
-                await complete_cleanup(finish_cancellation())
-            else:
-                await _io(jobs.release_unused, job_id)
+            if claim is not None:
+                await self._retry_busy(partial(self._settle_claim, jobs, claim, owner))
 
-    async def _process(self, jobs, job_id):
-        config = await _io(registry.config, jobs.user_id)
+    async def _retry_busy(self, operation):
+        delay = self.RETRY_INITIAL_SECONDS
+        while True:
+            try:
+                return await operation()
+            except (WikiDatabaseBusy, DatabaseBusy, DatabaseAdmissionExpired):
+                registry.health.require_healthy()
+                if self._stopping:
+                    raise
+                logger.warning("Wiki worker storage busy; retrying in %.2fs", delay)
+                # A committed cancellation is joined, never cancelled by
+                # stop(). Wake it for one last attempt inside the drain budget.
+                try:
+                    await asyncio.wait_for(self._shutdown.wait(), delay)
+                except TimeoutError:
+                    pass
+                delay = min(delay * 2, self.RETRY_MAX_SECONDS)
+
+    async def _retry_io(self, function, *args, **kwargs):
+        """Only for reads and writes with their own original-work check."""
+        return await self._retry_busy(partial(_io, function, *args, **kwargs))
+
+    async def _reread(self, jobs, job_id, item, error, *, attempt):
+        finish = await self._retry_io(jobs.begin_reread, job_id, item, error, attempt=attempt)
+        if finish is not None:
+            await self._retry_io(finish)
+
+    async def _write_terminal(self, jobs, claim, **fields):
+        async def write():
+            current = await _io(job_execution.control_jobs, jobs)
+            job = await _io(current.claimed_job, claim)
+            if job is not None and job["status"] == "running":
+                await _io(current.update, claim.job_id, expected_status="running",
+                          dispatch=claim.dispatch, **fields)
+
+        await self._retry_busy(write)
+
+    async def _record_execution(self, jobs, job_id, reference, phase, **fields):
+        # transition re-reads the original coordinates in its write transaction.
+        # Neither the admission call nor the receipt wait belongs in this loop.
+        await self._retry_io(job_execution.transition, jobs, job_id, reference, phase, **fields)
+
+    async def _curator(self, jobs):
+        agent = await self._retry_busy(partial(self.manager.db.get_agent,
+                                               jobs.registration["curator_agent_id"], jobs.user_id))
+        if agent is None or agent.get("archived"):
+            raise WikiError("Configured curator is no longer available", 409)
+        return agent
+
+    async def _process(self, jobs, claim, agent=None):
+        job_id = claim.job_id
+        config = await self._retry_io(registry.config, jobs.user_id)
         if config != jobs.registration:
             raise WikiError("Wiki registration changed; retry with the current binding", 409)
-        agent = await self.manager.db.get_agent(
-            config["curator_agent_id"], jobs.user_id
-        )
         if agent is None:
-            raise WikiError("Configured curator is no longer available", 409)
-        job = await _io(jobs.get, job_id)
+            agent = await self._curator(jobs)
+        job = await self._retry_io(jobs.get, job_id)
         if job["status"] == "cancelled":
             return
         if (job["grant"] is None or job["grant"]["registration_generation"] != config["registration_generation"]
                 or job["grant"]["vault_id"] != config["vault_id"]):
-            await _io(jobs.update, job_id, expected_status="running", status="failed", session_id=None,
-                      error=json.dumps({"code": "scope_review_required", "reason": "A current trusted V2 grant is required"}))
+            await self._write_terminal(
+                jobs, claim, status="failed", session_id=None,
+                error=json.dumps({"code": "scope_review_required", "reason": "A current trusted V2 grant is required"}),
+            )
             return
-        job, conflicts = await _io(jobs.prepare_claimed_items, job)
+        job, conflicts = await self._retry_io(jobs.prepare_claimed_items, job)
         if job["status"] == "cancelled":
             return
         payload = job["payload"]
@@ -2063,7 +2386,7 @@ class WikiWorker:
                 doc = await _io(jobs.ingest, job_id)
                 if (
                     doc is None
-                    or (await _io(jobs.get, job_id))["status"] == "cancelled"
+                    or (await self._retry_io(jobs.get, job_id))["status"] == "cancelled"
                 ):
                     return
                 job["items"].append(
@@ -2080,7 +2403,7 @@ class WikiWorker:
                     jobs.update, job_id, expected_status="running", items=job["items"]
                 )
         while True:
-            job = await _io(jobs.get, job_id)
+            job = await self._retry_io(jobs.get, job_id)
             if job["status"] == "cancelled":
                 return
             # Recovery can inspect original work while admission is blocked.
@@ -2094,10 +2417,8 @@ class WikiWorker:
                 batch = [i for i in job["items"] if i["status"] == "pending"][:3]
             if not batch:
                 status = jobs.completion_status(job)
-                await _io(
-                    jobs.update,
-                    job_id,
-                    expected_status="running",
+                await self._write_terminal(
+                    jobs, claim,
                     status=status,
                     session_id=None,
                     **({"error": None} if status == "completed" else {}),
@@ -2110,31 +2431,31 @@ class WikiWorker:
             for item in batch:
                 if item["status"] == "verifying":
                     if item.get("worker_request", {}).get("request_id"):
-                        await self._recover_recorded_item(jobs, job_id, item)
+                        await self._recover_recorded_item(jobs, job_id, item, io=self._retry_io, claim=claim)
                     else:
                         item.update(status="unknown", error="Original request identity is unavailable; inspect the retained evidence")
-                        await _io(jobs.settle_item, job_id, item)
+                        await self._retry_io(jobs.settle_item, job_id, item)
                     continue
                 if item.get("kind") == "creation":
-                    if await _io(jobs.recover_creation, job_id, item):
-                        await _io(jobs.settle_item, job_id, item)
+                    if await self._retry_io(jobs.recover_creation, job_id, item):
+                        await self._retry_io(jobs.settle_item, job_id, item)
                         continue
                     readable.append(item)
                     briefing.append({key: item[key] for key in ("kind", "path", "reservation_id")})
                     continue
-                if await _io(jobs.recover_publication, job_id, item):
-                    await _io(jobs.settle_item, job_id, item)
+                if await self._retry_io(jobs.recover_publication, job_id, item):
+                    await self._retry_io(jobs.settle_item, job_id, item)
                     continue
                 try:
                     require_markdown_maintenance(item["path"])
-                    doc = await _io(jobs.store.read, item["doc"], length=1)
+                    doc = await self._retry_io(jobs.store.read, item["doc"], length=1)
                     require_markdown_maintenance(doc["path"])
-                    await _io(jobs.require_maintenance_health, doc["id"])
+                    await self._retry_io(jobs.require_maintenance_health, doc["id"])
                 except WikiError as exc:
                     item.update(status="attention", error=str(exc))
                     continue
                 if doc["revision"] != item["revision"]:
-                    await _io(jobs.reread, job_id, item, "Source changed since this task was submitted", attempt=job["attempt"])
+                    await self._reread(jobs, job_id, item, "Source changed since this task was submitted", attempt=job["attempt"])
                 elif doc["quality"] == "error" or doc["characters"] == 0:
                     item.update(
                         status="attention",
@@ -2161,12 +2482,12 @@ class WikiWorker:
                         }
                     )
                     if doc['id'] in review_by_doc:
-                        briefing[-1]['review_context'] = await _io(source_details.review_context, jobs, doc, review_by_doc[doc['id']])
-            if not await _io(job_execution.save_progress, jobs, job_id, job["attempt"], batch):
+                        briefing[-1]['review_context'] = await self._retry_io(source_details.review_context, jobs, doc, review_by_doc[doc['id']])
+            if not await self._retry_io(job_execution.save_progress, jobs, job_id, job["attempt"], batch):
                 return
             if not readable or any(item["status"] == "unknown" for item in batch):
                 continue
-            if (await _io(jobs.get, job_id))["status"] == "cancelled":
+            if (await self._retry_io(jobs.get, job_id))["status"] == "cancelled":
                 return
             request_id = uuid.uuid4().hex
             session = await self.manager.create_session(
@@ -2179,13 +2500,13 @@ class WikiWorker:
                 backend=agent.get("backend") or settings.default_backend,
             )
             try:
-                reference = await _io(job_execution.prepare, jobs, job, readable, session.id, request_id)
+                reference = await self._retry_io(job_execution.prepare, jobs, job, readable, session.id, request_id)
             except BaseException as error:
                 close_work(f"wiki-{request_id}")
                 await self.manager.archive_session(session.id, replace=False, only_request_id=request_id)
                 if isinstance(error, WikiError) and error.status == 409:
                     current_jobs = await _io(job_execution.control_jobs, jobs)
-                    current = await _io(current_jobs.get, job_id)
+                    current = await self._retry_io(current_jobs.get, job_id)
                     if current["status"] == "cancelled" and current["attempt"] == job["attempt"]:
                         return
                 raise
@@ -2229,20 +2550,19 @@ class WikiWorker:
                 )
                 if receipt.request_id != reference["request_id"]:
                     raise WikiError("Worker admission returned a different request identity", 409)
-                await _io(job_execution.transition, jobs, job_id, reference,
-                          "accepted" if receipt.accepted else "rejected", disposition=receipt.disposition)
+                await self._record_execution(jobs, job_id, reference,
+                                             "accepted" if receipt.accepted else "rejected", disposition=receipt.disposition)
                 for item in readable:
                     item["worker_request"] = dict(reference)
                 completion = await receipt.wait()
                 job_execution.require_completion(reference, completion)
                 if completion.recording_state == "committed" and completion.outcome is not None:
-                    await _io(job_execution.transition, jobs, job_id, reference, "settled", recording_state="committed",
-                              terminal=completion.outcome.model_dump())
+                    await self._record_execution(jobs, job_id, reference, "settled", recording_state="committed",
+                                                 terminal=completion.outcome.model_dump())
                     for item in readable:
                         item["worker_request"] = dict(reference)
                 elif receipt.accepted:
-                    await _io(job_execution.transition, jobs, job_id, reference, "unknown",
-                              recording_state=completion.recording_state)
+                    await self._record_execution(jobs, job_id, reference, "unknown", recording_state=completion.recording_state)
             except BaseException as error:
                 close_work(reference["work_id"])
                 if receipt is not None and receipt.accepted:
@@ -2258,7 +2578,7 @@ class WikiWorker:
                         # still owns the result; finally joins its resources.
                         pass
                     if receipt.request_id != reference["request_id"]:
-                        await _io(job_execution.transition, jobs, job_id, reference, "unknown")
+                        await self._record_execution(jobs, job_id, reference, "unknown")
                         raise
                     completion = await receipt.wait()
                     job_execution.require_completion(reference, completion)
@@ -2266,11 +2586,17 @@ class WikiWorker:
                         await self._mark_recording_failure(jobs, job_id, reference, completion)
                     else:
                         if completion.recording_state == "committed" and completion.outcome is not None:
-                            await _io(job_execution.transition, jobs, job_id, reference, "settled", recording_state="committed",
-                                      terminal=completion.outcome.model_dump())
-                        await self.manager.archive_session(session.id, replace=False, only_request_id=reference["request_id"])
+                            await self._record_execution(jobs, job_id, reference, "settled", recording_state="committed",
+                                                         terminal=completion.outcome.model_dump())
+                        # The interrupted execution still owns this accepted
+                        # request until finally retires its grant. Close its
+                        # session before cancellation settlement joins it.
+                        await self._archive_execution(
+                            jobs, claim, session, reference["request_id"],
+                            interrupted_owner=isinstance(error, asyncio.CancelledError),
+                        )
                 elif receipt is None:
-                    await _io(job_execution.transition, jobs, job_id, reference, "unknown")
+                    await self._record_execution(jobs, job_id, reference, "unknown")
                 raise
             finally:
                 # Stop remains fast; the grants owner waits for captured old
@@ -2278,7 +2604,7 @@ class WikiWorker:
                 await complete_cleanup(job_execution.retire(self.manager, reference))
                 close_work(reference["work_id"])
                 grants.unassign(session.id)
-                await _io(job_execution.transition, jobs, job_id, reference, reference["phase"], retired=True)
+                await self._record_execution(jobs, job_id, reference, reference["phase"], retired=True)
             if completion.state == "recording_failed" or receipt.accepted and completion.recording_state != "committed":
                 await self._mark_recording_failure(jobs, job_id, reference, completion)
                 continue
@@ -2287,25 +2613,25 @@ class WikiWorker:
                 errors.append(completion.reason or "Maintenance request was not executed")
             elif completion.outcome.status != "success":
                 errors.append(completion.outcome.message or completion.outcome.code or "Maintenance execution failed")
-            await self.manager.archive_session(session.id, replace=False, only_request_id=reference["request_id"])
-            if (await _io(jobs.get, job_id))["status"] == "cancelled":
+            await self._archive_execution(jobs, claim, session, reference["request_id"])
+            if (await self._retry_io(jobs.get, job_id))["status"] == "cancelled":
                 return
             for item in readable:
                 item["worker_request"] = dict(reference)
-                if await self._settle_original_item(jobs, job_id, item):
+                if await self._settle_original_item(jobs, job_id, item, io=self._retry_io, claim=claim):
                     continue
                 if item.get("kind") == "creation":
                     continue
                 # A rejected publication can be reread within the existing
                 # finite budget. Applied or uncertain effects never enter here.
                 try:
-                    current = await _io(jobs.store.read, item["doc"], length=1)
+                    current = await self._retry_io(jobs.store.read, item["doc"], length=1)
                 except WikiError:
                     continue
-                conflict = await _io(jobs.has_conflict, job_id, item["doc"])
+                conflict = await self._retry_io(jobs.has_conflict, job_id, item["doc"])
                 if current["revision"] != item["revision"] or conflict:
-                    await _io(jobs.reread, job_id, item, "; ".join(errors) or item["error"], attempt=job["attempt"])
-            if not await _io(job_execution.save_progress, jobs, job_id, job["attempt"], readable, release=True):
+                    await self._reread(jobs, job_id, item, "; ".join(errors) or item["error"], attempt=job["attempt"])
+            if not await self._retry_io(job_execution.save_progress, jobs, job_id, job["attempt"], readable, release=True):
                 return
 
     async def _mark_recording_failure(self, jobs, job_id, reference, completion):
@@ -2313,11 +2639,9 @@ class WikiWorker:
         job_execution.require_completion(reference, completion)
         # This reference is control metadata, not authority to publish through
         # a replacement binding. Preserve it even if the captured Store retired.
-        current_jobs = await _io(job_execution.control_jobs, jobs)
-        await _io(job_execution.transition, current_jobs, job_id, reference, "unknown",
-                  recording_state=completion.recording_state)
+        await self._record_execution(jobs, job_id, reference, "unknown", recording_state=completion.recording_state)
 
-    async def _recover_recorded_item(self, jobs, job_id, item, *, io=_io, authorize_archive=None):
+    async def _recover_recorded_item(self, jobs, job_id, item, *, io=_io, authorize_archive=None, claim=None):
         """Storage/publication verification only; never start another model."""
         reference = item["worker_request"]
         if reference.get("phase") == "rejected" and reference.get("disposition") in {"closed", "not_admitted"}:
@@ -2331,7 +2655,8 @@ class WikiWorker:
         if not reference.get("retired"):
             item.update(status="unknown", error="Original execution retirement is not proven; content was not regenerated")
             return
-        outcome = await jobs.original_terminal(self.manager, reference)
+        terminal = partial(jobs.original_terminal, self.manager, reference)
+        outcome = await self._retry_busy(terminal) if claim is not None else await terminal()
         if outcome is None:
             # A missing model terminal does not prevent verifying the file and index.
             await io(jobs.settle_item, job_id, item)
@@ -2346,16 +2671,19 @@ class WikiWorker:
             # a state transition in the replacement maintenance attempt.
             reference.update(phase="settled", recording_state="committed", terminal=outcome)
         item["worker_request"] = reference
-        await self._settle_original_item(jobs, job_id, item, outcome, io=io)
-        if session is not None:
+        await self._settle_original_item(jobs, job_id, item, outcome, io=io, claim=claim)
+        if session is not None and claim is not None:
+            await self._archive_execution(jobs, claim, session, request_id, recovering=True)
+        elif session is not None:
             await self.manager.archive_session(session_id, replace=False, only_request_id=request_id,
                                                authorize=authorize_archive)
 
-    async def _settle_original_item(self, jobs, job_id, item, outcome=None, *, io=_io):
+    async def _settle_original_item(self, jobs, job_id, item, outcome=None, *, io=_io, claim=None):
         recovered = await io(jobs.settle_item, job_id, item, outcome)
         reference = item.get("worker_request") or {}
         if not recovered and reference.get("request_id"):
-            decisions = await self.manager.db.get_request_missing_decisions(reference["session_id"], reference["request_id"])
+            read = partial(self.manager.db.get_request_missing_decisions, reference["session_id"], reference["request_id"])
+            decisions = await self._retry_busy(read) if claim is not None else await read()
             if decisions:
                 terminal = outcome or reference.get("terminal")
                 failure = [item["error"]] if terminal and terminal.get("status") != "success" and item.get("error") else []

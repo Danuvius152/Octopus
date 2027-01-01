@@ -152,15 +152,24 @@ redirects.
 
 ## OAuth and lifecycle
 
+Custom token exchange and refresh share a 15-second deadline per request
+from connection through the final body read. Success and error bodies are
+limited to 1 MiB after decoding. Timeout, truncation and excess bytes are
+temporary failures. Release streams and locks on cancellation as well.
 Custom exchange and refresh validate UTF-8 JSON and Bearer token fields
 before binding. An omitted expiry has no deadline. Supplied lifetimes must
 represent a positive integral number of seconds. Only an omitted refresh token
 inherits the old one during refresh. Keep provider secrets out of callback
 pages, logs and operation observations.
 
-Pending OAuth login is bounded and in memory. The fifteen-minute TTL bounds
-callback admission; after a callback is claimed, its network operations have
-their own deadlines. Cancellation and local binding coordinate on the same login
+Pending logins live in memory, with 32 slots per account and 512 overall.
+Creation reclaims expired entries first. At capacity it rejects new links
+without displacing active operations or valid receipts. A link can be claimed
+for fifteen minutes. Claim registers the original task before its first wait,
+covering exchange, identity lookup, preparation, binding and the result.
+Leaving the callback page or passing the claim deadline cannot retire that task.
+Provider operations have their own deadlines.
+Cancellation and local binding coordinate on the same login
 owner. Local binding atomically associates the external identity, installation
 and secret. An external grant alone does not prove local installation succeeded.
 

@@ -1335,6 +1335,7 @@ class ApplicationManager:
 
     async def archive_retired_builder(
         self, session_id: str, app_id: str, user_id: str, ended_inputs: tuple[str, ...], generation: str,
+        *, archive_check: Callable[[], None] | None = None,
     ) -> dict[str, Any] | None:
         """A lost admission receipt leaves no completion callback to reopen the App."""
         db = self._require_db()
@@ -1346,7 +1347,9 @@ class ApplicationManager:
                         and row["deletion"] is None):
                     check = self._check_retired_entry(row)
                 try:
-                    return await db.archive_retired_builder(session_id, app_id, ended_inputs, generation, check=check)
+                    return await db.archive_retired_builder(
+                        session_id, app_id, ended_inputs, generation, check=check, archive_check=archive_check,
+                    )
                 except ApplicationEntryChanged:
                     continue
         raise ApplicationError("Application changed repeatedly during builder archive", status_code=409)

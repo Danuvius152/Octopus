@@ -9,10 +9,12 @@ import pytest
 
 from server.config import settings
 from server.db.base import DatabaseBusy
-from server.harness import claude_code
+from server.harness import claude_code, codex_rpc
 from server.harness import run as harness_run
 from server.harness.claude_code import ClaudeDriver
+from server.sessions.base import ForkError
 from server.sessions.client_submissions import submit_client_message
+from server.submission_models import CompactUnavailable
 from server.workspace import paths_for
 from tests.claude_runtime import SID, inputs
 from tests.claude_runtime import claude_runtime as claude_runtime
@@ -94,10 +96,161 @@ async def test_ack_and_success_without_saved_replay_cannot_enable_replay_again(n
     assert "replay" in str(stored["terminal"]).lower()
 
 
-async def test_stop_commits_installed_replay_without_a_native_result(native_runtime, tmp_path):
+async def test_fork_history_check_yields_to_admitted_deletion(native_runtime, monkeypatch):
+    manager, db, parent, _, _, _ = native_runtime
+    child = await branch(manager, parent)
+    read = db.session_input_history
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_history(*args, **kwargs):
+        result = await read(*args, **kwargs)
+        entered.set()
+        await release.wait()
+        return result
+
+    monkeypatch.setattr(db, "session_input_history", hold_history)
+    copying = asyncio.create_task(manager.duplicate_session(child.id))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        deleting = asyncio.create_task(manager.delete_session(child.id))
+        await until(lambda: manager.session_deleting(child.id))
+    finally:
+        release.set()
+    copied, deleted = await asyncio.gather(copying, deleting, return_exceptions=True)
+    assert deleted is True and isinstance(copied, ForkError)
+    assert manager.get_session(child.id) is None
+    assert await db.get_session_binding(child.id) is None
+
+
+@pytest.mark.parametrize("copy", [False, True])
+async def test_stopped_replay_late_rejection_allows_new_opening(native_runtime, tmp_path, monkeypatch, copy):
+    manager, db, parent, mode, _, _ = native_runtime
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    child = await branch(manager, parent)
+    mode[0] = "stop_late_rejected"
+    await submit_client_message(manager, child.id, "Refused opening", [], "first", wiki_mode=None)
+    await until(lambda: (tmp_path / "native-business.jsonl").exists())
+    await manager.interrupt(child.id)
+    await wait_dispatch_idle(manager, child.id)
+    saved = await db.get_client_submission(child.id, "first")
+    assert saved["terminal"]["status"] == "interrupted"
+    assert saved["native_inputs"][0]["state"] == "rejected" and saved["delivery_state"] == "none"
+    mode[0] = "replay_installed"
+    if copy:
+        await manager.resume_dispatch(child.id)
+        before = await db.load_sessions(include_archived=True)
+        with monkeypatch.context() as patch:
+            patch.setattr(codex_rpc, "FRAME_LIMIT_BYTES", 4096)
+            with pytest.raises(ForkError, match="4096"):
+                await manager.duplicate_session(child.id)
+        assert await db.load_sessions(include_archived=True) == before
+        child = await manager.duplicate_session(child.id)
+        assert not any(f.get("method") == "thread/fork" for f in wire_frames(tmp_path))
+        assert child.fork_needs_replay and child.claude_session_id is None
+    follow = await manager.start_message(child.id, "New opening")
+    assert (await asyncio.wait_for(follow.wait(), 4)).outcome.status == "success"
+    first, second = [f["params"]["input"][0]["text"] for f in wire_frames(tmp_path) if f.get("method") == "turn/start"]
+    assert "Refused opening" in first
+    assert "Parent context" in second and "<continue-from-here>\nNew opening\n</continue-from-here>" in second
+    if not copy:
+        assert "Refused opening" not in second
+
+
+async def test_stopped_replay_unknown_after_unarchive(native_runtime, tmp_path, monkeypatch):
+    manager, db, parent, mode, _, _ = native_runtime
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    child = await branch(manager, parent)
+    mode[0] = "control_output"
+    await submit_client_message(manager, child.id, "Unknown opening", [], "first", wiki_mode=None)
+    await until(lambda: child._run.backend is not None and child._run.backend.active_turn is not None)
+    await manager.interrupt(child.id)
+    await wait_dispatch_idle(manager, child.id)
+    assert await db.get_session_resume_id(child.id) == "exact-native-thread"
+    await manager.archive_session(child.id, replace=False)
+    restored = await manager.unarchive_session(child.id, child.user_id)
+    await manager.resume_dispatch(restored.id)
+    assert restored.fork_needs_replay
+    with pytest.raises(ForkError, match="installation is unknown"):
+        await manager.duplicate_session(restored.id)
+    with pytest.raises(ForkError, match="installation is unknown"):
+        await manager.fork_preview(restored.id, 0)
+    with pytest.raises(ForkError, match="installation is unknown"):
+        await manager.fork_session(restored.id, 0)
+    assert not any(f.get("method") == "thread/fork" for f in wire_frames(tmp_path))
+
+
+async def test_stopped_replay_keeps_applied_receipt(native_runtime, tmp_path, monkeypatch):
+    manager, db, parent, mode, _, _ = native_runtime
+    child = await branch(manager, parent)
+    read = db.session_input_history
+    projecting, release = asyncio.Event(), asyncio.Event()
+    blocked_request = None
+
+    async def unavailable(session_id, request_id, **kwargs):
+        nonlocal blocked_request
+        if not child.fork_needs_replay and not kwargs.get("check_replay", True):
+            if blocked_request is None:
+                blocked_request = request_id
+                projecting.set()
+        if blocked_request is not None and request_id == blocked_request:
+            await release.wait()
+            raise DatabaseBusy("projection unavailable")
+        return await read(session_id, request_id, **kwargs)
+
+    monkeypatch.setattr(db, "session_input_history", unavailable)
+    mode[0] = "replay_installed"
+    original = await manager.start_message(child.id, "Installed before Stop")
+    try:
+        await asyncio.wait_for(projecting.wait(), 4)
+        assert blocked_request == original.request_id
+        await manager.interrupt(child.id)
+    finally:
+        release.set()
+    await wait_dispatch_idle(manager, child.id)
+    mode[0] = "compact_ack_first"
+    receipt = await manager.start_compact(child.id, client_request_id="after")
+    outcome = (await asyncio.wait_for(receipt.wait(), 4)).outcome
+    assert outcome.status == "success" and outcome.compact.effect == "applied"
+    assert "exact-native-thread" in (tmp_path / "native-compacts.jsonl").read_text()
+
+
+@pytest.mark.parametrize("operation", [None, "compact", "rewind", "fork", "message", "late_begin"])
+async def test_stop_commits_installed_replay_without_a_native_result(native_runtime, tmp_path, monkeypatch, operation):
     manager, db, parent, mode, _, _ = native_runtime
     child = await branch(manager, parent)
     mode[0] = "replay_installed_hold"
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    record = db.record_input_history
+    read = db.session_input_history
+    if operation:
+        execute = db.conn.execute
+        checking = False
+
+        async def late_begin(sql, parameters=()):
+            cursor = await execute(sql, parameters)
+            if checking and sql == "BEGIN":
+                await asyncio.sleep(.3)
+            return cursor
+
+        async def without_receipt(*args, **kwargs):
+            await record(*args, **kwargs)
+
+        async def busy_projection(*args, **kwargs):
+            nonlocal checking
+            if operation == "late_begin" and kwargs.get("stopped"):
+                checking = True
+                try:
+                    return await read(*args, **kwargs)
+                finally:
+                    checking = False
+            if not kwargs.get("check_replay", True):
+                raise DatabaseBusy("history unavailable")
+            return await read(*args, **kwargs)
+
+        if operation == "late_begin":
+            monkeypatch.setattr(db.conn, "execute", late_begin)
+        monkeypatch.setattr(db, "record_input_history", without_receipt)
+        monkeypatch.setattr(db, "session_input_history", busy_projection)
     await submit_client_message(manager, child.id, "Stopped after installation", [], "first", wiki_mode=None)
     await until(lambda: (tmp_path / "native-history.jsonl").exists()
                 and "internal_chat_message_metadata_passthrough" in (tmp_path / "native-history.jsonl").read_text())
@@ -109,6 +262,49 @@ async def test_stop_commits_installed_replay_without_a_native_result(native_runt
     saved = next(row for row in await db.load_sessions() if row["id"] == child.id)
     assert saved["fork_needs_replay"] == 0, original["native_inputs"]
     assert await db.get_session_resume_id(child.id) == "exact-native-thread"
+    if operation in ("rewind", "fork"):
+        await manager.resume_dispatch(child.id)
+
+        async def create():
+            if operation == "rewind":
+                return await manager.fork_session(child.id, 0)
+            return await manager.duplicate_session(child.id)
+
+        with pytest.raises(ForkError, match="temporarily unavailable"):
+            await create()
+        monkeypatch.setattr(db, "session_input_history", read)
+        mode[0] = "normal"
+        successor = await create()
+        assert successor.fork_status == "ready"
+        if operation == "fork":
+            fork, = [f for f in wire_frames(tmp_path) if f.get("method") == "thread/fork"]
+            assert fork["params"]["threadId"] == "exact-native-thread"
+            assert successor.claude_session_id == "actual-native-fork"
+        else:
+            assert successor.fork_after_seq == -1
+        assert len([f for f in wire_frames(tmp_path) if f.get("method") == "turn/start"]) == 1
+        assert child.rewind_binding is None and not child.fork_needs_replay
+    if operation == "message":
+        blocked = await manager.start_message(child.id, "Do not send")
+        assert "temporarily unavailable" in (await asyncio.wait_for(blocked.wait(), 4)).outcome.message
+        monkeypatch.setattr(db, "session_input_history", read)
+        mode[0] = "normal"
+        follow = await manager.start_message(child.id, "Next input")
+        assert (await asyncio.wait_for(follow.wait(), 4)).outcome.status == "success"
+        frames = [f for f in wire_frames(tmp_path) if f.get("method") == "turn/start"]
+        assert len(frames) == 2 and "Parent context" not in str(frames[-1])
+        assert frames[-1]["params"]["threadId"] == "exact-native-thread"
+    if operation in ("compact", "late_begin"):
+        with pytest.raises(CompactUnavailable, match="temporarily unavailable"):
+            await manager.start_compact(child.id, client_request_id="blocked")
+        monkeypatch.setattr(db, "session_input_history", read)
+        mode[0] = "compact_control"
+        await manager.start_compact(child.id, client_request_id="after")
+        await until(lambda: (tmp_path / "native-compacts.jsonl").exists())
+        assert "exact-native-thread" in (tmp_path / "native-compacts.jsonl").read_text()
+        await manager.interrupt(child.id)
+        await wait_dispatch_idle(manager, child.id)
+        assert len([f for f in wire_frames(tmp_path) if f.get("method") == "turn/start"]) == 1
 
 
 @pytest.mark.parametrize("suffix", [
@@ -141,9 +337,13 @@ async def test_stop_keeps_replay_when_escaped_reset_or_corrupt_line_follows(nati
     saved = next(row for row in await db.load_sessions() if row["id"] == child.id)
     assert saved["fork_needs_replay"] == 1
     assert child.fork_needs_replay is True
+    follow = await manager.start_message(child.id, "Do not replay this history")
+    assert (await asyncio.wait_for(follow.wait(), 4)).outcome.code == "replay_installation_unknown"
+    assert len([f for f in wire_frames(tmp_path) if f.get("method") == "turn/start"]) == 1
 
 
-async def test_claude_stop_commits_installed_opening_without_a_result(claude_runtime, tmp_path, monkeypatch):
+@pytest.mark.parametrize("busy", [False, True])
+async def test_claude_stop_commits_installed_opening_without_a_result(claude_runtime, tmp_path, monkeypatch, busy):
     manager, db, parent, _, _ = claude_runtime
     config = tmp_path / "claude-home"
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config))
@@ -151,6 +351,11 @@ async def test_claude_stop_commits_installed_opening_without_a_result(claude_run
     (tmp_path / "claude-plan.json").write_text(json.dumps({"save_input_history": True, "hold_after_history": True}))
     await submit_client_message(manager, child.id, "Stopped opening", [], "first", wiki_mode=None)
     await until(lambda: bool(list(config.glob("projects/*/exact-claude-session.jsonl"))))
+    if busy:
+        async def unavailable(*args, **kwargs):
+            raise DatabaseBusy("Stop history projection")
+
+        monkeypatch.setattr(db, "session_input_history", unavailable)
     await manager.interrupt(child.id)
     await wait_dispatch_idle(manager, child.id)
     await manager.await_session_execution(child.id, timeout=5)
@@ -159,6 +364,82 @@ async def test_claude_stop_commits_installed_opening_without_a_result(claude_run
     saved = next(row for row in await db.load_sessions() if row["id"] == child.id)
     assert saved["fork_needs_replay"] == 0
     assert await db.get_session_resume_id(child.id) == "exact-claude-session"
+    assert (child.claude_session_id, child.fork_needs_replay, child.rewind_binding) == (SID, False, None)
+    assert len(await inputs(tmp_path, 1)) == 1
+
+
+async def test_shutdown_does_not_reconcile_busy_replay(claude_runtime, tmp_path, monkeypatch):
+    manager, db, parent, _, _ = claude_runtime
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-home"))
+    child = await branch(manager, parent)
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+    receipt = await manager.start_message(child.id, "Opening during shutdown")
+    await inputs(tmp_path, 1)
+
+    async def unavailable(*args, **kwargs):
+        assert not kwargs.get("stopped")
+        raise DatabaseBusy("history unavailable at shutdown")
+
+    monkeypatch.setattr(db, "session_input_history", unavailable)
+    assert await manager.drain_turns() == 1
+    assert (await receipt.wait()).outcome.code == "service_shutdown"
+    assert (await db.get_committed_terminal(child.id, receipt.request_id))["code"] == "service_shutdown"
+    assert len(await inputs(tmp_path, 1)) == 1
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_stop_after_deadline_preserves_timeout_during_replay_read_contention(
+    claude_runtime, tmp_path, monkeypatch, persistent,
+):
+    manager, db, parent, _, _ = claude_runtime
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-home"))
+    child = await branch(manager, parent)
+    monkeypatch.setattr(settings, "turn_max_seconds", 1)
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"save_input_history": True, "hold_after_history": True}))
+    read, record = db.session_input_history, db.record_input_history
+    retiring, release = asyncio.Event(), asyncio.Event()
+    busy = False
+
+    async def lose_receipt(*args, **kwargs):
+        await record(*args, **kwargs)
+
+    async def busy_after_retirement(*args, **kwargs):
+        nonlocal busy
+        if kwargs.get("stopped") and (persistent or not busy):
+            busy = True
+            raise DatabaseBusy("read after retirement")
+        return await read(*args, **kwargs)
+
+    monkeypatch.setattr(db, "record_input_history", lose_receipt)
+    monkeypatch.setattr(db, "session_input_history", busy_after_retirement)
+    receipt = await manager.start_message(child.id, "Opening exceeds deadline")
+    await inputs(tmp_path, 1)
+    run = child._run.backend
+    stop = run._stop_process
+
+    async def hold_retirement():
+        retiring.set()
+        await release.wait()
+        await stop()
+
+    monkeypatch.setattr(run, "_stop_process", hold_retirement)
+    try:
+        await asyncio.wait_for(retiring.wait(), 4)
+        await manager.interrupt(child.id)
+    finally:
+        release.set()
+    completion = await asyncio.wait_for(receipt.wait(), 5)
+    assert completion.outcome.code == "turn_timeout"
+    await wait_dispatch_idle(manager, child.id)
+    if persistent:
+        with pytest.raises(ForkError, match="temporarily unavailable"):
+            await manager.fork_preview(child.id, 0)
+        monkeypatch.setattr(db, "session_input_history", read)
+        await manager.fork_preview(child.id, 0)
+    assert busy and not child.fork_needs_replay and child.claude_session_id == SID
+    assert await db.get_session_resume_id(child.id) == SID
+    assert (await db.get_committed_terminal(child.id, receipt.request_id))["code"] == "turn_timeout"
+    assert len(await inputs(tmp_path, 1)) == 1
 
 
 @pytest.mark.parametrize("long_history", [False, True], ids=["new", "bounded-tail"])

@@ -418,7 +418,7 @@ export class TextDraft {
     this.recoverable = false;
     this.save();
   }
-  /** An invalid App receipt returns the original text to tab recovery, never a later edit. */
+  /** The caller decides which outcomes allow recovery. Only the current record and version qualify. */
   restoreConsumed(version: number) {
     if (!this.current() || this.store.getState().version !== version) return;
     this.recoverable = true;

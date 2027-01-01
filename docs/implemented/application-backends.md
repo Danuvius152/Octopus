@@ -178,9 +178,11 @@ A new rewind after application deletion cannot inherit a former writer lease.
 
 Startup checks the listener. Before sending on each new upstream connection,
 including managed polling, verify that the original process group accepted it.
-An unrelated PID disappearing or becoming unreadable during group lookup
-does not end the search. Close without sending if the table or accepting
-owner cannot be verified. Retirement also waits for the [log writer](#logs)
+Continue past unreadable descriptors and allow delayed acceptance. Verify the
+group leader's identity. A closed peer, zero inode or missing ownership evidence
+closes this connection without sending. Only evidence of lost ownership
+justifies retiring the instance on this path. Other clients can keep using
+a healthy backend. Retirement also waits for the [log writer](#logs)
 to finish the final diagnostics.
 
 Before reading a body, `BackendSupervisor.acquire` selects and registers the
@@ -203,6 +205,14 @@ inconsistent prefixes return HTTP 400 before acquiring a backend. Query pairs
 retain their order and duplicates, excluding the Octopus token. URL construction
 is inside the original use's cleanup boundary, so even an invalid or excessively
 long target cannot leave a use blocking drain, idle reaping or capacity eviction.
+Before URL construction reject dot segments, backslashes and control characters
+in the raw suffix or any successive decoding with HTTP 400. Check the final
+request still targets `/api/`. The Wiki bridge uses that same upstream target,
+including the backend's handling of final segment parameters. For a managed
+vault, reject ambiguous separators and trailing slashes on save, upload,
+rename, delete, restore and git before opening the Store. Keep independent
+vaults separate. With no registration, a pending external-change journal blocks these
+writes with HTTP 409 and remains available for recovery.
 Real ASGI-to-loopback regressions cover encoded punctuation, Unicode, mount
 paths, write bodies and construction failure.
 

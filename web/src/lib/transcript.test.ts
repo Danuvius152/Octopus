@@ -4,6 +4,7 @@ import { captureStreamingRead, useSessionStore, type Message } from "../stores/s
 import { deferred } from "../test-support/deferred";
 import { applyTranscript, observeOlderMessages } from "./transcript";
 import { handleWsMessage } from "../hooks/useWebSocket";
+import { sessions } from "./sessionList";
 import projections from "./browserProjectionReplay.json";
 
 const msg = (seq: number): Message => ({
@@ -332,6 +333,24 @@ describe("loadOlderMessages", () => {
     vi.unstubAllGlobals();
   });
 
+  it("never starts viewport positioning for a rejected history page", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+      messages: [msg(9), msg(9)], oldest_loaded_seq: 9, has_more_messages: true,
+    })));
+    try {
+      let positioning = false;
+      const read = observeOlderMessages("s1", {
+        ready: async () => true,
+        beforeMerge: () => { positioning = true; return true; },
+      });
+      expect(await read.done).toMatchObject({ state: "failed" });
+      expect(positioning).toBe(false);
+      expect(useSessionStore.getState().oldestSeq.s1).toBe(10);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("reports a stalled page without closing the retry entry", async () => {
     vi.stubGlobal(
       "fetch",
@@ -411,16 +430,24 @@ describe("loadOlderMessages", () => {
     vi.unstubAllGlobals();
   });
 
-  it("releases a cancelled view's slot without letting its late page settle the replacement", async () => {
+  it.each(["cancel", "disconnect"])("releases the slot on %s without letting a late page settle the replacement", async reason => {
+    const source = { socket: {}, accountGeneration: useSessionStore.getState().accountGeneration };
+    if (reason === "disconnect") sessions.connect(source);
     const responses: ((response: Response) => void)[] = [];
-    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => { responses.push(resolve); })));
+    const requests = vi.fn((_url: string, _init: RequestInit) =>
+      new Promise<Response>((resolve) => { responses.push(resolve); }));
+    vi.stubGlobal("fetch", requests);
     const oldView = observeOlderMessages("s1");
-    oldView.cancel();
+    if (reason === "disconnect") sessions.disconnect(source);
+    else oldView.cancel();
     const newView = observeOlderMessages("s1");
+    expect(requests.mock.calls[0][1].signal?.aborted).toBe(true);
+    expect(requests.mock.calls[1][1].signal?.aborted).toBe(false);
     responses[0](Response.json({ messages: [msg(9)], oldest_loaded_seq: 9, has_more_messages: false }));
     expect(await oldView.done).toEqual({ state: "obsolete" });
     expect(useSessionStore.getState().oldestSeq.s1).toBe(10);
     expect(newView.current()).toBe(true);
+    expect(await loadOlderMessages("s1")).toEqual({ state: "in_flight" });
     responses[1](Response.json({ messages: [msg(8), msg(9)], oldest_loaded_seq: 8, has_more_messages: true }));
     expect(await newView.done).toEqual({ state: "merged", added: 2 });
     expect(useSessionStore.getState().oldestSeq.s1).toBe(8);

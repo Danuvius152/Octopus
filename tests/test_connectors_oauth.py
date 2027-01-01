@@ -157,3 +157,34 @@ def test_expired_logins_are_gc_d():
     pl.created_at -= 10_000
     mgr.start(connector=FakeConnector(), client_id="cid", redirect_uri="https://app/cb")
     assert mgr.get(pl.login_id) is None
+
+
+def test_login_capacity_protects_live_links_and_receipts(monkeypatch):
+    mgr = ConnectorLoginManager()
+    now = 0
+    monkeypatch.setattr(mgr, "_now", lambda: now)
+
+    def start(owner):
+        return mgr.start(connector=FakeConnector(), client_id="cid", redirect_uri="https://app/cb", user_id=owner)
+
+    links = [start("first") for _ in range(32)]
+    now = 60
+    receipt = links[0]
+    mgr.resolve_callback(f"{receipt.login_id}:{receipt.state}")
+    mgr.mark_success(receipt.login_id, "original")
+    with pytest.raises(ConnectorLoginError, match="Too many"):
+        start("first")
+    for owner in range(15):
+        for _ in range(32):
+            start(str(owner))
+    with pytest.raises(ConnectorLoginError, match="Too many"):
+        start("new")
+    assert all(mgr.get(link.login_id) is link for link in links)
+    now = 899
+    live = links[-1]
+    assert mgr.resolve_callback(f"{live.login_id}:{live.state}") is live
+    now = 901
+    start("first")
+    assert mgr.get(links[1].login_id) is None
+    assert mgr.get(live.login_id) is live
+    assert mgr.get(receipt.login_id).installation_id == "original"

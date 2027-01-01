@@ -160,7 +160,7 @@ def registration_preflight(state, *, health=None, complete=False):
     if not path.is_file() or path.is_symlink():
         raise unavailable()
     try:
-        with storage.connect(path, health if health is not None else ServiceHealth(), write=False) as db:
+        with storage.wiki_connection(path, health if health is not None else ServiceHealth(), write=False) as db:
             db.execute("BEGIN")
             from .schema import require_current_format
 

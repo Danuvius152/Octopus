@@ -173,6 +173,7 @@ def profile() -> RuntimeProfile:
         transient_error_patterns=_CODEX_TRANSIENT_ERROR_PATTERNS,
         transient_error_codes=("server_overloaded", "native_provider_transient"), inline_large_inputs=True,
         fork_copy=fork_copy, fork_cleanup=fork_cleanup,
+        preflight_fork_without_native_id=True,
     )
 
 

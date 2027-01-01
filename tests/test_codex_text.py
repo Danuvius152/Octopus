@@ -344,6 +344,53 @@ def test_effective_options_reuses_single_control_connection_and_closes_stdin(tmp
     assert stdin_eof.read_text() == "eof"
 
 
+@pytest.mark.parametrize("bare_name", [False, True], ids=["absolute", "service-path"])
+async def test_control_session_finds_sibling_interpreter_with_minimal_path(tmp_path, monkeypatch, bare_name):
+    import os
+    from pathlib import Path
+
+    service = tmp_path / "service"
+    fallback = tmp_path / ".local/bin"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", str(service) if bare_name else "/usr/bin")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "other"))
+    monkeypatch.setenv("OPENAI_API_KEY", "ambient")
+    parent = dict(os.environ)
+    home = tmp_path / "selected"
+    home.mkdir()
+    script = (
+        "#!/usr/bin/env control-python\n"
+        "import json, os, sys\n"
+        "assert sys.argv[1:] == ['app-server']\n"
+        "for method in ('initialize', 'initialized', 'config/read'):\n"
+        "    req = json.loads(sys.stdin.readline())\n"
+        "    assert req['method'] == method\n"
+        "    if method == 'initialized': continue\n"
+        "    result = dict(home=os.environ['CODEX_HOME'], key='OPENAI_API_KEY' in os.environ,\n"
+        "                  cwd=os.getcwd(), pid=os.getpid(), binary=sys.argv[0])\n"
+        "    print(json.dumps({'id': req['id'], 'result': result}), flush=True)\n"
+        "sys.stdin.read()\n"
+    )
+    directories = (service, fallback) if bare_name else (service,)
+    for directory in directories:
+        directory.mkdir(parents=True)
+        (directory / "control-python").symlink_to(sys.executable)
+        control = directory / "fake-codex"
+        control.write_text(script)
+        control.chmod(0o700)
+    expected = service / "fake-codex"
+    async with codex_text.control_session(expected.name if bare_name else str(expected), home) as request:
+        reply = await request("config/read", {})
+        assert reply["binary"] == str(expected)
+        assert reply["home"] == str(home)
+        assert not reply["key"]
+        assert os.environ == parent
+    assert os.environ == parent
+    assert not Path(reply["cwd"]).exists()
+    with pytest.raises(ProcessLookupError):
+        os.killpg(reply["pid"], 0)
+
+
 def test_control_session_closes_stdin_on_error(tmp_path):
     import asyncio
     import sys

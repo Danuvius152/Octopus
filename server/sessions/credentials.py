@@ -13,6 +13,7 @@ from typing import Any
 from ..config import settings
 from ..credential_bindings import (
     CredentialBindingError,
+    CredentialReconnectRequired,
     require_storable_credential,
     validate_credential_binding,
 )
@@ -165,7 +166,7 @@ class CredentialsMixin(SessionManagerBase):
 
             home = codex_home_for(cred_id)
             if require_auth and not os.path.exists(os.path.join(home, "auth.json")):
-                raise CredentialBindingError("Credential has no completed login. Reconnect it before sending new work.")
+                raise CredentialBindingError("Credential has no completed login. Choose an active credential.")
             return HarnessCredential(backend=backend, auth_type="oauth", home_dir=home)
 
         if style != "env_secret":
@@ -192,9 +193,10 @@ class CredentialsMixin(SessionManagerBase):
 
             operation.add_done_callback(finished)
         resolved = await asyncio.shield(operation)
-        if resolved is None:
-            raise CredentialBindingError("Credential could not be resolved. Reconnect it before sending new work.")
+        # A concurrent rejection can also leave the shared resolution empty.
         await self.db.require_run_authority(user_id, cred_id, backend)
+        if resolved is None:
+            raise CredentialBindingError("Credential could not be resolved. Choose an active credential.")
         return resolved
 
     async def drain_credential_refreshes(self) -> None:
@@ -324,10 +326,14 @@ class CredentialsMixin(SessionManagerBase):
             fields = {"status": CredentialStatus.needs_reconnect.value, "needs_reconnect": True,
                       "last_refresh_error_code": failure.code.value}
         committed = await self.db.commit_credential_refresh(captured, **fields)
+        if failure is not None and committed:
+            if isinstance(failure, OAuthRefreshError) and failure.reconnect:
+                raise CredentialReconnectRequired(
+                    "Credential refresh failed. Reconnect it before sending new work."
+                ) from failure
+            raise CredentialBindingError("Credential refresh failed; try again later.") from failure
         # This also validates a replacement after a late provider success/failure.
         await self.db.require_run_authority(captured["user_id"], credential_id, backend)
-        if failure is not None and committed:
-            raise CredentialBindingError("Credential refresh failed; try again later.") from failure
         current = await self.db.get_credential(credential_id, captured["user_id"])
         if current is None or current["user_id"] != captured["user_id"]:
             raise CredentialBindingError("Credential not found")

@@ -49,6 +49,158 @@ async def test_registry_waits_for_committed_cancel_between_thread_dispatches(job
     assert result["grant"]["reservations"][0]["state"] == "released"
 
 
+async def test_cancelled_claim_needs_manual_verification_but_no_longer_blocks_drain(jobs):
+    job = jobs.maintain("claimed", "", "Create", [], None, [], "human",
+                        creation={"purpose": "requested_knowledge_page", "paths": ["Library/new.md"]})
+    assert jobs.next_queued() == job["id"]
+    await jobs.cancel(job["id"], None)
+    await asyncio.gather(*WikiWorker.cancellations.values())
+    current = jobs.get(job["id"])
+    assert current["settlement_phase"] == "attention"
+    assert current["grant"]["reservations"][0]["state"] == "released"
+    assert jobs.control_blockers(current)["retry"]
+    assert not WikiWorker().drain_blockers()
+
+
+async def test_new_cancel_takes_over_after_transient_verification_failure(jobs, monkeypatch):
+    from server.wiki.store import WikiError
+
+    job = jobs.maintain("busy-verify", "", "Create", [], None, [], "human",
+                        creation={"purpose": "requested_knowledge_page", "paths": ["Library/new.md"]})
+    assert jobs.next_queued() == job["id"]
+    await jobs.cancel(job["id"], None, operation_id="first")
+    await asyncio.gather(*WikiWorker.cancellations.values())
+    assert not WikiWorker().drain_blockers()
+
+    def busy(*args, **kwargs):
+        raise WikiError("Wiki storage busy", 503)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(WikiJobs, "_record_cancellation_phase", busy)
+        with pytest.raises(WikiError, match="storage busy"):
+            await jobs.verify(job["id"], None)
+    assert WikiWorker().drain_blockers()
+    await jobs.cancel(job["id"], None, operation_id="second")
+    await asyncio.gather(*WikiWorker.cancellations.values())
+    assert jobs.get(job["id"])["settlement_phase"] == "attention"
+    assert not WikiWorker().drain_blockers()
+
+
+async def test_cancel_receipt_replay_does_not_interrupt_another_attempt(jobs):
+    job = enqueue(jobs)
+    await jobs.cancel(job["id"], None, operation_id="first")
+    await jobs.settle_cancelled(job["id"], None)
+    jobs.retry(job["id"])
+    assert jobs.next_queued() == job["id"]
+    running = jobs.get(job["id"])
+    job_execution.prepare(jobs, running, running["items"], "next-worker", "next-request")
+    current = jobs.mark_cancelled(job["id"], operation_id="second")
+
+    class Manager(Curator):
+        async def cancel_request(self, *args):
+            pytest.fail("Receipt replay cancelled the next request")
+
+    assert await jobs.cancel(job["id"], Manager(jobs), operation_id="first") == current
+    assert not WikiWorker().drain_blockers()
+
+
+async def test_unretired_attention_blocks_shutdown_until_verification_releases_paths(jobs):
+    from server.wiki.store import WikiError
+
+    worker = WikiWorker()
+    job = jobs.maintain("unretired", "", "Create", [], None, [], "human",
+                        creation={"purpose": "requested_knowledge_page", "paths": ["Library/new.md"]})
+    running = jobs.update(job["id"], status="running")
+    ref = job_execution.prepare(jobs, running, running["items"], "original-worker", "pending-retirement")
+    await jobs.cancel(job["id"], None)
+    await asyncio.gather(*worker.cancellations.values())
+    pending = jobs.get(job["id"])
+    assert pending["settlement_phase"] == "attention"
+    assert pending["grant"]["reservations"][0]["state"] == "reserved"
+    assert worker.drain_blockers()
+    with pytest.raises(WikiError, match="retirement"):
+        await jobs.verify(job["id"], None)
+    await jobs.settle_cancelled(job["id"], None)
+    assert worker.drain_blockers()
+    with pytest.raises(RuntimeError, match="teardown remains unconfirmed"):
+        await worker.stop()
+    assert worker.drain_blockers()
+    job_execution.transition(jobs, job["id"], ref, "unknown", retired=True)
+    verified = await jobs.verify(job["id"], None)
+    assert verified["settlement_phase"] == "attention"
+    assert verified["grant"]["reservations"][0]["state"] == "released"
+    assert not worker.drain_blockers()
+    await worker.stop()
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+async def test_original_cancellation_resumes_terminal_read_during_drain(jobs, monkeypatch, shutdown):
+    from server.db.base import DatabaseBusy
+    from server.wiki import jobs as module
+
+    worker = WikiWorker()
+    monkeypatch.setattr(module, "worker", worker)
+    worker.RETRY_INITIAL_SECONDS = 60 if shutdown else 0.001
+    job = jobs.maintain("terminal-busy", "", "Create", [], None, [], "human",
+                        creation={"purpose": "requested_knowledge_page", "paths": ["Library/new.md"]})
+    running = jobs.update(job["id"], status="running")
+    ref = job_execution.prepare(jobs, running, running["items"], "original", "request")
+    job_execution.transition(jobs, job["id"], ref, "unknown", retired=True)
+    curator = Curator(jobs)
+    reads, stopped = [], []
+    entered = asyncio.Event()
+
+    async def read(session_id, request_id):
+        reads.append((session_id, request_id))
+        if len(reads) == 1:
+            entered.set()
+            raise DatabaseBusy("terminal read waiting for admission")
+        return None
+
+    async def stop(session_id, request_id):
+        stopped.append((session_id, request_id))
+
+    monkeypatch.setattr(curator, "cancel_request", stop)
+    monkeypatch.setattr(curator, "get_committed_terminal", read)
+    cancelled = jobs.mark_cancelled(job["id"])
+    owner = worker.cancel_attempt(jobs, cancelled, curator)
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        if shutdown:
+            await worker.stop(timeout=1)
+        else:
+            await asyncio.wait_for(asyncio.shield(owner), 2)
+        assert reads == [("original", "request")] * 2
+        assert stopped == [("original", "request")]
+        result = jobs.get(job["id"])
+        assert result["settlement_phase"] == "attention"
+        assert result["grant"]["reservations"][0]["state"] == "released"
+        assert not worker.drain_blockers()
+    finally:
+        if not owner.done():
+            owner.cancel()
+        await asyncio.gather(owner, return_exceptions=True)
+        if worker.cancellations:
+            await jobs.verify(job["id"], curator)
+
+
+async def test_skipped_reservation_release_keeps_cleanup_pending(jobs, monkeypatch):
+    job = jobs.maintain("release-race", "", "Create", [], None, [], "human",
+                        creation={"purpose": "requested_knowledge_page", "paths": ["Library/new.md"]})
+    # release_unused returns zero when the original row changes under its lock.
+    with monkeypatch.context() as patch:
+        patch.setattr(WikiJobs, "release_unused", lambda owner, job_id: 0)
+        await jobs.cancel(job["id"], None)
+        await asyncio.gather(*WikiWorker.cancellations.values())
+    pending = jobs.get(job["id"])
+    assert pending["grant"]["reservations"][0]["state"] == "reserved"
+    assert pending["settlement_phase"] != "confirmed"
+    assert WikiWorker().drain_blockers()
+    verified = await jobs.verify(job["id"], None)
+    assert verified["grant"]["reservations"][0]["state"] == "released"
+    assert not WikiWorker().drain_blockers()
+
+
 async def test_confirmed_cancellations_release_finished_task_references(jobs):
     root = str(jobs.store.state.resolve())
     for index in range(4):
@@ -75,7 +227,7 @@ async def test_old_completion_does_not_remove_new_verification_owner(jobs, monke
         if replacement:
             entered.set()
             await release.wait()
-        await finish(owner, current, manager, **kwargs)
+        return await finish(owner, current, manager, **kwargs)
 
     def register_before_observer(coro, **kwargs):
         task = create_task(coro, **kwargs)
@@ -149,7 +301,8 @@ async def test_stop_reports_real_cancellation_cleanup_failure(jobs, verify, stat
 
 
 @pytest.mark.parametrize("stop_before_callback", [False, True])
-async def test_refused_verification_preserves_original_cleanup_failure(jobs, stop_before_callback):
+@pytest.mark.parametrize("cancelled_cleanup", [False, True])
+async def test_refused_verification_preserves_original_cleanup_failure(jobs, stop_before_callback, cancelled_cleanup):
     from server.wiki.store import WikiError
 
     worker = WikiWorker()
@@ -159,6 +312,8 @@ async def test_refused_verification_preserves_original_cleanup_failure(jobs, sto
     key = (str(jobs.store.state), job["id"], job["attempt"])
 
     async def fail(function, *args, **kwargs):
+        if cancelled_cleanup:
+            raise asyncio.CancelledError
         raise RuntimeError("Original cleanup failed")
 
     stopping = None
@@ -172,13 +327,17 @@ async def test_refused_verification_preserves_original_cleanup_failure(jobs, sto
 
     original = worker.cancel_attempt(jobs, cancelled, None, io=fail)
     try:
-        with pytest.raises(RuntimeError, match="Original cleanup failed"):
+        with pytest.raises(asyncio.CancelledError if cancelled_cleanup else RuntimeError):
             await original
         with pytest.raises(WikiError, match="Verification revoked"):
             await worker.cancel_attempt(jobs, cancelled, None, verify=True, io=refuse)
         with pytest.raises(RuntimeError, match="teardown remains unconfirmed") as raised:
             await (stopping or worker.stop())
-        assert raised.value.__cause__ is original.exception()
+        if cancelled_cleanup:
+            assert original.cancelled()
+        else:
+            assert raised.value.__cause__ is original.exception()
+            assert str(original.exception()) == "Original cleanup failed"
         assert worker.cancellations.get(key) is original
     finally:
         await jobs.settle_cancelled(job["id"], None)
@@ -231,8 +390,8 @@ async def test_confirm_cleanup_after_lost_settlement_response(jobs, monkeypatch,
     await worker.stop()
 
 
-@pytest.mark.parametrize("claim", [False, True])
-async def test_late_cancel_handoff_cannot_follow_a_retry(jobs, monkeypatch, claim):
+@pytest.mark.parametrize("successor", ["queued", "claimed", "cancelled"])
+async def test_late_cancel_handoff_cannot_follow_a_retry(jobs, monkeypatch, successor):
     from server.wiki import jobs as module
 
     job = jobs.maintain("late-handoff", "", "Create", [], None, [], "human",
@@ -242,7 +401,7 @@ async def test_late_cancel_handoff_cannot_follow_a_retry(jobs, monkeypatch, clai
 
     async def delayed(function, *args, **kwargs):
         result = await original(function, *args, **kwargs)
-        if function == jobs.mark_cancelled and not marked.is_set():
+        if function == jobs._commit_cancel and not marked.is_set():
             marked.set()
             await release.wait()
         return result
@@ -254,7 +413,9 @@ async def test_late_cancel_handoff_cannot_follow_a_retry(jobs, monkeypatch, clai
         await jobs.cancel(job["id"], None)
         await jobs.settle_cancelled(job["id"], None)
         jobs.retry(job["id"])
-        if claim:
+        if successor == "cancelled":
+            jobs.mark_cancelled(job["id"], operation_id="successor")
+        elif successor == "claimed":
             assert jobs.next_queued() == job["id"]
         before = jobs.get(job["id"])
     finally:
@@ -262,6 +423,98 @@ async def test_late_cancel_handoff_cannot_follow_a_retry(jobs, monkeypatch, clai
         await first
     await WikiWorker().stop()
     assert jobs.get(job["id"]) == before
+    if successor == "cancelled":
+        assert before["grant"]["reservations"][0]["state"] == "reserved"
+        await jobs.settle_cancelled(job["id"], None)
+        assert jobs.get(job["id"])["grant"]["reservations"][0]["state"] == "released"
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+async def test_worker_exit_releases_only_its_committed_dispatch(jobs, monkeypatch, rollback):
+    from contextlib import contextmanager
+
+    from server.wiki import jobs as module
+    from server.wiki.store import WikiError
+
+    job = jobs.maintain("late-release", "", "Create", [], None, [], "human",
+                        creation={"purpose": "requested_knowledge_page", "paths": ["Library/new.md"]})
+    worker = WikiWorker()
+    offload = module._io
+
+    async def finish(jobs, claim, agent):
+        jobs.update(claim.job_id, status="failed")
+
+    write = jobs.admission_write
+
+    @contextmanager
+    def rejected_commit():
+        with write() as db:
+            yield db
+            assert jobs.get(job["id"], db=db)["status"] == "queued"
+            raise WikiError("Permission revoked before commit", 403)
+
+    async def delayed(function, *args, **kwargs):
+        if function == jobs.release_unused and rollback:
+            with monkeypatch.context() as patch:
+                patch.setattr(jobs, "admission_write", rejected_commit)
+                with pytest.raises(WikiError, match="Permission revoked"):
+                    jobs.retry(job["id"])
+        elif function == jobs.release_unused:
+            jobs.retry(job["id"])
+            successor = jobs.mark_cancelled(job["id"], operation_id="second")
+            assert successor["grant"]["reservations"][0]["state"] == "reserved"
+        return await offload(function, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "_process", finish)
+        patch.setattr(module, "_io", delayed)
+        await worker.process(jobs, job["id"])
+    current = jobs.get(job["id"])
+    if rollback:
+        assert current["status"] == "failed"
+        assert current["grant"]["reservations"][0]["state"] == "released"
+        return
+    assert current["settlement_phase"] == "pending"
+    assert current["grant"]["reservations"][0]["state"] == "reserved"
+    assert not worker.drain_blockers()
+    await jobs.settle_cancelled(job["id"], None)
+    assert jobs.get(job["id"])["grant"]["reservations"][0]["state"] == "released"
+
+
+async def test_deferred_failure_keeps_the_original_claim_after_retry(jobs, monkeypatch):
+    job = jobs.maintain("late-failure", "", "Create", [], None, [], "human",
+                        creation={"purpose": "requested_knowledge_page", "paths": ["Library/new.md"]})
+    worker = WikiWorker()
+    pending, release = asyncio.Event(), asyncio.Event()
+    finish = worker._finish_failed_job
+
+    worker.manager = Curator(jobs)
+
+    async def fail(original, claim, agent):
+        original.mark_cancelled(claim.job_id, operation_id="first")
+        raise RuntimeError("Worker failed after cancellation")
+
+    async def delayed(*args):
+        pending.set()
+        await release.wait()
+        await finish(*args)
+
+    monkeypatch.setattr(worker, "_process", fail)
+    monkeypatch.setattr(worker, "_finish_failed_job", delayed)
+    running = asyncio.create_task(worker.run(jobs.user_id))
+    try:
+        await asyncio.wait_for(pending.wait(), 3)
+        assert jobs.get(job["id"])["settlement_phase"] == "confirmed"
+        jobs.retry(job["id"])
+        successor = jobs.mark_cancelled(job["id"], operation_id="second")
+        assert successor["grant"]["reservations"][0]["state"] == "reserved"
+    finally:
+        release.set()
+        await asyncio.wait_for(running, 3)
+    assert jobs.get(job["id"]) == successor
+    assert not worker.drain_blockers()
+    await jobs.settle_cancelled(job["id"], None)
+    assert jobs.get(job["id"])["grant"]["reservations"][0]["state"] == "released"
 
 
 async def test_retry_waits_for_owner_even_after_settlement_commit(jobs, monkeypatch):
@@ -276,9 +529,10 @@ async def test_retry_waits_for_owner_even_after_settlement_commit(jobs, monkeypa
     finish = WikiJobs._finish_cancelled
 
     async def hold_after_commit(*args, **kwargs):
-        await finish(*args, **kwargs)
+        cleaned = await finish(*args, **kwargs)
         entered.set()
         await release.wait()
+        return cleaned
 
     monkeypatch.setattr(WikiJobs, "_finish_cancelled", hold_after_commit)
     cleanup = worker.cancel_attempt(jobs, cancelled, None)
@@ -513,3 +767,37 @@ async def test_failed_bg_cleanup_still_cancels_and_joins_every_original_resource
     finally:
         release.set()
         await asyncio.gather(cancelling, return_exceptions=True)
+
+
+@pytest.mark.parametrize("committed", [False, True])
+async def test_failed_session_owner_needs_original_terminal_before_release(jobs, committed):
+    from server.sessions.runtime_types import SessionOwnerUnavailable
+
+    class FailedOwner(Curator):
+        def session_owner_failed(self, session_id):
+            return session_id == "original"
+
+        async def cancel_request(self, session_id, request_id):
+            raise SessionOwnerUnavailable("original owner failed")
+
+    manager = FailedOwner(jobs)
+    job = jobs.maintain("failed-session", "", "Create", [], None, [], "human",
+                        creation={"purpose": "requested_knowledge_page", "paths": ["Library/new.md"]})
+    running = jobs.update(job["id"], status="running")
+    ref = job_execution.prepare(jobs, running, running["items"], "original", "request")
+    job_execution.transition(jobs, job["id"], ref, "unknown", retired=True)
+    if committed:
+        manager.terminals["original", "request"] = {"request_id": "request", "status": "interrupted"}
+    cancelled = jobs.mark_cancelled(job["id"])
+    key = WikiWorker.cancellation_key(jobs, cancelled)
+    cleanup = WikiWorker.cancel_attempt(jobs, cancelled, manager)
+    if committed:
+        assert await cleanup
+    else:
+        with pytest.raises(SessionOwnerUnavailable, match="original owner failed"):
+            await cleanup
+        assert WikiWorker.cancellations[key] is cleanup
+        assert jobs.get(job["id"])["grant"]["reservations"][0]["state"] == "reserved"
+        await jobs.verify(job["id"], manager)
+    assert key not in WikiWorker.cancellations
+    assert jobs.get(job["id"])["grant"]["reservations"][0]["state"] == "released"

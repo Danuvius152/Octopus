@@ -1,3 +1,4 @@
+import { isXmlImage } from "../lib/fileMedia";
 import { PrivateImage } from "./PrivateImage";
 import { useFileTransfer } from "../hooks/useFileTransfer";
 import { AttemptActivityNote } from "./AttemptActivityNote";
@@ -6,6 +7,7 @@ import { memo, useMemo, useState, type ReactNode } from "react";
 import {
   IconChevronDown,
   IconChevronRight,
+  IconDownload,
   IconFile,
   IconArrowBarToRight,
   IconGitFork,
@@ -176,12 +178,21 @@ function Attachment({ file, sessionId, token }: { file: AttachmentMetadata; sess
   const transfer = useFileTransfer(target, token, file.filename);
   return <>
     {file.mime_type.toLowerCase().startsWith("image/") ? (
-      <button type="button" onClick={() => void transfer.run("image")}
-        className="attachment-thumb relative block aspect-[8/5] w-64 max-w-full shrink-0 overflow-hidden rounded-md border border-border bg-muted/40 transition-colors hover:border-primary/60"
-        title={`${file.filename} (${formatBytes(file.size)})`}>
-        <PrivateImage {...target} token={token} filename={file.filename} alt={file.filename}
-          className="absolute inset-0 size-full object-contain" />
-      </button>
+      <div className="relative w-64 max-w-full shrink-0">
+        <button type="button" onClick={() => void transfer.run("image")}
+          className="attachment-thumb relative block aspect-[8/5] w-full overflow-hidden rounded-md border border-border bg-muted/40 transition-colors hover:border-primary/60"
+          title={`${file.filename} (${formatBytes(file.size)})`}>
+          <PrivateImage {...target} token={token} filename={file.filename} alt={file.filename}
+            className="absolute inset-0 size-full object-contain" />
+        </button>
+        {isXmlImage(file.mime_type, file.filename) && (
+          <button type="button" aria-label={`Download ${file.filename}`} title="Download file"
+            onClick={() => void transfer.run("download")}
+            className="absolute right-1 top-1 rounded-md border border-border bg-background p-2 hover:bg-accent">
+            <IconDownload size={16} />
+          </button>
+        )}
+      </div>
     ) : (
       <button type="button" onClick={() => void transfer.run("download")}
         className="attachment-chip inline-flex items-center gap-2 rounded-md border border-border bg-muted/40 px-2.5 py-1.5 text-xs text-foreground hover:border-primary/60 transition-colors">

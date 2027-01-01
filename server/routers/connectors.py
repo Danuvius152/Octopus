@@ -15,9 +15,8 @@ import logging
 from html import escape
 from uuid import UUID
 
-import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from ..config import settings
@@ -27,9 +26,9 @@ from ..connector_manager import (
     ConnectorError,
     ConnectorManager,
 )
-from ..connectors.errors import ConnectorTokenError
-from ..connectors.oauth import ConnectorLoginError, ConnectorLoginManager
-from ..deps import AdminUser, HeaderAccountId
+from ..connectors.errors import ConnectorTokenError, callback_failure
+from ..connectors.oauth import ConnectorLoginClosed, ConnectorLoginError, PendingLogin
+from ..deps import HeaderAccountId, HeaderAdmin
 from ..mcp_identity import ConnectorCallback, verify_connector
 from ..models import (
     AgentConnectorBindingsResponse,
@@ -65,8 +64,6 @@ router = APIRouter(prefix="/api/connectors", tags=["connectors"])
 agent_router = APIRouter(prefix="/api/agents", tags=["connectors"])
 
 _manager: ConnectorManager | None = None
-# In-memory OAuth state — owned here, like credentials' oauth_login_manager.
-_login_mgr = ConnectorLoginManager()
 
 
 def set_manager(mgr: ConnectorManager) -> None:
@@ -141,14 +138,15 @@ def _public_base(request: Request) -> str:
     return f"{proto}://{host}"
 
 
-def _callback_page(title: str, body: str) -> HTMLResponse:
+def _callback_page(title: str, body: str, *, auto_close: bool = True) -> HTMLResponse:
     title, body = escape(title), escape(body)
+    close = "<script>setTimeout(function(){window.close()},800)</script>" if auto_close else ""
     return HTMLResponse(
         f"""<!doctype html><html><head><meta charset="utf-8">
 <title>{title}</title></head>
 <body style="font-family:system-ui;padding:2rem;text-align:center">
 <h2>{title}</h2><p>{body}</p>
-<script>setTimeout(function(){{window.close()}},800)</script>
+{close}
 </body></html>"""
     )
 
@@ -185,7 +183,7 @@ async def set_oauth_client(
     kind: str,
     req: SetConnectorOAuthClientRequest,
     request: Request,
-    _operator: AdminUser,
+    _operator: HeaderAdmin,
 ):
     """The operator's, not an account's: an OAuth client is this install's
     registration with the provider, shared by everybody (multi-tenancy.md §5).
@@ -202,7 +200,7 @@ async def set_oauth_client(
 
 
 @router.delete("/{kind}/oauth-client", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_oauth_client(kind: str, _operator: AdminUser):
+async def delete_oauth_client(kind: str, _operator: HeaderAdmin):
     try:
         await _require_manager().clear_client_creds(kind)
     except ConnectorError as error:
@@ -218,7 +216,7 @@ async def delete_oauth_client(kind: str, _operator: AdminUser):
     status_code=status.HTTP_201_CREATED,
 )
 async def create_custom_connector(
-    req: CustomConnectorCreateRequest, _operator: AdminUser
+    req: CustomConnectorCreateRequest, _operator: HeaderAdmin
 ):
     """The operator's, for the same reason as the OAuth client: a connector
     *kind* is install-level configuration, keyed by the kind alone."""
@@ -230,7 +228,7 @@ async def create_custom_connector(
 
 
 @router.delete("/custom/{kind}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_custom_connector(kind: str, _operator: AdminUser):
+async def delete_custom_connector(kind: str, _operator: HeaderAdmin):
     try:
         await _require_manager().delete_custom_connector(kind)
     except ConnectorError as e:
@@ -279,35 +277,20 @@ async def oauth_start(
         raise _http_error(error)
     # The account is remembered on the pending login here, where the request is
     # authenticated — the provider's redirect below carries no bearer of ours.
-    pl = _login_mgr.start(
-        connector=connector,
-        client_id=creds[0],
-        redirect_uri=redirect_uri,
-        requested_label=req.label,
-        user_id=user_id,
-        target_installation_id=req.installation_id,
-    )
+    try:
+        pl = mgr.logins.start(
+            connector=connector,
+            client_id=creds[0],
+            redirect_uri=redirect_uri,
+            requested_label=req.label,
+            user_id=user_id,
+            target_installation_id=req.installation_id,
+        )
+    except ConnectorLoginClosed as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except ConnectorLoginError as error:
+        return JSONResponse({"code": "connector_login_capacity", "detail": str(error)}, status_code=429)
     return ConnectorOAuthStartResponse(login_id=pl.login_id, authorize_url=pl.authorize_url)
-
-
-def _callback_failure(error: Exception) -> str:
-    if isinstance(error, httpx.HTTPStatusError):
-        return f"Provider returned HTTP {error.response.status_code}"
-    if isinstance(error, ConnectorTokenError):
-        if error.code == "bad_verification_code":
-            return "Authorization code invalid or expired. Start a new connection."
-        if error.code == "invalid_response":
-            return "Incomplete token response from the provider."
-        return f"Provider token request failed ({error.kind})"
-    # Domain errors can wrap an arbitrary provider or storage exception.
-    if isinstance(error, ConnectorError) and str(error) in {
-        "Account is unavailable",
-        "connector installation not found",
-        "Custom connector definition was deleted; start a new connection",
-        "Custom connector definition no longer exists",
-    }:
-        return str(error)
-    return "Could not complete sign-in."
 
 
 @router.get("/oauth/callback")
@@ -317,33 +300,38 @@ async def oauth_callback(
     error: str | None = Query(default=None),
 ):
     """Third-party browser redirect lands here. No bearer — `state` is the
-    CSRF anchor. Returns a small self-closing HTML page either way."""
+    CSRF anchor. Leave invalid links open so restart guidance stays visible."""
+    manager = _require_manager()
     try:
-        pl = _login_mgr.resolve_callback(state)
+        return await manager.logins.run_callback(state, lambda pl: _finish_callback(manager, pl, code, error))
     except ConnectorLoginError as e:
         title = {"success": "Connected", "processing": "Connection in progress", "cancelled": "Connection cancelled"}.get(
             e.status.value if e.status is not None else "", "Connection failed",
         )
-        return _callback_page(title, str(e))
+        return _callback_page(title, str(e), auto_close=e.status is not None)
 
+
+async def _finish_callback(
+    manager: ConnectorManager, pl: PendingLogin, code: str | None, error: str | None,
+) -> HTMLResponse:
     if error is not None:
         provider = "GitHub" if pl.connector.kind == "github" else "Provider"
         message = f"{provider} authorization was not completed"
-        _login_mgr.mark_error(pl.login_id, message)
+        manager.logins.mark_error(pl.login_id, message)
         return _callback_page("Connection cancelled", message)
     if not code:
-        _login_mgr.mark_error(pl.login_id, "no authorization code")
+        manager.logins.mark_error(pl.login_id, "no authorization code")
         return _callback_page("Connection failed", "No authorization code returned.")
 
     try:
         connector = pl.connector
-        creds = await _require_manager().resolve_authorization_creds(connector)
+        creds = await manager.resolve_authorization_creds(connector)
         if creds is None:
-            _login_mgr.mark_error(pl.login_id, "OAuth client not configured")
+            manager.logins.mark_error(pl.login_id, "OAuth client not configured")
             return _callback_page("Connection failed", "OAuth client not configured.")
-        await _require_manager().require_available_owner(pl.user_id)
+        await manager.require_available_owner(pl.user_id)
         if pl.target_installation_id is not None:
-            await _require_manager().require_reconnect_target(connector, pl.target_installation_id, pl.user_id)
+            await manager.require_reconnect_target(connector, pl.target_installation_id, pl.user_id)
         if pl.status.value != "processing":
             return _callback_page("Connection cancelled", pl.message or "Local connection cancelled")
         token_set = await connector.oauth.exchange_code(
@@ -354,18 +342,18 @@ async def oauth_callback(
             code_verifier=pl.verifier,
             state=pl.state,
         )
-        inst = await _login_mgr.complete_install(pl.login_id, _require_manager(), token_set)
+        inst = await manager.logins.complete_install(pl.login_id, manager, token_set)
     except asyncio.CancelledError:
         # Before binding, the callback itself owns the remote operation. Once
         # binding starts, complete_install settles it before cancellation exits;
         # mark_error preserves any already-confirmed success or cancellation.
-        _login_mgr.mark_error(pl.login_id, "Connection interrupted; start a new connection")
+        manager.logins.mark_error(pl.login_id, "Connection interrupted; start a new connection")
         raise
     except Exception as e:  # exchange / identity / persistence failure
-        message = _callback_failure(e)
+        message = callback_failure(e)
         logger.warning("connector oauth callback failed: %s (%s)", message, type(e).__name__)
-        _require_manager().db.health.require_healthy()
-        _login_mgr.mark_error(pl.login_id, message)
+        manager.db.health.require_healthy()
+        manager.logins.mark_error(pl.login_id, message)
         if pl.status.value == "cancelled":
             return _callback_page("Connection cancelled", pl.message or "Local connection cancelled")
         return _callback_page("Connection failed", "Could not complete sign-in.")
@@ -381,7 +369,7 @@ async def oauth_callback(
 async def oauth_status(
     login_id: str, user_id: HeaderAccountId = None
 ):
-    pl = _login_mgr.get(login_id)
+    pl = _require_manager().logins.get(login_id)
     # Scoped as well as unguessable: an id nobody can guess is a reason this has
     # never been exploited, not a reason it is authorised (multi-tenancy.md §7).
     if pl is None or pl.user_id != user_id:
@@ -398,10 +386,10 @@ async def oauth_cancel(
     req: ConnectorOAuthCancelRequest,
     user_id: HeaderAccountId = None,
 ):
-    pl = _login_mgr.get(req.login_id)
+    pl = _require_manager().logins.get(req.login_id)
     if pl is None or pl.user_id != user_id:
         raise HTTPException(status_code=404, detail="unknown or expired login")
-    result = await _login_mgr.cancel(req.login_id)
+    result = await _require_manager().logins.cancel(req.login_id)
     assert result is not None
     return ConnectorOAuthStatusResponse(status=result.status.value, installation_id=result.installation_id, message=result.message)
 

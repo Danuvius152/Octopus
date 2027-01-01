@@ -218,9 +218,13 @@ async def test_maintenance_queue_wait(tmp_path, monkeypatch, cost_probe):
         admitted[job['id']] = time.perf_counter()
 
     worker = WikiWorker()
-    worker.manager = SimpleNamespace(db=None)
+    async def get_agent(agent_id, user_id):
+        return {"id": agent_id}
 
-    async def controlled_consumer(current_jobs, job_id):
+    worker.manager = SimpleNamespace(db=SimpleNamespace(get_agent=get_agent))
+
+    async def controlled_consumer(current_jobs, claim, agent):
+        job_id = claim.job_id
         waiting.append({'wall_ms': (time.perf_counter() - admitted[job_id]) * 1000,
                         'queue_position': len(waiting), 'job_id': job_id})
         await asyncio.sleep(.005)

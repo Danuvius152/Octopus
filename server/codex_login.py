@@ -22,19 +22,22 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import tempfile
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from .aio import await_owned_task, complete_cleanup
 from .codex_credentials import CodexCredentials
 from .codex_identity import login_identity, select_home
 from .config import settings
 from .database import Database
+from .db.base import DatabaseAdmissionExpired, DatabaseBusy
+from .db.credentials import CredentialOwnerUnavailable
 from .harness.managed_process import (
     probe_exit_error,
     retirement_failure,
@@ -120,15 +123,12 @@ class CodexLoginSession:
 class _CredentialDeletion:
     """Original deletion proof survives a failed local home cleanup.
 
-    Only a confirmed removed row authorizes permanent-home deletion. Retrying
-    cleaning_home reuses that proof and never replays the database operation.
+    Only a confirmed removed row authorizes permanent-home deletion. Cleanup
+    reuses that proof and never replays the database operation.
     """
 
     credential_id: str
     user_id: str | None
-    login: CodexLoginSession | None
-    remove: Callable[[], Awaitable[dict[str, Any] | None]]
-    phase: Literal["retiring_login", "deleting_binding", "cleaning_home"] = "retiring_login"
     removed_row: dict[str, Any] | None = None
     task: asyncio.Task[dict[str, Any] | None] | None = None
 
@@ -585,56 +585,70 @@ class CodexLoginManager:
         if existing is not None:
             if existing.user_id != user_id:
                 return None
-            return await await_owned_task(self._deletion_task(existing))
-        deletion = _CredentialDeletion(credential_id, user_id, self.target_for(credential_id, user_id), remove)
+            return await await_owned_task(self._join_or_resume_cleanup(existing))
+        deletion = _CredentialDeletion(credential_id, user_id)
         self._deletions[credential_id] = deletion
         self._seal_quota_reads(credential_id)
-        return await await_owned_task(self._deletion_task(deletion))
+        login = self.target_for(credential_id, user_id)
+        task = self._start_deletion_task(deletion, self._delete_original(deletion, login, remove))
+        return await await_owned_task(task)
 
-    def _deletion_task(self, deletion: _CredentialDeletion) -> asyncio.Task[dict[str, Any] | None]:
+    def _join_or_resume_cleanup(self, deletion: _CredentialDeletion) -> asyncio.Task[dict[str, Any] | None]:
         task = deletion.task
-        if task is None or task.done():
-            task = asyncio.create_task(self._delete_original(deletion), name=f"codex-credential-{deletion.credential_id}-delete")
-            deletion.task = task
+        assert task is not None
+        # A cancelled task cannot confirm that its filesystem thread exited.
+        if deletion.removed_row is None or not task.done() or task.cancelled() or task.exception() is None:
+            return task
+        return self._start_deletion_task(deletion, self._clean_deleted_home(deletion))
 
-            def finished(task):
-                if not task.cancelled() and (error := task.exception()) is not None and self._deletions.get(deletion.credential_id) is deletion:
-                    logger.error("Codex credential %s deletion cleanup remains unconfirmed", deletion.credential_id,
-                                 exc_info=(type(error), error, error.__traceback__))
+    def _start_deletion_task(
+        self, deletion: _CredentialDeletion, operation: Coroutine[Any, Any, dict[str, Any] | None],
+    ) -> asyncio.Task[dict[str, Any] | None]:
+        task = asyncio.create_task(operation, name=f"codex-credential-{deletion.credential_id}-delete")
+        deletion.task = task
 
-            task.add_done_callback(finished)
+        def finished(task):
+            if not task.cancelled() and (error := task.exception()) is not None and self._deletions.get(deletion.credential_id) is deletion:
+                logger.error("Codex credential %s deletion remains unconfirmed", deletion.credential_id,
+                             exc_info=(type(error), error, error.__traceback__))
+
+        task.add_done_callback(finished)
         return task
 
-    async def _delete_original(self, deletion: _CredentialDeletion) -> dict[str, Any] | None:
-        if deletion.phase == "retiring_login":
-            if deletion.login is not None:
-                await self.cancel(deletion.login.id)
+    async def _delete_original(
+        self, deletion: _CredentialDeletion, login: CodexLoginSession | None,
+        remove: Callable[[], Awaitable[dict[str, Any] | None]],
+    ) -> dict[str, Any] | None:
+        try:
+            if login is not None:
+                await self.cancel(login.id)
             if reads := self._catalog_reads.get(deletion.credential_id):
                 await wait_for_retirement(reads, _REAP_TIMEOUT_SECONDS)
                 if error := probe_exit_error(reads):
-                    # No write was submitted. Only a new DELETE can authorize one.
-                    self._deletions.pop(deletion.credential_id)
                     raise error
-            deletion.phase = "deleting_binding"
-        if deletion.phase == "deleting_binding":
-            try:
-                deletion.removed_row = await deletion.remove()
-            except Exception:
-                # The DB's healthy, explicit refusal changed no binding. There
-                # is no file-delete authority or unfinished effect to retain.
-                self._deletions.pop(deletion.credential_id, None)
-                raise
-            if deletion.removed_row is None:
-                self._deletions.pop(deletion.credential_id, None)
-                login = deletion.login
-                if login is not None and not login._reauth and login.state != CodexLoginState.success:
-                    # An unpublished first login owned staging only. Its
-                    # confirmed cancellation needs no permanent-home cleanup.
-                    return {"id": deletion.credential_id, "backend": "codex", "user_id": deletion.user_id}
-                return None
-            deletion.phase = "cleaning_home"
+        except BaseException:
+            # No write was submitted. Login and reader owners still track exit.
+            del self._deletions[deletion.credential_id]
+            raise
+        try:
+            deletion.removed_row = await remove()
+        except (CredentialOwnerUnavailable, DatabaseBusy, DatabaseAdmissionExpired, sqlite3.IntegrityError):
+            # Admission failed or the transaction rolled back. Other errors
+            # can come from live projection after the binding was deleted.
+            del self._deletions[deletion.credential_id]
+            raise
+        if deletion.removed_row is None:
+            del self._deletions[deletion.credential_id]
+            if login is not None and not login._reauth and login.state != CodexLoginState.success:
+                # An unpublished first login owned staging only.
+                return {"id": deletion.credential_id, "backend": "codex", "user_id": deletion.user_id}
+            return None
+        return await self._clean_deleted_home(deletion)
+
+    async def _clean_deleted_home(self, deletion: _CredentialDeletion) -> dict[str, Any]:
+        assert deletion.removed_row is not None
         await _remove_owned_home(codex_home_for(deletion.credential_id))
-        self._deletions.pop(deletion.credential_id, None)
+        del self._deletions[deletion.credential_id]
         return deletion.removed_row
 
     def drain_blockers(self) -> tuple[str, ...]:
@@ -674,10 +688,16 @@ class CodexLoginManager:
                 continue
             self._sessions.pop(session.id, None)
         for credential_id, deletion in tuple(self._deletions.items()):
-            task = self._deletion_task(deletion)
+            # A prior join may have outlived this deletion and its home.
+            if self._deletions.get(credential_id) is not deletion:
+                continue
+            task = self._join_or_resume_cleanup(deletion)
             done, _ = await asyncio.wait({task}, timeout=_REAP_TIMEOUT_SECONDS)
             if not done:
                 failures.append(f"{credential_id}: credential deletion did not exit")
+            elif task.cancelled():
+                if self._deletions.get(credential_id) is deletion:
+                    failures.append(f"{credential_id}: credential deletion outcome unconfirmed")
             else:
                 try:
                     task.result()

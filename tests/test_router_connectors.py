@@ -112,7 +112,7 @@ async def test_github_callback_preserves_safe_failure_category(client, monkeypat
     register(GitHubConnector())
     await _configure(client, "github")
     login_id = (await _start(client, "github")).json()["login_id"]
-    pending = connectors_mod._login_mgr.get(login_id)
+    pending = connectors_mod._require_manager().logins.get(login_id)
 
     def provider(request):
         assert request.url == "https://github.com/login/oauth/access_token"
@@ -162,7 +162,7 @@ async def test_github_rename_keeps_original_installation_and_agent_authorization
         response = await _start(client, "github", **body)
         assert response.status_code == 201, response.text
         login_id = response.json()["login_id"]
-        pending = connectors_mod._login_mgr.get(login_id)
+        pending = connectors_mod._require_manager().logins.get(login_id)
         page = await client.get("/api/connectors/oauth/callback", params={
             "code": code, "state": f"{login_id}:{pending.state}",
         })
@@ -242,7 +242,7 @@ async def custom_grant(client, monkeypatch):
 
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: AsyncClient(**kw, transport=httpx.MockTransport(provider)))
     login_id = (await _start(client, "linear")).json()["login_id"]
-    login = connectors_mod._login_mgr.get(login_id)
+    login = connectors_mod._require_manager().logins.get(login_id)
     page = await client.get("/api/connectors/oauth/callback", params={
         "code": "first", "state": f"{login_id}:{login.state}",
     })
@@ -268,7 +268,7 @@ async def test_custom_reconnect_preserves_grant_on_invalid_exchange(
     before = await db.get_connector_installation(iid), await db.get_connector_secret(iid)
     responses.append(httpx.Response(http_status, json=body))
     login_id = (await _start(client, "linear", installation_id=iid)).json()["login_id"]
-    login = connectors_mod._login_mgr.get(login_id)
+    login = connectors_mod._require_manager().logins.get(login_id)
     params = {"code": "private-code", "state": f"{login_id}:{login.state}"}
     page = await client.get("/api/connectors/oauth/callback", params=params)
     replay = await client.get("/api/connectors/oauth/callback", params=params)
@@ -489,7 +489,7 @@ async def test_deleted_custom_definition_rejects_original_callback(client, monke
     started = await _start(client, "linear")
     assert started.status_code == 201
     login_id = started.json()["login_id"]
-    login = connectors_mod._login_mgr.get(login_id)
+    login = connectors_mod._require_manager().logins.get(login_id)
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def exchange(self, **kwargs):
@@ -571,7 +571,7 @@ async def test_pending_login_keeps_definition_from_before_client_configuration_r
             await asyncio.gather(starting, *([deleting] if deleting else []), return_exceptions=True)
     await _create_custom(client)
     login_id = started.json()["login_id"]
-    login = connectors_mod._login_mgr.get(login_id)
+    login = connectors_mod._require_manager().logins.get(login_id)
     page = await client.get("/api/connectors/oauth/callback", params={"code": "old", "state": f"{login_id}:{login.state}"})
     assert "Connection failed" in page.text
     assert (await client.get(f"/api/connectors/oauth/status/{login_id}")).json()["status"] == "error"
@@ -584,7 +584,7 @@ async def test_old_callback_cannot_send_rebuilt_client_credentials_to_original_e
     await _create_custom(client)
     started = await _start(client, "linear")
     login_id = started.json()["login_id"]
-    login = connectors_mod._login_mgr.get(login_id)
+    login = connectors_mod._require_manager().logins.get(login_id)
     assert (await client.delete("/api/connectors/custom/linear")).status_code == 204
     await _create_custom(client, token_url="https://replacement.test/token", client_id="replacement-id", client_secret="replacement-secret")
     calls = []
@@ -605,7 +605,7 @@ async def _install(client, code="abc"):
     r = await _start(client)
     assert r.status_code == 201, r.text
     login_id = r.json()["login_id"]
-    raw_state = connectors_mod._login_mgr.get(login_id).state
+    raw_state = connectors_mod._require_manager().logins.get(login_id).state
     cb = await client.get(
         "/api/connectors/oauth/callback",
         params={"code": code, "state": f"{login_id}:{raw_state}"},
@@ -619,7 +619,7 @@ async def test_two_first_oauth_callbacks_commit_one_installation_and_both_succee
     await _configure(client)
     started = [await _start(client) for _ in range(2)]
     login_ids = [response.json()["login_id"] for response in started]
-    logins = [connectors_mod._login_mgr.get(login_id) for login_id in login_ids]
+    logins = [connectors_mod._require_manager().logins.get(login_id) for login_id in login_ids]
     both = asyncio.Event()
     calls = 0
 
@@ -669,7 +669,7 @@ async def test_oauth_callback_redacts_external_errors_and_pending_secrets(client
     await _configure(client)
     started = await _start(client)
     login_id = started.json()["login_id"]
-    login = connectors_mod._login_mgr.get(login_id)
+    login = connectors_mod._require_manager().logins.get(login_id)
     state = login.state
     payload = f'</p><script>alert(1)</script>{state} private-token private-code'
     response = await client.get("/api/connectors/oauth/callback", params={
@@ -823,6 +823,13 @@ async def test_catalog_lists_registered_kinds(client):
 # --- in-app OAuth client config -------------------------------------------
 
 
+async def _reject_cookie_write(client, method, path, payload=None):
+    request = client.build_request(method, path, json=payload)
+    bearer = request.headers.pop("Authorization").removeprefix("Bearer ")
+    request.headers["Cookie"] = f"octopus_app_token={bearer}"
+    assert (await client.send(request)).status_code == 401
+
+
 @pytest.mark.asyncio
 async def test_oauth_client_set_get_delete(client):
     g = await client.get("/api/connectors/fakekind/oauth-client", headers=client.headers)
@@ -831,6 +838,9 @@ async def test_oauth_client_set_get_delete(client):
     assert g.json()["redirect_uri"].endswith("/api/connectors/oauth/callback")
     assert "client_secret" not in g.json()  # secret never returned
 
+    path = "/api/connectors/fakekind/oauth-client"
+    await _reject_cookie_write(client, "PUT", path, {"client_id": "cid", "client_secret": "csec"})
+    assert (await client.get(path)).json() == g.json()
     p = await _configure(client)
     assert p["configured"] is True and p["client_id"] == "cid" and p["source"] == "db"
 
@@ -841,6 +851,8 @@ async def test_oauth_client_set_get_delete(client):
     }
     assert cat["fakekind"]["available"] is True
 
+    await _reject_cookie_write(client, "DELETE", path)
+    assert (await client.get(path)).json()["client_id"] == "cid"
     d = await client.delete(
         "/api/connectors/fakekind/oauth-client", headers=client.headers
     )
@@ -890,10 +902,10 @@ async def test_invalid_request_host_returns_400_without_writing_or_starting_oaut
     assert after.status_code == 200
     assert after.json()["client_id"] == "cid"
 
-    pending_before = dict(connectors_mod._login_mgr._pending)
+    pending_before = dict(connectors_mod._require_manager().logins._pending)
     s = await client.post("/api/connectors/oauth/start", json={"kind": "fakekind"}, headers=bad_headers)
     assert s.status_code == 400, (bad_host, s.status_code, s.text)
-    assert connectors_mod._login_mgr._pending == pending_before
+    assert connectors_mod._require_manager().logins._pending == pending_before
 
 
 # --- custom connectors -----------------------------------------------------
@@ -901,21 +913,20 @@ async def test_invalid_request_host_returns_400_without_writing_or_starting_oaut
 
 @pytest.mark.asyncio
 async def test_create_and_delete_custom_connector(client):
-    r = await client.post(
-        "/api/connectors/custom",
-        json={
-            "kind": "linear",
-            "display_name": "Linear",
-            "authorize_url": "https://l/auth",
-            "token_url": "https://l/tok",
-            "scopes": ["read"],
-            "pkce": True,
-            "api_base": "https://api.linear.app",
-            "client_id": "cid",
-            "client_secret": "csec",
-        },
-        headers=client.headers,
-    )
+    payload = {
+        "kind": "linear",
+        "display_name": "Linear",
+        "authorize_url": "https://l/auth",
+        "token_url": "https://l/tok",
+        "scopes": ["read"],
+        "pkce": True,
+        "api_base": "https://api.linear.app",
+        "client_id": "cid",
+        "client_secret": "csec",
+    }
+    await _reject_cookie_write(client, "POST", "/api/connectors/custom", payload)
+    assert all(row["kind"] != "linear" for row in (await client.get("/api/connectors/catalog")).json())
+    r = await client.post("/api/connectors/custom", json=payload)
     assert r.status_code == 201, r.text
     body = r.json()
     assert body["kind"] == "linear" and body["custom"] is True
@@ -925,6 +936,8 @@ async def test_create_and_delete_custom_connector(client):
         c["kind"]: c
         for c in (await client.get("/api/connectors/catalog", headers=client.headers)).json()
     }
+    await _reject_cookie_write(client, "DELETE", "/api/connectors/custom/linear")
+    assert cat["linear"] in (await client.get("/api/connectors/catalog")).json()
     assert cat["linear"]["custom"] is True
 
     assert (
@@ -979,7 +992,7 @@ async def test_reconnect_cannot_replace_selected_external_account_with_another(c
     started = await _start(client, installation_id=first["id"])
     assert started.status_code == 201
     login_id = started.json()["login_id"]
-    login = connectors_mod._login_mgr.get(login_id)
+    login = connectors_mod._require_manager().logins.get(login_id)
     page = await client.get("/api/connectors/oauth/callback", params={
         "code": "second", "state": f"{login_id}:{login.state}"})
     assert "Connection failed" in page.text
@@ -997,7 +1010,7 @@ async def test_oauth_callback_cannot_exchange_after_flow_closed(client, monkeypa
     await _configure(client)
     started = await _start(client)
     login_id = started.json()["login_id"]
-    login = connectors_mod._login_mgr.get(login_id)
+    login = connectors_mod._require_manager().logins.get(login_id)
     params = {"code": "abc", "state": f"{login_id}:{login.state}"}
     calls = []
     exchange = FakeProvider.exchange_code
@@ -1010,7 +1023,7 @@ async def test_oauth_callback_cannot_exchange_after_flow_closed(client, monkeypa
     if prior == "cancelled":
         await client.post("/api/connectors/oauth/cancel", json={"login_id": login_id})
     elif prior == "expired":
-        monkeypatch.setattr(connectors_mod._login_mgr, "_now", lambda: login.created_at + 901)
+        monkeypatch.setattr(connectors_mod._require_manager().logins, "_now", lambda: login.created_at + 901)
     else:
         await client.get("/api/connectors/oauth/callback", params=params)
     before = len(calls)
@@ -1020,11 +1033,20 @@ async def test_oauth_callback_cannot_exchange_after_flow_closed(client, monkeypa
     assert len(rows) == (1 if prior == "consumed" else 0)
 
 
-@pytest.mark.parametrize("stage", ["exchange", "identity", "commit", "commit_disconnected"])
+@pytest.mark.parametrize("stage", ["exchange", "identity", "commit", "commit_disconnected", "commit_rollback"])
 async def test_oauth_cancel_and_binding_choose_one_result(client, monkeypatch, stage):
     await _configure(client)
     login_id = (await _start(client)).json()["login_id"]
-    login = connectors_mod._login_mgr.get(login_id)
+    logins = connectors_mod._require_manager().logins
+    login = logins.get(login_id)
+    cancelling = asyncio.Event()
+    cancel_login = logins.cancel
+
+    async def observe_cancel(lid):
+        cancelling.set()
+        return await cancel_login(lid)
+
+    monkeypatch.setattr(logins, "cancel", observe_cancel)
     entered, release = asyncio.Event(), asyncio.Event()
     if stage == "exchange":
         host, name = FakeProvider, "exchange_code"
@@ -1032,6 +1054,10 @@ async def test_oauth_cancel_and_binding_choose_one_result(client, monkeypatch, s
         host, name = FakeConnector, "fetch_external_identity"
     else:
         host, name = connectors_mod._require_manager().db, "authorize_connector_installation"
+    if stage == "commit_rollback":
+        async with host.transaction(write=True) as tx:
+            await tx.execute("CREATE TRIGGER refuse_install BEFORE INSERT ON connector_installations "
+                             "BEGIN SELECT RAISE(ABORT, 'rejected'); END")
     original = getattr(host, name)
 
     async def held(*args, **kwargs):
@@ -1050,7 +1076,7 @@ async def test_oauth_cancel_and_binding_choose_one_result(client, monkeypatch, s
         if stage.startswith("commit"):
             if stage == "commit_disconnected":
                 callback.cancel()
-            await asyncio.wait({cancel}, timeout=0.02)
+            await asyncio.wait_for(cancelling.wait(), 2)
             assert not cancel.done(), "Cancellation cannot precede the binding commit acknowledgment"
         else:
             response = await asyncio.wait_for(cancel, 2)
@@ -1059,9 +1085,11 @@ async def test_oauth_cancel_and_binding_choose_one_result(client, monkeypatch, s
         pages = await asyncio.wait_for(asyncio.gather(callback, return_exceptions=True), 3)
         response = await cancel
         expected = "success" if stage.startswith("commit") else "cancelled"
+        if stage == "commit_rollback":
+            expected = "error"
         assert response.json()["status"] == expected
         assert (await client.get(f"/api/connectors/oauth/status/{login_id}")).json()["status"] == expected
-        assert len((await client.get("/api/connectors")).json()) == (1 if stage.startswith("commit") else 0)
+        assert len((await client.get("/api/connectors")).json()) == (1 if expected == "success" else 0)
         if stage == "commit_disconnected":
             assert isinstance(pages[0], asyncio.CancelledError)
         else:
@@ -1074,7 +1102,7 @@ async def test_oauth_cancel_and_binding_choose_one_result(client, monkeypatch, s
 async def test_claimed_callback_crosses_ttl_and_concurrent_repeat_never_exchanges(client, monkeypatch):
     await _configure(client)
     login_id = (await _start(client)).json()["login_id"]
-    login = connectors_mod._login_mgr.get(login_id)
+    login = connectors_mod._require_manager().logins.get(login_id)
     params = {"code": "abc", "state": f"{login_id}:{login.state}"}
     entered, release = asyncio.Event(), asyncio.Event()
     calls = []
@@ -1090,7 +1118,7 @@ async def test_claimed_callback_crosses_ttl_and_concurrent_repeat_never_exchange
     callback = asyncio.create_task(client.get("/api/connectors/oauth/callback", params=params))
     try:
         await asyncio.wait_for(entered.wait(), 3)
-        monkeypatch.setattr(connectors_mod._login_mgr, "_now", lambda: login.created_at + 901)
+        monkeypatch.setattr(connectors_mod._require_manager().logins, "_now", lambda: login.created_at + 901)
         await _start(client)  # GC must not retire a timely claimed callback.
         duplicate = await asyncio.wait_for(client.get("/api/connectors/oauth/callback", params=params), 2)
         assert "processing" in duplicate.text
@@ -1106,7 +1134,7 @@ async def test_claimed_callback_crosses_ttl_and_concurrent_repeat_never_exchange
 async def test_oauth_binding_rechecks_account_inside_persistence(client, monkeypatch):
     await _configure(client)
     login_id = (await _start(client)).json()["login_id"]
-    login = connectors_mod._login_mgr.get(login_id)
+    login = connectors_mod._require_manager().logins.get(login_id)
     manager = connectors_mod._require_manager()
     persist = manager.db.authorize_connector_installation
 
@@ -1124,7 +1152,7 @@ async def test_oauth_binding_rechecks_account_inside_persistence(client, monkeyp
 async def test_revoked_oauth_account_cannot_start_next_remote_operation(client, monkeypatch, revoke_at):
     await _configure(client)
     login_id = (await _start(client)).json()["login_id"]
-    login = connectors_mod._login_mgr.get(login_id)
+    login = connectors_mod._require_manager().logins.get(login_id)
     manager = connectors_mod._require_manager()
     exchanges, identities = [], []
     exchange = FakeProvider.exchange_code
@@ -1159,10 +1187,10 @@ async def test_revoked_oauth_account_cannot_start_next_remote_operation(client, 
 
 @pytest.mark.parametrize("stage", ["exchange", "identity"])
 @pytest.mark.parametrize("cancel_first", [False, True])
-async def test_interrupted_callback_before_binding_finishes_login(client, monkeypatch, stage, cancel_first):
+async def test_disconnected_callback_retains_claim_until_provider_returns(client, monkeypatch, stage, cancel_first):
     await _configure(client)
     login_id = (await _start(client)).json()["login_id"]
-    login = connectors_mod._login_mgr.get(login_id)
+    login = connectors_mod._require_manager().logins.get(login_id)
     entered, release = asyncio.Event(), asyncio.Event()
     host, name = ((FakeProvider, "exchange_code") if stage == "exchange"
                   else (FakeConnector, "fetch_external_identity"))
@@ -1186,15 +1214,20 @@ async def test_interrupted_callback_before_binding_finishes_login(client, monkey
         callback.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(callback, 2)
-        expected = "cancelled" if cancel_first else "error"
+        manager = connectors_mod._require_manager()
+        assert manager.drain_blockers()
+        monkeypatch.setattr(connectors_mod._require_manager().logins, "_now", lambda: login.created_at + 901)
+        assert (await _start(client)).status_code == 201
+        assert connectors_mod._require_manager().logins.get(login_id) is login
+        release.set()
+        await asyncio.wait_for(manager.shutdown(), 2)
+        assert not manager.drain_blockers()
+        expected = "cancelled" if cancel_first else "success"
         assert (await client.get(f"/api/connectors/oauth/status/{login_id}")).json()["status"] == expected
-        assert (await client.get("/api/connectors")).json() == []
+        assert len((await client.get("/api/connectors")).json()) == (0 if cancel_first else 1)
         await client.get("/api/connectors/oauth/callback", params=params)
         assert calls == [stage], "Interrupted callbacks remain consumed"
         assert login.finished_at is not None
-        monkeypatch.setattr(connectors_mod._login_mgr, "_now", lambda: login.finished_at + 901)
-        await _start(client)
-        assert connectors_mod._login_mgr.get(login_id) is None
     finally:
         release.set()
         callback.cancel()
@@ -1214,13 +1247,13 @@ async def test_failed_callback_is_consumed_and_new_flow_can_connect(client, monk
 
     monkeypatch.setattr(FakeProvider, "exchange_code", fail_once)
     first = (await _start(client)).json()["login_id"]
-    login = connectors_mod._login_mgr.get(first)
+    login = connectors_mod._require_manager().logins.get(first)
     params = {"code": "original", "state": f"{first}:{login.state}"}
     await client.get("/api/connectors/oauth/callback", params=params)
     await client.get("/api/connectors/oauth/callback", params=params)
     assert calls == ["original"] and login.status.value == "error"
     second = (await _start(client)).json()["login_id"]
-    next_login = connectors_mod._login_mgr.get(second)
+    next_login = connectors_mod._require_manager().logins.get(second)
     await client.get("/api/connectors/oauth/callback", params={"code": "new", "state": f"{second}:{next_login.state}"})
     assert calls == ["original", "new"] and next_login.status.value == "success"
     assert len((await client.get("/api/connectors")).json()) == 1
@@ -1331,7 +1364,7 @@ async def test_token_route_maps_post_precheck_account_or_key_loss_to_404(
     await _configure(client)
     started = await _start(client)
     login_id = started.json()["login_id"]
-    raw_state = connectors_mod._login_mgr.get(login_id).state
+    raw_state = connectors_mod._require_manager().logins.get(login_id).state
     expired_exchange = FakeProvider.exchange_code
     refreshes = 0
 
@@ -1680,7 +1713,7 @@ async def test_oauth_callback_sanitizes_internal_errors(client, monkeypatch, cap
 
     monkeypatch.setattr(FakeProvider, "exchange_code", fail_exchange)
     login_id = (await _start(client)).json()["login_id"]
-    login = connectors_mod._login_mgr.get(login_id)
+    login = connectors_mod._require_manager().logins.get(login_id)
     with caplog.at_level(logging.WARNING, logger=connectors_mod.__name__):
         page = await client.get("/api/connectors/oauth/callback", params={"code": "paste-private", "state": f"{login_id}:{login.state}"})
     status = await client.get(f"/api/connectors/oauth/status/{login_id}")
@@ -1695,3 +1728,27 @@ async def test_oauth_callback_sanitizes_internal_errors(client, monkeypatch, cap
         assert login.message == "Account is unavailable"
     else:
         assert login.message == "Could not complete sign-in."
+
+
+async def test_old_link_after_restart_guides_user_to_start_again(client):
+    await _configure(client)
+    manager = connectors_mod._require_manager()
+    login = manager.logins.get((await _start(client)).json()["login_id"])
+    connectors_mod.set_manager(ConnectorManager(manager.db))
+    page = await client.get("/api/connectors/oauth/callback", params={
+        "code": "old", "state": f"{login.login_id}:{login.state}",
+    })
+    assert "start a new connection" in page.text.lower() and "window.close" not in page.text
+    assert (await client.get("/api/connectors")).json() == []
+
+
+async def test_login_capacity_refuses_new_link_without_displacing_first(client):
+    await _configure(client)
+    for group in range(4):
+        responses = await asyncio.gather(*(_start(client) for _ in range(8)))
+        assert all(r.status_code == 201 for r in responses)
+        if group == 0:
+            first = responses[0].json()["login_id"]
+    refused = await _start(client)
+    assert refused.status_code == 429 and refused.json()["code"] == "connector_login_capacity"
+    assert (await client.get(f"/api/connectors/oauth/status/{first}")).json()["status"] == "pending"

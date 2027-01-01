@@ -807,13 +807,13 @@ async def test_busy_input_history_does_not_end_the_original_turn(native_runtime,
     available = asyncio.Event()
     refreshed = asyncio.Event()
 
-    async def busy_until_released(sid, request_id, *, check_replay=True):
+    async def busy_until_released(sid, request_id, *, check_replay=True, **kwargs):
         if not check_replay:
             attempts.append((request_id, time.monotonic()))
             if not available.is_set():
                 raise DatabaseBusy("projection read could not acquire the connection")
             refreshed.set()
-        return await read(sid, request_id, check_replay=check_replay)
+        return await read(sid, request_id, check_replay=check_replay, **kwargs)
 
     monkeypatch.setattr(database, "session_input_history", busy_until_released)
     try:
@@ -847,13 +847,13 @@ async def test_stop_discards_old_history_before_the_next_input(native_runtime, m
     captured, release = asyncio.Event(), asyncio.Event()
     observed = []
 
-    async def stale_snapshot(sid, request_id, *, check_replay=True):
+    async def stale_snapshot(sid, request_id, *, check_replay=True, **kwargs):
         observed.append(session.claude_session_id)
         if not check_replay and not captured.is_set():
             captured.set()
             await release.wait()
             return "obsolete", True, None
-        return await read(sid, request_id, check_replay=check_replay)
+        return await read(sid, request_id, check_replay=check_replay, **kwargs)
 
     monkeypatch.setattr(database, "session_input_history", stale_snapshot)
     try:

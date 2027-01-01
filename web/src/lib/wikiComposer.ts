@@ -23,7 +23,7 @@ export function wikiMaintenanceIntent(text: string): "maintain" | "rewrite" | "v
   const [command, verb] = words;
   if (command !== "/wiki维护" && !(command === "/wiki" && (verb === "维护" || verb === "maintain"))) return null;
   const prefix = command === "/wiki维护" ? 1 : 2;
-  const line = commandText(text.split(lineBreak, 1)[0]);
+  const line = commandText(trimmed.split(lineBreak, 1)[0]);
   const first = line.split(whitespace, 4).filter(Boolean);
   if (first.length < Math.min(words.length, prefix + 1)) return "rewrite";
   if (first[prefix] && lineBreak.test(trimmed)) {

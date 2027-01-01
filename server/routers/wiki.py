@@ -1,6 +1,8 @@
 """Authenticated knowledge API shared by human clients and task-scoped agents."""
 
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
@@ -11,6 +13,7 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
+from ..aio import complete_cleanup
 from ..auth import verify_token
 from ..deps import ScopeUser, SessionMgr
 from ..mcp_identity import McpScope, permits_session_tool, scope_is_authorized, verify
@@ -62,7 +65,10 @@ async def app_wiki(request: Request, app_id: str, operation: str, session_mgr: S
         raise WikiError("This application is not bound to this wiki", 403)
     # Capture original eligibility before waiting for any request body. A later
     # A -> B -> A binding is a new registration, even for the same application.
-    request.state.wiki_caller = WikiCaller(_mcp_scope(request), AppBinding(app_id, registration["registration_generation"]))
+    request.state.wiki_caller = WikiCaller(
+        app_binding=AppBinding(app_id, registration["registration_generation"]),
+        account=request.state.app_owner_access,
+    )
     route, path = _app_route(request.method, operation)
     function = route.endpoint
     if request.method != "GET" and function not in (read_many, snapshot):
@@ -93,7 +99,24 @@ async def app_wiki(request: Request, app_id: str, operation: str, session_mgr: S
 
     if inspect.iscoroutinefunction(function):
         return await function(**kwargs)
-    return await registry.run_sync(lambda: function(**kwargs))
+
+    def dispatch():
+        if function in (get_config, maintenance_status, get_maintenance_selection, snapshot):
+            return function(**kwargs)
+        # Prepare before taking business locks. Keep the original registration
+        # through response construction and delivery accounting, including batches.
+        store = registry.store(user_id)
+        if function in (list_jobs, get_job, job_details):
+            # SQLite metadata stays available while Sapphire owns the vault.
+            guard = store.operation()
+        else:
+            guard = WikiHistory(store).locked(shared=function in (history, snapshots, image))
+        with guard, registry.registered(user_id, store, caller=request.state.wiki_caller):
+            result = function(**kwargs)
+            request.state.wiki_caller.require_access()
+            return result
+
+    return await registry.run_sync(dispatch)
 
 
 def _mcp_scope(request: Request) -> McpScope | None:
@@ -119,7 +142,7 @@ def access(
     *,
     human_only: bool = False,
 ):
-    scope = _mcp_scope(request)
+    scope = _wiki_caller(request).scope
     if scope:
         if human_only:
             raise WikiError("This operation requires the account owner", 403)
@@ -266,7 +289,7 @@ def maintenance_status(
 ):
     from ..wiki.maintenance_observation import status
 
-    return status(user_id, scope=_mcp_scope(request), app_id=request.path_params.get("app_id"),
+    return status(user_id, caller=_wiki_caller(request),
                   doc=doc, directory=directory, view=view, limit=limit, cursor=cursor)
 
 
@@ -294,7 +317,7 @@ def get_maintenance_selection(
 ):
     from ..wiki.maintenance_observation import read
 
-    return read(user_id, selection_id, scope=_mcp_scope(request), app_id=request.path_params.get("app_id"),
+    return read(user_id, selection_id, caller=_wiki_caller(request),
                 limit=limit, cursor=cursor)
 
 
@@ -308,17 +331,40 @@ async def configure_wiki(
 ):
     access(request, human_only=True)
     effects = await _wiki_effects(request, user_id)
-    if (
-        session_manager.db is None
-        or await session_manager.db.get_agent_identity(body.curator_agent_id, user_id) is None
-    ):
+    if session_manager.db is None:
         raise HTTPException(404, "Curator agent not found")
+    from ..sessions.runtime_types import SessionAdmissionClosed
+
+    try:
+        async with session_manager.agent_binding_admission(body.curator_agent_id, user_id) as binding:
+            return await _save_wiki_config(body, session_manager, user_id, effects, binding)
+    except SessionAdmissionClosed as error:
+        raise HTTPException(404, "Curator agent not found") from error
+
+
+async def _save_wiki_config(
+    body: WikiConfig, session_manager: SessionMgr, user_id: str | None, effects: WikiEffects, binding: Future[None],
+):
+    def authorize():
+        effects.caller.require_access()
+        if binding.cancelled():
+            raise HTTPException(404, "Curator agent not found")
+
+    @contextmanager
+    def publication():
+        if not binding.set_running_or_notify_cancel():
+            raise HTTPException(404, "Curator agent not found")
+        try:
+            yield
+        finally:
+            binding.set_result(None)
+
     roots = await session_manager._owner_extra_roots(user_id)
 
     def configure():
         root = confine(body.root, user_id=user_id, extra_roots=roots)
         return registry.configure(user_id, Path(root), body.curator_agent_id, body.app_id,
-                                  authorize=effects.caller.require_access)
+                                  authorize=authorize, publication=publication)
 
     async def commit():
         return await effects.run_sync(configure)
@@ -328,11 +374,13 @@ async def configure_wiki(
         from .applications import _get_manager
 
         manager = _get_manager()
-        application = await session_manager.db.get_application(body.app_id, user_id)
+        application = await session_manager.input_database().get_application(body.app_id, user_id)
         if application is None:
             raise WikiError("Application not found", 404)
         try:
-            return await manager.run_effect(body.app_id, user_id, commit)
+            # The App owns a shielded task. Keep the curator registered until
+            # that task has joined the Wiki writer, even if HTTP is cancelled.
+            return await complete_cleanup(manager.run_effect(body.app_id, user_id, commit))
         except ApplicationError as error:
             raise WikiError(error.message, error.status_code) from error
     return await commit()
@@ -343,7 +391,13 @@ def get_config(
     request: Request, user_id: ScopeUser = None, _: str = Depends(verify_token)
 ):
     access(request, human_only=True)
-    return registry.config(user_id)
+    caller = _wiki_caller(request)
+    if caller.app_binding is None:
+        return registry.config(user_id)
+    with registry.registration_lock(user_id):
+        config = registry.config(user_id)
+        caller.require_binding(config)
+        return config
 
 
 @router.get("/info")
@@ -419,7 +473,7 @@ def get_guide(request: Request, module: GuideModule, known_context_digest: str |
     from ..wiki.workflow import view
 
     task = access(request)
-    scope = _mcp_scope(request)
+    scope = _wiki_caller(request).scope
     if task is None or scope is None or task.user_id != user_id:
         raise WikiError("Wiki guides require an active authorized turn", 403)
     current = view(task)
@@ -602,7 +656,6 @@ def _wiki_caller(request: Request) -> WikiCaller:
 
 
 async def _wiki_effects(request: Request, user_id: str | None, applications=None) -> WikiEffects:
-    from ..applications import is_app_scope_token
     from ..deps import get_user_manager, presented_token
     from ..users import token_digest
 
@@ -611,15 +664,15 @@ async def _wiki_effects(request: Request, user_id: str | None, applications=None
         captured.caller.require_access()
         return captured
     caller = _wiki_caller(request)
-    token = presented_token(request)
-    scoped = request.headers.get("x-octopus-app-token") or token
-    app_token = caller.app_id is not None and is_app_scope_token(caller.app_id, scoped)
+    if caller.app_binding is not None:
+        caller.require_access()
+        return WikiEffects(user_id, caller, applications)
     original_task = tasks.require(caller.scope) if caller.scope is not None else None
     if caller.scope is not None:
         if caller.scope.user_id != user_id or not await scope_is_authorized(caller.scope):
             raise WikiError("The original Wiki caller is no longer authorized", 403)
-    digest = None if app_token or caller.scope is not None else token_digest(token)
-    account = request.state.app_owner_access if app_token else await get_user_manager().db.capture_account_access(user_id, digest)
+    digest = None if caller.scope is not None else token_digest(presented_token(request))
+    account = await get_user_manager().db.capture_account_access(user_id, digest)
     if account is None:
         raise WikiError("The original Wiki credential is no longer authorized", 403)
     return WikiEffects(user_id, replace(caller, account=account, original_task=original_task), applications)

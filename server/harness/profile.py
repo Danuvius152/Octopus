@@ -381,6 +381,8 @@ class RuntimeProfile:
     # native transcript yet. None on a backend with no native-copy strategy
     # (callers then fall back to replay).
     fork_copy: ForkCopy | None = None
+    # A missing native ID forces replay through a size-limited input frame.
+    preflight_fork_without_native_id: bool = False
 
     def guidance_denials(self, deny: list[str] | None) -> list[str]:
         """Keep host rules intact and also exclude operations denied by native argument parsing."""

@@ -1303,7 +1303,9 @@ async def test_first_worker_input_hands_off_saved_submission_sources(jobs, monke
     assert handoff["jobs"] == {"job_id": job["id"], "view": "full"}
 
 
-async def test_worker_keeps_completed_session_until_owned_cleanup_and_archives_once(jobs, monkeypatch):
+@pytest.mark.parametrize("busy", [False, True])
+async def test_worker_keeps_completed_session_until_owned_cleanup_and_archives_once(jobs, monkeypatch, busy):
+    from server.db.base import DatabaseBusy
     from server.harness import HarnessEvent
     from server.wiki.tasks import tasks as grants
     from tests.fake_run import FakeRunBase, model_run_factory
@@ -1361,6 +1363,27 @@ async def test_worker_keeps_completed_session_until_owned_cleanup_and_archives_o
     monkeypatch.setattr(manager, "auto_archive_scheduled_session", observed_auto_archive)
     manager.on_broadcast("observe-worker-archive", observe)
     worker = WikiWorker()
+    worker.RETRY_INITIAL_SECONDS = 0.001
+    refused = []
+    update, transaction = manager.db.update_session_field, manager.db.transaction
+
+    async def contend(session_id, **fields):
+        if fields.get("archived") and len(refused) < 2:
+            def short_transaction(**kwargs):
+                return transaction(**(kwargs | {"lock_timeout": 0.03}))
+
+            async with transaction(write=False):
+                with monkeypatch.context() as patch:
+                    patch.setattr(manager.db, "transaction", short_transaction)
+                    try:
+                        await asyncio.create_task(update(session_id, **fields))
+                    except DatabaseBusy:
+                        refused.append(session_id)
+                        raise
+        return await update(session_id, **fields)
+
+    if busy:
+        monkeypatch.setattr(manager.db, "update_session_field", contend)
     worker.manager = manager
     processing = asyncio.create_task(worker.process(jobs, job["id"]))
     try:
@@ -1384,6 +1407,9 @@ async def test_worker_keeps_completed_session_until_owned_cleanup_and_archives_o
         assert manager.get_session(session_id) is None
         assert session_id not in grants.assignments
         assert archived == [(session_id, False)]
+        assert refused == ([session_id, session_id] if busy else [])
+        assert len(receipts) == 1
+        assert len(jobs.get(job["id"])["receipts"]) == 2
         rows = await manager.db.load_sessions(include_archived=True)
         assert next(row for row in rows if row["id"] == session_id)["archived"]
     finally:
@@ -1449,6 +1475,7 @@ async def test_worker_cancel_waits_for_owned_execution_before_removing_grant(job
 
 async def test_job_cancel_targets_captured_wiki_request_and_preserves_human_correction(jobs, monkeypatch):
     from server.harness import HarnessEvent
+    from server.wiki import job_execution
     from tests.fake_run import FakeRunBase, model_run_factory
 
     manager = wiki_api.session_manager
@@ -1474,9 +1501,9 @@ async def test_job_cancel_targets_captured_wiki_request_and_preserves_human_corr
     session = await manager.create_session((await manager.db.get_system_agent())["id"], "Wiki cancellation scope")
     await manager.interrupt(session.id)
     original = await manager.start_message(session.id, "Wiki queued work", source="wiki")
-    jobs.update(job["id"], status="running", session_id=session.id, items=[{
-        "status": "pending", "worker_request": {"session_id": session.id, "request_id": original.request_id, "phase": "unknown"},
-    }])
+    running = jobs.update(job["id"], status="running", session_id=session.id)
+    ref = {"attempt": running["attempt"], "session_id": session.id, "request_id": original.request_id, "phase": "unknown"}
+    jobs.update(job["id"], items=[{"status": "pending", "worker_request": ref}])
     correction = await manager.start_message(session.id, "human correction")
     try:
         await asyncio.wait_for(entered.wait(), 2)
@@ -1490,6 +1517,8 @@ async def test_job_cancel_targets_captured_wiki_request_and_preserves_human_corr
     finally:
         finish.set()
         await asyncio.wait_for(manager.interrupt(session.id), 2)
+    job_execution.transition(jobs, job["id"], ref, "unknown", retired=True)
+    await jobs.settle_cancelled(job["id"], manager)
 
 
 @pytest.fixture
@@ -1735,8 +1764,58 @@ async def test_worker_grant_mismatch_does_not_overwrite_concurrently_cancelled_j
     monkeypatch.setattr(current_jobs, "update", cancel_then_update)
     worker = WikiWorker()
     worker.manager = wiki_api.session_manager
-    await worker._process(current_jobs, job["id"])
+    await worker._process(current_jobs, current_jobs.capture_claim(job["id"]))
 
     current = current_jobs.get(job["id"])
     assert current["status"] == "cancelled"
     assert current["settlement_phase"] == "pending"
+
+
+@pytest.mark.parametrize("stage", ["snapshot", "current", "proposal", "inserted"])
+async def test_busy_reread_charges_one_candidate(jobs, monkeypatch, stage):
+    from server.wiki.store import WikiDatabaseBusy
+
+    path = "Library/note.md"
+    WikiHistory(jobs.store).write(path, b"# Note\nOriginal.\n", None, "human", "create")
+    job = jobs.maintain("busy-reread", "", "Review", [path], None, [], "human")
+    jobs.store.path(path).write_text("# Note\nUpdated by human.\n")
+    snapshot, read, record = jobs.store.read_snapshot, jobs.get, WikiHistory.record
+    faults = []
+    charged = False
+
+    def contend(at):
+        if stage == at and len(faults) < 2:
+            faults.append(at)
+            raise WikiDatabaseBusy("busy after reread charge", 503)
+
+    def capture(*args, **kwargs):
+        nonlocal charged
+        if read(job["id"])["items"][0].get("retry_count"):
+            charged = True
+            contend("snapshot")
+        return snapshot(*args, **kwargs)
+
+    def current(*args, **kwargs):
+        if charged:
+            contend("current")
+        return read(*args, **kwargs)
+
+    def proposal(self, *args, **kwargs):
+        if (kwargs.get("proposal") or {}).get("operation") == "reread-and-organize":
+            contend("proposal")
+            result = record(self, *args, **kwargs)
+            contend("inserted")
+            return result
+        return record(self, *args, **kwargs)
+
+    monkeypatch.setattr(jobs.store, "read_snapshot", capture)
+    monkeypatch.setattr(jobs, "get", current)
+    monkeypatch.setattr(WikiHistory, "record", proposal)
+    monkeypatch.setattr(WikiWorker, "RETRY_INITIAL_SECONDS", 0.001)
+    curator = Curator(jobs)
+    result = await process(jobs, job, curator)
+    item = result["items"][0]
+    assert faults == [stage, stage]
+    assert item["retry_count"] == 1
+    assert len(item["candidate_changes"]) == 1
+    assert result["status"] == "completed" and curator.turns == 1

@@ -180,6 +180,8 @@ async def test_cancelled_execution_is_not_final_while_the_writer_is_owned(jobs):
         assert cancelled["settlement_phase"] == "pending"
     finally:
         assert WikiWorker.executing.pop(key) is owner
+    await jobs.settle_cancelled(job["id"], None)
+    assert WikiWorker.cancellation_key(jobs, job) not in WikiWorker.cancellations
 
 
 async def test_retry_of_completed_job_returns_its_existing_result(jobs):

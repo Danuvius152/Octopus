@@ -178,6 +178,7 @@ async def _reap_control_process(proc: asyncio.subprocess.Process) -> None:
 async def control_session(binary: str, home: Path) -> AsyncIterator[ControlRequest]:
     """The installation owns direct groups. The -I worker gets a socket instead."""
     from .registry import get_harness
+    from .spawn import prepare_spawn
 
     resources = contextlib.ExitStack()
     spawn: asyncio.Task[asyncio.subprocess.Process] | None = None
@@ -195,10 +196,13 @@ async def control_session(binary: str, home: Path) -> AsyncIterator[ControlReque
 
     async with get_harness("codex").own_control_session(retire):
         cwd = resources.enter_context(tempfile.TemporaryDirectory(prefix="octopus-text-control-"))
+        env = child_environment(os.environ)
+        env["CODEX_HOME"] = str(home)
+        argv, options = prepare_spawn([binary, "app-server"], {"env": env})
         spawn = asyncio.create_task(asyncio.create_subprocess_exec(
-            binary, "app-server", cwd=cwd, env={**child_environment(os.environ), "CODEX_HOME": str(home)},
+            *argv, cwd=cwd, **options,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-            limit=FRAME_LIMIT_BYTES, start_new_session=True,
+            limit=FRAME_LIMIT_BYTES,
         ))
 
         yield await _connect_control(await await_owned_task(spawn))

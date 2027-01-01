@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from . import job_items
 from .maintenance_contract import MAINTENANCE_OPERATIONS
 from .registry import registry
-from .store import WikiError
+from .store import WikiDatabaseBusy, WikiError
 
 
 def item_key(item):
@@ -192,15 +192,29 @@ async def join_retirement(*operations):
 
 async def cancel_requests(manager, references):
     from ..mcp_identity import close_work
+    from ..sessions.runtime_types import SessionOwnerUnavailable
+
+    unavailable = {}
+
+    async def stop(ref):
+        try:
+            await manager.cancel_request(ref["session_id"], ref["request_id"])
+        except SessionOwnerUnavailable as exc:
+            if not manager.session_owner_failed(ref["session_id"]):
+                raise
+            # A failed owner may have committed before its projection failed.
+            # Settlement must verify this exact request after joining retirement.
+            unavailable[coordinates(ref)] = exc
 
     operations = []
     for reference in references:
         if reference.get("session_id") and reference.get("request_id") and reference.get("phase") != "rejected":
-            operations.append(manager.cancel_request(reference["session_id"], reference["request_id"]))
+            operations.append(stop(reference))
             if work_id := reference.get("work_id"):
                 close_work(work_id)
                 operations.append(retire(manager, reference))
     await join_retirement(*operations)
+    return unavailable
 
 
 def require_retired(store, job, *, manager=None):
@@ -351,6 +365,8 @@ def reconcile_cancelled_effects(jobs, captured, *, manager):
                         if not jobs.publication(job["id"], item.get("doc")):
                             item.update(output=output["path"], output_revision=output["revision"],
                                         receipt_id=receipt["id"], operation="ingest", index_complete=True)
+            except WikiDatabaseBusy:
+                raise
             except WikiError as exc:
                 verified = False
                 for item in related:

@@ -3,7 +3,7 @@
 import asyncio
 import base64
 import json
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -34,18 +34,7 @@ async def prepare(client, tmp_path, files=None):
     return vault, config, WikiJobs(owner["id"])
 
 
-@asynccontextmanager
-async def entry(client, mode="maintain", request="/wiki维护", agent="reader", knowledge=None):
-    owner = await deps.get_user_manager().resolve_token(
-        client.headers["Authorization"].removeprefix("Bearer "), touch=False,
-    )
-    assert owner is not None
-    session = SimpleNamespace(id="state-" + agent, user_id=owner["id"], agent_id=agent)
-    token = tasks.open(session, mode, request, knowledge=knowledge)
-    try:
-        yield {"Authorization": "Bearer " + mint(session.id, user_id=session.user_id, wiki_task_id=token)}, tasks.active[token]
-    finally:
-        tasks.close(token)
+entry = api.entry
 
 
 async def state(client, doc=None, headers=None, **kwargs):
@@ -173,6 +162,22 @@ async def test_auto_checked_review_is_limited_to_current_library_changes(client,
         assert denied_write.status_code == 403
     assert len(jobs.list()["items"]) == 1
     assert {path: (vault / path).read_bytes() for path in original} == original
+
+
+async def test_restored_explicit_maintenance_only_selects_bare_paths_on_original_first_line(client, tmp_path):
+    from server.knowledge import decode_context, encode, for_account
+
+    target = "Library/journal.md"
+    _, _, jobs = await prepare(client, tmp_path)
+    for prompt, status in [("\n" + target, 403), (target, 200)]:
+        context = for_account(session_id="state-reader", request_id="original", user_id=jobs.user_id,
+                              prompt=prompt, selected="maintain")
+        restored = decode_context(encode(context))
+        assert restored is not None
+        async with entry(client, request=prompt, knowledge=restored) as (headers, _):
+            item = (await state(client, target, headers=headers))["items"][0]
+            response = await client.post("/api/wiki/maintain", headers=headers, json=submission(item))
+            assert response.status_code == status, response.text
 
 
 @pytest.mark.parametrize("read_only", [False, True])
@@ -386,8 +391,13 @@ async def test_checked_no_change_replay_does_not_fail_on_its_own_new_baseline(cl
     assert (vault / "Library/record.md").read_bytes() == original
 
 
-@pytest.mark.parametrize("backend", ["codex", "claude-code", "antigravity-cli"])
-async def test_trusted_command_reaches_first_input_and_only_selected_target(client, tmp_path, monkeypatch, backend):
+@pytest.mark.parametrize(("backend", "command"), [
+    ("codex", "/wiki maintain"),
+    ("codex", "\n/wiki maintain"),
+    ("claude-code", "\ufeff\r\n  /wiki 维护"),
+    ("antigravity-cli", "\u2028 \ufeff/wiki维护"),
+])
+async def test_trusted_command_reaches_first_input_and_only_selected_target(client, tmp_path, monkeypatch, backend, command):
     from server.wiki.jobs import WikiWorker
     from tests.fake_run import capture_model_runs
     from tests.websocket_client import connection, receipt_frame
@@ -398,8 +408,8 @@ async def test_trusted_command_reaches_first_input_and_only_selected_target(clie
     await manager.db.update_agent(config["curator_agent_id"], backend=backend)
     session = await manager.create_session(config["curator_agent_id"], "Command", str(tmp_path), backend=backend)
     runs = capture_model_runs(manager, monkeypatch, hold=True)
-    note = f"只复核最后一段，另附材料 {other}"
-    message = f'/wiki maintain "{chosen}"\r\n{note}'
+    note = f"只复核最后一段\n{other}"
+    message = f'{command} "{chosen}"\r\n{note}'
     doc = jobs.store.read(other)
     try:
         async with connection(manager, client.headers["Authorization"].removeprefix("Bearer ")) as browser:
@@ -442,7 +452,7 @@ async def test_trusted_command_reaches_first_input_and_only_selected_target(clie
         task = tasks.active[curator._run.wiki_task_id]
         assert not task.reads and doc["id"] not in task.document_ids
         prompt = runs[1].prompt
-        assert chosen in prompt and note in prompt
+        assert chosen in prompt and json.dumps(note, ensure_ascii=False) in prompt
         source, = [line for line in prompt.split("\n") if line.startswith('{"submitted_sources"')]
         assert json.loads(source)["submitted_sources"]["items"] == job["payload"]["sources"]
     finally:

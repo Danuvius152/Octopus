@@ -764,6 +764,83 @@ async def test_resolve_credential_marks_needs_reconnect_on_refresh_failure(
         await manager._resolve_credential(session, None, get_harness("claude-code"))
 
 
+@pytest.mark.parametrize("case", ["temporary", "permanent", "blocked", "concurrent", "disabled", "unreadable", "success"])
+async def test_bound_session_refresh_diagnostics(manager, monkeypatch, caplog, case):
+    import json
+    import time
+
+    from server.crypto import encrypt
+    from server.oauth_errors import OAuthRefreshError, RefreshErrorCode
+    from server.oauth_providers import OAuthTokenSet, get_provider
+
+    agent = await manager.db.get_system_agent()
+    owner = agent["user_id"]
+    access, refresh = "synthetic-expired-access", "synthetic-old-refresh"
+    bundle = json.dumps({"access_token": access, "refresh_token": refresh, "expires_at_epoch": 0})
+    if case == "unreadable":
+        bundle = "{}"
+    key = await UserManager(manager.db).data_key_for(owner)
+    await manager.db.save_credential("bound", "claude-code", "Bound", "oauth", encrypt(bundle, key), "now", user_id=owner)
+    if case == "blocked":
+        await manager.db.update_agent(agent["id"], credential_id="bound")
+        session = await _new(manager)
+        await manager.db.update_credential("bound", needs_reconnect=True, status="needs_reconnect")
+    else:
+        session = await _new(manager, credential_id="bound")
+
+    if case == "concurrent":
+        from server.credential_use import CredentialUse
+
+        use = CredentialUse.from_row(await manager.db.get_credential("bound", owner))
+        authorize = manager.db.require_run_authority
+        read = manager.db.get_credential
+
+        async def reject_before_read(credential_id, user_id=None):
+            monkeypatch.setattr(manager.db, "get_credential", read)
+            assert await manager.db.reject_credential_use(use) == "applied"
+            return await read(credential_id, user_id)
+
+        async def authorize_then_arm_rejection(user_id, credential_id, backend):
+            await authorize(user_id, credential_id, backend)
+            if credential_id == "bound":
+                monkeypatch.setattr(manager.db, "get_credential", reject_before_read)
+
+        monkeypatch.setattr(manager.db, "require_run_authority", authorize_then_arm_rejection)
+
+    async def renew(token):
+        if case == "success":
+            return OAuthTokenSet("fresh-access", "rotated", time.time() + 3600)
+        if case == "disabled":
+            await manager.db.update_user_field(owner, disabled_at="now")
+        if case == "permanent":
+            raise OAuthRefreshError(f"Rejected {token}", RefreshErrorCode.refresh_token_invalidated, reconnect=True)
+        raise RuntimeError(f"Temporary failure {token} {access}")
+
+    monkeypatch.setattr(get_provider("claude-code"), "refresh_access_token", renew)
+    run = _QueuedRun([])
+    run.release.set()
+    monkeypatch.setattr(manager, "_make_run", model_run_factory(lambda *args, **kwargs: run))
+    receipt = await manager.start_message(session.id, "hello")
+    outcome = (await asyncio.wait_for(receipt.wait(), 5)).outcome
+    if case == "success":
+        assert outcome.status == "success" and run.credential.secret == "fresh-access"
+        return
+    assert outcome.status == "failed" and not run.started.is_set()
+    message = outcome.message
+    assert access not in message + caplog.text and refresh not in message + caplog.text
+    source = "Agent default" if case == "blocked" else "session override"
+    assert f"credential_id from {source}" in message
+    if case in {"permanent", "blocked", "concurrent"}:
+        assert "Reconnect" in message and "Manage → Harness → Re-authorize" in message
+        assert "conversation settings" not in message and "Agent settings" not in message
+    elif case == "unreadable":
+        assert "could not be resolved" in message and "Choose an active credential" in message
+        assert "Reconnect" not in message and "Re-authorize" not in message
+    else:
+        assert "Sign-in" not in message and "Reconnect" not in message and "Re-authorize" not in message
+        assert ("Account is unavailable" if case == "disabled" else "try again later") in message
+
+
 @pytest.mark.asyncio
 async def test_oauth_credential_env_var_reaches_subprocess(manager, monkeypatch):
     """End-to-end: OAuth-bundle credential → resolver decrypts/refreshes →

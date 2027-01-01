@@ -158,6 +158,12 @@ binary digest. Availability proves resolvability/executability, not
 authentication, model access or readiness of the
 tool-free worker and device-login commands.
 
+Codex control sessions select the executable on the service PATH before
+adding fallback directories for script interpreters. Shared spawn preparation
+checks argument size and establishes the process group. Credential filtering
+and the supplied CODEX_HOME apply to the child only. The control session owns
+its temporary working directory through process retirement.
+
 SessionOwner owns mutable execution state. For each attempt it binds the
 deadline, input recorders and question wakeup to its HarnessRun. Managed
 preparation, spawn, stdin, reader and retirement operations report their

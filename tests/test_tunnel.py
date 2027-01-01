@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -107,6 +108,141 @@ def _mock_process_with_lines(lines: list[bytes], *, on_stderr: bool = True):
     return mock
 
 
+_TUNNEL_URL = "https://isolated.trycloudflare.com"
+
+
+async def _until(predicate):
+    async with asyncio.timeout(3):
+        while not predicate():
+            await asyncio.sleep(0.005)
+
+
+@pytest.fixture
+async def cloudflared(tmp_path, monkeypatch):
+    # Keep the real subprocess pipes, with stdin as a test-only control channel.
+    executable = tmp_path / "cloudflared"
+    executable.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "for command in sys.stdin:\n"
+        "    action, fd = command.split()\n"
+        "    if action == 'close': os.close(int(fd))\n"
+        f"    if action == 'url': os.write(int(fd), b'{_TUNNEL_URL}\\n')\n"
+        "    if action == 'drain':\n"
+        "        for _ in range(512): os.write(int(fd), b'x' * 1024 + b'\\n')\n"
+        f"        open({str(tmp_path / 'drained')!r}, 'w').close()\n"
+    )
+    executable.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    spawn = asyncio.create_subprocess_exec
+    tunnel = CloudflareTunnel(8000)
+    process = start = None
+
+    async def begin(timeout=4, *, prefill=None):
+        nonlocal start
+        launched = asyncio.get_running_loop().create_future()
+
+        async def launch(*args, **kwargs):
+            nonlocal process
+            process = await spawn(*args, stdin=asyncio.subprocess.PIPE, **kwargs)
+            if prefill is not None:
+                await prefill(process)
+            launched.set_result(process)
+            return process
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+        start = asyncio.create_task(tunnel.start(timeout))
+        # The observer may time out or leave without cancelling publication.
+        await asyncio.wait({start, launched}, timeout=4, return_when=asyncio.FIRST_COMPLETED)
+        if start.done():
+            start.result()
+        assert launched.done(), "cloudflared did not launch"
+        return tunnel, start, launched.result()
+
+    try:
+        yield begin
+    finally:
+        if start is not None:
+            start.cancel()
+            await asyncio.gather(start, return_exceptions=True)
+        await tunnel.stop()
+        # During prefill the child still belongs to the fixture.
+        if process is not None and process.returncode is None:
+            process.stdin.close()
+            await process.wait()
+
+
+@pytest.mark.parametrize("closed", [1, 2])
+async def test_tunnel_accepts_url_after_other_pipe_closes(cloudflared, closed, tmp_path):
+    tunnel, start, process = await cloudflared()
+    pipe = process.stdout if closed == 1 else process.stderr
+    process.stdin.write(f"close {closed}\n".encode())
+    await _until(pipe.at_eof)
+    assert not start.done()
+    process.stdin.write(f"url {3 - closed}\n".encode())
+    assert await start == tunnel.url == _TUNNEL_URL
+    process.stdin.write(f"drain {3 - closed}\n".encode())
+    await _until((tmp_path / "drained").exists)
+    await tunnel.stop()
+    assert process.returncode is not None
+    assert tunnel.url is None
+
+
+async def test_tunnel_drains_both_pipes_after_start(cloudflared, tmp_path):
+    tunnel, start, process = await cloudflared()
+    process.stdin.write(b"url 2\n")
+    assert await start == _TUNNEL_URL
+    marker = tmp_path / "drained"
+    for fd in (1, 2):
+        process.stdin.write(f"drain {fd}\n".encode())
+        await _until(marker.exists)
+        marker.unlink()
+    await tunnel.stop()
+    assert process.returncode is not None
+
+
+@pytest.mark.parametrize("closed", [1, 2])
+async def test_tunnel_prefers_url_to_simultaneous_eof(cloudflared, closed):
+    async def prefill(process):
+        # Hold launch until both startup readers can finish without suspending.
+        process.stdin.write(f"url {3 - closed}\nclose {closed}\n".encode())
+        pipe = process.stdout if closed == 1 else process.stderr
+        await _until(pipe.at_eof)
+
+    tunnel, start, process = await cloudflared(prefill=prefill)
+    assert await start == tunnel.url == _TUNNEL_URL
+    await tunnel.stop()
+    assert process.returncode is not None
+
+
+@pytest.mark.parametrize("ending", ["both_eof", "cancel", "timeout"])
+async def test_tunnel_retires_startup(cloudflared, ending):
+    before = asyncio.all_tasks()
+    loop = asyncio.get_running_loop()
+    timeout = 1.0 if ending == "timeout" else 10.0
+    tunnel, start, process = await cloudflared(timeout)
+    began = loop.time()
+    if ending == "timeout":
+        # Spend most of the original budget before closing one pipe.
+        await asyncio.sleep(0.65)
+    process.stdin.write(b"close 1\n")
+    await _until(process.stdout.at_eof)
+    assert not start.done()
+    if ending == "cancel":
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start
+    elif ending == "both_eof":
+        process.stdin.write(b"close 2\n")
+        assert await asyncio.wait_for(start, 2) is None
+    else:
+        assert await asyncio.wait_for(start, 1) is None
+        assert 0.95 <= loop.time() - began < 1.5
+    assert tunnel.url is None
+    assert process.returncode is not None
+    assert not (asyncio.all_tasks() - before)
+
+
 class TestCloudflaredStartSuccess:
     @pytest.mark.asyncio
     async def test_parses_url_from_stderr(self):
@@ -127,6 +263,7 @@ class TestCloudflaredStartSuccess:
 
         assert result == "https://test-tunnel-abc.trycloudflare.com"
         assert tunnel.url == "https://test-tunnel-abc.trycloudflare.com"
+        await tunnel.stop()
 
     @pytest.mark.asyncio
     async def test_timeout_when_no_url_found(self):

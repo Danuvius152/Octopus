@@ -18,6 +18,26 @@ class ConnectorTokenError(ConnectorError):
         self.code = code
 
 
+def callback_failure(error: BaseException) -> str:
+    if isinstance(error, httpx.HTTPStatusError):
+        return f"Provider returned HTTP {error.response.status_code}"
+    if isinstance(error, ConnectorTokenError):
+        if error.code == "bad_verification_code":
+            return "Authorization code invalid or expired. Start a new connection."
+        if error.code == "invalid_response":
+            return "Incomplete token response from the provider."
+        return f"Provider token request failed ({error.kind})"
+    # Domain errors can wrap an arbitrary provider or storage exception.
+    if isinstance(error, ConnectorError) and str(error) in {
+        "Account is unavailable",
+        "connector installation not found",
+        "Custom connector definition was deleted; start a new connection",
+        "Custom connector definition no longer exists",
+    }:
+        return str(error)
+    return "Could not complete sign-in."
+
+
 def token_failure_kind(status: int, code: str, *, refreshing: bool) -> TokenFailureKind:
     if status == 429 or status >= 500:
         return "temporary"

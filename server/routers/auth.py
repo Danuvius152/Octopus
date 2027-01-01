@@ -22,8 +22,9 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from ..config import settings
 from ..deps import (
     AdminUser,
-    AuthenticatedAccount,
+    HeaderAccount,
     HeaderAccountId,
+    HeaderAdmin,
     UserMgr,
 )
 from ..models import (
@@ -233,14 +234,14 @@ async def register(req: RegisterRequest, users: UserMgr) -> LoginResponse:
 
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
-async def logout(users: UserMgr, authentication: AuthenticatedAccount) -> None:
+async def logout(users: UserMgr, authentication: HeaderAccount) -> None:
     """Revoke the bearer this request came with — this device only."""
     await users.revoke_token_hash(authentication.token_hash)
 
 
 @router.post("/password", status_code=status.HTTP_204_NO_CONTENT)
 async def change_password(
-    req: PasswordChangeRequest, request: Request, users: UserMgr, authentication: AuthenticatedAccount,
+    req: PasswordChangeRequest, request: Request, users: UserMgr, authentication: HeaderAccount,
 ) -> None:
     """Change your own password, which signs your other devices out.
 
@@ -299,7 +300,7 @@ async def workspace(
 
 @router.post("/users/{user_id}/workspace-edits", response_model=WorkspaceEditReceipt)
 async def open_workspace_edit(user_id: str, req: WorkspaceFlowRequest, users: UserMgr,
-                              authentication: AuthenticatedAccount, _operator: AdminUser) -> WorkspaceEditReceipt:
+                              authentication: HeaderAdmin) -> WorkspaceEditReceipt:
     try:
         return await users.workspace_edits.open(authentication.user["id"], authentication.token_hash, user_id, req.flow_id)
     except UserError as error:
@@ -308,7 +309,7 @@ async def open_workspace_edit(user_id: str, req: WorkspaceFlowRequest, users: Us
 
 @router.post("/users/{user_id}/workspace-edits/confirm", response_model=WorkspaceEditReceipt)
 async def confirm_workspace_edit(user_id: str, req: WorkspaceSequenceRequest, users: UserMgr,
-                                 authentication: AuthenticatedAccount, _operator: AdminUser) -> WorkspaceEditReceipt:
+                                 authentication: HeaderAdmin) -> WorkspaceEditReceipt:
     try:
         return await users.workspace_edits.confirm(authentication.user["id"], authentication.token_hash, user_id,
                                                    req.flow_id, req.service_generation, req.sequence)
@@ -321,8 +322,7 @@ async def set_extra_roots(
     user_id: str,
     req: ExtraRootsRequest,
     users: UserMgr,
-    _operator: AdminUser,
-    authentication: AuthenticatedAccount,
+    authentication: HeaderAdmin,
 ) -> WorkspaceInfo:
     """Open a path outside an account's workspace to it, or close one.
 
@@ -349,11 +349,11 @@ async def set_extra_roots(
 
 @router.post("/invites", response_model=InviteInfo)
 async def create_invite(
-    req: InviteCreateRequest, users: UserMgr, admin: AdminUser
+    req: InviteCreateRequest, users: UserMgr, admin: HeaderAdmin
 ) -> InviteInfo:
     try:
         invite = await users.create_invite(
-            created_by=admin["id"], max_uses=req.max_uses, ttl_days=req.ttl_days
+            created_by=admin.user["id"], max_uses=req.max_uses, ttl_days=req.ttl_days
         )
     except UserError as e:
         raise HTTPException(e.status_code, e.message) from e
@@ -366,7 +366,7 @@ async def list_invites(users: UserMgr, _admin: AdminUser) -> list[InviteInfo]:
 
 
 @router.delete("/invites/{code}", status_code=status.HTTP_204_NO_CONTENT)
-async def revoke_invite(code: str, users: UserMgr, _admin: AdminUser) -> None:
+async def revoke_invite(code: str, users: UserMgr, _admin: HeaderAdmin) -> None:
     await users.db.revoke_invite(code, at=datetime.now(UTC).isoformat())
 
 
@@ -377,14 +377,14 @@ async def list_users(users: UserMgr, _admin: AdminUser) -> list[UserInfo]:
 
 @router.post("/users/{user_id}/disabled", response_model=UserInfo)
 async def set_user_disabled(
-    user_id: str, req: UserDisabledRequest, users: UserMgr, admin: AdminUser
+    user_id: str, req: UserDisabledRequest, users: UserMgr, admin: HeaderAdmin
 ) -> UserInfo:
     """Disable or restore an account.
 
     An admin cannot disable themselves: the one way to end up with a site
     nobody can administer is to allow it.
     """
-    if user_id == admin["id"]:
+    if user_id == admin.user["id"]:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST, "You cannot disable your own account"
         )

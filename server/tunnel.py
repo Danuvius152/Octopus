@@ -7,15 +7,33 @@ import logging
 import os
 import re
 import shutil
+from collections.abc import AsyncIterator
 
+from .aio import complete_cleanup, drain_cancelled
 from .process_groups import child_environment
 
 logger = logging.getLogger(__name__)
 
-# Regex to capture the trycloudflare.com URL from cloudflared stderr.
+# Regex to capture the trycloudflare.com URL from cloudflared output.
 # cloudflared outputs lines like:
 #   2024-01-01T00:00:00Z INF |  https://xxx-yyy-zzz.trycloudflare.com  |
 _TUNNEL_URL_RE = re.compile(r"(https://[a-zA-Z0-9-]+\.trycloudflare\.com)")
+
+
+async def _output_lines(stream: asyncio.StreamReader) -> AsyncIterator[str]:
+    while True:
+        try:
+            line = await stream.readline()
+        except ValueError:
+            # StreamReader discarded an overlong line. Keep draining.
+            continue
+        except OSError:
+            logger.exception("Failed to read cloudflared output")
+            return
+        if not line:
+            return
+        if decoded := line.decode("utf-8", errors="replace").strip():
+            yield decoded
 
 
 class CloudflareTunnel:
@@ -47,7 +65,7 @@ class CloudflareTunnel:
         - the URL could not be parsed within the timeout
         - the process exited unexpectedly
 
-        Never raises -- all errors are logged and the server continues.
+        External cancellation propagates after subprocess cleanup.
         """
         if not shutil.which("cloudflared"):
             logger.error(
@@ -72,111 +90,86 @@ class CloudflareTunnel:
             logger.error("Failed to start cloudflared: %s", e)
             return None
 
-        # Wait for the URL to appear in stderr, with a timeout
-        url = await self._wait_for_url(timeout)
-
-        if url:
-            self._url = url
-            # Start background task to drain stderr and detect crashes
-            self._monitor_task = asyncio.create_task(self._monitor_stderr())
-        else:
-            logger.error(
-                "Timed out waiting for cloudflared tunnel URL (%.0fs). "
-                "Check cloudflared output for errors.",
-                timeout,
-            )
-            await self.stop()
-
-        return self._url
-
-    async def _wait_for_url(self, timeout: float) -> str | None:
-        """Read stderr lines until we find the tunnel URL or timeout."""
+        url = None
         try:
-            return await asyncio.wait_for(self._read_until_url(), timeout=timeout)
-        except (TimeoutError, asyncio.CancelledError):
-            return None
+            url = await asyncio.wait_for(self._read_until_url(), timeout)
+        except TimeoutError:
+            logger.error("Timed out waiting for cloudflared tunnel URL (%.0fs)", timeout)
+        else:
+            if url:
+                self._url = url
+                return url
+            logger.error("Both cloudflared streams ended without a tunnel URL")
+        finally:
+            # Startup readers have retired. Keep both pipes flowing even during
+            # termination: a paused pipe can prevent Process.wait() completing.
+            self._monitor_task = asyncio.create_task(self._monitor_output(self._process))
+            if url is None:
+                await complete_cleanup(self.stop())
+        return None
 
-    async def _read_until_url(self) -> str:
-        """Read stderr and stdout until the URL is found."""
+    async def _read_until_url(self) -> str | None:
         assert self._process is not None
         assert self._process.stderr is not None
         assert self._process.stdout is not None
 
-        async def _read_stream(stream: asyncio.StreamReader) -> str:
-            while True:
-                line = await stream.readline()
-                if not line:
-                    raise asyncio.CancelledError("stream ended")
-                decoded = line.decode("utf-8", errors="replace").strip()
-                if decoded:
-                    logger.info("cloudflared: %s", decoded)
-                match = _TUNNEL_URL_RE.search(decoded)
-                if match:
+        async def read_stream(stream: asyncio.StreamReader) -> str | None:
+            async for decoded in _output_lines(stream):
+                logger.info("cloudflared: %s", decoded)
+                if match := _TUNNEL_URL_RE.search(decoded):
                     return match.group(1)
+            return None
 
-        # Race both streams — URL may appear on either
-        tasks = [
-            asyncio.create_task(_read_stream(self._process.stderr)),
-            asyncio.create_task(_read_stream(self._process.stdout)),
-        ]
+        tasks = {
+            asyncio.create_task(read_stream(self._process.stderr)),
+            asyncio.create_task(read_stream(self._process.stdout)),
+        }
+        pending = tasks
         try:
-            done, _pending = await asyncio.wait(
-                tasks, return_when=asyncio.FIRST_COMPLETED
-            )
-            for t in done:
-                if t.exception() is None:
-                    return t.result()
-            # Both failed
-            raise asyncio.CancelledError("cloudflared exited prematurely")
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    if url := task.result():
+                        return url
+            return None
         finally:
-            # try/finally (not except Exception) is load-bearing:
-            # CancelledError inherits from BaseException since 3.8, so
-            # an `except Exception` on the outer wait_for timeout would
-            # silently leak these readers and block atexit.
-            for t in tasks:
-                if not t.done():
-                    t.cancel()
+            for task in pending:
+                task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _monitor_stderr(self) -> None:
-        """Continue reading stderr after URL is found, for logging."""
-        assert self._process is not None
-        assert self._process.stderr is not None
+    async def _monitor_output(self, process: asyncio.subprocess.Process) -> None:
+        assert process.stdout is not None
+        assert process.stderr is not None
 
-        try:
-            while True:
-                line = await self._process.stderr.readline()
-                if not line:
-                    break
-                decoded = line.decode("utf-8", errors="replace").strip()
-                if decoded:
-                    logger.debug("cloudflared: %s", decoded)
-        except asyncio.CancelledError:
-            pass
+        async def drain(stream: asyncio.StreamReader) -> None:
+            async for decoded in _output_lines(stream):
+                logger.debug("cloudflared: %s", decoded)
 
-        if self._process.returncode is not None and self._process.returncode != 0:
-            logger.warning(
-                "cloudflared exited with code %d", self._process.returncode
-            )
+        await asyncio.gather(drain(process.stdout), drain(process.stderr))
+        if process.returncode:
+            logger.warning("cloudflared exited with code %d", process.returncode)
 
     async def stop(self) -> None:
         """Terminate the cloudflared subprocess gracefully."""
-        if self._monitor_task and not self._monitor_task.done():
-            self._monitor_task.cancel()
-            try:
-                await self._monitor_task
-            except asyncio.CancelledError:
-                pass
-
-        if self._process and self._process.returncode is None:
+        process = self._process
+        if process and process.returncode is None:
             logger.info("Stopping cloudflared tunnel...")
-            self._process.terminate()
             try:
-                await asyncio.wait_for(self._process.wait(), timeout=5.0)
+                process.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(process.wait(), timeout=5.0)
             except TimeoutError:
-                logger.warning("cloudflared did not exit in time, killing...")
-                self._process.kill()
-                await self._process.wait()
+                if process.returncode is None:
+                    logger.warning("cloudflared did not exit in time, killing...")
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+                await process.wait()
 
+        await drain_cancelled(self._monitor_task, "cloudflared output")
+        self._monitor_task = None
         self._process = None
         self._url = None

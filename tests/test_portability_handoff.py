@@ -1,8 +1,11 @@
 """The export consumer trusts only the original HTTP/ready success receipt."""
 
 import asyncio
+import io
+import json
 import subprocess
 from types import SimpleNamespace
+from urllib.response import addinfourl
 
 import pytest
 
@@ -15,6 +18,7 @@ from tests.test_installation_drain import installation as installation
 @pytest.mark.parametrize("scenario", ["success", "response_lost", "partial_seal", "missing_status", "foreign_id"])
 async def test_managed_source_uses_the_actual_handoff_and_ready_contract(installation, monkeypatch, scenario):
     running = installation
+    authorization = running.client.headers["Authorization"]
     loop = asyncio.get_running_loop()
     controls = []
     entered = []
@@ -36,25 +40,36 @@ async def test_managed_source_uses_the_actual_handoff_and_ready_contract(install
     elif scenario == "foreign_id":
         running.app.state.installation_owner.offline_request = "foreign-request"
 
-    def request(url, *, token="", payload=None):
-        if payload is not None:
+    def request(req, *, timeout):
+        if req.data is not None:
+            assert req.full_url == "http://127.0.0.1:19999/api/installation/quiesce"
+            assert req.get_method() == "POST"
+            assert req.get_header("Authorization") == authorization
+            payload = json.loads(req.data)
             if scenario == "missing_status":
-                return 200, {"request_id": payload["request_id"]}
-            future = asyncio.run_coroutine_threadsafe(running.client.post("/api/installation/quiesce", json=payload), loop)
+                return reply(200, {"request_id": payload["request_id"]})
+            future = asyncio.run_coroutine_threadsafe(
+                running.client.post("/api/installation/quiesce", json=payload, headers=dict(req.header_items())), loop
+            )
             try:
                 response = future.result(timeout=3)
             except RuntimeError:
-                return 500, {"detail": "Producer sealing failed"}
+                return reply(500, {"detail": "Producer sealing failed"})
             if scenario == "response_lost":
                 raise OSError("Response was lost after the actual service sealed")
         else:
+            assert req.full_url == "http://127.0.0.1:19999/ready"
             response = asyncio.run_coroutine_threadsafe(running.client.get("/ready"), loop).result(timeout=3)
-        return response.status_code, response.json()
+        return reply(response.status_code, response.json())
 
-    monkeypatch.setattr(lifecycle, "_request", request)
+    def reply(status, body):
+        stream = io.BytesIO(json.dumps(body).encode())
+        return addinfourl(stream, {}, "", status)
+
+    monkeypatch.setattr(lifecycle.urllib.request, "urlopen", request)
 
     def export():
-        with lifecycle.managed_source(Settings(), token="isolated-admin", timeout=.1):
+        with lifecycle.managed_source(Settings(), token=authorization.removeprefix("Bearer "), timeout=.1):
             entered.append("export")
 
     if scenario in {"success", "response_lost"}:

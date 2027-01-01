@@ -146,6 +146,127 @@ async def test_exact_request_is_committed_before_model_admission_and_matches_ass
     assert not work_is_open(reference["work_id"])
 
 
+@pytest.mark.parametrize("stage", ["settled", "retired", "archive", "terminal", "after_archive", "after_progress"])
+async def test_busy_after_publication_never_repeats_curator_or_effect(jobs, monkeypatch, stage):
+    from server.wiki.jobs import WikiJobs
+    from server.wiki.store import WikiDatabaseBusy
+
+    job = enqueue(jobs)
+    curator = Curator(jobs)
+    worker = WikiWorker()
+    worker.manager = curator
+    worker.RETRY_INITIAL_SECONDS = 0.001
+    transition, update = job_execution.transition, WikiJobs.update
+    faults = []
+
+    def contend(at):
+        if stage == at and len(faults) < 2:
+            faults.append(at)
+            raise WikiDatabaseBusy("busy after publication", 503)
+
+    def record(current, job_id, ref, phase, **kwargs):
+        contend("retired" if kwargs.get("retired") else phase)
+        return transition(current, job_id, ref, phase, **kwargs)
+
+    def terminal(self, job_id, **fields):
+        if fields.get("status") == "completed":
+            contend("terminal")
+        return update(self, job_id, **fields)
+
+    get, save = WikiJobs.get, job_execution.save_progress
+    boundary = None
+
+    def read(self, job_id, *, db=None):
+        if db is None:
+            contend(boundary)
+        return get(self, job_id, db=db)
+
+    def progress(*args, **kwargs):
+        nonlocal boundary
+        result = save(*args, **kwargs)
+        if kwargs.get("release"):
+            boundary = "after_progress"
+        return result
+
+    async def archive(*args, **kwargs):
+        nonlocal boundary
+        contend("archive")
+        boundary = "after_archive"
+
+    monkeypatch.setattr(WikiJobs, "get", read)
+    monkeypatch.setattr(job_execution, "save_progress", progress)
+
+    monkeypatch.setattr(job_execution, "transition", record)
+    monkeypatch.setattr(WikiJobs, "update", terminal)
+    monkeypatch.setattr(curator, "archive_session", archive)
+    await asyncio.wait_for(worker.run(jobs.user_id), 5)
+    result = jobs.get(job["id"])
+    assert result["status"] == "completed", result["error"]
+    assert faults == [stage, stage]
+    assert curator.sessions == curator.turns == 1
+    assert len(result["receipts"]) == 1
+    ref = result["items"][0]["worker_request"]
+    assert ref["retired"] and ref["phase"] == "settled"
+
+
+@pytest.mark.parametrize("stage", ["prepare", "index"])
+async def test_worker_retries_refused_wiki_writer_with_original_request(jobs, monkeypatch, stage):
+    from contextlib import contextmanager
+
+    from server.wiki.jobs import WikiJobs
+    from server.wiki.store import WikiDatabaseBusy
+
+    job = enqueue(jobs)
+    curator = Curator(jobs)
+    worker = WikiWorker()
+    worker.manager = curator
+    worker.RETRY_INITIAL_SECONDS = 0.001
+    connect, prepare_request, write = sqlite3.connect, job_execution.prepare, WikiJobs.admission_write
+    attempts = []
+
+    def immediate(*args, **kwargs):
+        return connect(*args, **(kwargs | {"timeout": 0}))
+
+    @contextmanager
+    def contend(identity):
+        with closing(connect(jobs.store.db_path)) as peer:
+            if len(attempts) < 2:
+                peer.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            except WikiDatabaseBusy:
+                attempts.append(identity)
+                raise
+
+    def prepare_same(current, running, batch, session_id, request_id):
+        with contend((session_id, request_id)):
+            return prepare_request(current, running, batch, session_id, request_id)
+
+    @contextmanager
+    def index_write(current):
+        item = current.get(job["id"])["items"][0]
+        ref = item.get("worker_request", {})
+        if ref.get("retired"):
+            with contend((ref["session_id"], ref["request_id"])), write(current) as db:
+                yield db
+        else:
+            with write(current) as db:
+                yield db
+
+    monkeypatch.setattr(sqlite3, "connect", immediate)
+    if stage == "prepare":
+        monkeypatch.setattr(job_execution, "prepare", prepare_same)
+    else:
+        monkeypatch.setattr(WikiJobs, "admission_write", index_write)
+    await asyncio.wait_for(worker.run(jobs.user_id), 5)
+    result = jobs.get(job["id"])
+    assert result["status"] == "completed", result["error"]
+    ref = result["items"][0]["worker_request"]
+    assert attempts == [(ref["session_id"], ref["request_id"])] * 2
+    assert curator.sessions == curator.turns == len(result["receipts"]) == 1
+    assert result["items"][0]["index_complete"]
+
+
 async def test_prepared_commit_without_terminal_never_readmits_or_resets_budget(jobs, disk_manager):
     job, reference = prepare(jobs, enqueue(jobs))
     before = jobs.store.path(job["items"][0]["path"]).read_bytes()
@@ -169,7 +290,24 @@ async def test_prepared_commit_without_terminal_never_readmits_or_resets_budget(
     assert verified["items"][0]["status"] == "unknown" and verified["attempt"] == attention["attempt"]
 
 
-async def test_committed_original_terminal_and_publication_resume_without_new_request(jobs, disk_manager):
+async def test_archived_curator_pauses_claims_until_restored(jobs, disk_manager):
+    agent = jobs.registration["curator_agent_id"]
+    await disk_manager.db.archive_agent(agent)
+    job = jobs.enqueue("waiting", {"kind": "curation", "scope": "empty"}, [])
+    worker = WikiWorker()
+    worker.manager = disk_manager
+    await worker.run(jobs.user_id)
+    assert jobs.get(job["id"])["status"] == "queued"
+    await disk_manager.db.unarchive_agent(agent)
+    await worker.run(jobs.user_id)
+    assert jobs.get(job["id"])["status"] == "completed"
+
+
+@pytest.mark.parametrize("stage", ["normal", "read", "archive", "cancel"])
+async def test_committed_original_terminal_and_publication_resume_without_new_request(jobs, disk_manager, monkeypatch, stage):
+    from types import SimpleNamespace
+
+    from server.db.base import DatabaseBusy
     job, reference = prepare(jobs, enqueue(jobs))
     tasks.assign(reference["session_id"], job["id"], job["items"], registration=jobs.registration,
                  request_id=reference["request_id"], attempt=reference["attempt"])
@@ -190,8 +328,39 @@ async def test_committed_original_terminal_and_publication_resume_without_new_re
     assert jobs.next_queued() == job["id"]
     worker = WikiWorker()
     worker.manager = disk_manager
+    worker.RETRY_INITIAL_SECONDS = 0.001
+    session = SimpleNamespace(id=reference["session_id"])
+    read = disk_manager.db.get_committed_terminal
+    faults, archived = [], []
+
+    def contend(at):
+        if stage == at and len(faults) < 2:
+            faults.append(at)
+            raise DatabaseBusy("busy during verification")
+
+    async def terminal(*args):
+        contend("read")
+        return await read(*args)
+
+    async def archive(session_id, *, only_request_id, authorize=None, **kwargs):
+        contend("archive")
+        if stage == "cancel":
+            jobs.mark_cancelled(job["id"])
+        if authorize:
+            (await authorize())()
+        archived.append((session_id, only_request_id))
+
+    monkeypatch.setattr(disk_manager, "get_session", lambda sid: session)
+    monkeypatch.setattr(disk_manager.db, "get_committed_terminal", terminal)
+    monkeypatch.setattr(disk_manager, "archive_session", archive)
     await worker.process(jobs, job["id"])
     done = jobs.get(job["id"])
+    if stage == "cancel":
+        assert done["status"] == "cancelled" and not archived
+        return
+    assert archived == [(session.id, reference["request_id"])]
+    if stage != "normal":
+        assert faults == [stage, stage]
     assert done["status"] == "completed" and done["attempt"] == reference["attempt"]
     assert done["items"][0]["worker_request"]["phase"] == "settled"
     assert done["items"][0]["index_complete"] is True
@@ -258,6 +427,10 @@ async def test_mismatched_original_terminal_is_not_proof(jobs, disk_manager):
     with pytest.raises(WikiError, match="Confirm the original cancellation"):
         jobs.readmit(job["id"], [])
     assert jobs.get(job["id"])["items"][0]["worker_request"] == reference
+    job_execution.transition(jobs, job["id"], reference, "unknown", retired=True)
+    await jobs.settle_cancelled(job["id"], disk_manager)
+    assert jobs.get(job["id"])["settlement_phase"] == "attention"
+    assert WikiWorker.cancellation_key(jobs, job) not in WikiWorker.cancellations
 
 
 async def test_accepted_original_is_not_settled_while_writer_is_owned(jobs, disk_manager):
@@ -321,6 +494,43 @@ async def test_cancelled_attempt_rejects_prepare_without_saving_new_identity(job
     assert "worker_request" not in current["items"][0]
 
 
+@pytest.mark.parametrize("failed", [False, True])
+@pytest.mark.parametrize("target", ["previous", "current", None, "lookup-error"])
+async def test_archive_checks_original_before_revoked_permission(jobs, monkeypatch, failed, target):
+    from tests.session_runtime import fail_destination_owner
+
+    manager = wiki_api.session_manager
+    session = await manager.create_session(jobs.registration["curator_agent_id"], "Correction", origin="wiki")
+    await pause_human_before_claim(manager, session.id, "Keep this instruction", "current")
+    if failed:
+        owner = await fail_destination_owner(manager, session, monkeypatch)
+        await owner.state_cleanup
+
+    def revoked():
+        raise PermissionError("close revoked")
+
+    acquired = False
+
+    async def authorize():
+        nonlocal acquired
+        if target == "lookup-error":
+            raise PermissionError("lookup failed")
+        if acquired:
+            raise PermissionError("unexpected write authorization")
+        acquired = True
+        return revoked
+
+    operation = manager.archive_session(session.id, replace=False, only_request_id=target, authorize=authorize)
+    if target == "previous":
+        assert await operation is None
+    else:
+        with pytest.raises(PermissionError, match="lookup failed" if target == "lookup-error" else "close revoked"):
+            await operation
+    assert manager.get_session(session.id) is session
+    assert not (await manager.db.get_session_binding(session.id))["archived"]
+    assert [item["request_id"] for item in manager.dispatch_snapshot(session.id)["items"]] == ["current"]
+
+
 async def test_human_correction_does_not_inherit_assignment_and_blocks_automatic_archive(jobs, tmp_path):
     manager = wiki_api.session_manager
     session = await manager.create_session(jobs.registration["curator_agent_id"], "Human correction", str(tmp_path))
@@ -344,10 +554,185 @@ async def test_human_correction_does_not_inherit_assignment_and_blocks_automatic
             await asyncio.gather(archive, return_exceptions=True)
 
 
+@pytest.fixture
+async def restart_manager(jobs, tmp_path):
+    from server.session_manager import SessionManager
+
+    path = tmp_path / "worker-restart.db"
+    with closing(sqlite3.connect(path, check_same_thread=False)) as target:
+        await wiki_api.session_manager.db.conn.backup(target)
+    current = None
+
+    async def close():
+        if current is not None:
+            await current.drain_turns()
+            await current.stop_all_held_processes()
+            await current.close_session_owners()
+            await current.db.close()
+
+    async def start():
+        nonlocal current
+        await close()
+        database = Database(str(path))
+        await database.initialize()
+        current = SessionManager()
+        await current.initialize(database, previous_writers_retired=True)
+        return current
+
+    try:
+        yield start
+    finally:
+        await close()
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_worker_resumes_failed_session_archive_after_busy(jobs, monkeypatch, restart, restart_manager):
+    from server.wiki.jobs import WikiJobs
+    from server.wiki.registry import registry
+    from server.wiki.store import WikiDatabaseBusy
+
+    manager = await restart_manager()
+    job = jobs.maintain("original", "", "Create", [], None, [], "human",
+                        creation={"purpose": "requested_knowledge_page", "paths": ["Library/new.md"]})
+    following = jobs.enqueue("next", {"kind": "curation", "scope": "empty"}, [])
+    worker = WikiWorker()
+    worker.manager = manager
+    worker.RETRY_INITIAL_SECONDS = 0.001
+    starts, retirements, archives = [], [], []
+    retirement_faults = []
+    blocked = asyncio.Event()
+    retire, archive = manager._await_backend_retirement, manager.archive_session
+
+    async def fail(session_id, prompt, **kwargs):
+        starts.append((session_id, kwargs["request_id"]))
+        raise RuntimeError("controlled admission failure")
+
+    async def retire_session(session, *, timeout=None):
+        if timeout is not None:
+            return await retire(session, timeout=timeout)
+        if len(retirement_faults) < 2:
+            retirement_faults.append((jobs.get(job["id"])["status"], jobs.get(following["id"])["status"]))
+            raise WikiDatabaseBusy("busy before retirement", 503)
+        await retire(session)
+        retirements.append(session.id)
+
+    async def archive_session(session_id, **kwargs):
+        # The session manager joins its own resources inside archive().
+        # The worker's earlier retirement must not repeat between attempts.
+        retirement_count = len(retirements)
+        archives.append((session_id, kwargs["only_request_id"], jobs.get(following["id"])["status"], retirement_count))
+        if len(archives) <= 2:
+            if len(archives) == 2:
+                blocked.set()
+            raise WikiDatabaseBusy("busy before archive", 503)
+        return await archive(session_id, **kwargs)
+
+    monkeypatch.setattr(manager, "start_message", fail)
+    monkeypatch.setattr(manager, "_await_backend_retirement", retire_session)
+    monkeypatch.setattr(manager, "archive_session", archive_session)
+    if restart:
+        worker.tasks[jobs.user_id] = asyncio.create_task(worker.run(jobs.user_id))
+        try:
+            await asyncio.wait_for(blocked.wait(), 5)
+        finally:
+            await worker.stop()
+        assert jobs.get(following["id"])["status"] == "queued"
+        assert not (await manager.db.get_session_binding(starts[0][0]))["archived"]
+        assert jobs.get(job["id"])["grant"]["reservations"][0]["state"] == "reserved"
+        await registry.stop()
+        manager = await restart_manager()
+        assert manager.get_session(starts[0][0]) is not None
+        archive = manager.archive_session
+        monkeypatch.setattr(manager, "archive_session", archive_session)
+        monkeypatch.setattr(manager, "start_message", fail)
+        registry.bind_health(manager.db.health)
+        await registry.start(paused=True, previous_writers_retired=True)
+        jobs = WikiJobs(jobs.user_id)
+        worker = WikiWorker()
+        await worker.start(manager, paused=True)
+    await asyncio.wait_for(worker.run(jobs.user_id), 5)
+    assert len(starts) == 1
+    session_id, request_id = starts[0]
+    assert jobs.get(job["id"])["status"] == "failed"
+    assert jobs.get(job["id"])["grant"]["reservations"][0]["state"] == "released"
+    assert jobs.get(following["id"])["status"] == "completed"
+    assert (await manager.db.get_session_binding(session_id))["archived"]
+    assert retirement_faults == [("failed", "queued")] * 2
+    assert not jobs.pending_archives()
+    assert archives[:2] == [(session_id, request_id, "queued", 1)] * 2
+    assert [entry[:3] for entry in archives] == [(session_id, request_id, "queued")] * 3
+    if not restart:
+        assert archives[-1][-1] == 1
+    await worker.stop()
+
+
+@pytest.mark.parametrize("change", ["redispatch", "rollback", "cancel", "cancel_before_admission"])
+async def test_archive_obeys_committed_dispatch_and_cancellation(jobs, monkeypatch, change):
+    from contextlib import contextmanager
+
+    manager = wiki_api.session_manager
+    session = await manager.create_session(jobs.registration["curator_agent_id"], "Original", origin="wiki")
+    job = jobs.maintain("requeue", "", "Create", [], None, [], "human",
+                        creation={"purpose": "requested_knowledge_page", "paths": ["Library/new.md"]})
+    claim = jobs.claim_next()
+    running = jobs.get(job["id"])
+    ref = job_execution.prepare(jobs, running, running["items"], session.id, "original")
+    job_execution.transition(jobs, job["id"], ref, "rejected", disposition="closed", retired=True)
+    update = manager.db.update_session_field
+    write, archive = jobs.admission_write, manager.archive_session
+    successors = []
+
+    @contextmanager
+    def rollback():
+        with write() as db:
+            yield db
+            raise WikiError("dispatch revoked", 403)
+
+    async def cancel_before_admission(session_id, **kwargs):
+        await jobs.cancel(job["id"], manager)
+        return await archive(session_id, **kwargs)
+
+    async def redispatch(session_id, **kwargs):
+        if session_id == session.id and kwargs.get("archived") and not successors:
+            if change == "rollback":
+                with monkeypatch.context() as patch, pytest.raises(WikiError, match="dispatch revoked"):
+                    patch.setattr(jobs, "admission_write", rollback)
+                    jobs.retry(job["id"])
+                successors.append(jobs.get(job["id"]))
+            elif change == "cancel":
+                successors.append(await jobs.cancel(job["id"], manager))
+            elif change == "redispatch":
+                successors.append(jobs.retry(job["id"]))
+        return await update(session_id, **kwargs)
+
+    if change == "cancel_before_admission":
+        monkeypatch.setattr(manager, "archive_session", cancel_before_admission)
+    monkeypatch.setattr(manager.db, "update_session_field", redispatch)
+    worker = WikiWorker()
+    worker.manager = manager
+    await worker._finish_failed_job(jobs.user_id, claim, "failed", "admission closed")
+    if change == "rollback":
+        assert len(successors) == 1
+        assert (await manager.db.get_session_binding(session.id))["archived"]
+        assert not jobs.pending_archives()
+        return
+    if change == "redispatch":
+        assert len(successors) == 1
+        assert jobs.get(job["id"]) == successors[0]
+        assert successors[0]["attempt"] == running["attempt"]
+        assert successors[0]["grant"]["reservations"][0]["state"] == "reserved"
+    else:
+        assert jobs.get(job["id"])["status"] == "cancelled"
+    assert manager.get_session(session.id) is session
+    assert not (await manager.db.get_session_binding(session.id))["archived"]
+
+
 async def test_failed_worker_cleanup_keeps_a_later_human_correction(jobs, tmp_path, monkeypatch):
     manager = wiki_api.session_manager
     session = await manager.create_session(jobs.registration["curator_agent_id"], "Worker failure", str(tmp_path))
-    running = jobs.update(enqueue(jobs)["id"], status="running")
+    enqueue(jobs)
+    claim = jobs.claim_next()
+    running = jobs.get(claim.job_id)
     reference = job_execution.prepare(jobs, running, running["items"], session.id, "failed-original")
     correction = await pause_human_before_claim(manager, session.id, "Preserve this new instruction", "later-human")
     archive = manager.archive_session
@@ -360,7 +745,7 @@ async def test_failed_worker_cleanup_keeps_a_later_human_correction(jobs, tmp_pa
     worker = WikiWorker()
     worker.manager = manager
     try:
-        await worker._finish_failed_job(jobs.user_id, running["id"], "failed", "Worker stopped")
+        await worker._finish_failed_job(jobs.user_id, claim, "failed", "Worker stopped")
         assert manager.get_session(session.id) is session
         assert [item["request_id"] for item in manager.dispatch_snapshot(session.id)["items"]] == [correction.request_id]
         assert not session._admission_closed

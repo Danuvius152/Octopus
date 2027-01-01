@@ -7,6 +7,18 @@ import { applyTranscript } from "../lib/transcript";
 import { useLayoutEffect } from "react";
 import { handleWsMessage } from "../hooks/useWebSocket";
 
+// Remount the real list independently of the conversation that owns the read.
+const list = vi.hoisted(() => ({ replace: () => {} }));
+vi.mock("react-virtuoso", async (original) => {
+  const library = await original<typeof import("react-virtuoso")>();
+  const { useState } = await import("react");
+  return { ...library, Virtuoso(props: React.ComponentProps<typeof library.Virtuoso>) {
+    const [generation, change] = useState(0);
+    useLayoutEffect(() => { list.replace = () => change(value => value + 1); }, []);
+    return <library.Virtuoso {...props} key={generation} />;
+  } };
+});
+
 const session = { id: "position", name: "Position", status: "idle", backend: "codex",
   working_dir: "/tmp", archived: false, created_at: "2026-11-17" } as SessionInfo;
 const messages = (first = 1, tail = "Saved row 14"): Message[] => Array.from({ length: 15 }, (_, index) => ({
@@ -29,7 +41,7 @@ afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.resto
 
 // Drive the public viewport geometry and frame timing with real Virtuoso
 // rendering. The reported extent can lag the actual last row.
-function layout() {
+function layout(headerHeight?: number) {
   let serial = 0;
   let tailHeight = 80;
   let reportedTailHeight: number | undefined;
@@ -44,6 +56,9 @@ function layout() {
   vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
     const viewport = this.closest(".chat-messages");
+    if (headerHeight !== undefined && viewport && this.dataset.messageKey === "message:1") {
+      return new DOMRect(0, viewport.getBoundingClientRect().top + headerHeight - viewport.scrollTop, 800, 80);
+    }
     const top = 1120 - (viewport?.scrollTop ?? 0);
     if (this.dataset.index === "14") return new DOMRect(0, top, 800, tailHeight);
     if (this.firstElementChild?.hasAttribute("data-chat-footer")) {
@@ -169,10 +184,123 @@ it.each(["ready", "preparing"])("pages on a single top report after a same-windo
     browser.viewport.scrollTop = 0;
     fireEvent.scroll(browser.viewport);
   });
-  expect(reads).toEqual(phase === "ready" ? ["1"] : []);
+  expect(reads).toEqual([]);
 });
 
-it("preserves a failed paging stop on the same-window return until manual retry or a genuine departure", async () => {
+it.each(["release", "hide"])("holds a returned page through stationary contact until %s", async (end) => {
+  vi.useFakeTimers({ toFake: ["performance"] });
+  useSessionStore.setState({ token: "position-test", connected: true, hasMoreMessages: { [session.id]: true } });
+  const reads: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+    if (input.includes("before_seq=")) reads.push(input);
+    return Response.json({ messages: [{ role: "user", type: "text", seq: 0, content: "Older" }],
+      oldest_loaded_seq: 0, has_more_messages: false });
+  }));
+  const browser = layout();
+  browser.settle();
+  const touch = { identifier: 2, clientY: 300 };
+  fireEvent.touchStart(browser.viewport, { touches: [touch] });
+  await act(async () => fireEvent.click(browser.view.getByRole("button", { name: "Load earlier messages" })));
+  browser.settle();
+  expect(reads).toHaveLength(1);
+  expect(useSessionStore.getState().oldestSeq[session.id]).toBe(1);
+  expect(browser.view.getByRole("button", { name: "Loading earlier messagesâ€¦" })).toHaveAttribute("aria-disabled", "true");
+  if (end === "hide") {
+    browser.visibility(true);
+    await act(async () => {});
+    expect(browser.view.getByRole("button", { name: "Load earlier messages" })).toBeEnabled();
+    browser.visibility(false);
+  }
+  fireEvent.touchEnd(browser.viewport, { touches: [], changedTouches: [touch] });
+  browser.settle();
+  await act(async () => {});
+  expect(useSessionStore.getState().oldestSeq[session.id]).toBe(1);
+  vi.advanceTimersByTime(200);
+  browser.settle();
+  await act(async () => {});
+  expect(useSessionStore.getState().oldestSeq[session.id]).toBe(end === "hide" ? 1 : 0);
+  expect(reads).toHaveLength(1);
+});
+
+it("waits for the replacement scroller's own touch and reading handoff before publishing once", async () => {
+  vi.useFakeTimers({ toFake: ["performance"] });
+  useSessionStore.setState({ token: "position-test", connected: true, hasMoreMessages: { [session.id]: true } });
+  const reads: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+    if (input.includes("before_seq=")) reads.push(input);
+    return Response.json({ messages: [{ role: "user", type: "text", seq: 0, content: "Older" }],
+      oldest_loaded_seq: 0, has_more_messages: false });
+  }));
+  const browser = layout();
+  browser.settle();
+  browser.viewport.scrollTop = 240;
+  const a = { identifier: 11, clientY: 300 };
+  const b = { identifier: 12, clientY: 400 };
+  fireEvent.touchStart(browser.viewport, { touches: [a] });
+  await act(async () => fireEvent.click(browser.view.getByRole("button", { name: "Load earlier messages" })));
+  act(() => list.replace());
+  const next = browser.view.container.querySelector<HTMLElement>(".chat-messages")!;
+  expect(next).not.toBe(browser.viewport);
+  fireEvent.touchStart(next, { touches: [b] });
+  fireEvent.touchEnd(window, { touches: [], changedTouches: [a] });
+  vi.advanceTimersByTime(200);
+  browser.settle();
+  await act(async () => {});
+  expect(useSessionStore.getState().oldestSeq[session.id]).toBe(1);
+  const publications: number[] = [];
+  const unsubscribe = useSessionStore.subscribe((state, previous) => {
+    if (state.oldestSeq[session.id] !== previous.oldestSeq[session.id]) publications.push(next.scrollTop);
+  });
+  try {
+    fireEvent.touchEnd(next, { touches: [], changedTouches: [b] });
+    vi.advanceTimersByTime(200);
+    browser.settle();
+    await act(async () => {});
+    expect(publications).toEqual([240]);
+    expect(reads).toHaveLength(1);
+  } finally {
+    unsubscribe();
+  }
+});
+
+it("accepts PageUp at physical top but ignores passive scroll reports", async () => {
+  useSessionStore.setState({ token: "position-test", connected: true, hasMoreMessages: { [session.id]: true } });
+  const reads: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+    if (input.includes("before_seq=")) reads.push(input);
+    return new Response(null, { status: 503 });
+  }));
+  const browser = layout();
+  browser.settle();
+  browser.viewport.scrollTop = 0;
+  fireEvent.scroll(browser.viewport);
+  expect(reads).toHaveLength(0);
+  await act(async () => fireEvent.keyDown(browser.viewport, { key: "PageUp" }));
+  expect(reads).toHaveLength(1);
+});
+
+it("prefetches on upward entry within half a viewport of body text, excluding the header", async () => {
+  useSessionStore.setState({ token: "position-test", connected: true, hasMoreMessages: { [session.id]: true } });
+  const reads: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+    if (input.includes("before_seq=")) reads.push(input);
+    return new Response(null, { status: 503 });
+  }));
+  const browser = layout(50);
+  browser.settle();
+  const viewport = browser.viewport;
+  const move = async (top: number) => {
+    fireEvent.wheel(viewport, { deltaY: top - viewport.scrollTop });
+    viewport.scrollTop = top;
+    await act(async () => fireEvent.scroll(viewport));
+  };
+  await move(370);
+  expect(reads).toHaveLength(0);
+  await move(320);
+  expect(reads).toHaveLength(1);
+});
+
+it("preserves a failed paging stop on the same-window return until manual success despite genuine departure", async () => {
   useSessionStore.setState({ token: "position-test", connected: true, hasMoreMessages: { [session.id]: true } });
   const reads: string[] = [];
   vi.stubGlobal("fetch", vi.fn(async (input: string) => {
@@ -185,18 +313,24 @@ it("preserves a failed paging stop on the same-window return until manual retry 
     browser.viewport.scrollTop = top;
     fireEvent.scroll(browser.viewport);
   });
+  fireEvent.keyDown(browser.viewport, { key: "PageUp" });
   await scroll(0);
+  fireEvent.keyUp(browser.viewport, { key: "PageUp" });
   expect(reads).toHaveLength(1);
   act(() => useSessionStore.getState().openManage("schedules"));
   act(() => useSessionStore.getState().showChat());
+  fireEvent.keyDown(browser.viewport, { key: "PageUp" });
   await scroll(0);
+  fireEvent.keyUp(browser.viewport, { key: "PageUp" });
   expect(reads).toHaveLength(1);
   await act(async () => fireEvent.click(browser.view.getByRole("button", { name: "Load earlier messages" })));
   expect(reads).toHaveLength(2);
   browser.height(180);
   await scroll(650);
+  fireEvent.keyDown(browser.viewport, { key: "PageUp" });
   await scroll(0);
-  expect(reads).toHaveLength(3);
+  fireEvent.keyUp(browser.viewport, { key: "PageUp" });
+  expect(reads).toHaveLength(2);
 });
 
 it.each(["root", "native"])("reveals the normal same-tail window during zero-publication %s output", (kind) => {
@@ -348,4 +482,381 @@ it.each(["before commit", "after commit"])("retires old measurement frames on Aâ
   browser.settle();
   const viewport = browser.view.container.querySelector<HTMLElement>(".chat-messages")!;
   expect(viewport).toBeVisible();
+});
+
+it.each(["overlap", "lost member"])("decides short-page continuation once after %s", async kind => {
+  vi.useFakeTimers({ toFake: ["performance"] });
+  install(5);
+  useSessionStore.setState({ token: "position-test", connected: true, hasMoreMessages: { [session.id]: true } });
+  const reads: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+    if (input.includes("before_seq=")) reads.push(input);
+    return Response.json({ messages: [{ role: "user", type: "text", seq: 4, content: "Earlier" }],
+      oldest_loaded_seq: 4, has_more_messages: true });
+  }));
+  const browser = layout();
+  browser.settle();
+  const viewport = browser.viewport;
+  fireEvent.wheel(viewport, { deltaY: -600 });
+  viewport.scrollTop = 0;
+  await act(async () => fireEvent.scroll(viewport));
+  expect(reads).toHaveLength(1);
+  browser.settle();
+  // Model a visible activity that disappears while the containing row survives.
+  const row = viewport.querySelector<HTMLElement>('[data-message-key="message:5"]')!;
+  const member = row.querySelector<HTMLElement>(".msg-content")!;
+  if (kind === "lost member") {
+    row.getBoundingClientRect = () => new DOMRect(0, 50, 800, 80);
+    member.dataset.activitySeq = "5";
+    member.getBoundingClientRect = () => new DOMRect(0, 70, 800, 20);
+  }
+  const unsubscribe = useSessionStore.subscribe(state => {
+    if (state.oldestSeq[session.id] === 4) delete member.dataset.activitySeq;
+  });
+  if (kind === "overlap") act(() => useSessionStore.getState().addMessage(session.id, { role: "user", type: "text", seq: 4, content: "Earlier" }));
+  const rows = useSessionStore.getState().messages[session.id];
+  vi.advanceTimersByTime(200);
+  browser.settle();
+  await act(async () => {});
+  browser.settle();
+  expect(useSessionStore.getState().oldestSeq[session.id]).toBe(4);
+  unsubscribe();
+  if (kind === "overlap") {
+    expect(useSessionStore.getState().messages[session.id]).toBe(rows);
+    expect(reads.map(url => new URL(url, "http://localhost").searchParams.get("before_seq"))).toEqual(["5", "4"]);
+    await act(async () => fireEvent.scroll(viewport));
+    browser.settle();
+    expect(reads).toHaveLength(2);
+    return;
+  }
+  else {
+    expect(browser.view.queryByText(/previous reading position is unavailable/)).toBeVisible();
+    expect(viewport.scrollTop).toBe(0);
+  }
+  await act(async () => fireEvent.scroll(viewport));
+  expect(reads).toHaveLength(1);
+  await act(async () => fireEvent.click(browser.view.getByRole("button", { name: "Load earlier messages" })));
+  expect(reads).toHaveLength(2);
+});
+
+it.each(["release", "renew", "tail", "reverse", "reverse resize", "cancel", "hide", "unmount", "reconnect", "append", "new thumb", "scrollbar down"])(
+  "settles the original short-page opportunity only once after %s", async action => {
+    vi.useFakeTimers({ toFake: ["performance"] });
+    install(5);
+    useSessionStore.setState({ token: "position-test", connected: true, hasMoreMessages: { [session.id]: true } });
+    const reads: number[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+      const cursor = new URL(input, "http://localhost").searchParams.get("before_seq");
+      if (!cursor) return Response.json({});
+      reads.push(Number(cursor));
+      const seq = Number(cursor) - 1;
+      return Response.json({ messages: [{ role: "assistant", type: "thinking", body_state: "inline", seq }],
+        oldest_loaded_seq: seq, has_more_messages: true });
+    }));
+    const browser = layout();
+    browser.settle();
+    const viewport = browser.viewport;
+    const finger = { identifier: 7, clientX: 20, clientY: 100 };
+    if (action === "tail") {
+      fireEvent.wheel(viewport, { deltaY: -600, cancelable: false });
+    } else {
+      fireEvent.touchStart(viewport, { touches: [finger] });
+      fireEvent.touchMove(viewport, { touches: [{ ...finger, clientY: 250 }] });
+      viewport.scrollTop = 450;
+      fireEvent.scroll(viewport);
+      fireEvent.touchEnd(viewport, { touches: [], changedTouches: [finger] });
+      expect(reads).toEqual([]);
+      // Inertia crosses the threshold only after release.
+    }
+    viewport.scrollTop = 0;
+    await act(async () => fireEvent.scroll(viewport));
+    expect(reads).toEqual([5]);
+    if (action === "renew") {
+      fireEvent.keyDown(viewport, { key: "PageDown" });
+      fireEvent.keyUp(viewport, { key: "PageDown" });
+      fireEvent.keyDown(viewport, { key: "Home" });
+      fireEvent.keyUp(viewport, { key: "Home" });
+      expect(reads).toEqual([5]);
+    }
+    vi.advanceTimersByTime(200);
+    browser.settle();
+    await act(async () => {});
+    expect(useSessionStore.getState().oldestSeq[session.id]).toBe(4);
+    if (action.startsWith("reverse")) {
+      fireEvent.wheel(viewport, { deltaY: 50, cancelable: true });
+      if (action === "reverse resize") browser.height(180);
+    }
+    if (action === "cancel") {
+      fireEvent.touchStart(viewport, { touches: [finger] });
+      fireEvent.touchCancel(viewport, { touches: [], changedTouches: [finger] });
+    }
+    if (action === "unmount") {
+      browser.view.unmount();
+      expect(browser.takeFrames()).toHaveLength(0);
+      expect(reads).toEqual([5]);
+      return;
+    }
+    if (action === "hide") { browser.visibility(true); browser.visibility(false); }
+    if (action === "reconnect") act(() => {
+      useSessionStore.setState({ connected: false });
+      useSessionStore.setState({ connected: true });
+    });
+    if (action === "append") act(() => useSessionStore.getState().addMessage(session.id,
+      { role: "assistant", type: "text", content: "Tail", seq: 24 }));
+    const pointer = (type: string, clientY: number) => {
+      const event = new MouseEvent(type, { bubbles: true, button: 0, clientX: 820, clientY });
+      Object.defineProperties(event, { pointerId: { value: 4 }, pointerType: { value: "mouse" }, isPrimary: { value: true } });
+      fireEvent(viewport, event);
+    };
+    if (action === "scrollbar down") {
+      pointer("pointerdown", 10);
+      viewport.scrollTop = 50;
+      fireEvent.scroll(viewport);
+      pointer("pointerup", 60);
+    }
+    browser.settle();
+    await act(async () => {});
+    browser.settle();
+    await act(async () => {});
+    browser.settle();
+    const continues = ["release", "renew", "tail", "append", "new thumb"].includes(action);
+    expect(reads).toEqual(continues ? [5, 4] : [5]);
+    if (!continues) return;
+    expect(useSessionStore.getState().oldestSeq[session.id]).toBe(3);
+    if (action === "new thumb") {
+      const first = viewport.querySelector<HTMLElement>('[data-message-key="message:5"]')!;
+      first.getBoundingClientRect = () => new DOMRect(0, 50 - viewport.scrollTop, 800, 80);
+      viewport.scrollTop = 420;
+      fireEvent.scroll(viewport);
+      pointer("pointerdown", 400);
+      viewport.scrollTop = 80;
+      fireEvent.scroll(viewport);
+      pointer("pointerup", 60);
+      expect(reads).toEqual([5, 4, 3]);
+      return;
+    }
+    if (action === "tail") {
+      fireEvent.wheel(viewport, { deltaY: -2, cancelable: false });
+      expect(reads).toEqual([5, 4]);
+      vi.advanceTimersByTime(600);
+      fireEvent.wheel(viewport, { deltaY: -100, cancelable: false });
+      expect(reads).toEqual([5, 4, 3]);
+      return;
+    }
+    fireEvent.keyDown(viewport, { key: "PageUp", repeat: true });
+    expect(reads).toEqual([5, 4]);
+    fireEvent.keyUp(viewport, { key: "PageUp" });
+    fireEvent.keyDown(viewport, { key: "PageUp" });
+    expect(reads).toEqual([5, 4, 3]);
+  });
+
+it.each(["timeout", "malformed", "stalled", "zero", "bad overlap"])("requires manual recovery from a %s page", async failure => {
+  vi.useFakeTimers({ toFake: ["performance"] });
+  install(5);
+  useSessionStore.setState({ token: "position-test", connected: true, hasMoreMessages: { [session.id]: true } });
+  const reads: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+    const cursor = new URL(input, "http://localhost").searchParams.get("before_seq");
+    if (!cursor) return Response.json({});
+    reads.push(cursor);
+    if (reads.length === 1 && failure === "timeout") throw new DOMException("Timed out", "TimeoutError");
+    if (reads.length === 1 && failure === "bad overlap") {
+      return Response.json({ messages: [messages(5)[0]], oldest_loaded_seq: 1, has_more_messages: false });
+    }
+    const seq = reads.length === 1 && failure === "zero" ? 0 :
+      reads.length === 1 && failure === "stalled" ? 5 : Number(cursor) - 1;
+    return Response.json({ messages: [{ role: "assistant", type: "thinking", seq, body_state: "inline" }],
+      oldest_loaded_seq: seq, has_more_messages: reads.length === 1 && failure === "malformed" ? "false" : true });
+  }));
+  const browser = layout();
+  browser.settle();
+  const viewport = browser.viewport;
+  viewport.scrollTop = 0;
+  fireEvent.scroll(viewport);
+  const settle = async () => {
+    vi.advanceTimersByTime(200);
+    await act(async () => {});
+    browser.settle();
+    await act(async () => {});
+    browser.settle();
+  };
+  const up = async () => {
+    fireEvent.keyDown(viewport, { key: "PageUp" });
+    fireEvent.keyUp(viewport, { key: "PageUp" });
+    await settle();
+  };
+  await up();
+  await up();
+  expect(reads).toEqual(["5"]);
+  const button = browser.view.getByRole("button", { name: "Load earlier messages" });
+  button.focus();
+  expect(button).toHaveFocus();
+  fireEvent.click(button);
+  await settle();
+  expect(reads).toEqual(["5", "5"]);
+  expect(useSessionStore.getState().oldestSeq[session.id]).toBe(4);
+  await up();
+  expect(reads[2]).toBe("4");
+});
+
+it.each(["pen", "touch", "touch after layout", "layout before release", "clamp before release", "touch clamp", "tail growth", "clamp", "resize", "return thumb", "stationary clamp", "held thumb", "reconnect"])("checks paging input ownership for %s", async kind => {
+  vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+  useSessionStore.setState({ token: "position-test", connected: true, hasMoreMessages: { [session.id]: true } });
+  const reads: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+    if (input.includes("before_seq=")) reads.push(input);
+    return new Response(null, { status: 503 });
+  }));
+  const browser = layout(50);
+  browser.settle();
+  const viewport = browser.viewport;
+  const pointer = (type: string, x: number, y: number) => {
+    const event = new MouseEvent(type, { bubbles: true, button: 0, clientX: x, clientY: y });
+    Object.defineProperties(event, { pointerId: { value: 4 }, pointerType: { value: kind === "pen" ? "pen" : "mouse" },
+      isPrimary: { value: true } });
+    fireEvent(viewport, event);
+  };
+  if (kind === "touch after layout" || kind === "touch clamp" || kind.endsWith("before release")) {
+    const finger = { identifier: 1, clientX: 30, clientY: 50 };
+    fireEvent.touchStart(viewport, { touches: [finger] });
+    fireEvent.touchMove(viewport, { touches: [{ ...finger, clientY: 150 }] });
+    if (kind === "touch clamp") viewport.scrollTop = 0;
+    if (!kind.endsWith("before release")) browser.reportExtent(kind === "touch clamp" ? -520 : 180);
+    expect(reads).toHaveLength(0);
+    viewport.scrollTop = kind === "clamp before release" ? 350 : 0;
+    fireEvent.scroll(viewport);
+    if (kind === "layout before release") browser.height(81);
+    if (kind === "clamp before release") {
+      browser.height(-520);
+      viewport.scrollTop = 0;
+    }
+    fireEvent.touchEnd(viewport, { touches: [], changedTouches: [finger] });
+  } else if (kind === "held thumb") {
+    pointer("pointerdown", 820, 400);
+    vi.advanceTimersByTime(800);
+    viewport.scrollTop = 0;
+    fireEvent.scroll(viewport);
+    pointer("pointerup", 820, 100);
+  } else if (kind === "stationary clamp") {
+    pointer("pointerdown", 820, 400);
+    viewport.style.minHeight = "1px";
+    browser.height(-520);
+    viewport.scrollTop = 0;
+    viewport.style.minHeight = "";
+    browser.height(80);
+    fireEvent.scroll(viewport);
+    pointer("pointerup", 820, 400);
+  } else if (kind === "return thumb") {
+    viewport.scrollTop = 0;
+    fireEvent.scroll(viewport);
+    pointer("pointerdown", 820, 20);
+    viewport.scrollTop = 420;
+    fireEvent.scroll(viewport);
+    expect(reads).toHaveLength(0);
+    viewport.scrollTop = 80;
+    fireEvent.scroll(viewport);
+    pointer("pointerup", 820, 60);
+  } else if (kind === "tail growth") {
+    fireEvent.keyDown(viewport, { key: "PageUp" });
+    const measure = vi.mocked(HTMLElement.prototype.getBoundingClientRect).getMockImplementation()!;
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (this: HTMLElement) {
+      const before = measure.call(this);
+      if (this.dataset.messageKey === "message:1" && viewport.scrollTop === 220) browser.height(180);
+      return before;
+    });
+    viewport.scrollTop = 220;
+    fireEvent.scroll(viewport);
+  } else if (kind === "resize") {
+    fireEvent.keyDown(viewport, { key: "PageUp" });
+    viewport.scrollTop = 352;
+    fireEvent.scroll(viewport);
+    browser.settle();
+    expect(viewport.querySelector('[data-message-key="message:1"]')).not.toBeNull();
+    expect(reads).toHaveLength(0);
+    Object.defineProperty(viewport, "clientHeight", { value: 620, configurable: true });
+    browser.reportExtent();
+  } else if (kind === "clamp") {
+    fireEvent.keyDown(viewport, { key: "PageUp" });
+    browser.reportExtent(-520);
+    viewport.scrollTop = 0;
+    fireEvent.scroll(viewport);
+  } else {
+    viewport.scrollTop = 0;
+    fireEvent.scroll(viewport);
+    if (kind === "pen") {
+      pointer("pointerdown", 30, 50);
+      pointer("pointermove", 180, 51);
+      pointer("pointermove", 180, 55);
+    } else if (kind === "touch") {
+      const point = (clientX: number, clientY: number) => ({ identifier: 1, clientX, clientY });
+      fireEvent.touchStart(viewport, { touches: [point(30, 50)] });
+      fireEvent.touchMove(viewport, { touches: [point(180, 51)] });
+      fireEvent.touchMove(viewport, { touches: [point(180, 55)] });
+    } else {
+      fireEvent.wheel(viewport, { deltaY: -200, cancelable: true });
+      act(() => {
+        useSessionStore.setState({ connected: false });
+        useSessionStore.setState({ connected: true });
+        vi.advanceTimersByTime(1);
+      });
+    }
+  }
+  await act(async () => {});
+  expect(reads).toHaveLength(kind.endsWith("thumb") || kind === "touch after layout" || kind === "layout before release" || kind === "tail growth" ? 1 : 0);
+});
+
+it.each(["temporary", "lasting"])("settles the half-screen threshold after a %s resize", async duration => {
+  vi.useFakeTimers({ toFake: ["performance"] });
+  install(5);
+  useSessionStore.setState({ token: "position-test", connected: true, hasMoreMessages: { [session.id]: true } });
+  const reads: number[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+    const cursor = Number(new URL(input, "http://localhost").searchParams.get("before_seq"));
+    if (!cursor) return Response.json({});
+    reads.push(cursor);
+    return Response.json({ messages: [{ role: "assistant", type: "thinking", seq: cursor - 1, body_state: "inline" }],
+      oldest_loaded_seq: cursor - 1, has_more_messages: true });
+  }));
+  const browser = layout();
+  browser.settle();
+  const { viewport } = browser;
+  fireEvent.wheel(viewport, { deltaY: -600 });
+  viewport.scrollTop = 0;
+  await act(async () => fireEvent.scroll(viewport));
+  expect(reads).toEqual([5]);
+  vi.advanceTimersByTime(200);
+  browser.settle();
+  await act(async () => {});
+  expect(useSessionStore.getState().oldestSeq[session.id]).toBe(4);
+  // No new visible rows. Measure a 302px body margin on either side
+  // of the 300 -> 310px threshold change, with no change in extent.
+  viewport.scrollTop = 352;
+  const first = viewport.querySelector<HTMLElement>('[data-message-key="message:5"]')!;
+  first.getBoundingClientRect = () => new DOMRect(0, viewport.getBoundingClientRect().top - 302, 800, 80);
+  let height = 600;
+  Object.defineProperty(viewport, "clientHeight", { get: () => height, configurable: true });
+  browser.tick();
+  height = 620;
+  browser.tick();
+  expect(reads).toEqual([5]);
+  if (duration === "temporary") height = 600;
+  browser.settle();
+  expect(reads).toEqual(duration === "temporary" ? [5] : [5, 4]);
+});
+
+it("uses the explicit Home destination when mounting the loaded start changes the scroll range", async () => {
+  useSessionStore.setState({ token: "position-test", connected: true, hasMoreMessages: { [session.id]: true } });
+  const reads: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+    if (input.includes("before_seq=")) reads.push(input);
+    return new Response(null, { status: 503 });
+  }));
+  const browser = layout();
+  browser.settle();
+  browser.deferScrollEvents(true);
+  fireEvent.keyDown(browser.viewport, { key: "Home" });
+  expect(browser.viewport.scrollTop).toBe(0);
+  browser.height(180);
+  await act(async () => fireEvent.scroll(browser.viewport));
+  expect(reads).toHaveLength(1);
 });

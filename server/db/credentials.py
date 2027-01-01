@@ -47,7 +47,9 @@ class CredentialsMixin(DatabaseBase):
         *, use: CredentialUse | None = None,
     ) -> None:
         if not await owner_is_available(tx, user_id):
-            raise ValueError("Account is unavailable")
+            from ..credential_bindings import CredentialBindingError
+
+            raise CredentialBindingError("Account is unavailable")
         await self._require_active_credential(tx, user_id, credential_id, backend, use=use)
 
     async def _require_active_credential(
@@ -55,15 +57,23 @@ class CredentialsMixin(DatabaseBase):
         *, use: CredentialUse | None = None,
     ) -> None:
         if credential_id is not None:
-            from ..credential_bindings import require_storable_credential
+            from ..credential_bindings import (
+                CredentialBindingError,
+                CredentialReconnectRequired,
+                require_storable_credential,
+            )
 
             require_storable_credential(backend)
         if credential_id:
             credential = await self._get_credential(tx, credential_id, user_id)
-            if (credential is None or credential.get("user_id") != user_id
-                    or credential["backend"] != backend or credential.get("needs_reconnect")
-                    or credential.get("status") != "active"):
-                raise ValueError("Credential is unavailable. Reconnect it or choose an active credential before sending new work.")
+            if credential is None or credential.get("user_id") != user_id or credential["backend"] != backend:
+                raise CredentialBindingError("Credential is unavailable. Choose an active credential before sending new work.")
+            if credential.get("needs_reconnect"):
+                raise CredentialReconnectRequired(
+                    "Credential is unavailable. Reconnect it or choose an active credential before sending new work."
+                )
+            if credential.get("status") != "active":
+                raise CredentialBindingError("Credential is unavailable. Choose an active credential before sending new work.")
             if use is not None and (not credential["secret_encrypted"] or CredentialUse.from_row(credential) != use):
                 raise ValueError("Credential changed. Try the conversation search again.")
 

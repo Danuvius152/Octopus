@@ -18,7 +18,7 @@ from server.delegations import DelegationError, DelegationManager
 from server.deps import get_session_manager
 from server.harness import get_harness
 from server.mcp_identity import mint, scope_is_live, verify
-from server.sessions import SessionManager
+from server.sessions import ForkError, SessionManager
 from server.sessions.runtime_types import SessionMailboxFull
 from tests.accounts import create_account
 from tests.harness_profiles import (
@@ -90,6 +90,45 @@ async def work_runtime(monkeypatch, tmp_path, short_process_shutdown):
             await manager.await_session_execution(session.id, timeout=5)
         await manager.stop_all_held_processes()
         await database.close()
+
+
+@pytest.mark.parametrize("fork_first", [False, True])
+async def test_fork_and_account_delegation_share_parent_admission(work_runtime, monkeypatch, fork_first):
+    manager, delegations, original, starts = work_runtime
+    monkeypatch.setattr("server.delegations.delegation_manager", delegations)
+    await manager.resume_dispatch(original.id)
+    await manager.db.append_message(original.id, 0, "user", "text", "Edit this")
+    parent = await manager.fork_session(original.id, 0)
+    entered, release = asyncio.Event(), asyncio.Event()
+    method = "load_messages" if fork_first else "session_input_history"
+    read = getattr(manager.db, method)
+
+    async def hold_read(sid, *args, **kwargs):
+        result = await read(sid, *args, **kwargs)
+        if sid == parent.id:
+            entered.set()
+            await release.wait()
+        return result
+
+    monkeypatch.setattr(manager.db, method, hold_read)
+    copying = asyncio.create_task(manager.duplicate_session(parent.id))
+    try:
+        await asyncio.wait_for(entered.wait(), 4)
+        async with asyncio.timeout(5):
+            response = await manager.work_test_client.post(
+                f"/api/sessions/{parent.id}/delegations", json={"agent_name": "Worker", "request": "held work"})
+    finally:
+        release.set()
+    if fork_first:
+        assert (await copying).fork_status == "ready"
+        assert response.status_code == 409 and starts.empty()
+        assert not delegations.list_delegations(parent.id)
+    else:
+        with pytest.raises(ForkError, match="active delegation"):
+            await copying
+        assert response.is_success
+        await asyncio.wait_for(starts.get(), 4)
+        assert not await manager.fork_descendant_ids(parent.id)
 
 
 async def wait_state(manager, delegation_id, state):
@@ -1373,6 +1412,11 @@ async def test_completed_old_round_can_cancel_residual_bg_without_touching_new_r
         while (await manager.work_test_bg.get_task(response.json()["id"])).status == "running":
             await asyncio.sleep(0.01)
     assert (await manager.work_test_bg.get_task(response.json()["id"])).status == "cancelled"
+    # Round completion precedes delivery of its reply to the paused parent.
+    async with asyncio.timeout(5):
+        while first.to_public_dict()["terminal_disposition"] is None:
+            await asyncio.sleep(0.01)
+    assert first.to_public_dict()["terminal_disposition"] == "accepted"
     assert first.state == "completed" and second.state == "running"
     assert len(manager.dispatch_snapshot(parent.id)["items"]) == 1
 

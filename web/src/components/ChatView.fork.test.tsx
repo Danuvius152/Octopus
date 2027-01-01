@@ -35,6 +35,9 @@ const detail = () => ({ ...child,
 
 beforeEach(() => {
   mockChatViewport();
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) {
+    return this.classList.contains("chat-messages") ? 600 : 0;
+  });
   // Retire the preceding test's SessionList reads and connection scope too.
   useSessionStore.getState().setToken("");
   useSessionStore.getState().setToken("synthetic-token");
@@ -137,7 +140,7 @@ it.each(["connection", "service"])("releases paging UI after an obsolete %s obse
   await waitFor(() => expect(replies).toHaveLength(2));
   expect(cursors).toEqual(["200", "200"]);
   await act(async () => replies[1](page("Current answer")));
-  expect(useSessionStore.getState().oldestSeq.parent).toBe(199);
+  await waitFor(() => expect(useSessionStore.getState().oldestSeq.parent).toBe(199));
   expect(await screen.findByText("Current answer")).toBeVisible();
   expect(screen.queryByText("Obsolete answer")).toBeNull();
   sessionList.disconnect(boundary === "connection" ? replacement : source);
@@ -203,10 +206,8 @@ it.each(["rewind", "duplicate"])("%s loads a paged snapshot without overwriting 
   await act(async () => finishOlder(Response.json({
     messages: [{ role: "user", type: "text", content: "older page", seq: 199 }], oldest_loaded_seq: 199, has_more_messages: false,
   })));
-  // Let Virtuoso apply its prepend adjustment before unmounting the list.
-  await act(async () => { await new Promise<void>((resolve) => requestAnimationFrame(() => resolve())); });
+  await waitFor(() => expect(useSessionStore.getState().oldestSeq[child.id]).toBe(199));
   const paged = useSessionStore.getState();
-  expect(paged.oldestSeq[child.id]).toBe(199);
   expect(paged.messages[child.id][0].seq).toBe(199);
   expect(paged.messages[child.id].find((row) => row.seq === 400)?.content).toBe("new WS row");
   expect(paged.pendingQuestions[child.id][0].question_id).toBe("late-question");

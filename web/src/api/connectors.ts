@@ -20,6 +20,9 @@ import type {
 } from ".";
 
 const API = window.location.origin;
+const oauthStartPath = "/api/connectors/oauth/start";
+
+export class ConnectorLoginCapacityError extends Error {}
 
 function authHeaders(token: string): HeadersInit {
   return { "Content-Type": "application/json", Authorization: `Bearer ${token}` };
@@ -43,7 +46,15 @@ async function oauthJson<T>(path: string, init: RequestInit): Promise<T> {
     return await Promise.race([
       (async () => {
         controller.signal.throwIfAborted();
-        return json<T>(await globalThis.fetch(`${API}${path}`, { ...init, signal: controller.signal }));
+        const response = await globalThis.fetch(`${API}${path}`, { ...init, signal: controller.signal });
+        if (path === oauthStartPath && response.status === 429) {
+          const body = await response.json().catch(() => null);
+          if (body?.code === "connector_login_capacity") {
+            throw new ConnectorLoginCapacityError("Too many recent connection requests. Try again later.");
+          }
+          throw new Error("HTTP 429");
+        }
+        return json<T>(response);
       })(),
       aborted,
     ]);
@@ -71,7 +82,7 @@ export async function startConnectorOAuth(
   kind: string,
   options: { label?: string; installation_id?: string } = {},
 ): Promise<ConnectorOAuthStartResponse> {
-  return oauthJson("/api/connectors/oauth/start", {
+  return oauthJson(oauthStartPath, {
     method: "POST",
     headers: authHeaders(token),
     body: JSON.stringify({ kind, label: options.label ?? null, installation_id: options.installation_id }),

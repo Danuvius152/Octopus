@@ -208,6 +208,77 @@ registry=WikiRegistry()
     )
 
 
+@pytest.mark.parametrize("committed", [False, True])
+def test_worker_terminal_commit_loss_stops_before_another_claim(tmp_path, committed):
+    config, config_file = installation_settings(tmp_path / "installation")
+    marker = tmp_path / "worker-resumed"
+    result = registration_process(config_file, marker, """
+import asyncio
+from types import SimpleNamespace
+from server.wiki.registry import registry
+from server.wiki.jobs import WikiJobs, WikiWorker
+owner = "a" * 12
+registry.configure(owner, root, 'curator')
+jobs = WikiJobs(owner)
+for key in ('first', 'second'):
+    jobs.enqueue(key, {'kind': 'curation', 'scope': key}, [])
+original = sqlite3.connect
+class Fault(sqlite3.Connection):
+    terminal = False
+    def execute(self, sql, *args, **kwargs):
+        result = super().execute(sql, *args, **kwargs)
+        if sql.startswith('UPDATE jobs SET status=?') and args[0][0] == 'completed':
+            self.terminal = True
+        return result
+    def commit(self):
+        if not self.terminal:
+            return super().commit()
+        marker.with_suffix('.terminal').touch()
+        if COMMITTED:
+            super().commit()
+        raise OSError('lost terminal commit acknowledgement')
+def connect(*args, **kwargs):
+    kwargs['factory'] = Fault
+    return original(*args, **kwargs)
+sqlite3.connect = connect
+async def curator(*args):
+    return {'id': 'curator'}
+worker = WikiWorker()
+worker.manager = SimpleNamespace(db=SimpleNamespace(get_agent=curator))
+asyncio.run(worker.run(owner))
+marker.touch()
+""".replace("COMMITTED", repr(committed)))
+    assert result.returncode == 70, result.stderr
+    assert marker.with_suffix(".terminal").exists() and not marker.exists()
+    ledger = Path(config.users_root) / ("a" * 12) / "wiki" / "index.sqlite3"
+    with sqlite3.connect(ledger) as db:
+        rows = dict(db.execute("SELECT request_key,status FROM jobs"))
+    assert rows == {"first": "completed" if committed else "running", "second": "queued"}
+    recovery = registration_process(config_file, marker, """
+import asyncio
+from types import SimpleNamespace
+from server.wiki.registry import registry
+from server.wiki.jobs import WikiWorker
+owner = "a" * 12
+async def curator(*args):
+    return {"id": "curator"}
+async def recover():
+    await registry.start(paused=True, previous_writers_retired=True)
+    worker = WikiWorker()
+    await worker.start(SimpleNamespace(db=SimpleNamespace(get_agent=curator)), paused=True)
+    assert owner in worker.pending
+    await worker.run(owner)
+    await worker.stop()
+    await registry.stop()
+asyncio.run(recover())
+""")
+    assert recovery.returncode == 0, recovery.stderr
+    with sqlite3.connect(ledger) as db:
+        results = db.execute("SELECT request_key,status,attempt FROM jobs JOIN wiki_job_state ON job_id=id "
+                             "ORDER BY request_key").fetchall()
+    assert results == [("first", "completed", 1), ("second", "completed", 1)]
+
+
 def test_first_registration_publishes_a_complete_bound_ledger_before_configuration(tmp_path):
     config, config_file = installation_settings(tmp_path / "installation")
     marker = tmp_path / "registration-proof.json"
@@ -396,7 +467,7 @@ async def test_wiki_lock_files_refuse_symlinks(tmp_path, monkeypatch):
 
         app_root = tmp_path / "notes-app.data" / "vaults" / "notes" / "repo"
         app_root.mkdir(parents=True)
-        monkeypatch.setattr(registry, "config", lambda user_id: {
+        monkeypatch.setattr(registry, "config", lambda user_id, *, require_root=True: {
             "root": str(app_root), "curator_agent_id": "curator", "app_id": "notes-app",
             "vault_id": store.vault_id, "registration_protocol": 1,
             "registration_generation": store.registration_generation,

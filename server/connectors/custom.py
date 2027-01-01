@@ -9,6 +9,7 @@ authenticated `request` tool scoped to the connector's API base.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from datetime import UTC, datetime
@@ -17,6 +18,7 @@ from urllib.parse import urlencode
 
 import httpx
 
+from ..http_body import read_body
 from ..oauth_providers import OAuthTokenSet
 from ..transport_logging import suppress_http_client_logs
 from .base import ConnectorBase
@@ -24,6 +26,7 @@ from .errors import ConnectorRefreshError, ConnectorTokenError, token_failure_ki
 from .registry import get_connector as _get_builtin
 
 _TIMEOUT = 15.0
+_TOKEN_BODY_LIMIT = 1024 * 1024
 _OAUTH_ERRORS = {
     "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type",
     "invalid_scope", "access_denied", "server_error", "temporarily_unavailable",
@@ -42,20 +45,19 @@ def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return fields
 
 
-def _token_body(response: httpx.Response, *, refreshing: bool) -> dict[str, Any]:
+def _token_body(status: int, content: bytes, *, refreshing: bool) -> dict[str, Any]:
     def reject_constant(_: str) -> None:
         raise ValueError("Invalid JSON constant in OAuth response")
 
-    status = response.status_code
     try:
         # Decoding bytes inside json.loads would accept UTF-8 encoded surrogates.
-        body = json.loads(response.content.decode("utf-8-sig"), object_pairs_hook=_unique_fields,
+        body = json.loads(content.decode("utf-8-sig"), object_pairs_hook=_unique_fields,
                           parse_constant=reject_constant)
     except (ValueError, RecursionError):
         body = None
     if not isinstance(body, dict):
         body = {}
-    success = status == 200 if refreshing else response.is_success
+    success = status == 200 if refreshing else 200 <= status < 300
     if success and "error" not in body:
         return body
 
@@ -166,12 +168,18 @@ class GenericOAuthProvider:
     async def _request_tokens(self, data: dict[str, str]) -> OAuthTokenSet:
         try:
             with suppress_http_client_logs():
-                async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-                    response = await client.post(self.token_url, data=data, headers={"Accept": "application/json"})
-        except httpx.HTTPError:
+                deadline = asyncio.get_running_loop().time() + _TIMEOUT
+                async with asyncio.timeout_at(deadline), httpx.AsyncClient(timeout=_TIMEOUT) as client:
+                    headers = {"Accept": "application/json", "Accept-Encoding": "gzip, deflate"}
+                    async with client.stream("POST", self.token_url, data=data, headers=headers) as response:
+                        content = await read_body(response, _TOKEN_BODY_LIMIT)
+                        # Buffered reads and decompression need not yield to the timeout callback.
+                        if asyncio.get_running_loop().time() >= deadline:
+                            raise TimeoutError
+        except (httpx.HTTPError, TimeoutError):
             # Protocol errors can quote untrusted response headers in the traceback.
             raise ConnectorTokenError("Token request transport failed", kind="temporary", code="transport") from None
-        body = _token_body(response, refreshing=data["grant_type"] == "refresh_token")
+        body = _token_body(response.status_code, content, refreshing=data["grant_type"] == "refresh_token")
 
         # The resource client always builds an ASCII Bearer header. Refresh
         # tokens, in contrast, are opaque values sent in a UTF-8 form.

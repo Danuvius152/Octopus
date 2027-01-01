@@ -117,6 +117,7 @@ from ..session_results import (
     validate_imported_legacy_answers,
 )
 from ..submission_models import (
+    NATIVE_INPUT_BACKENDS,
     AcpHistoryInstallation,
     AcpHistoryMember,
     AcpHistoryObservation,
@@ -165,7 +166,7 @@ from .delegation_evidence import (
 )
 from .forks import (
     REVERT_MATCH,
-    REWIND_MATCH,
+    RestoreTarget,
     RevertAdmission,
     RevertState,
     RewindBinding,
@@ -439,6 +440,14 @@ async def require_empty_builder(tx: Transaction, session_id: str) -> None:
     if await tx.fetch_one(f"SELECT 1 FROM sessions s WHERE s.id=? AND {_HAS_INPUTS}",
                           (session_id, HANDOFF_ADMISSION_CLOSED)):
         raise BuildRefused("Another input has already taken over this application")
+
+
+@dataclass(frozen=True)
+class PendingInputHistory:
+    request_id: str
+    generation: str
+    backend: str
+    replay_attempt: str | None
 
 
 def live_fork_metadata(saved: str | None) -> str | None:
@@ -1965,22 +1974,42 @@ class SessionsMixin(DatabaseBase):
         except OptionalReadBudgetExceeded:
             return []
 
-    async def session_input_history(self, session_id: str, request_id: str, *,
-                                    check_replay: bool = True) -> tuple[str | None, bool, str | None, RewindBinding | None]:
+    async def session_input_history(self, session_id: str, request_id: str | None, *,
+                                    check_replay: bool = True, stopped: PendingInputHistory | None = None,
+                                    ) -> tuple[str | None, bool, str | None, RewindBinding | None]:
         """Read continuation and replay together before constructing another input."""
-        async with self.transaction(write=False) as tx:
+        async with self.transaction(write=False, lock_timeout=.25 if stopped or request_id is None else None) as tx:
             row = await tx.fetch_one("SELECT claude_session_id,fork_needs_replay,fork_metadata,rewind_device,"
                                      f"rewind_inode,app_device,app_inode FROM sessions WHERE id=? AND {published_session()}",
                                      (session_id,))
             if row is None:
                 raise ValueError("The input session no longer exists")
-            if check_replay and row[1]:
+            if stopped is not None:
+                evidence = await tx.fetch_one(
+                    "SELECT i.delivery_state,i.native_inputs FROM client_submissions i JOIN sessions s ON s.id=i.session_id "
+                    "WHERE i.session_id=? AND i.request_id=? AND i.execution_owner=? AND i.execution_generation=? AND s.backend=?",
+                    (session_id, request_id, stopped.request_id, stopped.generation, stopped.backend))
+                if evidence is None or request_id != stopped.request_id:
+                    raise ValueError("The original input history binding changed")
+                if stopped.replay_attempt is not None and not row[1]:
+                    if (not row[0] or evidence[0] != "confirmed"
+                            or stopped.backend in NATIVE_INPUT_BACKENDS.values() and not any(
+                                item.kind == "start" and item.state == "accepted" and item.thread_id == row[0]
+                                and item.attempt_id == stopped.replay_attempt and item.input_id == request_id
+                                and NATIVE_INPUT_BACKENDS[item.transport] == stopped.backend
+                                for item in map(decode_native_input, json.loads(evidence[1])))):
+                        raise ValueError(f"History replay installation is unknown for original input {request_id}. "
+                                         "Inspect it before continuing.")
+            if row[1] and (check_replay or stopped is not None):
+                # Only preparation excludes its own unsent request. Stop and
+                # restored forks must check every opening, including the last.
+                excluded = request_id if stopped is None else None
                 uncertain = await tx.fetch_one(
-                    "SELECT request_id FROM client_submissions WHERE session_id=? AND request_id<>? AND ("
+                    "SELECT request_id FROM client_submissions WHERE session_id=? AND request_id IS NOT ? AND ("
                     "delivery_state<>'none' OR EXISTS(SELECT 1 FROM json_each(native_inputs) "
                     "WHERE json_extract(value,'$.state') NOT IN ('not_sent','rejected')) OR "
                     "execution_state IN ('running','unknown') AND json_array_length(native_inputs)=0) LIMIT 1",
-                    (session_id, request_id))
+                    (session_id, excluded))
                 if uncertain:
                     raise ValueError(f"History replay installation is unknown for original input {uncertain[0]}; "
                                      "inspect that input and existing effects before continuing. Replay will not be sent again automatically.")
@@ -2143,13 +2172,22 @@ class SessionsMixin(DatabaseBase):
             rows = await cursor.fetchall()
             return [_decode_session(row) for row in rows]
 
-    async def load_session_for_restore(self, session_id: str, user_id: str | None = None) -> dict[str, Any] | None:
+    async def load_session_for_restore(
+        self, session_id: str, user_id: str | None = None, target: RestoreTarget | None = None,
+        settled: str | None = None,
+    ) -> dict[str, Any] | None:
         """Read the session and its application admission from one snapshot."""
+        guard = ""
+        params: tuple[Any, ...] = ()
+        if target is not None:
+            match, values = target.match(allow_release=True)
+            guard = f" AND {match} AND archived=0 AND fork_metadata=?"
+            params = (*values, settled)
         async with self.transaction(write=False) as tx:
             row = await tx.fetch_one(
                 f"SELECT {_SESSION_PROJECTION} FROM sessions s WHERE id=? AND (? IS NULL OR user_id=?) "
-                f"AND {published_session()}",
-                (session_id, user_id, user_id),
+                f"AND {published_session()}{guard}",
+                (session_id, user_id, user_id, *params),
             )
             if row is None:
                 return None
@@ -2968,10 +3006,13 @@ class SessionsMixin(DatabaseBase):
 
     async def archive_retired_builder(
         self, session_id: str, app_id: str, ended_inputs: tuple[str, ...], generation: str,
-        *, check: ApplicationEntryCheck | None = None,
+        *, check: ApplicationEntryCheck | None = None, archive_check: Callable[[], None] | None = None,
     ) -> dict[str, Any] | None:
         """Close only this failed Owner's unsettled inputs as its paused queue is retired."""
-        async with self.configuration_write(None) as tx:
+        guard = ConfigurationGuard(archive_check) if archive_check is not None else None
+        async with self.configuration_write(guard) as tx:
+            if archive_check is not None:
+                archive_check()
             archived = await tx.fetch_one(
                 "UPDATE sessions SET archived=1 WHERE id=? AND app_id=? AND archived=0 RETURNING user_id",
                 (session_id, app_id),
@@ -3086,46 +3127,59 @@ class SessionsMixin(DatabaseBase):
         return version
 
     async def begin_bound_archive_restore(
-        self, session_id: str, metadata: str, marker: str, *, binding: RewindBinding, was_archived: bool = True,
+        self, session_id: str, metadata: str | None, marker: str, *, target: RestoreTarget, was_archived: bool = True,
         require_current_directory: Callable[[], None],
-    ) -> bool:
+    ) -> RestoreTarget | None:
+        match, params = target.match()
         async with self.transaction(before_commit=require_current_directory) as tx:
             await require_application_writable(tx, session_id)
             require_current_directory()
             row = await tx.fetch_one(
-                "UPDATE sessions SET archived=0, fork_metadata=json_set(fork_metadata, '$.rewind_restore_pending', ?) "
-                f"WHERE id=? AND archived=? AND fork_status='ready' AND fork_metadata=? AND {REWIND_MATCH} RETURNING id",
-                (marker, session_id, int(was_archived), metadata, *binding.parameters()),
+                "UPDATE sessions SET archived=0, "
+                "fork_metadata=json_set(COALESCE(fork_metadata, '{}'), '$.rewind_restore_pending', ?) "
+                f"WHERE id=? AND archived=? AND fork_metadata IS ? AND {match} RETURNING id",
+                (marker, session_id, int(was_archived), metadata, *params),
             )
-            return row is not None
+            if row is None:
+                return None
+            # Only the application selected by delete_application can release this binding.
+            app = await tx.fetch_one(
+                "SELECT a.id FROM applications a JOIN sessions s ON a.user_id IS s.user_id "
+                "WHERE s.id=? AND (a.id=s.app_id OR a.session_id=s.id)", (session_id,),
+            )
+            return replace(target, cleanup_app=app[0] if app else None)
 
     async def settle_bound_archive_restore(
-        self, session_id: str, marker: str | bool, *, archived: bool,
+        self, session_id: str, marker: str | bool, *, archived: bool, target: RestoreTarget,
         require_current_directory: Callable[[], None] | None = None,
     ) -> str | None:
-        """Settle just the original restore while preserving intervening metadata changes."""
+        """Return metadata only if the original restore reached the requested archive state."""
+        match, params = target.match(allow_release=True)
         async with self.transaction(before_commit=require_current_directory) as tx:
             if not archived:
                 await require_application_writable(tx, session_id)
             if require_current_directory is not None:
                 require_current_directory()
+            # A deleted App can leave its parent Git root intact. Consume the
+            # original marker on release, but never publish that failed restore.
             row = await tx.fetch_one(
-                "UPDATE sessions SET archived=?, fork_metadata=json_remove(fork_metadata, '$.rewind_restore_pending') "
-                "WHERE id=? AND archived=0 AND CASE WHEN json_valid(fork_metadata) "
-                "THEN json_extract(fork_metadata, '$.rewind_restore_pending') END = ? RETURNING fork_metadata",
-                (int(archived), session_id, marker),
+                "UPDATE sessions SET archived=(? OR (? AND rewind_device IS NULL AND app_device IS NULL)), "
+                "fork_metadata=json_remove(fork_metadata, '$.rewind_restore_pending') "
+                f"WHERE id=? AND archived=0 AND {match} AND CASE WHEN json_valid(fork_metadata) "
+                "THEN json_extract(fork_metadata, '$.rewind_restore_pending') END = ? RETURNING fork_metadata, archived",
+                (int(archived), target.binding is not None, session_id, *params, marker),
             )
-            return row[0] if row else None
+            return row[0] if row and bool(row[1]) == archived else None
 
     async def rearchive_confirmed_bound_restore(
-        self, session_id: str, confirmed_metadata: str, binding: RewindBinding | None,
+        self, session_id: str, confirmed_metadata: str | None, target: RestoreTarget,
     ) -> bool:
         """Compensate a commit acknowledged before the live session was installed."""
+        match, params = target.match()
         async with self.transaction(write=True) as tx:
             cursor = await tx.execute(
-                "UPDATE sessions SET archived=1 WHERE id=? AND archived=0 AND fork_status='ready' "
-                f"AND fork_metadata=? AND {REWIND_MATCH}",
-                (session_id, confirmed_metadata, *(binding.parameters() if binding else (None,) * 4)),
+                f"UPDATE sessions SET archived=1 WHERE id=? AND archived=0 AND fork_metadata IS ? AND {match}",
+                (session_id, confirmed_metadata, *params),
             )
             return cursor.rowcount == 1
 

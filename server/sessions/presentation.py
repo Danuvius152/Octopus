@@ -35,6 +35,7 @@ def session_info(
     compact_reason = ("This runtime does not support native compaction." if not supports_compact else
                       "Archived conversations are read-only." if archived else
                       "This native environment does not advertise compaction." if unavailable_environment else
+                      None if get("_pending_input_history") else
                       "No resumable native history is available to compact." if not get("claude_session_id") or get("fork_needs_replay") else None)
     return SessionInfo.model_validate({
         "id": get("id"), "name": get("name"), "working_dir": get("working_dir"),

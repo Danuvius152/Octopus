@@ -24,7 +24,7 @@ from server.wiki import (
 from server.wiki.history import WikiHistory
 from server.wiki.jobs import WikiJobs
 from server.wiki.registry import WikiRegistry
-from server.wiki.store import WikiError, WikiStore, revision
+from server.wiki.store import WikiDatabaseBusy, WikiError, WikiStore, revision
 
 
 @contextlib.contextmanager
@@ -339,9 +339,10 @@ def test_jobs_recover_publication_and_creation_and_cancel_under_external_write_l
     item = {"doc": doc["id"], "path": "note.md", "status": "running"}
     monkeypatch.setattr(store, "read", lock_after_read)
     try:
-        assert jobs.recover_publication(job_id, item) is True
+        with pytest.raises(WikiDatabaseBusy):
+            jobs.recover_publication(job_id, item)
         assert armed
-        assert item["status"] == "attention" and item["index_complete"] is False
+        assert item["status"] == "running" and not item.get("index_complete")
         assert reg.health.cause is None
     finally:
         monkeypatch.setattr(store, "read", real_read)
@@ -432,9 +433,10 @@ def test_jobs_recover_publication_and_creation_and_cancel_under_external_write_l
     armed = False
     monkeypatch.setattr(store, "read", lock_after_read)
     try:
-        assert jobs.recover_creation(job_id, c_item) is True
+        with pytest.raises(WikiDatabaseBusy):
+            jobs.recover_creation(job_id, c_item)
         assert armed
-        assert c_item["status"] == "attention" and c_item["index_complete"] is False
+        assert c_item["status"] == "running" and not c_item.get("index_complete")
         assert reg.health.cause is None
     finally:
         monkeypatch.setattr(store, "read", real_read)

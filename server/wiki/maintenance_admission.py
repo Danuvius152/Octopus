@@ -28,8 +28,8 @@ def submit(user_id, key, material, scope, paths, target, sources, created_change
             task = caller.task(user_id, registration, write=True)
             tasks.require_submitter(task, registration)
         return WikiJobs(user_id, store=store, registration=registration, caller=caller).maintain(
-            key, material, scope, paths, target, sources, actor_for(task, caller.app_id), created_changes,
-            selection_task=task, mcp_scope=caller.scope, requester=job_events.requester_for(user_id, task, caller.app_id), **options)
+            key, material, scope, paths, target, sources, actor_for(task, caller.authenticated_app_id), created_changes,
+            selection_task=task, mcp_scope=caller.scope, requester=job_events.requester_for(user_id, task, caller.authenticated_app_id), **options)
 
 
 def submit_batch(user_id, selection_id, ordinals, *, caller):
@@ -41,8 +41,8 @@ def submit_batch(user_id, selection_id, ordinals, *, caller):
             task = caller.task(user_id, registration, write=True)
             tasks.require_submitter(task, registration)
         return admit_batch(WikiJobs(user_id, store=store, registration=registration, caller=caller), selection_id,
-                           ordinals, actor_for(task, caller.app_id), task, mcp_scope=caller.scope,
-                           requester=job_events.requester_for(user_id, task, caller.app_id))
+                           ordinals, actor_for(task, caller.authenticated_app_id), task, mcp_scope=caller.scope,
+                           requester=job_events.requester_for(user_id, task, caller.authenticated_app_id))
 
 
 def curate(user_id, key, scope, *, caller):
@@ -52,7 +52,7 @@ def curate(user_id, key, scope, *, caller):
         with registry.registered(user_id, store, registration, caller=caller):
             caller.task(user_id, registration, human_only=True)
         return WikiJobs(user_id, store=store, registration=registration, caller=caller).curate(
-            key, scope, requester=job_events.requester_for(user_id, app_id=caller.app_id))
+            key, scope, requester=job_events.requester_for(user_id, app_id=caller.authenticated_app_id))
 
 
 def prepare(jobs, review):
@@ -68,12 +68,16 @@ def prepare(jobs, review):
     settle(jobs.store, doc=current["id"])
 
 
+def _review_key(jobs, actor, review):
+    observation = {name: value for name, value in review.items() if name != "review_key"}
+    return "wiki-daily-v1:" + digest([jobs.user_id, jobs.registration, actor, PURPOSE, observation])
+
+
 def _authorize(jobs, db, key, request, review, task, mcp_scope: McpScope | None):
     if task is not None and task.user_id != jobs.user_id:
         raise WikiError("The maintenance request belongs to another account", 403)
     tasks.require_submission(task, request, jobs.store, db, mcp_scope, jobs.registration, checked=True)
-    observation = {name: value for name, value in review.items() if name != "review_key"}
-    expected = "wiki-daily-v1:" + digest([jobs.user_id, jobs.registration, request["actor"], PURPOSE, observation])
+    expected = _review_key(jobs, request["actor"], review)
     if key != review["review_key"] or key != expected:
         raise selections.error("review_mismatch", "Use the matching complete observation and review key", 409)
 
@@ -140,10 +144,29 @@ def _insert(jobs, db, key, request, items, task, *, aliases=()):
     return job_id
 
 
+def _require_replay(previous, selection_id, ordinal):
+    if previous is None:
+        raise selections.error("selection_scope_mismatch", "No prior App admission", 403)
+    if selection_id is not None and not any(
+        row["selection_id"] == selection_id and row["selection_ordinal"] == ordinal
+        for row in previous["selection_evidence"]
+    ):
+        raise selections.error("review_mismatch", "Selection was not part of this admission", 409)
+
+
 def commit(jobs, key, request, review, task, *, selection_id=None, selection_ordinal=None, mcp_scope: McpScope | None = None, requester=None):
     """Caller holds history/account/registration locks; this is the final TX."""
     with jobs.admission_write() as db:
         selections.require(db)
+        original_actor = jobs.app_replay_actor(request["actor"])
+        if original_actor and key == _review_key(jobs, original_actor, review):
+            # Use the same checked request comparison, including absent targets.
+            _, previous = _current(jobs, db, key, request | {"actor": original_actor}, review, task, mcp_scope)
+            if selection_id is not None:
+                selections.check_item(db, selection_id, selection_ordinal, review, jobs.registration,
+                                      jobs.user_id, original_actor)
+            _require_replay(previous, selection_id, selection_ordinal)
+            return previous, True
         if selection_id is not None:
             selections.check_item(db, selection_id, selection_ordinal, review, jobs.registration, jobs.user_id, request["actor"])
         current, previous = _current(jobs, db, key, request, review, task, mcp_scope)
@@ -157,7 +180,7 @@ def commit(jobs, key, request, review, task, *, selection_id=None, selection_ord
             selections.accept(db, job_id, selection_id, selection_ordinal, review)
         jobs.subscribe(db, job_id, requester)
         result = jobs.get(job_id, db=db)
-    return result
+    return result, False
 
 
 def _request(review, actor, target=None):
@@ -177,12 +200,13 @@ def admit(jobs, key, material, paths, target, sources, actor, created_changes, r
         prepare(jobs, review)
         with registry.registered(jobs.user_id, jobs.store, jobs.registration, caller=jobs.caller):
             try:
-                result = commit(jobs, key, request, review, task,
-                                selection_id=selection_id, selection_ordinal=selection_ordinal,
-                                mcp_scope=mcp_scope, requester=requester)
+                result, replay_only = commit(
+                    jobs, key, request, review, task, selection_id=selection_id,
+                    selection_ordinal=selection_ordinal, mcp_scope=mcp_scope, requester=requester,
+                )
             except sqlite3.DatabaseError as exc:
                 raise selections.unavailable() from exc
-    if result["status"] == "queued":
+    if not replay_only and result["status"] == "queued":
         worker.wake(jobs.user_id)
     return result
 
@@ -195,6 +219,13 @@ def admit_batch(jobs, selection_id, ordinals, actor, task, *, mcp_scope=None, re
         raise WikiError("Choose one to three distinct selection ordinals", 422)
     with jobs.store.borrow(), WikiHistory(jobs.store).locked():
         with jobs.store.connect() as db:
+            # Only an already accepted set may be read as the original App.
+            # Recheck each receipt against its actual job in the final transaction.
+            original_actor = jobs.app_replay_actor(actor)
+            replay_only = original_actor is not None and selections.accepted_all(
+                db, selection_id, ordinals, original_actor)
+            if replay_only:
+                actor = original_actor
             selections.header(db, selection_id, jobs.registration, jobs.user_id, actor)
             reviews = [selections.item(db, selection_id, ordinal)["review"] for ordinal in ordinals]
         for review in reviews:
@@ -206,6 +237,8 @@ def admit_batch(jobs, selection_id, ordinals, actor, task, *, mcp_scope=None, re
                     selections.check_item(db, selection_id, ordinal, review, registration, jobs.user_id, actor)
                     request = _request(review, actor)
                     current, previous = _current(jobs, db, review["review_key"], request, review, task, mcp_scope)
+                    if replay_only:
+                        _require_replay(previous, selection_id, ordinal)
                     states.append((ordinal, review, request, current, previous))
                 fresh = [row for row in states if row[4] is None]
                 job_id = None
@@ -222,15 +255,18 @@ def admit_batch(jobs, selection_id, ordinals, actor, task, *, mcp_scope=None, re
                 selected, results = [], {}
                 for ordinal, review, _, _, previous in states:
                     target = previous["id"] if previous else job_id
-                    selections.accept(db, target, selection_id, ordinal, review)
-                    if target not in results:
-                        jobs.subscribe(db, target, requester)
-                        results[target] = jobs.get(target, db=db)
+                    if replay_only:
+                        results[target] = previous
+                    else:
+                        selections.accept(db, target, selection_id, ordinal, review)
+                        if target not in results:
+                            jobs.subscribe(db, target, requester)
+                            results[target] = jobs.get(target, db=db)
                     item = next(item for item in results[target]["items"] if item.get("doc") == review["doc"])
                     selected.append({"ordinal": ordinal, "review_key": review["review_key"],
                                      "job_id": target, "reused": previous is not None, **{key: item[key] for key in (
                         "doc", "path", "status", "revision", "output_revision", "receipt_id") if key in item}})
                 result = {"aggregation_scope": "associated_jobs", "jobs": [jobs.summary(job) for job in results.values()], "selected_items": selected}
-    if any(job["status"] == "queued" for job in result["jobs"]):
+    if not replay_only and any(job["status"] == "queued" for job in result["jobs"]):
         worker.wake(jobs.user_id)
     return result

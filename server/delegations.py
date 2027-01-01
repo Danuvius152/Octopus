@@ -2078,6 +2078,8 @@ class DelegationManager:
         assert self.session_mgr is not None
         try:
             self.session_mgr.require_independent_session_admission(parent)
+            if parent._forking:
+                raise DelegationError("Parent session is reserved for a fork", status_code=409)
             if self._closing:
                 raise DelegationError("Delegation admission is closed", status_code=503)
             self._require_caller(scope, parent.id, work_id)

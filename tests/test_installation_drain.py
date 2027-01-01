@@ -37,6 +37,7 @@ from server.installation_admission import InstallationAdmission
 from server.service_health import ServiceHealth
 from server.sessions import SessionManager
 from server.usage.quotas import Quotas
+from server.users import token_digest
 from server.wiki import app_bridge, job_events, job_notifications
 from server.wiki import jobs as wiki_jobs
 from server.wiki.registry import WikiRegistry
@@ -48,7 +49,7 @@ from tests.accounts import create_account
 async def installation(tmp_path, monkeypatch):
     db = Database(str(tmp_path / "installation.sqlite3"))
     await db.initialize()
-    await create_account(db, extra_roots=[tmp_path])
+    admin, token = await create_account(db, extra_roots=[tmp_path])
     manager = SessionManager()
     await manager.initialize(db)
     monkeypatch.setattr(main, "session_manager", manager)
@@ -77,7 +78,6 @@ async def installation(tmp_path, monkeypatch):
     application.add_middleware(InstallationAdmission)
     application.add_api_route("/api/installation/quiesce", main.quiesce_installation, methods=["POST"])
     application.add_api_route("/ready", main.readiness)
-    application.dependency_overrides[deps.current_user] = lambda: {"is_admin": True}
     health = ServiceHealth()
     health.open_admission()
     application.state.service_health = health
@@ -86,7 +86,9 @@ async def installation(tmp_path, monkeypatch):
     session = await manager.create_session(agent["id"], "Original installation")
     try:
         async with AsyncClient(transport=ASGITransport(app=application), base_url="http://test") as client:
+            client.headers["Authorization"] = f"Bearer {token}"
             yield SimpleNamespace(client=client, app=application, manager=manager, session=session,
+                                  admin=deps.AccountAuthentication(admin, token_digest(token)),
                                   registry=registry, worker=worker, db=db)
     finally:
         try:
@@ -99,12 +101,9 @@ async def test_handoff_waits_for_browser_restore_after_http_waiter_leaves(instal
     from server.routers.sessions import router
 
     manager, client = installation.manager, installation.client
-    sid, user_id = installation.session.id, installation.session.user_id
+    sid = installation.session.id
     installation.app.include_router(router)
     installation.app.dependency_overrides[deps.get_session_manager] = lambda: manager
-    del installation.app.dependency_overrides[deps.current_user]
-    token = await deps.get_user_manager().issue_token(user_id)
-    client.headers["Authorization"] = f"Bearer {token}"
     await manager.archive_session(sid, replace=False)
     path = f"/api/sessions/{sid}"
     generation = (await client.get(path + "/restoration")).json()["service_generation"]
@@ -143,6 +142,17 @@ async def test_handoff_waits_for_browser_restore_after_http_waiter_leaves(instal
 async def test_handoff_waits_for_an_admitted_lifecycle_operation_outside_its_short_lock(installation):
     running = installation
     request_id = str(uuid4())
+    users = deps.get_user_manager()
+    member = await users.create_user(username="member", password="password1")
+    token = await users.issue_token(member["id"])
+    legacy = running.client.build_request("POST", "/api/installation/quiesce", json={"request_id": request_id})
+    legacy.url = legacy.url.copy_add_param("token", legacy.headers.pop("Authorization").removeprefix("Bearer "))
+    assert (await running.client.send(legacy)).status_code == 401
+    denied = await running.client.post("/api/installation/quiesce", json={"request_id": request_id},
+                                       headers={"Authorization": f"Bearer {token}"})
+    assert denied.status_code == 403
+    assert running.app.state.installation_owner.offline_request is None
+    assert (await running.client.get("/ready")).json() == {"status": "ready"}
     async with running.manager.agent_operation(running.session.agent_id):
         response = await running.client.post("/api/installation/quiesce", json={"request_id": request_id})
         assert response.status_code == 409
@@ -407,6 +417,9 @@ async def test_original_owner_exposes_configuration_writer_and_question_obligati
                 await running.manager.close_pending_question(running.session.id, question)
 
     request_id = str(uuid4())
+    if resource == "database":
+        # Observe the drain gate after authentication while the test owns the DB lock.
+        running.app.dependency_overrides[deps.admin_write_account] = lambda: running.admin
     async with hold():
         response = await running.client.post("/api/installation/quiesce", json={"request_id": request_id})
         assert response.status_code == 409
@@ -463,6 +476,40 @@ async def test_handoff_waits_for_an_already_scheduled_sync_before_it_borrows_a_s
         assert (await running.client.get("/ready")).json()["status"] == "ready"
     finally:
         release.set()
+
+
+async def test_wiki_attention_only_blocks_handoff_until_retirement(installation, tmp_path, monkeypatch):
+    from server.routers import wiki
+    from server.wiki import job_execution
+
+    running = installation
+    user = running.session.user_id
+    monkeypatch.setattr(wiki_jobs, "WikiWorker", type(running.worker))
+    monkeypatch.setattr(job_execution, "registry", running.registry)
+    running.app.include_router(wiki.router)
+    running.app.dependency_overrides[deps.scope_user_id] = lambda: user
+    running.app.dependency_overrides[wiki.verify_token] = lambda: "owner"
+    root = tmp_path / "vault"
+    root.mkdir()
+    running.registry.configure(user, root, "curator")
+    jobs = wiki_jobs.WikiJobs(user)
+    job = jobs.maintain("attention", "", "Create", [], None, [], "human",
+                        creation={"purpose": "requested_knowledge_page", "paths": ["Library/new.md"]})
+    current = jobs.update(job["id"], status="running")
+    ref = job_execution.prepare(jobs, current, current["items"], "worker", "request")
+    details = f"/api/wiki/jobs/{job['id']}/details"
+    request = {"request_id": str(uuid4())}
+    await jobs.cancel(job["id"], None)
+    await asyncio.gather(*running.worker.cancellations.values())
+    assert (await running.client.get(details)).json()["settlement_phase"] == "attention"
+    refused = await running.client.post("/api/installation/quiesce", json=request)
+    assert refused.status_code == 409
+    assert "wiki worker: curator, queued wake or cancellation cleanup" in refused.json()["blockers"]
+    job_execution.transition(jobs, job["id"], ref, "unknown", retired=True)
+    await jobs.verify(job["id"], None)
+    assert (await running.client.get(details)).json()["settlement_phase"] == "attention"
+    accepted = await running.client.post("/api/installation/quiesce", json=request)
+    assert accepted.status_code == 200, accepted.text
 
 
 async def test_quiesce_rejects_an_outbox_commit_after_the_disk_observation(installation, tmp_path, monkeypatch):
@@ -547,7 +594,8 @@ async def test_a_partial_seal_never_publishes_a_success_receipt(installation, mo
     monkeypatch.setattr(running.worker, "begin_shutdown", failed_gate)
     # Transport turns the real endpoint failure into its HTTP response.
     async with AsyncClient(transport=ASGITransport(app=running.app, raise_app_exceptions=False), base_url="http://test") as client:
-        response = await client.post("/api/installation/quiesce", json={"request_id": request_id})
+        response = await client.post("/api/installation/quiesce", json={"request_id": request_id},
+                                     headers=running.client.headers)
         assert response.status_code == 500
         ready = await client.get("/ready")
     assert ready.status_code == 503
@@ -933,3 +981,139 @@ async def test_start_compact_after_admission_closed_returns_closed_or_idempotent
     with pytest.raises(SubmissionConflict):
         await manager.start_compact(session.id, client_request_id="existing-msg")
     assert id(session) not in manager._session_owners
+
+
+@pytest.mark.parametrize("stage", ["oversized", "refresh", "save", "receipt", "commit"])
+async def test_connector_handoff_after_browser_leaves(installation, monkeypatch, stage):
+    import httpx
+
+    from server.connector_manager import ConnectorManager
+    from server.connectors.oauth import ConnectorLoginClosed
+    from server.oauth_providers import OAuthTokenSet
+    from server.routers import connectors
+
+    app, client, db = installation.app, installation.client, installation.db
+    manager = ConnectorManager(db)
+    app.state.connector_manager = manager
+    monkeypatch.setattr(connectors, "_manager", manager)
+    app.include_router(connectors.router)
+    owner = installation.session.user_id
+    app.dependency_overrides[deps.header_account_id] = lambda: owner
+    await manager.create_custom_connector(
+        kind="handoff", display_name="Test", client_id="id", client_secret="secret", pkce=False,
+        authorize_url="https://example.org/auth", token_url="https://example.org/token",
+        scopes=[], api_base="https://example.org/api",
+    )
+    original = await manager.complete_install(
+        kind="handoff", user_id=owner, token_set=OAuthTokenSet("old", "refresh", time.time() - 1),
+    )
+    iid = original["id"]
+    start = {"kind": "handoff", "installation_id": iid}
+    path = "/api/connectors/oauth/"
+    request = {"request_id": str(uuid4())}
+
+    async def link():
+        response = await client.post(path + "start", json=start)
+        assert response.status_code == 201, response.text
+        login = manager.logins.get(response.json()["login_id"])
+        return login, {"code": "abc", "state": f"{login.login_id}:{login.state}"}
+
+    idle, unused = await link()
+    assert not manager.drain_blockers()
+    login, params = await link()
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls, saves = [], []
+    persist = db.authorize_connector_installation
+
+    commit = db.conn.commit
+    cancel = None
+
+    async def hold_ack():
+        await commit()
+        if saves and not entered.is_set():
+            entered.set()
+            await release.wait()
+
+    if stage == "commit":
+        # Authentication would wait for the very commit this test releases after the response.
+        app.dependency_overrides[deps.admin_write_account] = lambda: installation.admin
+        monkeypatch.setattr(db.conn, "commit", hold_ack)
+
+    async def save(**kwargs):
+        saves.append(kwargs["expected_existing_id"])
+        if stage == "save":
+            entered.set()
+            await release.wait()
+        result = await persist(**kwargs)
+        if stage == "receipt":
+            entered.set()
+            await release.wait()
+        return result
+
+    async def respond(req):
+        calls.append(req.url)
+        if stage in {"oversized", "refresh"}:
+            entered.set()
+            await release.wait()
+        if stage == "oversized":
+            return httpx.Response(400, stream=httpx.ByteStream(b'{"error":"invalid_grant"}'.ljust(1024 * 1024 + 1)))
+        return httpx.Response(200, stream=httpx.ByteStream(
+            b'{"access_token":"new","refresh_token":"new-refresh","expires_in":3600}'))
+
+    monkeypatch.setattr(db, "authorize_connector_installation", save)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: AsyncClient(transport=httpx.MockTransport(respond), **kw))
+    waiter = asyncio.create_task(manager.get_access_token(iid, owner) if stage == "refresh"
+                                 else client.get(path + "callback", params=params))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        refused = await client.post("/api/installation/quiesce", json=request)
+        assert refused.status_code == 409
+        assert any(reason.startswith("connectors:") for reason in refused.json()["blockers"])
+        assert manager.logins.get(idle.login_id) is idle and idle.status.value == "pending"
+        if stage == "commit":
+            assert db.drain_blockers() and login.status.value == "processing"
+            cancel = asyncio.create_task(manager.logins.cancel(login.login_id))
+            monkeypatch.setattr("server.connector_manager._REFRESH_SHUTDOWN_SECONDS", .01)
+            monkeypatch.setattr(main, "app", app)
+            with pytest.raises(RuntimeError, match="cleanup unconfirmed: connectors"):
+                await main._shutdown_service(db, {"connectors"}, None, None, None, None)
+            assert not cancel.done() and manager.drain_blockers() and db.drain_blockers()
+        elif stage in {"save", "receipt"}:
+            monkeypatch.setattr("server.connector_manager._REFRESH_SHUTDOWN_SECONDS", .01)
+            with pytest.raises(RuntimeError, match="connection kept open"):
+                await db.close()
+            assert await db.get_connector_installation(iid)
+            assert manager.drain_blockers()
+    finally:
+        release.set()
+        await asyncio.gather(waiter, return_exceptions=True)
+        if cancel is not None:
+            assert await asyncio.wait_for(cancel, 2) is login
+    async with asyncio.timeout(3):
+        while manager.drain_blockers():
+            await asyncio.sleep(.005)
+    assert len(calls) == 1
+    if stage == "refresh":
+        assert (await manager.get_access_token(iid, owner))["access_token"] == "new"
+    elif stage == "oversized":
+        assert login.status.value == "error"
+    else:
+        assert login.status.value == "success" and login.installation_id == iid
+    assert saves == ([iid] if stage in {"save", "receipt", "commit"} else [])
+    assert [row["id"] for row in await manager.list_installations(user_id=owner)] == [iid]
+    if stage == "commit":
+        await db.close()
+        assert db._conn is None
+        return
+    assert (await client.post("/api/installation/quiesce", json=request)).status_code == 200
+    with pytest.raises(ConnectorLoginClosed):
+        manager.logins.resolve_callback(unused["state"])
+    with pytest.raises(ConnectorLoginClosed):
+        manager.logins.start(connector=idle.connector, client_id="id", redirect_uri=idle.redirect_uri)
+    assert (await client.post(path + "start", json=start)).status_code == 503
+    page = await client.get(path + "callback", params=unused)
+    assert page.status_code == 503 and "start a new connection" in page.text.lower()
+    assert len(calls) == 1

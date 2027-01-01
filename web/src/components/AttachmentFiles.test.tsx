@@ -110,6 +110,31 @@ it("cancels a download on sign-in change after headers but before the final chun
   expect(create).not.toHaveBeenCalled();
 });
 
+it.each(["switch", "revoke", "cancel"])("withholds a fully read attachment on %s before handoff", async action => {
+  const response = new Response("<data/>", { headers: { "content-type": "application/xml" } });
+  const reader = response.body!.getReader();
+  const release = reader.releaseLock.bind(reader);
+  vi.spyOn(response.body!, "getReader").mockReturnValue(reader);
+  vi.stubGlobal("fetch", async () => response);
+  const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  const view = render(attachment("data.xml", "application/xml"));
+  const finished = deferred<void>();
+  vi.spyOn(reader, "releaseLock").mockImplementation(() => {
+    release();
+    // Resume after the read has checked identity, before its caller takes delivery.
+    queueMicrotask(finished.resolve);
+  });
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: /data.xml/ }));
+    await finished.promise;
+    if (action === "cancel") view.unmount();
+    else useSessionStore.setState(state => ({
+      accountGeneration: state.accountGeneration + 1, token: action === "switch" ? "next" : "",
+    }));
+  });
+  expect(click).not.toHaveBeenCalled();
+});
+
 it("applies the attachment limit to equivalent encoded routes in Markdown", async () => {
   const fetch = vi.fn(async () => new Response("data", { headers: { "Content-Length": String(limit + 1) } }));
   vi.stubGlobal("fetch", fetch);
@@ -156,12 +181,28 @@ it("loads first-party Markdown images and opens the original without reusing a U
   }
 });
 
-it.each(["alias", "alias.svg"])("opens an authorized PDF alias %s at its requested page and retires the base URL", async alias => {
+function observePreviewResources() {
+  const subscribe = useSessionStore.subscribe;
+  const unsubscribed = vi.fn();
+  vi.spyOn(useSessionStore, "subscribe").mockImplementation(listener => {
+    const stop = subscribe(listener);
+    return () => { unsubscribed(); stop(); };
+  });
+  const timers = vi.getTimerCount();
+  return () => {
+    expect(unsubscribed).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(timers);
+  };
+}
+
+it.each([
+  ["alias", "new blank"], ["alias", "close"], ["alias.svg", "account"], ["alias", "exit"], ["alias", "navigate"],
+])("opens PDF alias %s at its requested page and retires it on %s", async (alias, reason) => {
   const fetch = vi.fn(async () => new Response("bytes", { headers: {
     "content-type": "application/pdf", "content-disposition": 'inline; filename="report.pdf"',
   } }));
   vi.stubGlobal("fetch", fetch);
-  const tab = { document: { title: "" }, location: { replace: vi.fn() }, closed: false, close: vi.fn() };
+  const tab = { document: { title: "" }, location: { replace: vi.fn(), href: "about:blank" }, closed: false, close: vi.fn() };
   vi.spyOn(window, "open").mockReturnValue(tab as unknown as Window);
   vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:pdf");
   const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
@@ -171,20 +212,71 @@ it.each(["alias", "alias.svg"])("opens an authorized PDF alias %s at its request
     content: `[Report](${endpoint}&token=old#page=3)` }} />);
   vi.useFakeTimers();
   try {
+    const expectReleased = observePreviewResources();
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Report" })));
     expect(fetch).toHaveBeenCalledWith(location.origin + endpoint, expect.anything());
     expect(tab.location.replace).toHaveBeenCalledWith("blob:pdf#page=3");
-    tab.closed = true;
+    if (reason === "new blank") {
+      tab.document = { title: "" };
+    } else {
+      tab.document = { title: "Viewer" };
+      Object.defineProperty(tab.location, "href", {
+        configurable: true, get() { throw new DOMException("Viewer", "SecurityError"); },
+      });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(revoke).not.toHaveBeenCalled();
+      Object.defineProperty(tab.location, "href", { value: "blob:pdf#page=5", writable: true });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(revoke).not.toHaveBeenCalled();
+      if (reason === "close") tab.closed = true;
+      if (reason === "navigate") tab.location.href = location.origin + "/other";
+      if (reason === "account") act(() => useSessionStore.setState(s => ({ accountGeneration: s.accountGeneration + 1 })));
+      if (reason === "exit") window.dispatchEvent(new Event("pagehide"));
+    }
     await vi.advanceTimersByTimeAsync(2000);
+    expect(tab.close).not.toHaveBeenCalled();
+    expect(revoke).toHaveBeenCalledOnce();
+    window.dispatchEvent(new Event("pagehide"));
     expect(revoke).toHaveBeenCalledExactlyOnceWith("blob:pdf");
+    expectReleased();
   } finally {
+    window.dispatchEvent(new Event("pagehide"));
     vi.useRealTimers();
   }
 });
 
+it.each(["closed", "navigated"])("drops a preview fallback when its blank tab %s before the first poll", async reason => {
+  const pending = deferred<Response>();
+  vi.stubGlobal("fetch", () => pending.promise);
+  const tab = { document: { title: "" }, closed: false, close: vi.fn() };
+  vi.spyOn(window, "open").mockReturnValue(tab as unknown as Window);
+  vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:file");
+  const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  render(<MessageBubble sessionId="archived" message={{ role: "assistant", type: "text",
+    content: "[Alias](/api/sessions/archived/files?path=alias.pdf&preview=true)" }} />);
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Alias" }));
+    if (reason === "closed") tab.closed = true;
+    else tab.document = { title: "New page" };
+    pending.resolve(new Response("<report/>", { headers: { "content-type": "application/xml" } }));
+  });
+  expect(click).not.toHaveBeenCalled();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("downloads the original from an SVG attachment beside its preview", async () => {
+  vi.stubGlobal("fetch", async () => new Response("<svg/>", { headers: { "content-type": "image/svg+xml" } }));
+  vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:file");
+  const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  render(attachment("photo.svg", "image/svg+xml"));
+  fireEvent.click(screen.getByRole("button", { name: "Download photo.svg" }));
+  await waitFor(() => expect(click).toHaveBeenCalledOnce());
+  expect(click.mock.contexts[0]).toMatchObject({ href: "blob:file", download: "photo.svg" });
+});
+
 it.each([true, false])("downloads a preview link served as an attachment (pop-ups allowed: %s)", async allowed => {
-  vi.stubGlobal("fetch", async () => new Response("text", { headers: {
-    "content-type": "text/plain", "content-disposition": 'attachment; filename="report.txt"',
+  vi.stubGlobal("fetch", async () => new Response("<report/>", { headers: {
+    "content-type": "application/xml", "content-disposition": 'attachment; filename="report.xml"',
   } }));
   const tab = { document: { title: "" }, location: { replace: vi.fn() }, closed: false, close: vi.fn() };
   vi.spyOn(window, "open").mockReturnValue(allowed ? tab as unknown as Window : null);
@@ -194,7 +286,7 @@ it.each([true, false])("downloads a preview link served as an attachment (pop-up
     content: "[Alias](/api/sessions/archived/files?path=alias.pdf&preview=true)" }} />);
   fireEvent.click(screen.getByRole("button", { name: "Alias" }));
   await waitFor(() => expect(click).toHaveBeenCalledOnce());
-  expect(click.mock.contexts[0]).toMatchObject({ download: "report.txt" });
+  expect(click.mock.contexts[0]).toMatchObject({ href: "blob:download", download: "report.xml" });
   expect(tab.close).toHaveBeenCalledTimes(allowed ? 1 : 0);
   expect(tab.location.replace).not.toHaveBeenCalled();
   expect(screen.queryByRole("alert")).toBeNull();
@@ -264,4 +356,46 @@ it("does not turn an SVG into a same-origin document when opening the original",
   await waitFor(() => expect(tab.document.querySelector("img")?.src).toMatch(/^data:image\/svg\+xml;/));
   expect(tab.opener).toBeNull();
   expect(create).not.toHaveBeenCalled();
+});
+
+it.each(["navigation", "cross-origin navigation", "account change"])("restores a reloaded image and releases it on %s", async reason => {
+  vi.stubGlobal("fetch", async () => new Response("image", { headers: { "content-type": "image/png" } }));
+  const tab = {
+    document: document.implementation.createHTMLDocument(), closed: false, close: vi.fn(),
+    location: { href: "about:blank", replace(href: string) { this.href = href; } },
+  };
+  vi.spyOn(window, "open").mockReturnValue(tab as unknown as Window);
+  vi.spyOn(URL, "createObjectURL").mockReturnValueOnce("blob:thumbnail").mockReturnValue("blob:original");
+  const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+  const view = render(attachment("photo.png", "image/png"));
+  await waitFor(() => expect(screen.getByAltText("photo.png")).toHaveAttribute("src", "blob:thumbnail"));
+  vi.useFakeTimers();
+  try {
+    const expectReleased = observePreviewResources();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "photo.png" })));
+    view.unmount();
+    expect(tab.document.images[0]?.src).toBe("blob:original");
+    tab.document = document.implementation.createHTMLDocument();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(tab.document.images[0]?.src).toBe("blob:original");
+    expect(revoke).toHaveBeenCalledExactlyOnceWith("blob:thumbnail");
+    if (reason === "navigation") tab.location.href = "about:blank";
+    else if (reason === "account change") useSessionStore.setState(s => ({ accountGeneration: s.accountGeneration + 1 }));
+    const next = document.implementation.createHTMLDocument();
+    tab.document = next;
+    if (reason === "cross-origin navigation") {
+      Object.defineProperty(tab, "document", { get() { throw new DOMException("Cross-origin", "SecurityError"); } });
+    }
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(next.images).toHaveLength(0);
+    expectReleased();
+    expect(revoke).toHaveBeenCalledTimes(2);
+    window.dispatchEvent(new Event("pagehide"));
+    expect(revoke).toHaveBeenCalledTimes(2);
+    expect(revoke).toHaveBeenLastCalledWith("blob:original");
+    expect(tab.close).not.toHaveBeenCalled();
+  } finally {
+    window.dispatchEvent(new Event("pagehide"));
+    vi.useRealTimers();
+  }
 });

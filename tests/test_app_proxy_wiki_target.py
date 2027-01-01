@@ -37,8 +37,7 @@ import json
 import os
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlparse, urlsplit
 
 data = Path(os.environ["APP_DATA_DIR"])
 state = Path((data / "test-state").read_text())
@@ -50,7 +49,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         raw = self.rfile.read(int(self.headers.get("content-length", "0")))
-        query = parse_qs(urlsplit(self.path).query)
+        parsed = urlparse(self.path)
+        query = parse_qs(parsed.query)
         vault = query.get("vault", [""])[0]
         journal = state / "external-change.json"
         with (state / "vault.lock").open("a+b") as lock:
@@ -68,7 +68,8 @@ class Handler(BaseHTTPRequestHandler):
         }
         (data / "dispatched").write_text(json.dumps(observed))
         vaults = json.loads((data / "registry.json").read_text())["vaults"]
-        if not any(v["id"] == vault for v in vaults):
+        endpoint = parsed.path.removeprefix("/api/").strip("/")
+        if endpoint != "save" or not any(v["id"] == vault for v in vaults):
             return self.respond(404, {"observed": observed})
         body = json.loads(raw)
         path = data / "vaults" / vault / "repo" / body["path"]
@@ -181,8 +182,9 @@ async def sapphire_proxy(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(("managed", "endpoint"), [
     pytest.param(False, "data", id="ordinary"),
-    pytest.param(False, "%0A", id="ordinary-encoded-line-end"),
+    pytest.param(False, "data%3F/", id="ordinary-encoded-punctuation"),
     pytest.param(True, "save", id="wiki"),
+    pytest.param(True, "save;v=1", id="wiki-path-parameters"),
 ])
 async def test_proxy_preserves_repeated_response_fields_and_applies_each_cookie(sapphire_proxy, managed, endpoint):
     ctx = sapphire_proxy
@@ -223,6 +225,9 @@ async def test_proxy_preserves_repeated_response_fields_and_applies_each_cookie(
             assert response.status_code == 200, response.text
             if managed:
                 revision = response.json()["revision"]
+                observed = response.json()["observed"]
+                assert observed["locked"] and observed["journal"]["reason"] == "save"
+                assert observed["path"].split("?")[0] == f"/api/{endpoint}"
                 assert len(response.content) > 1024
                 assert response.headers["content-length"] == str(len(response.content))
             else:
@@ -366,6 +371,41 @@ async def test_stale_save_after_move_retains_draft_without_recreating_identity(s
     assert not (ctx["state"] / "external-change.json").exists()
 
 
+async def test_encoded_letters_keep_sapphire_unknown_endpoint_unmanaged(sapphire_proxy):
+    ctx = sapphire_proxy
+    app_bridge.registry.close()
+    target = "/api/s%61ve;v=1?vault=obv"
+    response = await ctx["client"].post(
+        ctx["base"] + target, headers=ctx["headers"],
+        json={"path": "new.md", "revision": "", "content": "unexpected"},
+    )
+    assert response.status_code == 404
+    observed = response.json()["observed"]
+    assert observed["path"] == target
+    assert not observed["locked"] and observed["journal"] is None
+    assert not app_bridge.registry._stores
+    assert not (ctx["root"] / "new.md").exists()
+
+
+async def test_ambiguous_managed_write_paths_never_dispatch(sapphire_proxy):
+    ctx = sapphire_proxy
+    app_bridge.registry.close()
+    for endpoint in ("save", "upload", "rename", "delete", "restore", "git"):
+        for suffix in (f"/{endpoint}", f"{endpoint}/", f"%2F{endpoint}%2f/", f"{endpoint}/;v=1"):
+            response = await ctx["client"].post(
+                f"{ctx['base']}/api/{suffix}?vault=obv", headers=ctx["headers"],
+                json={"path": "new.md", "revision": "", "content": "unexpected"},
+            )
+            assert response.status_code == 400, (suffix, response.text)
+            assert not (ctx["data"] / "dispatched").exists()
+    assert not (ctx["root"] / "new.md").exists()
+    assert not app_bridge.registry._stores
+    assert not (ctx["state"] / "external-change.json").exists()
+    assert not app_bridge.drain_blockers() and not app_bridge.registry.drain_blockers()
+    assert not backend_supervisor.drain_blockers()
+    assert not backend_supervisor.get(ctx["id"])._uses
+
+
 @pytest.mark.parametrize("vaults", [
     ["obv", "invalid"], ["", "obv", "invalid"],
     ["obv", "", "invalid", ""], ["obv", "obv"], ["", "obv", ""],
@@ -476,6 +516,56 @@ async def test_unsafe_vault_never_reaches_the_backend(sapphire_proxy, vault):
     assert not (ctx["state"] / "external-change.json").exists()
 
 
+async def test_other_app_write_requires_known_binding_with_pending_journal(sapphire_proxy, tmp_path):
+    from tests.app_proxy import write_backend
+
+    ctx = sapphire_proxy
+    directory = tmp_path / "ordinary"
+    directory.mkdir()
+    write_backend(directory, """
+import http.server, os
+from pathlib import Path
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        Path("received").write_bytes(body)
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(self.path.encode())
+http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), Handler).serve_forever()
+""")
+    app_id = uuid.uuid4().hex
+    now = datetime.now(UTC).isoformat()
+    await ctx["db"].save_application(
+        app_id=app_id, name="Ordinary", app_dir=str(directory),
+        user_id=ctx["owner"], created_at=now, updated_at=now,
+    )
+    journal = ctx["state"] / "external-change.json"
+    journal.write_bytes(b"retained")
+    url = f"/apps/{app_id}/api/save/?vault=obv"
+    try:
+        response = await ctx["client"].post(url, headers=ctx["headers"], content=b"first")
+        assert response.status_code == 200
+        assert (directory / "received").read_bytes() == b"first"
+        ctx["root"].rename(tmp_path / "offline")
+        response = await ctx["client"].post(url, headers=ctx["headers"], content=b"still independent")
+        assert response.status_code == 200 and response.text == "/api/save/?vault=obv"
+        assert (directory / "received").read_bytes() == b"still independent"
+        managed = await ctx["client"].post(
+            ctx["base"] + "/api/save?vault=obv", headers=ctx["headers"],
+            json={"path": "new.md", "revision": "", "content": "unexpected"},
+        )
+        assert managed.status_code == 503
+        assert not (ctx["data"] / "dispatched").exists()
+        (ctx["state"] / "config.json").unlink()
+        response = await ctx["client"].post(url, headers=ctx["headers"], content=b"second")
+        assert response.status_code == 409
+        assert (directory / "received").read_bytes() == b"still independent"
+        assert journal.read_bytes() == b"retained"
+    finally:
+        await backend_supervisor.stop(app_id)
+
+
 @pytest.mark.parametrize("journal", ["external-change.json", "external-withdrawal.json", None])
 async def test_missing_registration_requires_no_pending_external_journal(sapphire_proxy, journal):
     ctx = sapphire_proxy
@@ -494,7 +584,8 @@ async def test_missing_registration_requires_no_pending_external_journal(sapphir
         assert response.status_code == 200 and target.read_bytes() == b"unregistered"
 
 
-async def test_independent_vault_can_share_a_registered_parent_name(sapphire_proxy, tmp_path, monkeypatch):
+@pytest.mark.parametrize("offline", [False, True])
+async def test_independent_vault_can_share_a_registered_parent_name(sapphire_proxy, tmp_path, monkeypatch, offline):
     ctx = sapphire_proxy
     independent = WikiRegistry()
     monkeypatch.setattr(app_bridge, "registry", independent)
@@ -503,6 +594,8 @@ async def test_independent_vault_can_share_a_registered_parent_name(sapphire_pro
     outside.mkdir(parents=True)
     try:
         independent.configure(ctx["owner"], outside, "curator", ctx["id"])
+        if offline:
+            outside = outside.rename(tmp_path / "offline")
         response = await ctx["client"].post(
             ctx["base"] + "/api/save?vault=obv", headers=ctx["headers"],
             json={"path": "new.md", "content": "independent", "revision": ""},
@@ -514,8 +607,10 @@ async def test_independent_vault_can_share_a_registered_parent_name(sapphire_pro
         independent.close()
 
 
-@pytest.mark.parametrize("query", ["vault=other&vault=obv", "vault=&vault=other&vault=obv"])
-async def test_other_vault_first_keeps_its_own_target(sapphire_proxy, query):
+@pytest.mark.parametrize(("endpoint", "query"), [
+    ("save", "vault=other&vault=obv"), ("save/", "vault=&vault=other&vault=obv"),
+])
+async def test_other_vault_first_keeps_its_own_target(sapphire_proxy, endpoint, query):
     ctx = sapphire_proxy
     other = ctx["data"] / "vaults" / "other" / "repo"
     other.mkdir(parents=True)
@@ -523,12 +618,13 @@ async def test_other_vault_first_keeps_its_own_target(sapphire_proxy, query):
         "vaults": [{"id": "obv"}, {"id": "other"}],
     }))
     response = await ctx["client"].post(
-        ctx["base"] + "/api/save?" + query, headers=ctx["headers"],
+        f"{ctx['base']}/api/{endpoint}?{query}", headers=ctx["headers"],
         json={"path": "note.md", "content": "other vault", "revision": ""},
     )
     assert response.status_code == 200, response.text
     observed = response.json()["observed"]
     assert observed["vault"] == "other"
+    assert observed["path"] == f"/api/{endpoint}?{query}"
     assert observed["locked"] is False
     assert observed["journal"] is None
     assert (other / "note.md").read_bytes() == b"other vault"
