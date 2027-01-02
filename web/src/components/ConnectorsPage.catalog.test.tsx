@@ -5,7 +5,7 @@ import { deferred } from "../test-support/deferred";
 import { useSessionStore } from "../stores/sessionStore";
 import { ConnectorsPage } from "./ConnectorsPage";
 
-const custom = { kind: "custom", display_name: "Custom connector", available: true, custom: true } as ConnectorCatalogEntry;
+const custom = { kind: "custom", display_name: "Custom connector", available: true, custom: true, definition_version: "v-custom" } as ConnectorCatalogEntry;
 beforeEach(() => useSessionStore.setState({ ...useSessionStore.getInitialState(),
   token: "catalog-account", accountGeneration: useSessionStore.getState().accountGeneration + 1,
   connectorCatalog: [custom],
@@ -35,17 +35,25 @@ function configure() {
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
 }
 
+async function confirmRemoveCustomByTitle() {
+  fireEvent.click(screen.getByTitle("Remove connector"));
+  const confirm = await screen.findByRole("button", { name: "Confirm remove" });
+  await waitFor(() => expect(confirm).toBeEnabled());
+  fireEvent.click(confirm);
+}
+
 it("an old catalog GET cannot restore a definition after DELETE and its confirmation", async () => {
   const old = deferred<Response>();
   let reads = 0;
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     const path = new URL(url).pathname;
+    if (path.endsWith("/impact")) return Response.json({ kind: "custom", definition_version: "v-custom", installation_count: 1 });
     if (init?.method === "DELETE") return new Response(null, { status: 204 });
     if (path === "/api/connectors/catalog") return ++reads === 1 ? old.promise : Response.json([]);
     return Response.json([]);
   }));
   mount();
-  fireEvent.click(screen.getByTitle("Remove connector"));
+  await confirmRemoveCustomByTitle();
   await waitFor(() => expect(reads).toBe(2));
   await waitFor(() => expect(screen.queryByText(custom.display_name)).toBeNull());
   await act(async () => old.resolve(Response.json([custom])));
@@ -70,6 +78,7 @@ it("a committed POST with a delayed body cannot resurrect a definition observed 
         },
       }), { status: 201, headers: { "Content-Type": "application/json" } });
     }
+    if (path.endsWith("/impact")) return Response.json({ kind: "custom", definition_version: "v-custom", installation_count: 0 });
     if (init?.method === "DELETE") { deletes++; rows = []; return new Response(null, { status: 204 }); }
     if (path === "/api/connectors/catalog") { reads++; return Response.json(rows); }
     return Response.json([]);
@@ -81,7 +90,8 @@ it("a committed POST with a delayed body cannot resurrect a definition observed 
   expect(screen.getByRole("button", { name: "Creating…" })).toBeDisabled();
   fireEvent.click(screen.getByRole("button", { name: "Back" }));
   fireEvent.click(screen.getByRole("button", { name: "Refresh catalog" }));
-  fireEvent.click(await screen.findByTitle("Remove connector"));
+  await screen.findByTitle("Remove connector");
+  await confirmRemoveCustomByTitle();
   await waitFor(() => expect(useSessionStore.getState().connectorCatalog).toEqual([]));
   await waitFor(() => expect(useSessionStore.getState().connectorCatalogRead.stale).toBe(false));
   const confirmed = reads;
@@ -103,8 +113,10 @@ it.each((["success", "error"] as const).flatMap((outcome) =>
     let reads = 0;
     let deletes = 0;
     vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      const path = new URL(url).pathname;
+      if (path.endsWith("/impact")) return Response.json({ kind: "custom", definition_version: "v-custom", installation_count: 0 });
       if (init?.method === "DELETE") { deletes++; return deletion.promise; }
-      if (new URL(url).pathname === "/api/connectors/catalog") {
+      if (path === "/api/connectors/catalog") {
         reads++;
         return reads === 1 ? Response.json([custom]) : reads === 2 ? old.promise : current.promise;
       }
@@ -112,7 +124,7 @@ it.each((["success", "error"] as const).flatMap((outcome) =>
     }));
     mount();
     await waitFor(() => expect(useSessionStore.getState().connectorCatalogRead.stale).toBe(false));
-    fireEvent.click(screen.getByTitle("Remove connector"));
+    await confirmRemoveCustomByTitle();
     await waitFor(() => expect(deletes).toBe(1));
     fireEvent.click(screen.getByRole("button", { name: "Refresh catalog" }));
     await waitFor(() => expect(reads).toBe(2));
@@ -159,7 +171,7 @@ it.each(["success", "failure"] as const)(
   });
 
 it.each([false, true])("applies two independent DELETE receipts in reverse=%s order", async (reverse) => {
-  const other = { ...custom, kind: "other", display_name: "Other connector" };
+  const other = { ...custom, kind: "other", display_name: "Other connector", definition_version: "v-other" };
   let rows = [custom, other];
   const replies = [deferred<Response>(), deferred<Response>()];
   const oldConfirmation = deferred<Response>();
@@ -167,6 +179,10 @@ it.each([false, true])("applies two independent DELETE receipts in reverse=%s or
   let reads = 0;
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     const path = new URL(url).pathname;
+    if (path.endsWith("/impact")) {
+      const kind = path.split("/").at(-2)!;
+      return Response.json({ kind, definition_version: kind === custom.kind ? "v-custom" : "v-other", installation_count: 0 });
+    }
     if (init?.method === "DELETE") {
       const kind = path.split("/").at(-1)!;
       deleted.push(kind);
@@ -180,6 +196,9 @@ it.each([false, true])("applies two independent DELETE receipts in reverse=%s or
   for (const entry of [custom, other]) {
     const card = screen.getByText(entry.display_name).closest(".connector-catalog-item") as HTMLElement;
     fireEvent.click(within(card).getByTitle("Remove connector"));
+    const confirm = await screen.findByRole("button", { name: "Confirm remove" });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    fireEvent.click(confirm);
   }
   const order = reverse ? [1, 0] : [0, 1];
   for (const index of order) {
@@ -202,6 +221,7 @@ it.each([false, true])("a late DELETE cannot remove a confirmed same-slug replac
   let creates = 0;
   let deletes = 0;
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    if (new URL(url).pathname.endsWith("/impact")) return Response.json({ kind: "custom", definition_version: "v-custom", installation_count: 0 });
     if (init?.method === "DELETE") { deletes++; rows = []; return deletion.promise; }
     if (init?.method === "POST") {
       creates++; rows = [replacement];
@@ -217,7 +237,7 @@ it.each([false, true])("a late DELETE cannot remove a confirmed same-slug replac
   }));
   mount();
   await waitFor(() => expect(useSessionStore.getState().connectorCatalogRead.stale).toBe(false));
-  fireEvent.click(screen.getByTitle("Remove connector"));
+  await confirmRemoveCustomByTitle();
   await waitFor(() => expect(deletes).toBe(1));
   createCustom();
   if (delayed) {
@@ -254,15 +274,16 @@ it("a replaced definition's late DELETE confirms without removing its new instal
   let installations: ConnectorInstallationInfo[] = [];
   let failing = false;
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    const path = new URL(url).pathname;
+    if (path.endsWith("/impact")) return Response.json({ kind: "custom", definition_version: "v-custom", installation_count: 0 });
     if (init?.method === "DELETE") { rows = []; return deletion.promise; }
     if (init?.method === "POST") { rows = [replacement]; installations = [installed]; return Response.json(replacement); }
-    const path = new URL(url).pathname;
     if (failing) return Response.json({ detail: "Confirmation unavailable" }, { status: 503 });
     return Response.json(path === "/api/connectors/catalog" ? rows : installations);
   }));
   const view = mount();
   await waitFor(() => expect(useSessionStore.getState().connectorCatalogRead.stale).toBe(false));
-  fireEvent.click(screen.getByTitle("Remove connector"));
+  await confirmRemoveCustomByTitle();
   createCustom();
   expect(await screen.findByRole("status")).toHaveTextContent("Connector saved.");
   view.unmount();
@@ -285,6 +306,7 @@ it("uses creation confirmation rather than request order when DELETE commits bef
   let deletes = 0;
   let failing = false;
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    if (new URL(url).pathname.endsWith("/impact")) return Response.json({ kind: "custom", definition_version: "v-custom", installation_count: 0 });
     if (init?.method === "POST") { creates++; return creation.promise; }
     if (init?.method === "DELETE") { deletes++; rows = []; return deletion.promise; }
     if (new URL(url).pathname === "/api/connectors/catalog") return failing ?
@@ -296,7 +318,7 @@ it("uses creation confirmation rather than request order when DELETE commits bef
   createCustom();
   await waitFor(() => expect(creates).toBe(1));
   fireEvent.click(screen.getByRole("button", { name: "Back" }));
-  fireEvent.click(screen.getByTitle("Remove connector"));
+  await confirmRemoveCustomByTitle();
   await waitFor(() => expect(deletes).toBe(1));
   rows = [replacement];
   await act(async () => creation.resolve(Response.json(replacement)));
@@ -315,6 +337,7 @@ it("a refused same-slug creation does not revoke an earlier DELETE's publication
   let deleted = false;
   let creates = 0;
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    if (new URL(url).pathname.endsWith("/impact")) return Response.json({ kind: "custom", definition_version: "v-custom", installation_count: 0 });
     if (init?.method === "DELETE") { deleted = true; return deletion.promise; }
     if (init?.method === "POST") { creates++; return Response.json({ detail: "Creation refused" }, { status: 409 }); }
     if (new URL(url).pathname === "/api/connectors/catalog") return deleted ?
@@ -323,7 +346,7 @@ it("a refused same-slug creation does not revoke an earlier DELETE's publication
   }));
   mount();
   await waitFor(() => expect(useSessionStore.getState().connectorCatalogRead.stale).toBe(false));
-  fireEvent.click(screen.getByTitle("Remove connector"));
+  await confirmRemoveCustomByTitle();
   createCustom();
   await screen.findByText("Creation refused");
   fireEvent.click(screen.getByRole("button", { name: "Back" }));
@@ -342,6 +365,7 @@ it.each(["create", "configure", "delete"] as const)(
     let failing = true;
     vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
       const path = new URL(url).pathname;
+      if (path.endsWith("/impact")) return Response.json({ kind: "custom", definition_version: "v-custom", installation_count: 0 });
       if (init?.method && init.method !== "GET") {
         writes++;
         rows = kind === "delete" ? [] : [kind === "configure" ? { ...builtin, available: true } : custom];
@@ -357,7 +381,7 @@ it.each(["create", "configure", "delete"] as const)(
     mount();
     await waitFor(() => expect(useSessionStore.getState().connectorCatalogRead.stale).toBe(false));
     if (kind === "create") createCustom();
-    else if (kind === "delete") fireEvent.click(screen.getByTitle("Remove connector"));
+    else if (kind === "delete") await confirmRemoveCustomByTitle();
     else configure();
     expect(await screen.findByRole("status")).toHaveTextContent(kind === "delete" ? "Connector removed." : "Connector saved.");
     expect(await screen.findByRole("alert")).toHaveTextContent("Catalog not synchronized: Confirmation unavailable");
@@ -411,6 +435,7 @@ it.each((["read", "create", "configure", "delete"] as const).flatMap((operation)
     let writes = 0;
     vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
       const path = new URL(url).pathname;
+      if (path.endsWith("/impact")) return Response.json({ kind: "custom", definition_version: "v-custom", installation_count: 0 });
       if (init?.method && init.method !== "GET") { writes++; return old.promise; }
       if (path === "/api/connectors/catalog") {
         if (newScope) { newReads++; return Response.json([newer]); }
@@ -425,7 +450,7 @@ it.each((["read", "create", "configure", "delete"] as const).flatMap((operation)
       await waitFor(() => expect(useSessionStore.getState().connectorCatalogRead.stale).toBe(false));
       if (operation === "create") createCustom();
       else if (operation === "configure") configure();
-      else fireEvent.click(screen.getByTitle("Remove connector"));
+      else await confirmRemoveCustomByTitle();
       await waitFor(() => expect(writes).toBe(1));
     }
     newScope = true;

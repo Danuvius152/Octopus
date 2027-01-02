@@ -104,7 +104,7 @@ export function SidebarApplications() {
           disabled={ordering}
           className={`${
             isPinned ? "btn-application-unpin" : "btn-application-pin"
-          } inline-flex size-5 shrink-0 items-center justify-center rounded-md text-gray-600 opacity-0 transition-opacity hover:bg-gray-200 hover:text-gray-900 group-hover/app:opacity-100 ${
+          } inline-flex size-5 shrink-0 items-center justify-center rounded-md text-gray-600 opacity-0 pointer-events-none transition-opacity hover:bg-gray-200 hover:text-gray-900 group-hover/app:opacity-100 group-hover/app:pointer-events-auto focus-visible:opacity-100 focus-visible:pointer-events-auto ${
             app.status === "ready" && !hasBuildAlert(app) ? "ml-auto" : ""
           }`}
           onClick={(e) => {

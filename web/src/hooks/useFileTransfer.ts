@@ -9,6 +9,7 @@ type Action = "image" | "pdf" | "preview" | "download";
 // The creating page owns delivered URLs independently of the dialog.
 function watchPreview(tab: Window, src: string, hasLeft: () => boolean) {
   const { accountGeneration } = useSessionStore.getState();
+  let released = false;
   const unsubscribe = useSessionStore.subscribe(state => {
     if (state.accountGeneration !== accountGeneration) release();
   });
@@ -18,6 +19,8 @@ function watchPreview(tab: Window, src: string, hasLeft: () => boolean) {
   window.addEventListener("pagehide", release);
 
   function release() {
+    if (released) return;
+    released = true;
     window.clearInterval(timer);
     window.removeEventListener("pagehide", release);
     unsubscribe();
@@ -58,14 +61,17 @@ function display(tab: Window, src: string, filename: string, pdf: boolean, fragm
       tab.location.replace(marker);
       watchPreview(tab, src, () => {
         let doc: Document;
+        let href: string;
         try {
           doc = tab.document;
+          href = tab.location.href;
         } catch (error) {
           // The image preview always has a same-origin document.
           return error instanceof DOMException && error.name === "SecurityError";
         }
+        if (href !== marker) return true;
         if (doc === current) return false;
-        if (tab.location.href !== marker) return true;
+        if (!doc.body) return false;
         render(doc);
         current = doc;
         return false;

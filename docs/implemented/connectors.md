@@ -319,8 +319,19 @@ failure remains separate from the login result.
 ## Browser installation observations
 
 The management page, sidebar and completed OAuth flows share the finite
-`connectorInstallations` business entry. Confirmed disconnects remove their
-current-account targets and retire overlapping reads before a follow-up GET.
+`connectorInstallations` business entry. Disconnecting an installation always
+requires explicit confirmation via an in-page dialog that queries
+`GET /api/connectors/{installation_id}/agents` (`private, no-store`) to list
+active and archived affected agents; confirmed disconnects remove their
+current-account targets and retire overlapping reads before a follow-up GET, and
+uncertain disconnect errors reconcile against the server list.
+Removing a custom connector definition requires confirmation inside the catalog
+modal with `GET /api/connectors/custom/{kind}/impact?version=...` (`private,
+no-store`) showing the cross-account installation count. Custom definitions carry
+an opaque `definition_version` checked as an ABA guard on `DELETE` (returning
+HTTP `409` on conflict). Catalog completeness checks batch OAuth client
+existence with zero secret decryptions, and corrupted stored secrets fail closed
+as `client_corrupted` without falling back to environment variables.
 Zustand remains the single displayed installation list, including the sidebar
 count and Agent settings' installation choices. Read failure retains known rows
 and reports a synchronization error; it does not reverse a confirmed operation.

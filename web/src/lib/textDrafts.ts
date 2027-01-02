@@ -222,6 +222,29 @@ export class TextDraft {
       draftReceipts: { ...editedReceipts(state.draftReceipts), [draftReceiptKey(receipt)]: receipt } }));
     this.save();
   }
+  recordOrdinarySubmission(receipt: DraftReceipt) {
+    if (!this.current()) return;
+    if (this.edits) this.edits.sessionId = null;
+    this.recoverable = true;
+    const stored: DraftReceipt = { ...receipt, kind: "message", ordinary: true, originalDraft: false };
+    this.store.setState(state => ({
+      text: "",
+      version: state.version + 1,
+      recovery: null,
+      draftReceipts: { ...editedReceipts(state.draftReceipts), [draftReceiptKey(stored)]: stored },
+    }));
+    this.save();
+  }
+  discardOrdinaryReceipt(receipt: DraftReceipt): boolean {
+    const state = this.store.getState();
+    const id = draftReceiptKey(receipt);
+    if (!this.current() || receipt.ordinary !== true || receipt.readOnly || state.draftReceipts[id] !== receipt) return false;
+    const draftReceipts = { ...state.draftReceipts };
+    delete draftReceipts[id];
+    this.store.setState({ draftReceipts });
+    this.save("Could not remove this local tracking record from tab storage. It may reappear after a refresh.");
+    return true;
+  }
   settleSubmission(receipt: DraftReceiptId, outcome: KnownOutcome): boolean {
     const state = this.store.getState();
     const id = draftReceiptKey(receipt);
@@ -397,7 +420,7 @@ export class TextDraft {
     this.store.setState({ damage: null, restorePending: false, recovery, storedRecovery: recovery, saveError });
     return true;
   }
-  private save() {
+  private save(failureMessage = saveFailure) {
     const owner = user();
     if (!owner || !this.current() || this.store.getState().restorePending) return;
     try {
@@ -410,7 +433,7 @@ export class TextDraft {
       this.edits = null;
       this.settledLookups.clear();
       this.store.setState({ saveError, readError: null });
-    } catch { this.store.setState({ saveError: saveFailure }); }
+    } catch { this.store.setState({ saveError: failureMessage }); }
   }
   /** Submitted text stays in memory, but is no longer an unsent refresh draft. */
   consume(version: number) {

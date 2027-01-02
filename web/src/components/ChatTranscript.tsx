@@ -18,6 +18,7 @@ import { IconChevronDown, IconChevronRight } from "@tabler/icons-react";
 import type { QuestionCommandTarget, SubmissionReply } from "../lib/submission";
 import { Button } from "./ui/button";
 import { MessageBubble } from "./MessageBubble";
+import { ChatErrorBoundary, safeRawText } from "./ChatErrorBoundary";
 import { MessageDetails, SavedMessageRecord } from "./MessageDetails";
 import { MessageTime } from "./MessageTime";
 import { shortToolAction, taskReceipt, taskRecordMode } from "./toolResultPresentation";
@@ -121,7 +122,7 @@ interface ReadingAnchor {
   cardSelection?: { range: Range; offset: number };
   line?: { path: number[]; index: number; offset: number; text: string };
   textOffset?: true;
-  selected?: { range: Range; restored?: Range; projected: Pick<ReturnType<typeof projectMarkdownOutput>, "text" | "spans">;
+  selected?: { range: Range; restored?: Range; abandoned?: true; projected: Pick<ReturnType<typeof projectMarkdownOutput>, "text" | "spans">;
     offset: number; backward: boolean; endBody?: { key: string; text: string; offset: number } };
 }
 
@@ -327,18 +328,34 @@ function capturePageAnchor(viewport: HTMLElement, selection: Selection | null): 
   return { ...anchor, line: visibleCharacter(viewport, first) };
 }
 
-function transferredSelection(viewport: HTMLElement, row: HTMLElement, selected: NonNullable<ReadingAnchor["selected"]>): Range | null {
+type TransferredSelectionResult =
+  | { status: "missing" }
+  | { status: "start-only"; startTop: number }
+  | { status: "end-invalid"; startTop: number }
+  | { status: "full"; range: Range; startTop: number };
+
+function startRectTop(body: Element, startNode: Node, startOffset: number): number {
+  const probe = document.createRange();
+  const textLen = startNode.textContent?.length ?? 0;
+  if (startNode instanceof Text && textLen > 0) {
+    const pos = Math.min(startOffset, textLen - 1);
+    probe.setStart(startNode, pos);
+    probe.setEnd(startNode, pos + 1);
+    const rectTop = Array.from(probe.getClientRects())[0]?.top;
+    if (typeof rectTop === "number") return rectTop;
+  }
+  return body.getBoundingClientRect().top;
+}
+
+function transferredSelection(viewport: HTMLElement, row: HTMLElement, selected: NonNullable<ReadingAnchor["selected"]>): TransferredSelectionResult {
   const body = row.querySelector(".msg-content");
   const text = body?.textContent;
   const { spans, text: rendered } = selected.projected;
-  if (!body || !text?.endsWith(rendered) || !spans.length) return null;
+  if (!body || !text?.endsWith(rendered) || !spans.length) return { status: "missing" };
   const prefix = text.length - rendered.length;
   const start = prefix + spans[0].start;
-  const endpoint = selected.endBody;
-  const last = endpoint ? mountedReadingRow(viewport, endpoint.key)?.querySelector(".msg-content") : body;
-  if (!last || endpoint && last.textContent !== endpoint.text) return null;
-  const end = endpoint ? endpoint.offset : prefix + spans[spans.length - 1].end;
-  const range = document.createRange();
+  let startNode: Node | null = null;
+  let startOffset = 0;
   const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
   let offset = 0;
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
@@ -346,20 +363,51 @@ function transferredSelection(viewport: HTMLElement, row: HTMLElement, selected:
     // At an interior seam prefer the next text node for a start, but
     // the end of a message is itself a valid cross-message endpoint.
     if (offset <= start && (start < next || start === next && next === text.length)) {
-      range.setStart(node, start - offset);
+      startNode = node;
+      startOffset = start - offset;
       break;
     }
     offset = next;
   }
-  if (!body.contains(range.startContainer)) return null;
-  const tail = document.createTreeWalker(last, NodeFilter.SHOW_TEXT);
+  if (!startNode || !body.contains(startNode)) return { status: "missing" };
+  const startTop = startRectTop(body, startNode, startOffset);
+  const endpoint = selected.endBody;
+  if (endpoint) {
+    const endRow = mountedReadingRow(viewport, endpoint.key);
+    if (!endRow) return { status: "start-only", startTop };
+    const last = endRow.querySelector(".msg-content");
+    if (!last || last.textContent !== endpoint.text) return { status: "end-invalid", startTop };
+    const range = document.createRange();
+    range.setStart(startNode, startOffset);
+    const end = endpoint.offset;
+    const tail = document.createTreeWalker(last, NodeFilter.SHOW_TEXT);
+    offset = 0;
+    for (let node = tail.nextNode(); node; node = tail.nextNode()) {
+      const next = offset + (node.textContent?.length ?? 0);
+      if ((offset < end || end === 0) && end <= next) {
+        range.setEnd(node, end - offset);
+        const rangeTop = Array.from(range.getClientRects())[0]?.top;
+        return { status: "full", range, startTop: typeof rangeTop === "number" ? rangeTop : startTop };
+      }
+      offset = next;
+    }
+    return { status: "end-invalid", startTop };
+  }
+  const range = document.createRange();
+  range.setStart(startNode, startOffset);
+  const end = prefix + spans[spans.length - 1].end;
+  const tail = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
   offset = 0;
   for (let node = tail.nextNode(); node; node = tail.nextNode()) {
     const next = offset + (node.textContent?.length ?? 0);
-    if ((offset < end || end === 0) && end <= next) { range.setEnd(node, end - offset); return range; }
+    if ((offset < end || end === 0) && end <= next) {
+      range.setEnd(node, end - offset);
+      const rangeTop = Array.from(range.getClientRects())[0]?.top;
+      return { status: "full", range, startTop: typeof rangeTop === "number" ? rangeTop : startTop };
+    }
     offset = next;
   }
-  return null;
+  return { status: "missing" };
 }
 
 function transcriptTextTop(row: HTMLElement): number {
@@ -481,6 +529,33 @@ function ChatHeader({ context }: { context?: ChatListContext }) {
   </div>;
 }
 
+function StreamingItemBlock({
+  item,
+  sessionId,
+  agentName,
+  agentAvatar,
+}: {
+  item: StreamingItem;
+  sessionId: string;
+  agentName?: string;
+  agentAvatar?: string;
+}) {
+  return (
+    <MessageBubble
+      message={{
+        role: "assistant",
+        type: item.kind ?? "text",
+        ...item,
+        ...(item.kind === "thinking" && { tool_input: { provider: "antigravity-cli" } }),
+      }}
+      sessionId={sessionId}
+      agentName={agentName}
+      agentAvatar={agentAvatar}
+      plain
+    />
+  );
+}
+
 // The live Footer owns its delta subscription. Virtuoso and the saved rows
 // keep their inputs while an existing preview gains text.
 function ChatFooter({ context }: { context?: ChatListContext }) {
@@ -491,6 +566,14 @@ function ChatFooter({ context }: { context?: ChatListContext }) {
   const layout = context?.onLayout;
   const running = context?.running;
   const footer = useRef<HTMLDivElement>(null);
+  const [turnState, setTurnState] = useState({ sid, running, epoch: 0 });
+  if (turnState.sid !== sid || turnState.running !== running) {
+    const nextEpoch = turnState.sid !== sid || (!turnState.running && running)
+      ? turnState.epoch + 1
+      : turnState.epoch;
+    setTurnState({ sid, running, epoch: nextEpoch });
+  }
+  const turnEpoch = turnState.epoch;
   useLayoutEffect(() => {
     if (footer.current) renderedFooters.set(footer.current, { sessionId: sid, running, text, items });
     layout?.();
@@ -499,13 +582,20 @@ function ChatFooter({ context }: { context?: ChatListContext }) {
   return <div ref={footer} data-chat-footer>{running && (text || rootItems.length ? (
     <div className="msg-streaming" data-testid="streaming-text">
       {text && <div data-live-output="" className="px-4 pb-3">
-        <MessageBubble message={{ role: "assistant", type: "text", content: text }}
-          sessionId={sid ?? ""} agentName={context?.agentName} agentAvatar={context?.agentAvatar ?? undefined} plain />
+        <ChatErrorBoundary resetKey={`${sid ?? ""}:stream-text:${turnEpoch}`} rawText={text} label="This streaming block could not be displayed.">
+          <MessageBubble message={{ role: "assistant", type: "text", content: text }}
+            sessionId={sid ?? ""} agentName={context?.agentName} agentAvatar={context?.agentAvatar ?? undefined} plain />
+        </ChatErrorBoundary>
       </div>}
       {rootItems.map(([key, item]) => <div key={key} data-live-output={key} className="px-4 pb-3">
-        <MessageBubble message={{ role: "assistant", type: item.kind ?? "text", ...item,
-          ...(item.kind === "thinking" && { tool_input: { provider: "antigravity-cli" } }) }}
-          sessionId={sid ?? ""} agentName={context?.agentName} agentAvatar={context?.agentAvatar ?? undefined} plain />
+        <ChatErrorBoundary resetKey={`${sid ?? ""}:stream-item:${turnEpoch}:${key}`} rawText={safeRawText(item)} label="This streaming block could not be displayed.">
+          <StreamingItemBlock
+            item={item}
+            sessionId={sid ?? ""}
+            agentName={context?.agentName}
+            agentAvatar={context?.agentAvatar ?? undefined}
+          />
+        </ChatErrorBoundary>
       </div>)}
     </div>
   ) : (
@@ -536,6 +626,31 @@ function chatMessageKey(message: TranscriptRow): string {
   let key = localMessageKeys.get(message);
   if (!key) { key = `local-message:${++localMessageSerial}`; localMessageKeys.set(message, key); }
   return key;
+}
+
+function SavedMessageSlot({
+  index,
+  msg,
+  sessionId,
+  pendingQuestions,
+  renderMessageBody,
+}: {
+  index: number;
+  msg: Message;
+  sessionId: string;
+  pendingQuestions: PendingQuestion[];
+  renderMessageBody: (index: number, msg: TranscriptRow) => React.ReactNode;
+}) {
+  if (msg.type === "question_request" && !pendingQuestions.some((question) => matchesPendingQuestion(msg, question))) {
+    return (
+      <MessageDetails sessionId={sessionId} message={msg}>
+        {(full) => full === msg
+          ? renderMessageBody(index, msg)
+          : <SavedMessageRecord message={full} label="Full saved question record" />}
+      </MessageDetails>
+    );
+  }
+  return <>{renderMessageBody(index, msg)}</>;
 }
 
 function ChatMessageRow({ message, member, onCommit, children }: {
@@ -604,11 +719,24 @@ function resolveReadingIndex(operation: ReadingAnchor, rows: TranscriptRow[], gr
   return index;
 }
 
+function rangesEqual(a: Range, b: Range): boolean {
+  return a.startContainer === b.startContainer && a.startOffset === b.startOffset &&
+    a.endContainer === b.endContainer && a.endOffset === b.endOffset;
+}
+
 function alignReadingAnchor(operation: Extract<ViewportPosition, { kind: "history" }>, element: HTMLElement,
   writePosition: (viewport: HTMLElement, view: ChatViewportView, write: () => void) => boolean) {
   const { viewport } = operation;
-  const movedSelection = operation.selected && transferredSelection(viewport, element, operation.selected);
-  const selectedTop = movedSelection && Array.from(movedSelection.getClientRects())[0]?.top;
+  const resolvedSelection = operation.selected && !operation.selected.abandoned
+    ? transferredSelection(viewport, element, operation.selected)
+    : undefined;
+  if (resolvedSelection?.status === "end-invalid" && operation.selected) {
+    operation.selected.abandoned = true;
+  }
+  const selectedTop = resolvedSelection && resolvedSelection.status !== "missing"
+    ? resolvedSelection.startTop
+    : undefined;
+  const movedSelection = resolvedSelection?.status === "full" ? resolvedSelection.range : undefined;
   const activity = operation.activitySeq && element.querySelector<HTMLElement>(`[data-activity-seq="${operation.activitySeq}"]`);
   const passage = operation.cardSelection;
   const current = passage && viewport.ownerDocument.getSelection();
@@ -616,7 +744,8 @@ function alignReadingAnchor(operation: Extract<ViewportPosition, { kind: "histor
     element.contains(passage.range.commonAncestorContainer) ? passage.range.getClientRects()[0]?.top : undefined;
   const lineTop = operation.line && characterTop(element, operation.line);
   if (operation.page && (operation.line && lineTop === undefined || operation.activitySeq && !activity ||
-      passage && passageTop === undefined || operation.selected && typeof selectedTop !== "number")) return "missing";
+      passage && passageTop === undefined ||
+      operation.selected && !operation.selected.abandoned && typeof selectedTop !== "number")) return "missing";
   const top = lineTop ?? passageTop ?? (typeof selectedTop === "number" ? selectedTop : operation.textOffset ? transcriptTextTop(element) :
     (activity || element).getBoundingClientRect().top);
   const offset = lineTop !== undefined ? operation.line!.offset : passageTop !== undefined ? passage!.offset :
@@ -627,18 +756,21 @@ function alignReadingAnchor(operation: Extract<ViewportPosition, { kind: "histor
   const scrollDelta = scrollDeltaForClientOffset(viewport, delta);
   if (!aligned && !writePosition(viewport, operation.view, () => { viewport.scrollTop = before + scrollDelta; })) return "superseded";
   const selection = movedSelection && viewport.ownerDocument.getSelection();
-  // Removing the preview collapses the original Range in place. A later
-  // selection or an explicit clear has already taken ownership away from it.
-  if (movedSelection && selection && selection.rangeCount && operation.selected &&
-      selection.getRangeAt(0) === (operation.selected.restored ?? operation.selected.range) &&
-      !element.contains(selection.getRangeAt(0).startContainer)) {
-    if (operation.selected.backward) {
-      selection.setBaseAndExtent(movedSelection.endContainer, movedSelection.endOffset, movedSelection.startContainer, movedSelection.startOffset);
-    } else {
-      selection.removeAllRanges();
-      selection.addRange(movedSelection);
+  // Removing the preview or virtualizing the end row collapses the original
+  // Range in place. A later selection or an explicit clear takes ownership away.
+  if (movedSelection && selection && selection.rangeCount && operation.selected && !operation.selected.abandoned) {
+    const activeRange = selection.getRangeAt(0);
+    const originalRange = operation.selected.restored ?? operation.selected.range;
+    const endNeedsRestore = Boolean(operation.selected.endBody && !rangesEqual(activeRange, movedSelection));
+    if (activeRange === originalRange && (!element.contains(activeRange.startContainer) || endNeedsRestore)) {
+      if (operation.selected.backward) {
+        selection.setBaseAndExtent(movedSelection.endContainer, movedSelection.endOffset, movedSelection.startContainer, movedSelection.startOffset);
+      } else {
+        selection.removeAllRanges();
+        selection.addRange(movedSelection);
+      }
+      operation.selected.restored = selection.getRangeAt(0);
     }
-    operation.selected.restored = selection.getRangeAt(0);
   }
   if (aligned) return "aligned";
   operation.alignedHeight = undefined;
@@ -748,6 +880,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
   const transcriptBaseline = useSessionStore((s) => hasTranscriptBaseline(s, activeSessionId));
   const empty = useSessionStore((s) => !!activeSession && hasEmptyTranscript(s, activeSession));
   const transcriptReadError = useSessionStore((s) => s.transcriptReadErrors[activeSessionId]);
+  const accountGeneration = useSessionStore((s) => s.accountGeneration);
   const transcriptDamaged = activeSession?.transcript_integrity === "duplicate_seq";
   const savedMessages = useSessionStore((s) => s.messages[activeSessionId]);
   const savedSubagents = useSessionStore((s) => s.subagents[activeSessionId]);
@@ -912,7 +1045,14 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
   const navigationContact = useRef<NavigationContact | null>(null);
   const lastPagingMotion = useRef(-Infinity);
   const heldPagingKeys = useRef(new Set<string>());
-  const pageFontObserver = useRef<{ observer: ResizeObserver; range?: Range } | null>(null);
+  const pageFontObserver = useRef<{ dispose: () => void; top: () => number; range?: Range } | null>(null);
+  const restoredFontCheck = useRef<{ dispose: () => void; top: () => number; range: Range } | null>(null);
+  const disposeFontChecks = useCallback(() => {
+    pageFontObserver.current?.dispose();
+    pageFontObserver.current = null;
+    restoredFontCheck.current?.dispose();
+    restoredFontCheck.current = null;
+  }, []);
   const pendingWheel = useRef<PendingWheel | null>(null);
   const viewportInputHeld = useCallback(() => !!(navigationContact.current || pendingWheel.current), []);
   const selectedViewport = useRef<HTMLElement | null>(null);
@@ -949,15 +1089,14 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     if (operation && operation.frame !== null) cancelAnimationFrame(operation.frame);
     if (operation) operation.frame = null;
     if (position.current === operation) {
-      pageFontObserver.current?.observer.disconnect();
-      pageFontObserver.current = null;
+      disposeFontChecks();
       if (operation?.kind === "history") {
         if (operation.textOffset) setTransferOverscan(0);
         if (operation.retainPageRows) setPageOverscan(null);
       }
       position.current = null;
     }
-  }, []);
+  }, [disposeFontChecks]);
   const currentViewportView = useCallback((view: ChatViewportView) => {
     const state = useSessionStore.getState();
     const preparation = staging.current;
@@ -1814,53 +1953,101 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
         }
         const fonts = element.ownerDocument.fonts;
         const selected = operation.selected;
-        if (operation.page && (operation.line || selected) && fonts?.status === "loading") {
+        if (selected?.endBody && !selected.abandoned) {
+          // Final boundary check: if the end row is still unmounted after the
+          // normal measurement cycle stabilized, keep start position and clear
+          // before finishing or handing off to a pending font recheck.
+          const finalCheck = transferredSelection(viewport, element, selected);
+          if (finalCheck.status !== "full") selected.abandoned = true;
+        }
+        if (operation.page && (operation.line || (selected && !selected.abandoned)) && fonts?.status === "loading") {
           // Unrelated fonts may load indefinitely. Release the positioning
           // slot now and only revisit this same, undisturbed passage.
           finish();
-          let top = viewport.scrollTop;
+          disposeFontChecks();
           const range = selected?.restored ?? selected?.range;
+          let box: {
+            viewport: HTMLElement;
+            element: HTMLElement;
+            operation: Extract<ViewportPosition, { kind: "history" }>;
+            top: number;
+            range?: Range;
+            observer: ResizeObserver;
+          } | null = null;
+          const dispose = () => {
+            if (!box) return;
+            box.observer.disconnect();
+            box = null;
+            if (pageFontObserver.current === entry) pageFontObserver.current = null;
+          };
           const remeasure = () => {
-            if (pageFontObserver.current?.observer !== observer) return;
-            if (position.current || viewport !== scroller.current || !currentViewportView(operation.view) ||
-                document.hidden || !viewport.clientHeight || viewportInputHeld() || top !== viewport.scrollTop ||
-                !viewport.contains(element) || transcriptSelection(viewport)?.getRangeAt(0) !== range) {
-              observer.disconnect();
-              pageFontObserver.current = null;
+            const current = box;
+            if (!current || pageFontObserver.current !== entry) return;
+            if (position.current || current.viewport !== scroller.current || !currentViewportView(current.operation.view) ||
+                document.hidden || !current.viewport.clientHeight || viewportInputHeld() || current.top !== current.viewport.scrollTop ||
+                !current.viewport.contains(current.element) ||
+                (current.range && transcriptSelection(current.viewport)?.getRangeAt(0) !== current.range)) {
+              dispose();
               return;
             }
-            if (alignReadingAnchor(operation, element, writePosition) === "moved") {
-              top = viewport.scrollTop;
-              readingHandoff.current = { view: operation.view, anchor: captureReadingAnchor(viewport) };
+            if (alignReadingAnchor(current.operation, current.element, writePosition) === "moved") {
+              current.top = current.viewport.scrollTop;
+              readingHandoff.current = { view: current.operation.view, anchor: captureReadingAnchor(current.viewport) };
               measurePausedOutput();
             }
           };
           const observer = new ResizeObserver(remeasure);
-          pageFontObserver.current = { observer, range };
+          const entry = { dispose, top: () => box?.top ?? NaN, range };
+          box = { viewport, element, operation, top: viewport.scrollTop, range, observer };
+          pageFontObserver.current = entry;
           observer.observe(element);
           void fonts.ready.then(() => {
             remeasure();
-            observer.disconnect();
-            if (pageFontObserver.current?.observer === observer) pageFontObserver.current = null;
+            dispose();
           });
           return;
         }
         const restored = selected?.restored;
-        if (selected && restored && fonts?.status === "loading") {
-          const { view } = operation;
-          const settledTop = viewport.scrollTop;
+        if (selected && restored && !selected.abandoned && fonts?.status === "loading") {
+          disposeFontChecks();
+          let box: {
+            viewport: HTMLElement;
+            element: HTMLElement;
+            view: ChatViewportView;
+            restored: Range;
+            offset: number;
+            settledTop: number;
+          } | null = {
+            viewport,
+            element,
+            view: operation.view,
+            restored,
+            offset: selected.offset,
+            settledTop: viewport.scrollTop,
+          };
+          const dispose = () => {
+            box = null;
+            if (restoredFontCheck.current === entry) restoredFontCheck.current = null;
+          };
+          const entry = { dispose, top: () => box?.settledTop ?? NaN, range: restored };
+          restoredFontCheck.current = entry;
           // A font swap can move a glyph without changing the row height.
           // Let normal positioning settle and recheck the still-owned range once.
           void fonts.ready.then(() => {
-            if (position.current || scroller.current !== viewport || !viewport.clientHeight || !currentViewportView(view) || document.hidden ||
-              viewportInputHeld() || viewport.scrollTop !== settledTop || transcriptSelection(viewport)?.getRangeAt(0) !== restored) return;
-            if (!element.contains(restored.startContainer) || !element.contains(restored.endContainer)) return;
-            const top = Array.from(restored.getClientRects())[0]?.top;
+            const current = box;
+            dispose();
+            if (!current) return;
+            if (position.current || scroller.current !== current.viewport || !current.viewport.clientHeight ||
+              !currentViewportView(current.view) || document.hidden || viewportInputHeld() ||
+              current.viewport.scrollTop !== current.settledTop ||
+              transcriptSelection(current.viewport)?.getRangeAt(0) !== current.restored) return;
+            if (!current.element.contains(current.restored.startContainer) || !current.element.contains(current.restored.endContainer)) return;
+            const top = Array.from(current.restored.getClientRects())[0]?.top;
             if (top === undefined) return;
-            const delta = top - viewport.getBoundingClientRect().top - selected.offset;
-            const scrollDelta = scrollDeltaForClientOffset(viewport, delta);
-            if (Math.abs(delta) <= 1 || !writePosition(viewport, view, () => { viewport.scrollTop += scrollDelta; })) return;
-            if (!following.current) readingHandoff.current = { view, anchor: captureReadingAnchor(viewport) };
+            const delta = top - current.viewport.getBoundingClientRect().top - current.offset;
+            const scrollDelta = scrollDeltaForClientOffset(current.viewport, delta);
+            if (Math.abs(delta) <= 1 || !writePosition(current.viewport, current.view, () => { current.viewport.scrollTop += scrollDelta; })) return;
+            if (!following.current) readingHandoff.current = { view: current.view, anchor: captureReadingAnchor(current.viewport) };
             measurePausedOutput();
           });
         }
@@ -1887,7 +2074,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
       }
     });
     operation.frame = frame;
-  }, [currentPosition, currentViewportView, followMeasuredOutput, observeReleasedContactScroll, preparationBudget, publishPresentation,
+  }, [currentPosition, currentViewportView, disposeFontChecks, followMeasuredOutput, observeReleasedContactScroll, preparationBudget, publishPresentation,
     measurePausedOutput, retirePosition, restorePhysicalReading, selectionPaused, viewportInputHeld, writePosition]);
   const restoreReading = useCallback((view: ChatViewportView, viewport: HTMLElement) => {
     if (!currentViewportView(view) || !viewport.clientHeight || document.hidden || viewportInputHeld()) return;
@@ -1999,8 +2186,21 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
       if (!viewport || !view || !currentViewportView(view)) return;
       const pending = pageFontObserver.current;
       if (pending && transcriptSelection(viewport)?.getRangeAt(0) !== pending.range) {
-        pending.observer.disconnect();
+        pending.dispose();
         pageFontObserver.current = null;
+      }
+      const pendingRestored = restoredFontCheck.current;
+      if (pendingRestored && transcriptSelection(viewport)?.getRangeAt(0) !== pendingRestored.range) {
+        pendingRestored.dispose();
+        restoredFontCheck.current = null;
+      }
+      const activePos = position.current;
+      if (activePos?.kind === "history" && activePos.selected && !activePos.selected.abandoned) {
+        const sel = viewport.ownerDocument.getSelection();
+        const expectedRange = activePos.selected.restored ?? activePos.selected.range;
+        if (!sel || sel.rangeCount === 0 || sel.getRangeAt(0) !== expectedRange) {
+          activePos.selected.abandoned = true;
+        }
       }
       if (selectionPaused(viewport)) {
         cancelFollow();
@@ -2211,10 +2411,25 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     position.current = { kind: "initial", view, viewport, frame: null };
     positionMeasuredOutput();
   }, [retirePosition, positionMeasuredOutput, currentViewportView, publishPresentation, followMeasuredOutput]);
+  const [retryingRead, setRetryingRead] = useState(false);
+  const historyRetryRef = useRef<ReturnType<typeof observeSession> | null>(null);
+  useEffect(() => () => {
+    historyRetryRef.current?.cancel();
+    historyRetryRef.current = null;
+    setRetryingRead(false);
+  }, [activeSessionId, accountGeneration]);
   const retryHistoryRead = useCallback(() => {
     const view = currentView.current;
-    if (!view?.sessionId || !currentViewportView(view)) return;
-    void observeSession(view.sessionId, "detail").done.catch(() => {});
+    if (!view?.sessionId || !currentViewportView(view) || historyRetryRef.current) return;
+    const read = observeSession(view.sessionId, "complete", { fresh: true });
+    historyRetryRef.current = read;
+    setRetryingRead(true);
+    void read.done.catch(() => {}).finally(() => {
+      if (historyRetryRef.current === read) {
+        historyRetryRef.current = null;
+        setRetryingRead(false);
+      }
+    });
   }, [currentViewportView]);
   const saveReadingHandoff = useCallback((view: ChatViewportView, viewport: HTMLElement) => {
     const scrollbar = navigationContact.current?.source === "scrollbar";
@@ -2251,6 +2466,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     if (previous) resetPausedOutput(!following.current);
     cancelFollow();
     retirePosition();
+    disposeFontChecks();
     retireWheel();
     scrollNavigation.current = null;
     viewportObserver.current?.disconnect();
@@ -2283,7 +2499,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
         }
       });
     }
-  }, [cancelFollow, resetPausedOutput, retirePosition, retireSelection, retireWheel, startInitialPosition, measuredOutput, currentViewportView, rebaseContactAfterLayout,
+  }, [cancelFollow, resetPausedOutput, retirePosition, disposeFontChecks, retireSelection, retireWheel, startInitialPosition, measuredOutput, currentViewportView, rebaseContactAfterLayout,
     saveReadingHandoff, restoreReading]);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const olderRead = useRef<ReturnType<typeof observeOlderMessages> | null>(null);
@@ -2455,6 +2671,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     return () => {
       keys.clear();
       cancelFollow(viewportView);
+      disposeFontChecks();
       if (!position.current || position.current.view === viewportView) retirePosition();
       if (currentView.current === viewportView) {
         cancelContinuation(continuation);
@@ -2466,7 +2683,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
         olderRead.current?.cancel(); olderRead.current = null;
       }
     };
-  }, [viewportView, cancelFollow, retirePosition, retireWheel, startInitialPosition, restoreReading, measuredOutput]);
+  }, [viewportView, cancelFollow, disposeFontChecks, retirePosition, retireWheel, startInitialPosition, restoreReading, measuredOutput]);
   const requestPage = useCallback(function requestPage(kind: "manual" | "first" | "second") {
     const sid = activeSessionId;
     const view = currentView.current;
@@ -2874,11 +3091,23 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
           Math.abs(index - retainedIndex) > pageOverscan.radius) {
         return <div aria-hidden="true" style={{ height: `calc(${DEFAULT_CHAT_ROW_HEIGHT}px - 0.75rem)` }} />;
       }
-      const body = msg.type === "question_request" && !pendingQuestions.some((question) => matchesPendingQuestion(msg, question))
-        ? <MessageDetails sessionId={activeSessionId!} message={msg}>{(full) => full === msg
-          ? renderMessageBody(index, msg)
-          : <SavedMessageRecord message={full} label="Full saved question record" />}</MessageDetails>
-        : renderMessageBody(index, msg);
+      const rowKey = chatMessageKey(msg);
+      const body = msg.type === "question_snoozed"
+        ? null
+        : (
+          <ChatErrorBoundary
+            resetKey={`${activeSessionId ?? ""}:${rowKey}`}
+            rawText={safeRawText(msg)}
+          >
+            <SavedMessageSlot
+              index={index}
+              msg={msg}
+              sessionId={activeSessionId!}
+              pendingQuestions={pendingQuestions}
+              renderMessageBody={renderMessageBody}
+            />
+          </ChatErrorBoundary>
+        );
       if (body === null) return body;
       return <ChatMessageRow message={msg} member={msg.seq !== undefined && grouped.positions.has(msg.seq)}
         onCommit={commitRow}>{body}</ChatMessageRow>;
@@ -3109,6 +3338,14 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
           lastPagingMotion.current = performance.now();
           const sample = sampleScroll(viewport);
           const { top } = sample;
+          if (pageFontObserver.current && pageFontObserver.current.top() !== top) {
+            pageFontObserver.current.dispose();
+            pageFontObserver.current = null;
+          }
+          if (restoredFontCheck.current && restoredFontCheck.current.top() !== top) {
+            restoredFontCheck.current.dispose();
+            restoredFontCheck.current = null;
+          }
           const bottom = sample.maximum - top <= 4;
           observeReleasedContactScroll(viewport, view, sample);
           const correction = position.current;
@@ -3170,7 +3407,9 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
         {presentation.error && <p>{presentation.error}</p>}
         <Button size="sm" variant="outline" className={transcriptBaseline && presentation.phase !== "incomplete" ? "sr-only focus:not-sr-only" : undefined}
           onClick={() => pauseFollowing()}>Browse loaded content</Button>
-        {presentation.phase === "incomplete" && <Button size="sm" variant="outline" onClick={retryHistoryRead}>Retry loading</Button>}
+        {presentation.phase === "incomplete" && <Button size="sm" variant="outline" disabled={retryingRead} onClick={retryHistoryRead}>
+          {retryingRead ? "Retrying…" : "Retry loading"}
+        </Button>}
       </div>}
       </div>
 

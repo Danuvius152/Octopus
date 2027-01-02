@@ -51,7 +51,9 @@ it("keeps a real recording conflict visible without offering a saving retry", ()
     message: "This request conflicts with an already recorded outcome." });
   render(<DispatchQueue sessionId="session" />);
   expect(useSessionStore.getState().messages.session.at(-1)?.content).toBe("This request conflicts with an already recorded outcome.");
-  expect(screen.queryByRole("button")).toBeNull();
+  // Only the queue-state read retry is offered when dispatch_state is missing; no save/resume retry exists.
+  expect(screen.queryByRole("button", { name: /save|resume|cancel/i })).toBeNull();
+  expect(screen.getByRole("button", { name: "Retry queue state" })).toBeVisible();
 });
 
 it("keeps the paused queue after an unsuccessful Resume", async () => {
@@ -141,14 +143,50 @@ it.each(["network", "malformed"])("ignores an old %s failure after another sessi
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
-it("reports a malformed successful Resume response and retains the paused queue", async () => {
+it("reports a malformed successful Resume response, disables Resume while unavailable, and retries with a single complete observation", async () => {
   useSessionStore.getState().applyDispatchState("session", { ...dispatch, paused: true });
-  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ resumed: true })));
+  useSessionStore.setState({ messageWindows: { session: Symbol("baseline") }, lastAppliedSeq: { session: 1 } });
+  const requests: string[] = [];
+  let finishRetry!: (value: Response) => void;
+  vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+    requests.push(`${init?.method ?? "GET"} ${url}`);
+    if (init?.method === "POST") return Promise.resolve(Response.json({ resumed: true }));
+    if (url.includes("?view=browser")) return new Promise<Response>((resolve) => { finishRetry = resolve; });
+    return Promise.resolve(Response.json([]));
+  }));
   render(<DispatchQueue sessionId="session" />);
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "Resume processing" })));
   expect(screen.getByRole("alert")).toHaveTextContent("Queue state unavailable");
-  expect(screen.getByRole("button", { name: "Resume processing" })).not.toBeDisabled();
+  const resumeBtn = screen.getByRole("button", { name: "Resume processing" });
+  expect(resumeBtn).toBeDisabled();
+  fireEvent.click(resumeBtn);
+  expect(requests.filter((r) => r.startsWith("POST "))).toHaveLength(1);
   expect(useSessionStore.getState().dispatchStates.session.paused).toBe(true);
+
+  const retryBtn = screen.getByRole("button", { name: "Retry queue state" });
+  fireEvent.click(retryBtn);
+  fireEvent.click(retryBtn);
+  expect(requests.filter((r) => r.includes("?view=browser"))).toHaveLength(1);
+  await act(async () => {
+    finishRetry(Response.json({
+      id: "session", messages: [], oldest_loaded_seq: 0, next_message_seq: 1, has_more_messages: false,
+      active_attempt: null, dispatch_state: { ...dispatch, revision: 4, paused: true },
+    }));
+  });
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByRole("button", { name: "Resume processing" })).not.toBeDisabled();
+});
+
+it("hides duplicate Retry button during cold load when ChatTranscript shows the read error", () => {
+  useSessionStore.setState({
+    dispatchUnavailable: { session: true },
+    transcriptReadErrors: { session: "Session queue state could not be confirmed." },
+    messageWindows: {},
+    oldestSeq: {},
+  });
+  render(<DispatchQueue sessionId="session" />);
+  expect(screen.getByRole("alert")).toHaveTextContent("Queue state unavailable");
+  expect(screen.queryByRole("button", { name: "Retry queue state" })).toBeNull();
 });
 
 it("ignores a malformed Resume response after a newer WS confirmation", async () => {

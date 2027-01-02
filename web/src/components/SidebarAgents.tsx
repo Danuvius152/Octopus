@@ -19,6 +19,7 @@ import { sidebarAgents } from "../lib/sidebarPins";
 import { knownAgentScope, refreshAgents, refreshKnownAgents, withAgentRequest } from "../lib/refreshAgents";
 import { sessions as sessionList } from "../lib/sessionList";
 import { isImeComposing } from "../lib/composerKeys";
+import { DESKTOP_SIDEBAR_MEDIA } from "../lib/layoutBreakpoint";
 import { useSessionStore, type Agent, type SessionInfo } from "../stores/sessionStore";
 import { BackendCatalogStatus } from "./BackendCatalogStatus";
 import { SidebarSectionHeader } from "./SidebarSectionHeader";
@@ -216,11 +217,11 @@ export function SidebarAgents() {
       return;
     }
     // Stay in step with the sidebar drawer breakpoint in index.css.
-    const drawer = window.matchMedia?.("(max-width: 768px)");
-    const sidebarVisible = (state: SidebarState, isDrawer = drawer?.matches) =>
+    const desktop = window.matchMedia?.(DESKTOP_SIDEBAR_MEDIA);
+    const sidebarVisible = (state: SidebarState, isDrawer = desktop ? !desktop.matches : false) =>
       isDrawer ? state.sidebarOpen : !state.sidebarCollapsed;
     const onResize = ({ matches }: MediaQueryListEvent) => {
-      if (creation.current === stop && !sidebarVisible(useSessionStore.getState(), matches)) closeCreateRow();
+      if (creation.current === stop && !sidebarVisible(useSessionStore.getState(), !matches)) closeCreateRow();
     };
     const unwatch = watchForeground(start, closeCreateRow, (state, before) => {
       if (!sidebarVisible(state)) return false;
@@ -230,7 +231,7 @@ export function SidebarAgents() {
     });
     const stop = () => {
       unwatch();
-      drawer?.removeEventListener("change", onResize);
+      desktop?.removeEventListener("change", onResize);
       creation.current = null;
     };
     const ownsForm = () => {
@@ -240,7 +241,7 @@ export function SidebarAgents() {
       return false;
     };
     creation.current = stop;
-    drawer?.addEventListener("change", onResize);
+    desktop?.addEventListener("change", onResize);
     setCreating(true);
     setCreateError("");
     const observation = sessionList.capture(start);
@@ -508,7 +509,7 @@ export function SidebarAgents() {
             </span>
           ) : a.pinned === false ? (
             <button
-              className="btn-agent-pin inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-md text-gray-600 opacity-0 group-hover:opacity-100 hover:bg-gray-200 hover:text-gray-900 transition"
+              className="btn-agent-pin inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-md text-gray-600 opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto focus-visible:opacity-100 focus-visible:pointer-events-auto hover:bg-gray-200 hover:text-gray-900 transition"
               onClick={(e) => {
                 e.stopPropagation();
                 setPinned(a, true);
@@ -521,7 +522,7 @@ export function SidebarAgents() {
           ) : (
             !a.is_system && (
               <button
-                className="btn-agent-unpin inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-md text-gray-600 opacity-0 group-hover:opacity-100 hover:bg-gray-200 hover:text-gray-900 transition"
+                className="btn-agent-unpin inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-md text-gray-600 opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto focus-visible:opacity-100 focus-visible:pointer-events-auto hover:bg-gray-200 hover:text-gray-900 transition"
                 onClick={(e) => {
                   e.stopPropagation();
                   setPinned(a, false);
@@ -534,7 +535,7 @@ export function SidebarAgents() {
             )
           )}
           <button
-            className="btn-session-add inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-md text-gray-600 opacity-0 group-hover:opacity-100 hover:bg-gray-200 hover:text-gray-900 transition"
+            className="btn-session-add inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-md text-gray-600 opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto focus-visible:opacity-100 focus-visible:pointer-events-auto hover:bg-gray-200 hover:text-gray-900 transition"
             onClick={(e) => {
               e.stopPropagation();
               openCreateRow(a.id);
@@ -712,7 +713,7 @@ export function SidebarAgents() {
                   )}
                   <button
                     className={`btn-session-archive inline-flex size-5 shrink-0 items-center justify-center rounded-md text-gray-600 transition-opacity ${
-                      archiving ? "opacity-100" : "opacity-0 hover:bg-warn-bg hover:text-warn-foreground group-hover/session:opacity-100"
+                      archiving ? "opacity-100" : "opacity-0 pointer-events-none hover:bg-warn-bg hover:text-warn-foreground group-hover/session:opacity-100 group-hover/session:pointer-events-auto focus-visible:opacity-100 focus-visible:pointer-events-auto"
                     } ${isActive ? "" : "ml-auto"}`}
                     onClick={(e) => {
                       e.stopPropagation();

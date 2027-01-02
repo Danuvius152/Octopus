@@ -4,7 +4,8 @@ import { ArchiveDeadline, postArchive } from "../lib/sessionArchive";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useStore } from "zustand";
-import { chatDraft, chatDraftOccupied, prefillChatDraft, rememberChatSubmission } from "../lib/chatDraft";
+import { useCopyFeedback } from "../hooks/useCopyFeedback";
+import { chatDraft, chatDraftOccupied, prefillChatDraft, recordOrdinaryChatSubmission, rememberChatSubmission } from "../lib/chatDraft";
 import { canCloseHandoff, draftReceiptKey, type DraftReceipt } from "../lib/chatSnapshot";
 import { loadIdentity } from "../lib/loadIdentity";
 import { downloadBlob } from "../lib/downloadBlob";
@@ -162,29 +163,63 @@ interface Props {
   onOpenSchedules: () => void;
 }
 
+const autoCheckedOrdinary = new Set<string>();
+const inFlightOrdinaryChecks = new Map<string, Promise<SubmissionReply>>();
+
 function sameUploads(receipt: DraftReceipt, ids: string[]) {
   return ids.length === receipt.fileIds.length && ids.every((id, index) => id === receipt.fileIds[index]);
 }
 
-function DraftConfirmation({ receipt, check }: {
+function DraftConfirmation({ receipt, check, onDiscardOrdinary, checking = false, notice, attachments }: {
   receipt: DraftReceipt;
   check: (receipt: DraftReceipt, close: boolean) => Promise<"missing" | void>;
+  onDiscardOrdinary?: (receipt: DraftReceipt) => void;
+  checking?: boolean;
+  notice?: string;
+  attachments?: PendingAttachment[];
 }) {
   const [phase, setPhase] = useState<"idle" | "checking" | "missing">("idle");
+  const { copied, copy } = useCopyFeedback(1500);
+  const busy = checking || phase === "checking";
   const confirm = async (close = false) => {
     setPhase("checking");
     const result = await check(receipt, close);
     setPhase(result === "missing" ? "missing" : "idle");
   };
+  const copyText = () => { void copy(receipt.text); };
   const canClose = canCloseHandoff(receipt);
   return <div className="mb-2 text-sm">
     <p>{receipt.kind === "message" ? "Check the original submission before sending this draft again."
       : "Check the first handoff submission before sending this draft again."}</p>
+    {notice && <p role="status" className="text-xs text-muted-foreground">{notice}</p>}
     <code className="break-all">{receipt.clientId}</code>
-    {receipt.kind === "message" && !receipt.originalDraft && receipt.text &&
-      <details><summary>Submitted message</summary><pre className="max-h-24 overflow-auto whitespace-pre-wrap break-words text-xs">{receipt.text}</pre></details>}
-    <Button size="sm" variant="outline" disabled={phase === "checking"}
-      onClick={() => void confirm()}>{phase === "checking" ? "Confirming…" : "Retry admission confirmation"}</Button>
+    {receipt.kind === "message" && !receipt.originalDraft && (receipt.text || attachments && attachments.length > 0) &&
+      <details>
+        <summary>Submitted message</summary>
+        {receipt.text && <pre className="max-h-24 overflow-auto whitespace-pre-wrap break-words text-xs">{receipt.text}</pre>}
+        {receipt.ordinary && receipt.text && <Button type="button" size="sm" variant="ghost" onClick={copyText}>
+          {copied ? "Copied" : "Copy text"}
+        </Button>}
+        {attachments?.map((attachment) => <p key={attachment.uid}>
+          <button type="button" className="text-primary underline" onClick={() => {
+            downloadBlob(attachment.file, attachment.file.name);
+          }}>Download {attachment.file.name}</button>
+        </p>)}
+      </details>}
+    {receipt.ordinary && receipt.fileIds.length > 0 && (!attachments || attachments.length === 0) &&
+      <p className="text-xs text-muted-foreground">
+        Original attachments: {receipt.fileIds.length} (local file bytes are not kept after refresh)
+      </p>}
+    <Button size="sm" variant="outline" disabled={busy}
+      onClick={() => void confirm()}>{busy ? (receipt.ordinary ? "Checking admission…" : "Confirming…") : "Retry admission confirmation"}</Button>
+    {onDiscardOrdinary && <div className="mt-1 space-y-1">
+      <Button type="button" size="sm" variant="ghost" onClick={() => onDiscardOrdinary(receipt)}>
+        Discard local tracking
+      </Button>
+      <p className="text-xs text-muted-foreground">
+        Removes this tab&apos;s local tracking record only. It does not prove the server did not receive the message or cancel submitted work.
+      </p>
+    </div>}
     {phase === "missing" && !canClose && <p>No receipt found. Check the original submission again later.</p>}
     {phase === "missing" && canClose && <div className="mt-2 space-y-1">
       <p>No receipt was found. Closing this submission prevents a late copy from being accepted.</p>
@@ -296,6 +331,48 @@ export function ChatView({
   const [restoredQuestion, setRestoredQuestion] = useState<{ sessionId: string; key: string } | null>(null);
   // Direct replies and GET share one admission keyed by session and client ID.
   // Once accepted, the original Files belong to the server request instead.
+  const [silentOrdinaryKeys, setSilentOrdinaryKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const silentOrdinaryRef = useRef<Set<string>>(new Set());
+  const [ordinaryCheckingKeys, setOrdinaryCheckingKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const ordinaryCheckingRef = useRef<Set<string>>(new Set());
+  const [ordinaryNotices, setOrdinaryNotices] = useState<Record<string, string>>({});
+  const [ordinaryAttachments, setOrdinaryAttachments] = useState<Record<string, PendingAttachment[]>>({});
+  const setOrdinaryNotice = useCallback((key: string, message?: string) => {
+    setOrdinaryNotices((prev) => {
+      if (message) return prev[key] === message ? prev : { ...prev, [key]: message };
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  }, []);
+  const clearOrdinaryAttachments = useCallback((key: string) => {
+    setOrdinaryAttachments((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  }, []);
+  const addSilentOrdinaryKey = useCallback((key: string) => {
+    silentOrdinaryRef.current.add(key);
+    setSilentOrdinaryKeys(new Set(silentOrdinaryRef.current));
+  }, []);
+  const removeSilentOrdinaryKey = useCallback((key: string) => {
+    if (!silentOrdinaryRef.current.delete(key)) return;
+    setSilentOrdinaryKeys(new Set(silentOrdinaryRef.current));
+  }, []);
+  const setOrdinaryChecking = useCallback((key: string, active: boolean) => {
+    if (active) ordinaryCheckingRef.current.add(key);
+    else if (!ordinaryCheckingRef.current.delete(key)) return;
+    setOrdinaryCheckingKeys(new Set(ordinaryCheckingRef.current));
+  }, []);
+  useEffect(() => {
+    if (!connected && silentOrdinaryRef.current.size > 0) {
+      silentOrdinaryRef.current.clear();
+      setSilentOrdinaryKeys(new Set());
+    }
+  }, [connected]);
   const awaitingAdmission = useRef(new Map<string, SubmittedInput>());
   const submittedDrafts = useRef(new Map<string, SubmittedInput>());
   const submissionCommand = useRef<{ account: number; sessionId: string | null } | null>(null);
@@ -468,6 +545,15 @@ export function ChatView({
           if (!sessionId || draft.sessionId === sessionId) drafts.delete(id);
         }
       }
+      if (!sessionId) {
+        autoCheckedOrdinary.clear();
+        silentOrdinaryRef.current.clear();
+        setSilentOrdinaryKeys(new Set());
+        ordinaryCheckingRef.current.clear();
+        setOrdinaryCheckingKeys(new Set());
+        setOrdinaryNotices({});
+        setOrdinaryAttachments({});
+      }
       setRejectedDrafts((drafts) => drafts.filter((draft) => sessionId && draft.sessionId !== sessionId));
       setRestoredQuestion((draft) => draft && sessionId && draft.sessionId !== sessionId ? draft : null);
       if (!sessionId || sessionId === attachmentOwner) {
@@ -627,15 +713,17 @@ export function ChatView({
 
   // A later edit can own the composer before either admission path observes
   // withdrawal. Keep the submitted Files with the user's explicit restore.
-  const keepWithdrawnMessage = (receipt: DraftReceipt, reply: SubmissionReply, original?: SubmittedInput) => {
+  const keepWithdrawnMessage = (receipt: DraftReceipt, reply: SubmissionReply, original?: SubmittedInput, allowWithoutFiles = false) => {
     const { sessionId, clientId, text, fileIds } = receipt;
     const recovery = textDraft.store.getState().recovery;
     if (recovery?.sessionId === sessionId && recovery.clientId === clientId) return;
-    if (!original && fileIds.length) return;
+    if (!original && fileIds.length && !allowWithoutFiles) return;
     setRejectedDrafts(drafts => [...drafts, {
       id: clientId, sessionId, text, attachments: original?.attachments ?? [], receipt: reply,
       recoveryOfClientId: clientId,
-      reason: reply.message || "This input was withdrawn before execution. You can restore it and send it again.",
+      reason: reply.message || (allowWithoutFiles && !original && fileIds.length
+        ? `This input was withdrawn before execution. Original attachments: ${fileIds.length} (local file bytes are not kept after refresh).`
+        : "This input was withdrawn before execution. You can restore it and send it again."),
     }]);
   };
 
@@ -645,8 +733,14 @@ export function ChatView({
     const filesVersion = attachmentRevision.current;
     const bound = activeSession?.handoff_source;
     const pending = Object.values(draftReceipts).find(receipt => receipt.kind === "message"
-      ? receipt.originalDraft || (receipt.sessionId === activeSessionId && receipt.text === input && sameUploads(receipt, readyAttachmentIds))
+      ? receipt.ordinary
+        ? !receipt.readOnly && receipt.sessionId === activeSessionId && receipt.text === input && sameUploads(receipt, readyAttachmentIds)
+        : receipt.originalDraft || (receipt.sessionId === activeSessionId && receipt.text === input && sameUploads(receipt, readyAttachmentIds))
       : receipt.sessionId === activeSessionId && (receipt.text === input || bound || receipt.editedHere));
+    if (pending?.ordinary) {
+      setSubmissionError("An unconfirmed copy of this message is still awaiting admission check. Check or discard it before sending the same message again.");
+      return;
+    }
     if (pending?.kind === "message") return;
     if (pending) {
       setSubmissionError("Check the first handoff submission before sending this draft again.");
@@ -698,20 +792,59 @@ export function ChatView({
     };
     const argumentsForSend = [activeSessionId, content, readyAttachmentIds.length > 0 ? readyAttachmentIds : undefined,
       undefined, draft.id, draft.recoveryOfClientId, activeSession?.backend] as const;
+    const key = draftReceiptKey({ sessionId: draft.sessionId, clientId: draft.id });
     if (tracked) {
       rememberChatSubmission(textDraft, { sessionId: activeSessionId, clientId: draft.id, text: input,
         kind: handoff ? undefined : "message", fileIds: readyAttachmentIds, originalDraft: true });
+    } else {
+      autoCheckedOrdinary.add(JSON.stringify([accountGeneration, activeSessionId, draft.id]));
+      recordOrdinaryChatSubmission(textDraft, { sessionId: activeSessionId, clientId: draft.id, text: input,
+        kind: "message", ordinary: true, fileIds: readyAttachmentIds, originalDraft: false });
+      if (draft.attachments.length > 0) setOrdinaryAttachments((prev) => ({ ...prev, [key]: draft.attachments }));
+      clearSubmittedComposerState();
+      addSilentOrdinaryKey(key);
     }
     const submission = handoffSource ? Promise.resolve().then<void | SubmissionReply>(() => sendMessage(...argumentsForSend, handoffSource))
       : sendMessage(...argumentsForSend);
-    if (!tracked) { textDraft.edit("", null); clearSubmittedComposerState(); }
-    const key = draftReceiptKey({ sessionId: draft.sessionId, clientId: draft.id });
+    if (!tracked && !submission) removeSilentOrdinaryKey(key);
     const keepForLookup = tracked && !handoff && draft.attachments.length > 0;
     if (submission || keepForLookup) awaitingAdmission.current.set(key, draft);
     if (submission) {
       void submission.then((reply) => {
         if (awaitingAdmission.current.get(key) !== draft) return;
         const outcome = classifySubmission(reply, "message");
+        if (!tracked) {
+          removeSilentOrdinaryKey(key);
+          if (reply?.code === "engine_changed" && useSessionStore.getState().accountGeneration === accountGeneration) {
+            void loadSessionSnapshots(draft.sessionId, { fresh: true }).catch(() => {});
+          }
+          if (!reply || outcome === "unknown") {
+            if (reply?.message) setOrdinaryNotice(key, reply.message);
+            return;
+          }
+          awaitingAdmission.current.delete(key);
+          clearOrdinaryAttachments(key);
+          const current = textDraft.store.getState().draftReceipts[key];
+          if (textDraft.current() && current) textDraft.settleSubmission(current, outcome);
+          if (outcome === "readonly") {
+            if (reply.message) setOrdinaryNotice(key, reply.message);
+            return;
+          }
+          setOrdinaryNotice(key);
+          if (outcome === "recoverable") {
+            keepWithdrawnMessage(current ?? { sessionId: draft.sessionId, clientId: draft.id, text: draft.text,
+              fileIds: readyAttachmentIds, kind: "message", ordinary: true, originalDraft: false }, reply, draft, true);
+            return;
+          }
+          if (outcome === "rejected") {
+            setRejectedDrafts((drafts) => [...drafts, {
+              ...draft, receipt: reply, reason: reply.message || "Your message was not accepted.",
+            }]);
+            return;
+          }
+          if (reply.requestId) retainSubmittedInput(reply.requestId, draft);
+          return;
+        }
         if (outcome !== "unknown" || !keepForLookup) awaitingAdmission.current.delete(key);
         if (reply?.code === "engine_changed" && useSessionStore.getState().accountGeneration === accountGeneration) {
           void loadSessionSnapshots(draft.sessionId, { fresh: true }).catch(() => {});
@@ -749,6 +882,10 @@ export function ChatView({
         else if (reply.requestId) retainSubmittedInput(reply.requestId, draft);
       }).catch(() => {
         if (awaitingAdmission.current.get(key) !== draft) return;
+        if (!tracked) {
+          removeSilentOrdinaryKey(key);
+          return;
+        }
         if (!keepForLookup) awaitingAdmission.current.delete(key);
         if (tracked) return;
         setRejectedDrafts((drafts) => [...drafts, { ...draft, uncertain: { id: draft.id },
@@ -757,7 +894,7 @@ export function ChatView({
     }
   };
 
-  const confirmDraft = async (draftReceipt: DraftReceipt, closeIfMissing: boolean): Promise<"missing" | void> => {
+  const confirmDraft = async (draftReceipt: DraftReceipt, closeIfMissing: boolean, automatic = false): Promise<"missing" | void> => {
     const { sessionId, clientId } = draftReceipt;
     const key = draftReceiptKey(draftReceipt);
     const currentReceipt = () => textDraft.current() && textDraft.store.getState().draftReceipts[key];
@@ -765,13 +902,29 @@ export function ChatView({
     if (!currentDraft || currentDraft.readOnly || closeIfMissing && !canCloseHandoff(currentDraft)) return;
     if (currentDraft.kind !== "message" && awaitingAdmission.current.has(key)) return;
     const filesVersion = attachmentRevision.current;
-    const command = setSubmissionError("");
+    const command = automatic ? null : setSubmissionError("");
+    const startToken = useSessionStore.getState().token;
+    const isOrdinary = Boolean(currentDraft.ordinary && !closeIfMissing);
+    const flightKey = JSON.stringify([accountGeneration, startToken, sessionId, clientId]);
+    if (isOrdinary) setOrdinaryChecking(key, true);
     try {
-      const token = useSessionStore.getState().token;
       const url = submissionUrl(sessionId, clientId, closeIfMissing ? "close-handoff" : undefined);
-      const reply = await readSubmission(url, {
-        method: closeIfMissing ? "POST" : "GET", headers: { Authorization: `Bearer ${token}` },
+      const read = () => readSubmission(url, {
+        method: closeIfMissing ? "POST" : "GET", headers: { Authorization: `Bearer ${startToken}` },
       }, { sessionId, clientId, operation: "message" });
+      let reply: SubmissionReply;
+      if (isOrdinary) {
+        let inflight = inFlightOrdinaryChecks.get(flightKey);
+        if (!inflight) {
+          inflight = read().finally(() => { inFlightOrdinaryChecks.delete(flightKey); });
+          inFlightOrdinaryChecks.set(flightKey, inflight);
+        }
+        reply = await inflight;
+      } else {
+        reply = await read();
+      }
+      const now = useSessionStore.getState();
+      if (now.accountGeneration !== accountGeneration || now.token !== startToken) return;
       const current = currentReceipt();
       if (!current || current.readOnly) return;
       const closed = reply.code === "handoff_admission_closed";
@@ -779,30 +932,73 @@ export function ChatView({
         ? current.kind !== "message" && !reply.accepted && reply.requestId && !reply.state && reply.execution?.state === "withdrawn" &&
           reply.execution.delivery_state === "none" && !reply.execution.recoverable_input ? "rejected" : "unknown"
         : classifySubmission(reply, "message");
-      if (!reply.execution || outcome === "unknown") {
-        setSubmissionError(current.kind === "message" ? "Delivery is still unconfirmed. Check the original submission again before resending."
-          : "Delivery is still unconfirmed. Check the first handoff submission again before resending.", command);
+      if (outcome === "unknown" || (!reply.execution && (!current.ordinary || outcome !== "rejected"))) {
+        if (current.ordinary && reply.message) setOrdinaryNotice(key, reply.message);
+        if (!automatic && command && now.activeSessionId === sessionId) {
+          setSubmissionError(current.kind === "message" ? "Delivery is still unconfirmed. Check the original submission again before resending."
+            : "Delivery is still unconfirmed. Check the first handoff submission again before resending.", command);
+        }
         return;
       }
-      const now = useSessionStore.getState();
       const original = awaitingAdmission.current.get(key);
       awaitingAdmission.current.delete(key);
+      clearOrdinaryAttachments(key);
+      removeSilentOrdinaryKey(key);
+      if (outcome === "readonly") {
+        if (current.ordinary && reply.message) setOrdinaryNotice(key, reply.message);
+      } else {
+        setOrdinaryNotice(key);
+      }
       if (outcome === "settled" && reply.requestId && original) retainSubmittedInput(reply.requestId, original);
       const consumed = textDraft.settleSubmission(current, outcome);
-      if (outcome === "recoverable" && current.kind === "message") keepWithdrawnMessage(current, reply, original);
+      if (outcome === "recoverable" && current.kind === "message") {
+        if (current.ordinary && !original) {
+          if (now.activeSessionId === sessionId) keepWithdrawnMessage(current, reply, undefined, true);
+        } else {
+          keepWithdrawnMessage(current, reply, original);
+        }
+      }
       if (consumed && mounted.current && now.accountGeneration === accountGeneration && filesVersion === attachmentRevision.current) {
         if (!original && reply.requestId && pendingAttachments.length === readyAttachmentIds.length && sameUploads(current, readyAttachmentIds)) {
           retainSubmittedInput(reply.requestId, { sessionId, text: current.text, attachments: pendingAttachments });
         }
         clearSubmittedComposerState();
       }
-      if (outcome === "rejected") setSubmissionError(reply.message || "The original submission was refused. Your edits were kept.", command);
+      if (outcome === "rejected" && current.ordinary && now.activeSessionId === sessionId) {
+        setRejectedDrafts((drafts) => [...drafts, {
+          id: clientId, sessionId, text: current.text, attachments: original?.attachments ?? [], receipt: reply,
+          reason: reply.message || "The original submission was refused. Your edits were kept.",
+        }]);
+      } else if (outcome === "rejected" && command && now.activeSessionId === sessionId) {
+        setSubmissionError(reply.message || "The original submission was refused. Your edits were kept.", command);
+      }
     } catch (error) {
-      if (!currentReceipt()) return;
+      const now = useSessionStore.getState();
+      if (now.accountGeneration !== accountGeneration || now.token !== startToken || !currentReceipt()) return;
       if (error instanceof SubmissionReceiptUnavailable && error.status === 404 && !closeIfMissing) return "missing";
-      setSubmissionError(error instanceof Error ? error.message : "Could not check the original submission.", command);
+      if (!automatic && command && now.activeSessionId === sessionId) {
+        const message = error instanceof Error ? error.message : "Could not check the original submission.";
+        setSubmissionError(message, command);
+      }
+    } finally {
+      if (isOrdinary) setOrdinaryChecking(key, false);
     }
   };
+
+  const confirmDraftRef = useRef(confirmDraft);
+  useLayoutEffect(() => { confirmDraftRef.current = confirmDraft; });
+  useEffect(() => {
+    if (!draftOwner || restorePending || !connected || !checkToken || !activeSessionId) return;
+    for (const receipt of Object.values(draftReceipts)) {
+      if (!receipt.ordinary || receipt.readOnly || receipt.sessionId !== activeSessionId) continue;
+      const key = draftReceiptKey(receipt);
+      if (silentOrdinaryRef.current.has(key)) continue;
+      const autoKey = JSON.stringify([accountGeneration, receipt.sessionId, receipt.clientId]);
+      if (autoCheckedOrdinary.has(autoKey)) continue;
+      autoCheckedOrdinary.add(autoKey);
+      void confirmDraftRef.current(receipt, false, true);
+    }
+  }, [accountGeneration, activeSessionId, checkToken, connected, draftOwner, draftReceipts, restorePending]);
 
   const settleCompactCommand = (draft: { sessionId: string; text: string; compactDraft?: { accountGeneration: number; revision: number; version: number } }, accepted: boolean) => {
     const state = useSessionStore.getState();
@@ -1343,16 +1539,29 @@ export function ChatView({
           {submissionError && submissionError.command === submissionCommand.current &&
             submissionError.command.account === accountGeneration && submissionError.command.sessionId === sessionId &&
             <p role="alert" className="mb-2 text-sm text-destructive">{submissionError.message}</p>}
-          {Object.values(draftReceipts).map(receipt => (receipt.sessionId === sessionId || receipt === submittedMessage) && (
-            receipt.readOnly ? <div key={draftReceiptKey(receipt)} role="status" className="mb-2 text-sm">
-              <p>This withdrawn input is read-only. You can copy it or write a new message.</p>
+          {Object.values(draftReceipts).map(receipt => {
+            const key = draftReceiptKey(receipt);
+            if (receipt.sessionId !== sessionId && receipt !== submittedMessage) return null;
+            if (receipt.ordinary && !receipt.readOnly && silentOrdinaryKeys.has(key)) return null;
+            return receipt.readOnly ? <div key={key} role="status" className="mb-2 text-sm">
+              <p>{ordinaryNotices[key] || "This withdrawn input is read-only. You can copy it or write a new message."}</p>
               <pre className="max-h-24 overflow-auto whitespace-pre-wrap break-words text-xs">{receipt.text}</pre>
               {receipt.fileIds.length > 0 && <p>Original attachments: {receipt.fileIds.length}</p>}
               <Button size="sm" variant="ghost" onClick={() => {
+                setOrdinaryNotice(key);
                 if (textDraft.discardReadOnly(receipt)) clearSubmittedComposerState();
               }}>Discard saved draft</Button>
-            </div> : <DraftConfirmation key={accountGeneration + draftReceiptKey(receipt)} receipt={receipt} check={confirmDraft} />
-          ))}
+            </div> : <DraftConfirmation key={accountGeneration + key} receipt={receipt} check={confirmDraft}
+              checking={ordinaryCheckingKeys.has(key)}
+              notice={ordinaryNotices[key]}
+              attachments={ordinaryAttachments[key]}
+              onDiscardOrdinary={receipt.ordinary && !receipt.readOnly && !receipt.lookupOnly ? (target) => {
+                awaitingAdmission.current.delete(key);
+                clearOrdinaryAttachments(key);
+                setOrdinaryNotice(key);
+                textDraft.discardOrdinaryReceipt(target);
+              } : undefined} />;
+          })}
           {!archived && activeSession?.handoff_source && <div className="mb-2 text-sm">
             <Button type="button" size="sm" variant="outline" onClick={() => void reviewHandoff()}>Review handoff source</Button>
             {handoffPrompt && <Button type="button" size="sm" variant="ghost" onClick={() => {

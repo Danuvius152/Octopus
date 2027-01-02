@@ -126,11 +126,20 @@ propagate out of the loop.
 when the app row is created and not at server boot. A workspace with a dozen
 applications should not be a workspace with a dozen idle servers.
 
-**Readiness is a TCP accept on `127.0.0.1:$PORT`**, polled until a timeout
-(30s). No health-endpoint convention: every server binds a port, not every
-server has `/health`, and a port that accepts is the thing the proxy actually
-needs. A backend that never binds is reported as such, with its log — this is
-what a daemonizing `start.sh` looks like from the outside.
+**Readiness is an active IPv4 loopback probe (`probe_ipv4_ownership`) to
+`127.0.0.1:$PORT`**, polled until a timeout (30s). The probe keeps its
+`AF_INET` connection open while inspecting `/proc/net/tcp` and `/proc/net/tcp6`
+so dual-stack `[::]`, pure IPv4 (`127.0.0.1` / `0.0.0.0`), `TCP_DEFER_ACCEPT`,
+listen-only and immediate FIN/RST backends are verified accurately, while an
+IPv6-only `[::]` (`IPV6_V6ONLY=1`) listener alongside a foreign `127.0.0.1`
+listener is rejected regardless of kernel table row order. Static listener
+aggregation requires unanimous ownership (`OWNED` / `CONFLICT`, otherwise
+`UNKNOWN`). Confirmed conflicts fail startup immediately and stop only the
+owned group; `None`/`UNKNOWN` keeps polling until timeout. No health-endpoint
+convention: every server binds a port, not every server has `/health`, and a
+verified IPv4 listener is what the proxy actually needs. A backend that never
+binds is reported as such, with its log — this is what a daemonizing `start.sh`
+looks like from the outside.
 
 **Idle stop.** With no active request or transferred work retaining a use,
 the process stops after 15 minutes. This is the current `IDLE_TIMEOUT_S` constant

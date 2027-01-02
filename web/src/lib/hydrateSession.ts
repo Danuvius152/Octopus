@@ -76,6 +76,13 @@ interface DetailSnapshot {
 }
 const detailFlights = new SessionSnapshotFlights<DetailSnapshot>();
 
+function sameDispatchObservation(start: SnapshotStart, store: ReturnType<typeof useSessionStore.getState>, sessionId: string) {
+  return start.accountGeneration === store.accountGeneration &&
+    start.dispatchGeneration === store.dispatchGeneration &&
+    store.dispatchStates[sessionId] === start.dispatchStates[sessionId] &&
+    store.executionObservations[sessionId] === start.executionObservations[sessionId];
+}
+
 function issueDetail(sessionId: string, purpose: SessionReadPurpose, start: SnapshotStart,
   observation: SessionObservation, signal: AbortSignal): DetailSnapshot {
   const metadata = purpose === "metadata";
@@ -92,6 +99,14 @@ function issueDetail(sessionId: string, purpose: SessionReadPurpose, start: Snap
   let generation: string | undefined;
   let reported = false;
   let confirmations: SessionSnapshotFlights<DetailSnapshot> | undefined;
+  let claimed = false;
+  const onInvalidDispatch = !metadata && purpose !== "root"
+    ? (reason: string) => {
+        const store = useSessionStore.getState();
+        if (!sameDispatchObservation(start, store, sessionId)) return;
+        if (claimed) store.setTranscriptReadError(sessionId, reason, start);
+      }
+    : undefined;
   return {
     response, finish: () => read?.finish(), generation: () => generation,
     confirmations: () => confirmations ??= new SessionSnapshotFlights<DetailSnapshot>(),
@@ -101,7 +116,8 @@ function issueDetail(sessionId: string, purpose: SessionReadPurpose, start: Snap
         result = sessions.metadata(data as unknown as SessionInfo, observation) ?
           { data, needsExecutionConfirmation: false } : null;
       } else {
-        const applied = applySessionSnapshot(sessionId, data, start, !read!.claim(), streamingBasis, dispatch);
+        claimed = read!.claim();
+        const applied = applySessionSnapshot(sessionId, data, start, !claimed, streamingBasis, dispatch, onInvalidDispatch);
         result = applied ? { data, ...applied } : null;
         if (result) {
           sessions.detail(sessionInfoFromDetail(data), observation, dispatch);
@@ -113,8 +129,10 @@ function issueDetail(sessionId: string, purpose: SessionReadPurpose, start: Snap
     reportFailure: (error) => {
       if (!read || reported) return;
       reported = true;
-      useSessionStore.getState().setDispatchUnavailable(sessionId, true, start);
-      if (read.claim()) useSessionStore.getState().setTranscriptReadError(sessionId,
+      const store = useSessionStore.getState();
+      if (!sameDispatchObservation(start, store, sessionId)) return;
+      store.setDispatchUnavailable(sessionId, true, start);
+      if (read.claim()) store.setTranscriptReadError(sessionId,
         error instanceof Error ? error.message : String(error), start);
     },
   };
@@ -535,6 +553,7 @@ function applyDispatchAndTranscript(
   sessionId: string, detail: Record<string, unknown>, start: SnapshotStart, advanceOnly: boolean,
   streamingBasis?: StreamingReadBasis,
   predecodedDispatch?: ReturnType<typeof readDispatchState>,
+  onInvalidDispatch?: (reason: string) => void,
 ): { needsExecutionConfirmation: boolean; transcriptApplied: boolean } | null {
   const store = useSessionStore.getState();
   if (start.accountGeneration !== store.accountGeneration) return null;
@@ -545,7 +564,9 @@ function applyDispatchAndTranscript(
     const raw = detail.dispatch_state as { generation?: unknown };
     if (typeof raw.generation === "string" && store.retiredDispatchGenerations.includes(raw.generation)) return null;
     if (!snapshot) {
+      if (!sameDispatchObservation(start, store, sessionId)) return null;
       store.setDispatchUnavailable(sessionId, true, start);
+      onInvalidDispatch?.("Session queue state could not be confirmed.");
       return null;
     }
     if (start.dispatchGeneration !== store.dispatchGeneration && snapshot.generation !== store.dispatchGeneration) return null;
@@ -564,7 +585,9 @@ function applyDispatchAndTranscript(
   } else {
     if (start.dispatchGeneration !== store.dispatchGeneration) return null;
     if (!detail || detail.archived !== true) {
+      if (!sameDispatchObservation(start, store, sessionId)) return null;
       store.setDispatchUnavailable(sessionId, true, start);
+      onInvalidDispatch?.("Session queue state could not be confirmed.");
       return null;
     }
     store.setDispatchUnavailable(sessionId, false, start);
@@ -577,9 +600,10 @@ export function applySessionSnapshot(
   sessionId: string, detail: Record<string, unknown>, start = useSessionStore.getState(),
   advanceOnly = false, streamingBasis?: StreamingReadBasis,
   predecodedDispatch?: ReturnType<typeof readDispatchState>,
+  onInvalidDispatch?: (reason: string) => void,
 ): { needsExecutionConfirmation: boolean } | null {
   if (typeof detail.id === "string" && detail.id !== sessionId) return null;
-  const applied = applyDispatchAndTranscript(sessionId, detail, start, advanceOnly, streamingBasis, predecodedDispatch);
+  const applied = applyDispatchAndTranscript(sessionId, detail, start, advanceOnly, streamingBasis, predecodedDispatch, onInvalidDispatch);
   if (!applied) return null;
   const { needsExecutionConfirmation, transcriptApplied } = applied;
   advanceOnly ||= needsExecutionConfirmation;

@@ -1,6 +1,7 @@
 import { accountFetch as fetch } from "../lib/accountFetch";
-import { useState } from "react";
-import { useSessionStore } from "../stores/sessionStore";
+import { useEffect, useRef, useState } from "react";
+import { useSessionStore, hasTranscriptBaseline } from "../stores/sessionStore";
+import { observeSession } from "../lib/hydrateSession";
 import { Button } from "./ui/button";
 import type { SubmissionReply } from "../lib/submission";
 
@@ -24,13 +25,37 @@ export function DispatchQueue({ sessionId, readOnly = false, archived = false, o
 }) {
   const snapshot = useSessionStore((s) => s.dispatchStates[sessionId]);
   const unavailable = useSessionStore((s) => s.dispatchUnavailable[sessionId]);
+  const hasBaseline = useSessionStore((s) => hasTranscriptBaseline(s, sessionId));
+  const transcriptReadError = useSessionStore((s) => s.transcriptReadErrors[sessionId]);
+  const accountGeneration = useSessionStore((s) => s.accountGeneration);
   const [resuming, setResuming] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   const [cancelling, setCancelling] = useState<string | null>(null);
   const [error, setError] = useState("");
+  const retryRef = useRef<ReturnType<typeof observeSession> | null>(null);
   const items = snapshot?.items ?? [];
   const paused = snapshot?.paused ?? false;
   const compacting = snapshot?.active_operation === "compact";
   const inlineReturnWaiting = items.some((item) => item.reason_code === "managed_return_inline");
+
+  useEffect(() => () => {
+    retryRef.current?.cancel();
+    retryRef.current = null;
+    setRetrying(false);
+  }, [sessionId, accountGeneration]);
+
+  const retry = () => {
+    if (retryRef.current) return;
+    const read = observeSession(sessionId, "complete", { fresh: true });
+    retryRef.current = read;
+    setRetrying(true);
+    void read.done.catch(() => {}).finally(() => {
+      if (retryRef.current === read) {
+        retryRef.current = null;
+        setRetrying(false);
+      }
+    });
+  };
 
   const cancelCompact = async (requestId: string, generation: string) => {
     setCancelling(requestId);
@@ -46,6 +71,7 @@ export function DispatchQueue({ sessionId, readOnly = false, archived = false, o
 
   const resume = async () => {
     const store = useSessionStore.getState();
+    if (store.dispatchUnavailable[sessionId]) return;
     setResuming(true);
     setError("");
     try {
@@ -65,15 +91,22 @@ export function DispatchQueue({ sessionId, readOnly = false, archived = false, o
   if (archived) return null;
   if (!snapshot && !unavailable) return <p role="status" className="px-4 py-2 text-xs text-muted-foreground">Loading queue state…</p>;
   if (!unavailable && !paused && items.length === 0 && !compacting) return null;
+  const showRetry = hasBaseline || !transcriptReadError;
   return <div className="queue-list shrink-0 border-t border-border bg-muted/30 px-4 py-2 text-xs space-y-1"
     aria-label="Queued messages">
-    {unavailable && <p role="alert" className="text-destructive">Queue state unavailable. Current processing state could not be confirmed.</p>}
+    {unavailable && <div role="alert" className="flex flex-wrap items-center gap-2 text-destructive">
+      <span>Queue state unavailable. Current processing state could not be confirmed.</span>
+      {showRetry && <Button type="button" size="sm" variant="outline" className="h-7"
+        disabled={retrying} onClick={retry}>
+        {retrying ? "Retrying…" : "Retry queue state"}
+      </Button>}
+    </div>}
     {compacting && <p role="status">Compacting native context…</p>}
     <div className="queue-list-label flex flex-wrap items-center justify-between gap-2 text-muted-foreground mb-2">
       <span>{paused ? `Paused · ${items.length} pending` : inlineReturnWaiting ? `Queued (${items.length})`
         : `Queued (${items.length}) — will fire after the current turn`}</span>
       {paused && !readOnly && <Button type="button" size="sm" variant="outline"
-        className="btn-resume-dispatch h-8" disabled={resuming} onClick={resume}>
+        className="btn-resume-dispatch h-8" disabled={unavailable || resuming} onClick={resume}>
         {resuming ? "Resuming…" : "Resume processing"}
       </Button>}
     </div>

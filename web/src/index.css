@@ -131,7 +131,7 @@ body {
   bottom: 0;
   left: calc(var(--sidebar-w) - 14px);
   width: 14px;
-  z-index: 60;
+  z-index: 30;
   transition: left 0.18s ease;
 }
 
@@ -171,7 +171,7 @@ body {
 /* The collapsed rail is a desktop affordance only. On mobile the sidebar is
    already an overlay that slides fully off-screen, so a persisted collapse
    from a laptop must not turn the phone's drawer into a 56px sliver. */
-@media (min-width: 769px) {
+@media (width >= 48rem) {
   .app-layout.sidebar-collapsed {
     --sidebar-w: 56px;
   }
@@ -588,7 +588,7 @@ body {
  * session, picked up on the way somewhere. Three separate things are handled
  * below, and they don't have the same trigger:
  *
- *   - width  (`max-width: 768px`) — layout: the sidebar becomes a drawer.
+ *   - width  (`width < 48rem`)   — layout: the sidebar becomes a drawer.
  *   - input  (`hover: none`)      — touch: hit areas, and hover-only
  *                                   affordances, which follow the selection
  *                                   instead of appearing on every row.
@@ -669,7 +669,7 @@ body {
   }
 }
 
-@media (max-width: 768px) {
+@media (width < 48rem) {
   /* A phone has no room to spend 20px of screen under the composer. */
   .chat-input-bar {
     --bottom-bar-pad: 0.5rem;
@@ -738,6 +738,7 @@ summary {
   .btn-agent-unpin,
   .btn-session-add {
     opacity: 1;
+    pointer-events: auto;
   }
 
   /* A timestamp is information, not an action. Hiding it where there is no
@@ -747,13 +748,10 @@ summary {
     opacity: 0.5;
   }
 
-  .session-item:not(.active) .btn-session-archive:not([aria-busy="true"]),
-  .application-item:not(.active) .btn-application-pin,
-  .application-item:not(.active) .btn-application-unpin {
-    opacity: 0;
-  }
-
-  .agent-item:not(.expanded) :is(.btn-agent-pin, .btn-agent-unpin, .btn-session-add) {
+  .session-item:not(.active) .btn-session-archive:not([aria-busy="true"]):not(:focus-visible),
+  .application-item:not(.active) .btn-application-pin:not(:focus-visible),
+  .application-item:not(.active) .btn-application-unpin:not(:focus-visible),
+  .agent-item:not(.expanded) :is(.btn-agent-pin, .btn-agent-unpin, .btn-session-add):not(:focus-visible) {
     opacity: 0;
     pointer-events: none;
   }
@@ -806,7 +804,7 @@ summary {
   }
 }
 
-@media (max-width: 768px) {
+@media (width < 48rem) {
   /* The drawer. `min(...)` keeps a 320px phone from losing the whole screen
      to it, and the closed position is derived from the width — hard-coding
      both is how the old rule ended up leaving a 10px sliver on screen when
@@ -820,7 +818,7 @@ summary {
     left: calc(-1 * var(--sidebar-w));
     top: 0;
     height: 100%;
-    z-index: 100;
+    z-index: 40;
     transition: left 0.22s ease;
     box-shadow: none;
   }
@@ -839,7 +837,7 @@ summary {
     position: fixed;
     inset: 0;
     background: rgba(15, 28, 48, 0.42);
-    z-index: 99;
+    z-index: 39;
   }
 
   /* iOS zooms the page when a focused field is under 16px, and never zooms

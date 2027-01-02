@@ -1,4 +1,4 @@
-import { deleteInstallation, fetchInstallations } from "../api/connectors";
+import { ConnectorHttpError, deleteInstallation, fetchInstallations } from "../api/connectors";
 import type { ConnectorInstallationInfo } from "../api";
 import { useSessionStore } from "../stores/sessionStore";
 import { ConnectorListRead, type ConnectorAccount } from "./connectorListRead";
@@ -51,7 +51,14 @@ class ConnectorInstallations {
 
   async disconnect(id: string): Promise<void> {
     const account = this.reads.account();
-    await deleteInstallation(account.token, id);
+    try {
+      await deleteInstallation(account.token, id);
+    } catch (error) {
+      if (this.reads.isCurrent(account) && !(error instanceof ConnectorHttpError && (error.status === 401 || error.status === 403))) {
+        void this.reads.confirm();
+      }
+      throw error;
+    }
     this.removed(account, (row) => row.id === id);
   }
   definitionRemoved(kind: string, account: ConnectorAccount, replaced = false): void {

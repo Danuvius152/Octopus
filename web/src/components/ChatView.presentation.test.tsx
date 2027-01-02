@@ -1524,3 +1524,44 @@ it("settles repeated damaged-history retries without losing rejection coverage, 
   expect(screen.queryByRole("button", { name: "Retry positioning" })).toBeNull();
   expect(view.getByText("Repaired history")).toBeVisible();
 });
+
+it("exits Loading conversation on invalid dispatch_state with a single Retry loading button and recovers cleanly", async () => {
+  const info = useSessionStore.getState().sessions[0];
+  useSessionStore.setState({ token: "invalid-dispatch-token", connected: true, sessions: [info],
+    messages: {}, messageWindows: {}, oldestSeq: {}, hasMoreMessages: {}, lastAppliedSeq: {},
+    dispatchStates: {}, dispatchUnavailable: {}, transcriptReadErrors: {} });
+  let valid = false;
+  const reads: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    reads.push(url);
+    if (url.includes("/submissions")) return Response.json({ items: [], next_cursor: null });
+    if (url.includes("/bg-task-summaries") || url.includes("/delegations")) return Response.json([]);
+    if (!valid) {
+      return Response.json({
+        ...info,
+        messages: [{ role: "assistant", type: "text", seq: 0, content: "Unverified" }],
+        oldest_loaded_seq: 0, next_message_seq: 1, has_more_messages: false,
+        dispatch_state: { generation: "bad-only" },
+      });
+    }
+    return Response.json({
+      ...info,
+      messages: [{ role: "assistant", type: "text", seq: 0, content: "Recovered history" }],
+      oldest_loaded_seq: 0, next_message_seq: 1, has_more_messages: false,
+      active_attempt: null,
+      dispatch_state: { generation: "good-gen", revision: 0, paused: false, items: [], active_request_id: null, active_operation: null },
+    });
+  }));
+  chat();
+  await act(async () => { await observeSession("cold", "complete").done; });
+  expect(screen.queryByText("Loading conversation…")).toBeNull();
+  expect(screen.getByText("Conversation unavailable")).toBeVisible();
+  expect(screen.getByText("Session queue state could not be confirmed.")).toBeVisible();
+  expect(screen.getAllByRole("button", { name: /^Retry/ })).toHaveLength(1);
+
+  valid = true;
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Retry loading" })); });
+  expect(screen.queryByText("Conversation unavailable")).toBeNull();
+  expect(screen.getByText("Recovered history")).toBeVisible();
+});

@@ -105,6 +105,59 @@ describe("AgentFormPage", () => {
     expect(limits.textContent?.includes("shortens")).toBe(lower && hard > 0);
   });
 
+  it("places Archive agent in the bottom lifecycle section and moves tabs to subbar on narrow viewports", () => {
+    let isDesktop = true;
+    const listeners = new Set<(event: MediaQueryListEvent) => void>();
+    vi.stubGlobal("matchMedia", vi.fn(() => ({
+      get matches() { return isDesktop; },
+      media: "(min-width: 48rem)",
+      addEventListener: (_: string, cb: (event: MediaQueryListEvent) => void) => listeners.add(cb),
+      removeEventListener: (_: string, cb: (event: MediaQueryListEvent) => void) => listeners.delete(cb),
+    })));
+    const ordinary = agent({ id: "ord", name: "Worker", is_system: false, archived: false });
+    const { container } = mount(ordinary.id, [ordinary]);
+
+    // Desktop: tabs in header, archive in bottom lifecycle section (not header)
+    expect(container.querySelector(".page-header .form-tabs")).toBeTruthy();
+    expect(container.querySelector(".agent-form-subbar")).toBeNull();
+    expect(container.querySelector(".page-header .btn-agent-archive")).toBeNull();
+    expect(container.querySelector(".agent-lifecycle-section .btn-agent-archive")).toBeTruthy();
+
+    // Unsaved draft and focus survive crossing breakpoint
+    const nameInput = screen.getByLabelText("Name");
+    fireEvent.change(nameInput, { target: { value: "Worker Renamed" } });
+    nameInput.focus();
+    act(() => {
+      isDesktop = false;
+      for (const listener of [...listeners]) listener({ matches: false } as MediaQueryListEvent);
+    });
+    expect(container.querySelector(".page-header .form-tabs")).toBeNull();
+    expect(container.querySelector(".agent-form-subbar .form-tabs")).toBeTruthy();
+    expect(container.querySelectorAll(".form-tabs")).toHaveLength(1);
+    expect(screen.getByLabelText("Name")).toHaveValue("Worker Renamed");
+    expect(document.activeElement).toBe(nameInput);
+
+    // Archive button does not submit form
+    const confirmMock = vi.fn(() => false);
+    vi.stubGlobal("confirm", confirmMock);
+    fireEvent.click(container.querySelector(".btn-agent-archive")!);
+    expect(confirmMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(0);
+
+    // Hidden for system, archived, and new agents
+    cleanup();
+    const sys = agent({ id: "sys", is_system: true, archived: false });
+    const sysView = mount(sys.id, [sys]);
+    expect(sysView.container.querySelector(".btn-agent-archive")).toBeNull();
+    cleanup();
+    const arch = agent({ id: "arch", is_system: false, archived: true });
+    const archView = mount(arch.id, [arch]);
+    expect(archView.container.querySelector(".btn-agent-archive")).toBeNull();
+    cleanup();
+    const createView = mount(null, [ordinary]);
+    expect(createView.container.querySelector(".btn-agent-archive")).toBeNull();
+  });
+
   it("preserves a refused draft and checks an unknown save without repeating it", async () => {
     const existing = agent({ backend: "codex", reasoning_effort: "low" });
     const patches: unknown[] = [];

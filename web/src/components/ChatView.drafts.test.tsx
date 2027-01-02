@@ -6,7 +6,7 @@ import { mockChatViewport } from "./chatViewport.test-support";
 import { useSessionStore, type SessionInfo } from "../stores/sessionStore";
 import { sessions } from "../lib/sessionList";
 import { chatDraft } from "../lib/chatDraft";
-import { decodeChat } from "../lib/chatSnapshot";
+import { decodeChat, encodeChat } from "../lib/chatSnapshot";
 import { deferred } from "../test-support/deferred";
 
 const a = { id: "draft-chat-a", name: "A", status: "idle", backend: "codex", created_at: "2026-11-08", working_dir: "/tmp" } as SessionInfo;
@@ -444,10 +444,12 @@ it.each(["write", "plain", "receipts", "empty"])("survives interrupted discard a
   }
 });
 
-it.each(["edit", "send"])("keeps the committed snapshot current after %s while old receipts cannot be removed", action => {
+it.each(["edit", "send"])("keeps the committed snapshot current after %s while old receipts cannot be removed", async action => {
   sessionStorage.setItem(openings, "{");
   confirmIdentity();
-  const view = mount();
+  const sendMessage = vi.fn<Parameters<typeof ChatView>[0]["sendMessage"]>()
+    .mockResolvedValue({ accepted: true });
+  const view = mount(sendMessage);
   edit("Before discard");
   const remove = Storage.prototype.removeItem;
   const denied = vi.spyOn(Storage.prototype, "removeItem").mockImplementation(function (this: Storage, key) {
@@ -458,7 +460,12 @@ it.each(["edit", "send"])("keeps the committed snapshot current after %s while o
   fireEvent.click(screen.getByRole("button", { name: discardDamage }));
   expect(screen.getByText(/older draft data/i)).toBeVisible();
   if (action === "edit") edit("Latest edit");
-  else fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+  else {
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+      await Promise.resolve();
+    });
+  }
   expect(view.sendMessage).toHaveBeenCalledTimes(action === "send" ? 1 : 0);
   expect(sessionStorage.getItem(openings)).toBe("{");
   reloadTab();
@@ -1008,7 +1015,7 @@ it("keeps an ordinary recovery on its new message ID after 404 without offering 
   for (let attempt = 0; attempt < 2; attempt++) {
     await act(async () => fireEvent.click(screen.getByRole("button", { name: retryOpening })));
     expect(screen.queryByRole("button", { name: "Close original submission" })).toBeNull();
-    expect(screen.getByText(/Submission confirmation failed \(404\)/)).toBeVisible();
+    expect(screen.getByText(/No receipt found/i)).toBeVisible();
   }
   expect(lookups).toEqual([id, id]);
   expect(send).toHaveBeenCalledOnce();
@@ -2029,13 +2036,14 @@ it("consumes a message synchronously and never clears a newer draft on its unkno
   expect(box()).toHaveValue("New unsent question");
   expect(savedText()).toBe("New unsent question");
   expect(screen.getByRole("button", { name: "Retry admission confirmation" })).toBeVisible();
-  expect(screen.getByRole("button", { name: "Restore draft" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Discard local tracking" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Restore draft" })).toBeNull();
   expect(view.sendMessage).toHaveBeenCalledOnce();
   edit("");
   expect(savedText()).toBeNull();
   view.unmount(); mount();
   expect(box()).toHaveValue("");
-  expect(screen.queryByRole("button", { name: "Retry admission confirmation" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Retry admission confirmation" })).toBeVisible();
 });
 
 it("keeps the shared draft on archive and deletion of another session", () => {
@@ -2131,4 +2139,201 @@ it("P2-06: never starts an attachment upload before or during discard of damaged
   expect(upload).toBeEnabled();
   await act(async () => { fireEvent.click(upload); });
   expect(posts).toHaveLength(1);
+});
+
+it("round-trips ordinary marker in isolated lookups and rejects invalid ordinary combinations", () => {
+  const ordinaryReceipt = {
+    sessionId: a.id, clientId: "ord-roundtrip", text: "Hello", fileIds: ["f1"],
+    kind: "message" as const, ordinary: true as const, originalDraft: false,
+  };
+  const encoded = encodeChat({ text: "New draft", recovery: null, receipts: [ordinaryReceipt] });
+  expect(encoded.isolated).not.toBeNull();
+  const decoded = decodeChat(encoded.primary, encoded.isolated);
+  expect(decoded?.receipts).toEqual([ordinaryReceipt]);
+  expect(decoded?.text).toBe("New draft");
+  // ordinary cannot combine with originalDraft: true or lookupOnly: true or missing kind
+  expect(decodeChat(encoded.primary, JSON.stringify({
+    lookups: [{ ...ordinaryReceipt, originalDraft: true }], text: "", recovery: null,
+  }))).toBeNull();
+  expect(decodeChat(encoded.primary, JSON.stringify({
+    lookups: [{ ...ordinaryReceipt, lookupOnly: true }], text: "", recovery: null,
+  }))).toBeNull();
+  expect(decodeChat(encoded.primary, JSON.stringify({
+    lookups: [{ ...ordinaryReceipt, kind: undefined }], text: "", recovery: null,
+  }))).toBeNull();
+});
+
+it("records ordinary send, hides banner while live WS waits, settles silently, and clears duplicate block on live reject", async () => {
+  confirmIdentity();
+  const replyA = deferred<import("../lib/submission").SubmissionReply>();
+  const replyB = deferred<import("../lib/submission").SubmissionReply>();
+  let callIndex = 0;
+  const sendMessage = vi.fn<Parameters<typeof ChatView>[0]["sendMessage"]>(() =>
+    callIndex++ === 0 ? replyA.promise : replyB.promise);
+  mount(sendMessage);
+
+  edit("Ordinary A");
+  fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+  expect(sendMessage).toHaveBeenCalledTimes(1);
+  const clientA = sendMessage.mock.calls[0][4];
+  expect(box()).toHaveValue("");
+  // Stored as ordinary in isolated lookups, hidden while live WS is healthy and waiting
+  expect(storedLookups()?.lookups?.[0]).toMatchObject({
+    sessionId: a.id, clientId: clientA, text: "Ordinary A", kind: "message", ordinary: true, originalDraft: false,
+  });
+  expect(screen.queryByRole("button", { name: "Discard local tracking" })).toBeNull();
+
+  // Duplicate ordinary message shows explicit error instead of silent return
+  edit("Ordinary A");
+  fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+  expect(sendMessage).toHaveBeenCalledTimes(1);
+  expect(screen.getByText(/awaiting admission check/i)).toBeVisible();
+
+  // Different message B sends freely with independent receipt
+  edit("Ordinary B");
+  fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+  expect(sendMessage).toHaveBeenCalledTimes(2);
+  const clientB = sendMessage.mock.calls[1][4];
+  expect(clientB).not.toBe(clientA);
+
+  // Composer edit while A & B are in flight survives A's silent settlement
+  edit("Fresh composer text");
+  await act(async () => {
+    replyA.resolve({ accepted: true, requestId: "req-a", clientRequestId: clientA });
+  });
+  expect(box()).toHaveValue("Fresh composer text");
+  expect(storedLookups()?.lookups?.map((r: { clientId: string }) => r.clientId)).toEqual([clientB]);
+
+  // Live reject on B clears duplicate block and shows exactly 1 retrievable card
+  await act(async () => {
+    replyB.resolve({ accepted: false, message: "Refused by server" });
+  });
+  expect(storedLookups()).toBeNull();
+  expect(screen.getAllByText("Refused by server")).toHaveLength(1);
+  expect(screen.getByRole("button", { name: "Restore draft" })).toBeInTheDocument();
+});
+
+it("auto-checks ordinary receipt once on reload, shares in-flight GET with manual click, and supports discard with storage warning", async () => {
+  const clientId = "ord-reload-1";
+  const receipt = {
+    sessionId: a.id, clientId, text: "Sent before refresh", fileIds: ["att-1"],
+    kind: "message" as const, ordinary: true as const, originalDraft: false,
+  };
+  const encoded = encodeChat({ text: "Current draft", recovery: null, receipts: [receipt] });
+  sessionStorage.setItem(snapshotKey, encoded.primary);
+  sessionStorage.setItem(lookupKey, encoded.isolated!);
+
+  const getFlight = deferred<Response>();
+  const gets: string[] = [];
+  let posts = 0;
+  vi.stubGlobal("fetch", vi.fn(async (url: unknown, init?: RequestInit) => {
+    const path = String(url);
+    if (init?.method === "POST") posts++;
+    if (path.includes(`/submission?client_id=${clientId}`)) {
+      gets.push(path);
+      return (await getFlight.promise).clone();
+    }
+    return Response.json([]);
+  }));
+
+  confirmIdentity();
+  const sendMessage = vi.fn();
+  mount(sendMessage);
+
+  await waitFor(() => expect(gets).toHaveLength(1));
+  expect(posts).toBe(0);
+  expect(sendMessage).not.toHaveBeenCalled();
+  expect(screen.getByText(/Original attachments: 1 \(local file bytes are not kept after refresh\)/)).toBeVisible();
+  expect(screen.getByText(/Removes this tab's local tracking record only/i)).toBeVisible();
+
+  // Overlapping manual check shares the single in-flight GET
+  const checkBtn = screen.getByRole("button", { name: /Checking admission/i });
+  expect(checkBtn).toBeDisabled();
+
+  // Resolve as 404: stops auto-retry and retains card
+  await act(async () => { getFlight.resolve(new Response("Missing", { status: 404 })); });
+  await waitFor(() => expect(screen.getByRole("button", { name: "Retry admission confirmation" })).toBeEnabled());
+  expect(gets).toHaveLength(1);
+
+  // Storage refusal on discard warns that record may reappear, leaves composer intact
+  const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+    throw new DOMException("denied", "SecurityError");
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Discard local tracking" }));
+  expect(screen.getByText(/It may reappear after a refresh/i)).toBeVisible();
+  expect(box()).toHaveValue("Current draft");
+  setItem.mockRestore();
+});
+
+it("never shows Discard local tracking on AGY, handoff, or lookupOnly receipts", async () => {
+  const agy = { ...a, id: "agy-session", backend: "antigravity-cli" as const };
+  useSessionStore.setState({ activeSessionId: agy.id, sessions: [agy, a] });
+  const encoded = encodeChat({
+    text: "",
+    recovery: null,
+    receipts: [
+      { sessionId: agy.id, clientId: "agy-1", text: "AGY text", fileIds: [], kind: "message", originalDraft: true },
+      { sessionId: agy.id, clientId: "salv-1", text: "Salvaged", fileIds: [], originalDraft: false, lookupOnly: true },
+    ],
+  });
+  sessionStorage.setItem(snapshotKey, encoded.primary);
+  sessionStorage.setItem(lookupKey, encoded.isolated!);
+  confirmIdentity();
+  mount();
+  expect(screen.getAllByRole("button", { name: "Retry admission confirmation" }).length).toBeGreaterThanOrEqual(2);
+  expect(screen.queryByRole("button", { name: "Discard local tracking" })).toBeNull();
+});
+
+it("never resurrects discarded ordinary receipt from late GET response and clears across account switch", async () => {
+  const clientId = "ord-late-1";
+  const receipt = {
+    sessionId: a.id, clientId, text: "Late check", fileIds: [],
+    kind: "message" as const, ordinary: true as const, originalDraft: false,
+  };
+  const encoded = encodeChat({ text: "", recovery: null, receipts: [receipt] });
+  sessionStorage.setItem(snapshotKey, encoded.primary);
+  sessionStorage.setItem(lookupKey, encoded.isolated!);
+  const getFlight = deferred<Response>();
+  vi.stubGlobal("fetch", vi.fn(async (url: unknown) => {
+    if (String(url).includes(`client_id=${clientId}`)) return (await getFlight.promise).clone();
+    return Response.json([]);
+  }));
+  confirmIdentity();
+  mount();
+  await waitFor(() => expect(screen.getByRole("button", { name: "Discard local tracking" })).toBeVisible());
+  fireEvent.click(screen.getByRole("button", { name: "Discard local tracking" }));
+  expect(storedLookups()).toBeNull();
+
+  await act(async () => {
+    getFlight.resolve(Response.json({
+      accepted: true, operation: "message", session_id: a.id, client_request_id: clientId, request_id: "r1",
+      execution: { state: "withdrawn", delivery_state: "none", recoverable_input: true },
+    }));
+  });
+  expect(storedLookups()).toBeNull();
+  expect(screen.queryByText(/withdrawn before execution/i)).toBeNull();
+});
+
+it("shows 1 copyable card for post-reload recoverable ordinary receipt with attachments", async () => {
+  const clientId = "ord-rec-att";
+  const receipt = {
+    sessionId: a.id, clientId, text: "With file", fileIds: ["f1", "f2"],
+    kind: "message" as const, ordinary: true as const, originalDraft: false,
+  };
+  const encoded = encodeChat({ text: "", recovery: null, receipts: [receipt] });
+  sessionStorage.setItem(snapshotKey, encoded.primary);
+  sessionStorage.setItem(lookupKey, encoded.isolated!);
+  vi.stubGlobal("fetch", vi.fn(async (url: unknown) => {
+    if (String(url).includes(`client_id=${clientId}`)) {
+      return Response.json({
+        accepted: true, operation: "message", session_id: a.id, client_request_id: clientId, request_id: "r-att",
+        execution: { state: "withdrawn", delivery_state: "none", recoverable_input: true },
+      });
+    }
+    return Response.json([]);
+  }));
+  confirmIdentity();
+  mount();
+  await waitFor(() => expect(screen.getByText(/Original attachments: 2/i)).toBeVisible());
+  expect(screen.getAllByText(/withdrawn before execution/i)).toHaveLength(1);
 });

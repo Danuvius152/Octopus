@@ -15,7 +15,7 @@ import logging
 from html import escape
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
@@ -23,6 +23,7 @@ from ..config import settings
 from ..connector_manager import (
     ConnectorBindingOperationsFull,
     ConnectorBindingOperationUnavailable,
+    ConnectorConflictError,
     ConnectorError,
     ConnectorManager,
 )
@@ -36,6 +37,7 @@ from ..models import (
     AgentConnectorSettlement,
     AgentConnectorsResponse,
     ApplyAgentConnectorRequest,
+    ConnectorAffectedAgent,
     ConnectorCatalogEntry,
     ConnectorInstallationInfo,
     ConnectorOAuthCancelRequest,
@@ -47,6 +49,7 @@ from ..models import (
     ConnectorRejectionResponse,
     ConnectorTokenResponse,
     CustomConnectorCreateRequest,
+    CustomConnectorImpactResponse,
     ReserveAgentConnectorRequest,
     SetAgentConnectorsRequest,
     SetConnectorOAuthClientRequest,
@@ -78,6 +81,8 @@ def _require_manager() -> ConnectorManager:
 
 
 def _http_error(e: ConnectorError) -> HTTPException:
+    if isinstance(e, ConnectorConflictError):
+        return HTTPException(status_code=409, detail=str(e))
     msg = str(e).lower()
     code = 404 if ("not found" in msg or "unknown" in msg) else 400
     return HTTPException(status_code=code, detail=str(e))
@@ -227,10 +232,29 @@ async def create_custom_connector(
     return ConnectorCatalogEntry(**entry)
 
 
-@router.delete("/custom/{kind}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_custom_connector(kind: str, _operator: HeaderAdmin):
+@router.get("/custom/{kind}/impact", response_model=CustomConnectorImpactResponse)
+async def get_custom_connector_impact(
+    kind: str,
+    response: Response,
+    _operator: HeaderAdmin,
+    version: str = Query(...),
+):
+    response.headers["Cache-Control"] = "private, no-store"
     try:
-        await _require_manager().delete_custom_connector(kind)
+        impact = await _require_manager().custom_connector_impact(kind, version)
+    except ConnectorError as e:
+        raise _http_error(e)
+    return CustomConnectorImpactResponse(**impact)
+
+
+@router.delete("/custom/{kind}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_custom_connector(
+    kind: str,
+    _operator: HeaderAdmin,
+    version: str | None = Query(default=None),
+):
+    try:
+        await _require_manager().delete_custom_connector(kind, version=version)
     except ConnectorError as e:
         raise _http_error(e)
 
@@ -411,6 +435,20 @@ async def update_installation(
     except ConnectorError as e:
         raise _http_error(e)
     return _to_info(row)
+
+
+@router.get("/{installation_id}/agents", response_model=list[ConnectorAffectedAgent])
+async def list_installation_agents(
+    installation_id: str,
+    response: Response,
+    user_id: HeaderAccountId = None,
+):
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        rows = await _require_manager().list_installation_agents(installation_id, user_id)
+    except ConnectorError as e:
+        raise _http_error(e)
+    return [ConnectorAffectedAgent(**r) for r in rows]
 
 
 @router.delete("/{installation_id}", status_code=status.HTTP_204_NO_CONTENT)

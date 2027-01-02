@@ -373,6 +373,28 @@ class ConnectorsMixin(DatabaseBase):
                 "client_secret_encrypted": row[2],
             }
 
+    async def list_connector_oauth_clients(self) -> dict[str, dict[str, Any]]:
+        async with self.transaction(write=False) as tx:
+            rows = await tx.fetch_all(
+                "SELECT kind, client_id, client_secret_encrypted FROM connector_oauth_clients"
+            )
+            return {
+                row[0]: {
+                    "kind": row[0],
+                    "client_id": row[1],
+                    "client_secret_encrypted": row[2],
+                }
+                for row in rows
+            }
+
+    async def count_connector_installations_by_kind(self, kind: str) -> int:
+        async with self.transaction(write=False) as tx:
+            row = await tx.fetch_one(
+                "SELECT COUNT(*) FROM connector_installations WHERE kind = ?",
+                (kind,),
+            )
+            return int(row[0]) if row else 0
+
     async def delete_connector_oauth_client(self, kind: str) -> bool:
         async with self.transaction(write=True) as tx:
             cursor = await tx.execute(

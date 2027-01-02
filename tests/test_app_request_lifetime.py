@@ -17,7 +17,7 @@ from fastapi import HTTPException
 from starlette.requests import ClientDisconnect, Request
 
 from server import app_backends
-from server.app_backend_sockets import Ownership, socket_ownership
+from server.app_backend_sockets import Ownership, probe_ipv4_ownership, socket_ownership
 from server.app_backends import BackendCapacityError, BackendSupervisor
 from server.routers import applications as route
 from tests.app_proxy import application, write_backend
@@ -354,7 +354,7 @@ def test_same_port_listener_does_not_prove_connection_ownership():
             with subprocess.Popen(["sleep", "30"], pass_fds=(second.fileno(),), start_new_session=True) as other:
                 second.close()
                 try:
-                    assert socket_ownership(other.pid, port) is Ownership.OWNED
+                    assert socket_ownership(other.pid, port) is Ownership.UNKNOWN
                     assert socket_ownership(other.pid, port, client_port=local) is Ownership.UNKNOWN
                     first.setsockopt(socket.IPPROTO_TCP, socket.TCP_DEFER_ACCEPT, 30)
                     with socket.create_connection(address) as delayed:
@@ -869,3 +869,141 @@ async def test_original_response_can_finish_after_backend_exit_without_another_p
         assert supervisor.get("a").process is None
     finally:
         await supervisor.shutdown()
+
+
+def test_ipv6_only_wildcard_with_foreign_ipv4_listener_never_establishes_readiness(monkeypatch):
+    from pathlib import Path
+
+    from server import app_backend_sockets as mod
+
+    port = 43210
+    addr_hex = f"{mod._LOOPBACK}:{port:04X}"
+    wild4_hex = f"{'0' * 8}:{port:04X}"
+    wild6_hex = f"{'0' * 32}:{port:04X}"
+    local_hex = f"{mod._LOOPBACK}:{55555:04X}"
+    tcp_table = f"  0: {addr_hex} 00000000:0000 0A 0000:0000 00:00 00000000 1000 0 111 1\n"
+    tcp6_table = f"  0: {wild6_hex} {'0' * 32}:0000 0A 0000:0000 00:00 00000000 1000 0 222 1\n"
+    tcp_with_conn = (
+        tcp_table
+        + f"  1: {addr_hex} {local_hex} 01 0000:0000 00:00 00000000 1000 0 111 1\n"
+    )
+    # Test both tcp-first and reversed listener order inside the same table.
+    tcp_reversed = (
+        f"  1: {addr_hex} {local_hex} 01 0000:0000 00:00 00000000 1000 0 111 1\n"
+        + f"  0: {wild4_hex} 00000000:0000 0A 0000:0000 00:00 00000000 1000 0 111 1\n"
+    )
+
+    class _FakeSock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def getsockname(self):
+            return ("127.0.0.1", 55555)
+
+    def fake_owner(pgid: int, inode: str) -> Ownership:
+        return Ownership.OWNED if inode == "222" else Ownership.CONFLICT
+
+    monkeypatch.setattr(mod, "_owner", fake_owner)
+    monkeypatch.setattr(socket, "create_connection", lambda *_args, **_kwargs: _FakeSock())
+    for tcp_text in (tcp_with_conn, tcp_reversed):
+        def fake_open(self, mode="r", _tcp=tcp_text):
+            import io
+            return io.StringIO(_tcp if self.name == "tcp" else tcp6_table)
+
+        monkeypatch.setattr(Path, "open", fake_open)
+        # Static IPv4 readiness rejects foreign IPv4 even though pgid owns [::].
+        assert socket_ownership(999, port) is Ownership.CONFLICT
+        # Active IPv4 probe rejects foreign IPv4 listener regardless of row order.
+        assert probe_ipv4_ownership(999, port) is Ownership.CONFLICT
+
+
+def test_multi_listener_ownership_is_order_independent(monkeypatch):
+    from pathlib import Path
+
+    from server import app_backend_sockets as mod
+
+    port = 43211
+    addr_hex = f"{mod._LOOPBACK}:{port:04X}"
+    table_ab = (
+        f"  0: {addr_hex} 00000000:0000 0A 0000:0000 00:00 00000000 1000 0 101 1\n"
+        f"  1: {addr_hex} 00000000:0000 0A 0000:0000 00:00 00000000 1000 0 202 1\n"
+    )
+    table_ba = (
+        f"  0: {addr_hex} 00000000:0000 0A 0000:0000 00:00 00000000 1000 0 202 1\n"
+        f"  1: {addr_hex} 00000000:0000 0A 0000:0000 00:00 00000000 1000 0 101 1\n"
+    )
+    monkeypatch.setattr(mod, "_owner", lambda _pgid, inode: Ownership.OWNED if inode == "101" else Ownership.CONFLICT)
+    for text in (table_ab, table_ba):
+        def fake_open(self, mode="r", _text=text):
+            import io
+            return io.StringIO(_text if self.name == "tcp" else "")
+
+        monkeypatch.setattr(Path, "open", fake_open)
+        assert socket_ownership(999, port) is Ownership.UNKNOWN
+
+
+def test_probe_ipv4_ownership_handles_real_listener_morphologies():
+    import time
+
+    def _wait_ready(pgid: int, port: int) -> Ownership:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            result = probe_ipv4_ownership(pgid, port)
+            if result is Ownership.OWNED:
+                return result
+            time.sleep(0.02)
+        return probe_ipv4_ownership(pgid, port) or Ownership.UNKNOWN
+
+    # 1. Pure IPv4 listen-only (no accept loop).
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        s.listen()
+        assert _wait_ready(os.getpgrp(), s.getsockname()[1]) is Ownership.OWNED
+
+    # 2. Pure IPv4 wildcard 0.0.0.0.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("0.0.0.0", 0))
+        s.listen()
+        assert _wait_ready(os.getpgrp(), s.getsockname()[1]) is Ownership.OWNED
+
+    # 3. IPv4 TCP_DEFER_ACCEPT.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_DEFER_ACCEPT, 30)
+        s.bind(("127.0.0.1", 0))
+        s.listen()
+        assert _wait_ready(os.getpgrp(), s.getsockname()[1]) is Ownership.OWNED
+
+    # 4. Dual-stack IPv6 [::] (IPV6_V6ONLY=0).
+    with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        s.bind(("::", 0))
+        s.listen()
+        assert _wait_ready(os.getpgrp(), s.getsockname()[1]) is Ownership.OWNED
+
+    # 5. IPv6-only [::] (IPV6_V6ONLY=1) must NOT pass IPv4 readiness.
+    with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        s.bind(("::", 0))
+        s.listen()
+        assert probe_ipv4_ownership(os.getpgrp(), s.getsockname()[1]) is None
+
+    # 6. Immediate FIN server.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen()
+        port = srv.getsockname()[1]
+
+        def accept_and_close():
+            conn, _ = srv.accept()
+            conn.close()
+
+        import threading
+        t = threading.Thread(target=accept_and_close, daemon=True)
+        t.start()
+        try:
+            assert _wait_ready(os.getpgrp(), port) is Ownership.OWNED
+        finally:
+            t.join(timeout=1)

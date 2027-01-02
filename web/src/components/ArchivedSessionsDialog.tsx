@@ -19,6 +19,7 @@ import { sessions as sessionList } from "../lib/sessionList";
 interface Props {
   open: boolean;
   onOpenChange: (v: boolean) => void;
+  onCloseAutoFocus?: (event: Event) => void;
 }
 
 /** Manage page for archived sessions, reached from the account menu. Lists
@@ -29,7 +30,7 @@ export function ArchivedSessionsDialog(props: Props) {
   return props.open ? <ArchiveOpening key={account} {...props} /> : null;
 }
 
-function ArchiveOpening({ open, onOpenChange }: Props) {
+function ArchiveOpening({ open, onOpenChange, onCloseAutoFocus }: Props) {
   const token = useSessionStore((s) => s.token);
   const agents = useSessionStore((s) => s.agents);
   const archived = useSessionStore((s) => s.archivedSessions);
@@ -149,7 +150,7 @@ function ArchiveOpening({ open, onOpenChange }: Props) {
       if (!next) foreground.current = false;
       onOpenChange(next);
     }}>
-      <DialogContent className="archived-sessions-dialog max-w-xl">
+      <DialogContent className="archived-sessions-dialog max-w-xl" onCloseAutoFocus={onCloseAutoFocus}>
         {read.error && <p role="alert">Sessions not synchronized: {read.error}</p>}
         {restoreError && <div><p role="alert">{restoreError}</p><button onClick={() => sessionList.restorations.observePending()}>Retry restoration identities</button></div>}
         <DialogHeader>

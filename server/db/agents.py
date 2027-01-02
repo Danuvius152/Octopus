@@ -158,6 +158,29 @@ class AgentsMixin(DatabaseBase):
             )
             return [row[0] for row in rows]
 
+    async def list_agents_for_connector_installation(
+        self, installation_id: str, user_id: str | None,
+    ) -> list[dict[str, Any]] | None:
+        """Return agents bound to an installation owned by `user_id`, or None if missing/unowned."""
+        async with self.transaction(write=False) as tx:
+            installation = await tx.fetch_one(
+                "SELECT user_id FROM connector_installations WHERE id = ?",
+                (installation_id,),
+            )
+            if installation is None or installation[0] != user_id:
+                return None
+            rows = await tx.fetch_all(
+                "SELECT a.id, a.name, a.archived FROM agent_connectors ac "
+                "JOIN agents a ON a.id = ac.agent_id "
+                "WHERE ac.installation_id = ? AND a.user_id IS ? "
+                "ORDER BY a.archived ASC, a.name ASC, a.id ASC",
+                (installation_id, user_id),
+            )
+            return [
+                {"id": row[0], "name": row[1], "archived": bool(row[2])}
+                for row in rows
+            ]
+
     async def replace_agent_connectors(
         self, agent_id: str, installation_ids: list[str], user_id: str | None,
     ) -> list[str]:

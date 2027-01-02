@@ -1768,3 +1768,145 @@ async def test_login_capacity_refuses_new_link_without_displacing_first(client):
     refused = await _start(client)
     assert refused.status_code == 429 and refused.json()["code"] == "connector_login_capacity"
     assert (await client.get(f"/api/connectors/oauth/status/{first}")).json()["status"] == "pending"
+
+
+async def test_installation_agents_endpoint_sorting_scoping_and_no_store(client):
+    manager = connectors_mod._require_manager()
+    db = manager.db
+    user_a = (await db.get_system_agent())["user_id"]
+    _, bearer_b = await create_account(db, username="other-connector-user")
+    inst = await manager.complete_install(
+        kind="fakekind",
+        token_set=OAuthTokenSet("at-a", "rt-a", time.time() + 3600, scopes=["s"]),
+        requested_label="Primary",
+        user_id=user_a,
+    )
+    inst_id = inst["id"]
+
+    # Empty bindings
+    empty = await client.get(f"/api/connectors/{inst_id}/agents")
+    assert empty.status_code == 200
+    assert empty.headers.get("cache-control") == "private, no-store"
+    assert empty.json() == []
+
+    # Bind active + archived agents and verify sorting (archived ASC, name ASC, id ASC)
+    agent_mgr = AgentManager(db)
+    a_z = await agent_mgr.create_agent(name="Zebra", backend="codex", user_id=user_a)
+    a_a = await agent_mgr.create_agent(name="Alpha", backend="codex", user_id=user_a)
+    a_arch = await agent_mgr.create_agent(name="ArchiveMe", backend="codex", user_id=user_a)
+    await db.archive_agent(a_arch["id"])
+    for agent in (a_z, a_a, a_arch):
+        await manager.set_agent_connector(agent["id"], inst_id, True, user_a)
+
+    resp = await client.get(f"/api/connectors/{inst_id}/agents")
+    assert resp.status_code == 200
+    assert resp.headers.get("cache-control") == "private, no-store"
+    assert resp.json() == [
+        {"id": a_a["id"], "name": "Alpha", "archived": False},
+        {"id": a_z["id"], "name": "Zebra", "archived": False},
+        {"id": a_arch["id"], "name": "ArchiveMe", "archived": True},
+    ]
+
+    # Missing & cross-account return 404
+    assert (await client.get("/api/connectors/does-not-exist/agents")).status_code == 404
+    cross = await client.get(f"/api/connectors/{inst_id}/agents", headers={"Authorization": f"Bearer {bearer_b}"})
+    assert cross.status_code == 404
+
+
+async def test_custom_connector_impact_and_version_conflict_protection(client):
+    manager = connectors_mod._require_manager()
+    db = manager.db
+    user_a = (await db.get_system_agent())["user_id"]
+    user_b, bearer_b = await create_account(db, username="member-impact")
+    await db.update_user_field(user_b["id"], is_admin=0)
+
+    created = (await _create_custom(client, kind="linear")).json()
+    v1 = created["definition_version"]
+    assert isinstance(v1, str) and v1
+
+    for uid in (user_a, user_b["id"]):
+        await manager.complete_install(
+            kind="linear",
+            token_set=OAuthTokenSet("at", "rt", time.time() + 3600, scopes=["read"]),
+            requested_label="Linear",
+            user_id=uid,
+        )
+
+    # Admin sees cross-account total 2 with private no-store header
+    impact = await client.get(f"/api/connectors/custom/linear/impact?version={v1}")
+    assert impact.status_code == 200
+    assert impact.headers.get("cache-control") == "private, no-store"
+    assert impact.json() == {"kind": "linear", "definition_version": v1, "installation_count": 2}
+
+    # Non-admin cannot read global impact
+    forbidden = await client.get(
+        f"/api/connectors/custom/linear/impact?version={v1}",
+        headers={"Authorization": f"Bearer {bearer_b}"},
+    )
+    assert forbidden.status_code == 403
+
+    # Blank or stale version rejected with 409 at both impact and DELETE
+    assert (await client.get("/api/connectors/custom/linear/impact?version=")).status_code == 409
+    assert (await client.get("/api/connectors/custom/linear/impact?version=stale")).status_code == 409
+    assert (await client.delete("/api/connectors/custom/linear?version=")).status_code == 409
+    assert (await client.delete("/api/connectors/custom/linear?version=stale")).status_code == 409
+
+    # Recreate same kind (delete old v1, create v2) and verify stale v1 DELETE cannot touch v2
+    assert (await client.delete(f"/api/connectors/custom/linear?version={v1}")).status_code == 204
+    recreated = (await _create_custom(client, kind="linear")).json()
+    v2 = recreated["definition_version"]
+    assert v2 != v1
+    await manager.complete_install(
+        kind="linear",
+        token_set=OAuthTokenSet("at2", "rt2", time.time() + 3600, scopes=["read"]),
+        requested_label="Linear New",
+        user_id=user_a,
+    )
+    assert (await client.delete(f"/api/connectors/custom/linear?version={v1}")).status_code == 409
+    assert len(await manager.list_installations(user_a)) == 1
+    assert (await client.delete(f"/api/connectors/custom/linear?version={v2}")).status_code == 204
+    assert await manager.list_installations(user_a) == []
+
+    # Legacy DELETE without version stays compatible
+    await _create_custom(client, kind="linear")
+    assert (await client.delete("/api/connectors/custom/linear")).status_code == 204
+
+
+async def test_catalog_checks_completeness_with_zero_decryptions_and_no_env_fallback(client, monkeypatch):
+    from server.config import settings
+    from server.connectors.github import GitHubConnector
+
+    register(GitHubConnector())
+    await _configure(client, "fakekind")
+    await _configure(client, "github")
+    await _create_custom(client, kind="linear")
+    manager = connectors_mod._require_manager()
+    # Corrupt the DB secret for github while setting valid env fallback
+    await manager.db.set_connector_oauth_client("github", "db-cid", "not-valid-fernet-ciphertext", "2026-01-01T00:00:00Z")
+    monkeypatch.setattr(settings, "github_oauth_client_id", "env-cid")
+    monkeypatch.setattr(settings, "github_oauth_client_secret", "env-csec")
+
+    decrypt_calls = 0
+
+    async def spy_decrypt(*args, **kwargs):
+        nonlocal decrypt_calls
+        decrypt_calls += 1
+        raise AssertionError("catalog must not decrypt stored secrets")
+
+    monkeypatch.setattr(connector_manager_mod, "decrypt_async", spy_decrypt)
+    cat = await client.get("/api/connectors/catalog")
+    assert cat.status_code == 200
+    assert decrypt_calls == 0
+    by_kind = {item["kind"]: item for item in cat.json()}
+    assert by_kind["github"]["available"] is True
+    assert by_kind["fakekind"]["available"] is True
+    assert by_kind["linear"]["available"] is True
+
+    # Clicking connect on corrupted github fails explicitly instead of falling back to env
+    async def real_fail_decrypt(*args, **kwargs):
+        raise ValueError("Invalid Fernet token")
+
+    monkeypatch.setattr(connector_manager_mod, "decrypt_async", real_fail_decrypt)
+    start = await _start(client, "github")
+    assert start.status_code == 400
+    assert "corrupted" in start.json()["detail"].lower()

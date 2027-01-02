@@ -26,6 +26,7 @@ interface Props {
   open: boolean;
   onOpenChange: (next: boolean) => void;
   onSignOut: () => void | Promise<void>;
+  onCloseAutoFocus?: (event: Event) => void;
 }
 
 const API = `${window.location.origin}/api`;
@@ -33,7 +34,7 @@ const API = `${window.location.origin}/api`;
 /** Additive settings dialog — sits *alongside* the three-section sidebar,
  * doesn't replace it. Holds the things that don't naturally fit as
  * sidebar sections: connection info, account, notifier targets. */
-export function SettingsDialog({ open, onOpenChange, onSignOut }: Props) {
+export function SettingsDialog({ open, onOpenChange, onSignOut, onCloseAutoFocus }: Props) {
   const token = useSessionStore((s) => s.token);
   const account = useSessionStore((s) => s.accountGeneration);
   const { copied, copy: copyText, reset: resetCopied } = useCopyFeedback(1500);
@@ -52,7 +53,7 @@ export function SettingsDialog({ open, onOpenChange, onSignOut }: Props) {
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="settings-dialog max-w-xl">
+      <DialogContent className="settings-dialog max-w-xl" onCloseAutoFocus={onCloseAutoFocus}>
         <DialogHeader>
           <DialogTitle>Settings</DialogTitle>
           <DialogDescription>

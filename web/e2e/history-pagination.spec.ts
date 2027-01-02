@@ -383,6 +383,7 @@ test.describe(delegated ? "delegation history" : "ordinary history", () => {
 for (const scenario of ["prefetch-short-wide", "prefetch-short-narrow", "prefetch-long-wide", "prefetch-long-narrow",
   "prefetch-inertia-wide", "prefetch-inertia-narrow", "prefetch-hidden-wide", "prefetch-hidden-narrow", "mixed", "child-only", "interrupted", "deep-mixed", "deep-child-only", "live-footer", "jump-latest",
   "pending-font", "cross-forward", "cross-backward", "cross-boundary-forward", "cross-boundary-backward",
+  "cross-unmounted-forward", "cross-unmounted-backward",
   "deep-font-takeover", "empty-focused", "empty-moved", "empty-boundary",
   "motion-wheel-wide", "motion-trackpad-wide", "motion-thumb-wide", "motion-keys-wide", "motion-touch-wide", "motion-inertia-wide",
   "motion-wheel-narrow", "motion-trackpad-narrow", "motion-thumb-narrow", "motion-keys-narrow", "motion-touch-narrow", "motion-inertia-narrow",
@@ -624,6 +625,7 @@ test(scenario === "interrupted" ? "navigation after history merge retires queued
     await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
     const start = scroller.getByText("History row 202", { exact: true });
     const boundary = scenario.includes("boundary");
+    const unmounted = scenario.includes("unmounted");
     const end = scroller.getByText(boundary ? "History row 204" : "History row 203", { exact: true });
     await expect(end).toBeInViewport();
     const initial = await start.elementHandle();
@@ -646,13 +648,48 @@ test(scenario === "interrupted" ? "navigation after history merge retires queued
     await page.keyboard.press("Control+c");
     const copied = await page.evaluate(() => navigator.clipboard.readText());
     await page.evaluate(() => navigator.clipboard.writeText(""));
+    const spacer = unmounted ? await page.evaluate((oldStart) => {
+      const viewport = document.querySelector(".chat-messages")!;
+      let style: HTMLStyleElement | null = null;
+      // Wait until the original start node detaches (so capturePageAnchor has
+      // already captured the full cross-message selection and prepend committed),
+      // then push row 203 out of the viewport and remove the spacer as soon as
+      // it detaches so it remounts within the same positioning cycle.
+      const observer = new MutationObserver(() => {
+        if (!style) {
+          if (!oldStart.isConnected) {
+            style = document.createElement("style");
+            style.textContent = '[data-message-key="message:202"] { padding-bottom: 4000px; }';
+            document.head.append(style);
+          }
+          return;
+        }
+        const hasEnd = Array.from(viewport.querySelectorAll("[data-message-key]"))
+          .some(el => (el as HTMLElement).dataset.messageKey === "message:203");
+        if (!hasEnd) {
+          observer.disconnect();
+          (window as unknown as { __endUnmountedDuringCycle?: boolean }).__endUnmountedDuringCycle = true;
+          style.remove();
+        }
+      });
+      observer.observe(viewport, { childList: true, subtree: true });
+      return true;
+    }, initial!) : false;
     await pages[0].fulfill({ json: { messages: Array.from({ length: 200 }, (_, i) => row(i)),
       oldest_loaded_seq: 0, has_more_messages: false } });
     await expect.poll(() => initial!.evaluate(node => node.isConnected)).toBe(false);
     await expect(start).toBeInViewport();
+    if (spacer) {
+      await expect.poll(() => page.evaluate(() =>
+        Boolean((window as unknown as { __endUnmountedDuringCycle?: boolean }).__endUnmountedDuringCycle))).toBe(true);
+    }
     await expect.poll(read).toEqual(before);
     await page.keyboard.press("Control+c");
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(copied);
+    if (unmounted) {
+      await page.evaluate(() => document.getSelection()?.removeAllRanges());
+      await expect.poll(() => page.evaluate(() => document.getSelection()?.rangeCount ?? 0)).toBe(0);
+    }
     return;
   }
   if (scenario.startsWith("empty-")) {

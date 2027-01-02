@@ -989,3 +989,316 @@ it.each(["untouched tap", "user moves after release"] as const)(
     }
   },
 );
+
+it.each(["forward", "backward"] as const)(
+  "keeps start reading position while cross-message end row is unmounted and restores %s selection on remount",
+  async (direction) => {
+    vi.useFakeTimers({ toFake: ["performance"] });
+    const rows: Message[] = Array.from({ length: 15 }, (_, i) => ({
+      role: "assistant",
+      type: "text",
+      seq: 20 + i,
+      content: `Saved row ${i}`,
+    }));
+    applyTranscript(session.id, { messages: rows, oldest_loaded_seq: 20, next_message_seq: 35 });
+    useSessionStore.setState({ token: "position-test", connected: true, hasMoreMessages: { [session.id]: true } });
+    let finishPage!: (response: Response) => void;
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+      if (!input.includes("before_seq=")) return Response.json({});
+      return new Promise<Response>((resolve) => { finishPage = resolve; });
+    }));
+    const browser = layout();
+    browser.settle();
+    const { viewport } = browser;
+    const previousRect = vi.mocked(HTMLElement.prototype.getBoundingClientRect).getMockImplementation()!;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.dataset.messageKey === "message:20") {
+        return new DOMRect(0, viewport.getBoundingClientRect().top + 10, 800, 80);
+      }
+      if (this.dataset.messageKey === "message:21") {
+        return new DOMRect(0, viewport.getBoundingClientRect().top + 90, 800, 80);
+      }
+      return previousRect.call(this);
+    });
+    vi.spyOn(Range.prototype, "getClientRects").mockImplementation(function (this: Range) {
+      const container = this.startContainer instanceof Element ? this.startContainer : this.startContainer.parentElement;
+      const row = container?.closest<HTMLElement>("[data-message-key]");
+      const y = row?.dataset.messageKey === "message:20" ? 20 : 100;
+      return [new DOMRect(0, y, 100, 20)] as unknown as DOMRectList;
+    });
+
+    fireEvent.wheel(viewport, { deltaY: -600, cancelable: true });
+    viewport.scrollTop = 0;
+    await act(async () => fireEvent.scroll(viewport));
+    browser.settle();
+    expect(finishPage).toBeTypeOf("function");
+
+    const startRow = viewport.querySelector<HTMLElement>('[data-message-key="message:20"] .msg-content')!;
+    const endRow = viewport.querySelector<HTMLElement>('[data-message-key="message:21"] .msg-content')!;
+    const startText = document.createTreeWalker(startRow, NodeFilter.SHOW_TEXT).nextNode()!;
+    const endText = document.createTreeWalker(endRow, NodeFilter.SHOW_TEXT).nextNode()!;
+    const sel = document.getSelection()!;
+    if (direction === "backward") sel.setBaseAndExtent(endText, 5, startText, 2);
+    else sel.setBaseAndExtent(startText, 2, endText, 5);
+    const expectedText = sel.toString();
+
+    const originalQuery = viewport.querySelectorAll.bind(viewport);
+    let hideEnd = true;
+    vi.spyOn(viewport, "querySelectorAll").mockImplementation((selector: string) => {
+      const nodes = originalQuery(selector);
+      if (hideEnd && selector === "[data-message-key]") {
+        return Array.from(nodes).filter((el) => (el as HTMLElement).dataset.messageKey !== "message:21") as unknown as NodeListOf<Element>;
+      }
+      return nodes;
+    });
+
+    await act(async () => {
+      finishPage(Response.json({
+        messages: [{ role: "assistant", type: "text", seq: 19, content: "Older row" }],
+        oldest_loaded_seq: 19,
+        has_more_messages: true,
+      }));
+    });
+    vi.advanceTimersByTime(200);
+    browser.tick();
+    expect(browser.view.queryByText(/Automatic positioning did not finish/)).toBeNull();
+
+    // Remount the end row before the positioning cycle finishes.
+    hideEnd = false;
+    browser.settle();
+    const restored = document.getSelection()!;
+    expect(restored.toString()).toBe(expectedText);
+    const remountedStart = viewport.querySelector<HTMLElement>('[data-message-key="message:20"] .msg-content')!;
+    const remountedEnd = viewport.querySelector<HTMLElement>('[data-message-key="message:21"] .msg-content')!;
+    const newStartText = document.createTreeWalker(remountedStart, NodeFilter.SHOW_TEXT).nextNode()!;
+    const newEndText = document.createTreeWalker(remountedEnd, NodeFilter.SHOW_TEXT).nextNode()!;
+    if (direction === "backward") {
+      expect(restored.anchorNode).toBe(newEndText);
+      expect(restored.focusNode).toBe(newStartText);
+    } else {
+      expect(restored.anchorNode).toBe(newStartText);
+      expect(restored.focusNode).toBe(newEndText);
+    }
+  },
+);
+
+it("abandons cross-message selection when end row stays unmounted or becomes fallback, and lets next page load", async () => {
+  vi.useFakeTimers({ toFake: ["performance"] });
+  const rows: Message[] = Array.from({ length: 15 }, (_, i) => ({
+    role: "assistant",
+    type: "text",
+    seq: 20 + i,
+    content: `Saved row ${i}`,
+  }));
+  applyTranscript(session.id, { messages: rows, oldest_loaded_seq: 20, next_message_seq: 35 });
+  useSessionStore.setState({ token: "position-test", connected: true, hasMoreMessages: { [session.id]: true } });
+  const requests: string[] = [];
+  let finishFirst!: (response: Response) => void;
+  vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+    if (!input.includes("before_seq=")) return Response.json({});
+    requests.push(input);
+    if (requests.length === 1) return new Promise<Response>((resolve) => { finishFirst = resolve; });
+    return Response.json({
+      messages: [{ role: "assistant", type: "text", seq: 18, content: "Even older" }],
+      oldest_loaded_seq: 18,
+      has_more_messages: false,
+    });
+  }));
+  const browser = layout();
+  browser.settle();
+  const { viewport } = browser;
+  const previousRect = vi.mocked(HTMLElement.prototype.getBoundingClientRect).getMockImplementation()!;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    if (this.dataset.messageKey === "message:20") return new DOMRect(0, viewport.getBoundingClientRect().top + 10, 800, 80);
+    if (this.dataset.messageKey === "message:21") return new DOMRect(0, viewport.getBoundingClientRect().top + 90, 800, 80);
+    return previousRect.call(this);
+  });
+  vi.spyOn(Range.prototype, "getClientRects").mockImplementation(() => [new DOMRect(0, 20, 100, 20)] as unknown as DOMRectList);
+
+  fireEvent.wheel(viewport, { deltaY: -600, cancelable: true });
+  viewport.scrollTop = 0;
+  await act(async () => fireEvent.scroll(viewport));
+  browser.settle();
+  expect(finishFirst).toBeTypeOf("function");
+
+  const startRow = viewport.querySelector<HTMLElement>('[data-message-key="message:20"] .msg-content')!;
+  const endRow = viewport.querySelector<HTMLElement>('[data-message-key="message:21"] .msg-content')!;
+  const startText = document.createTreeWalker(startRow, NodeFilter.SHOW_TEXT).nextNode()!;
+  const endText = document.createTreeWalker(endRow, NodeFilter.SHOW_TEXT).nextNode()!;
+  const sel = document.getSelection()!;
+  sel.setBaseAndExtent(startText, 0, endText, 5);
+
+  const originalQuery = viewport.querySelectorAll.bind(viewport);
+  let hideEnd = true;
+  vi.spyOn(viewport, "querySelectorAll").mockImplementation((selector: string) => {
+    const nodes = originalQuery(selector);
+    if (hideEnd && selector === "[data-message-key]") {
+      return Array.from(nodes).filter((el) => (el as HTMLElement).dataset.messageKey !== "message:21") as unknown as NodeListOf<Element>;
+    }
+    return nodes;
+  });
+
+  await act(async () => {
+    finishFirst(Response.json({
+      messages: [{ role: "assistant", type: "text", seq: 19, content: "Older row" }],
+      oldest_loaded_seq: 19,
+      has_more_messages: true,
+    }));
+  });
+  vi.advanceTimersByTime(200);
+  browser.settle();
+  await act(async () => {});
+  expect(useSessionStore.getState().oldestSeq[session.id]).toBe(19);
+  expect(requests).toHaveLength(1);
+
+  // Remounting after positioning finished must not resurrect the selection.
+  sel.removeAllRanges();
+  hideEnd = false;
+  browser.settle();
+  expect(document.getSelection()?.rangeCount ?? 0).toBe(0);
+
+  // Next history page can load normally (either automatically via continuation
+  // or via the manual button once the previous read has settled).
+  await act(async () => {});
+  if (requests.length === 1) {
+    expect(browser.view.getByRole("button", { name: "Load earlier messages" })).toBeEnabled();
+    await act(async () => fireEvent.click(browser.view.getByRole("button", { name: "Load earlier messages" })));
+  }
+  vi.advanceTimersByTime(200);
+  browser.settle();
+  await act(async () => {});
+  expect(requests).toHaveLength(2);
+  expect(useSessionStore.getState().oldestSeq[session.id]).toBe(18);
+});
+
+it("abandons cross-message selection when user clears selection or end row renders error fallback", async () => {
+  vi.useFakeTimers({ toFake: ["performance"] });
+  const rows: Message[] = Array.from({ length: 15 }, (_, i) => ({
+    role: "assistant",
+    type: "text",
+    seq: 20 + i,
+    content: `Saved row ${i}`,
+  }));
+  applyTranscript(session.id, { messages: rows, oldest_loaded_seq: 20, next_message_seq: 35 });
+  useSessionStore.setState({ token: "position-test", connected: true, hasMoreMessages: { [session.id]: true } });
+  let finishPage!: (response: Response) => void;
+  vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+    if (!input.includes("before_seq=")) return Response.json({});
+    return new Promise<Response>((resolve) => { finishPage = resolve; });
+  }));
+  const browser = layout();
+  browser.settle();
+  const { viewport } = browser;
+  const previousRect = vi.mocked(HTMLElement.prototype.getBoundingClientRect).getMockImplementation()!;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    if (this.dataset.messageKey === "message:20") return new DOMRect(0, viewport.getBoundingClientRect().top + 10, 800, 80);
+    if (this.dataset.messageKey === "message:21") return new DOMRect(0, viewport.getBoundingClientRect().top + 90, 800, 80);
+    return previousRect.call(this);
+  });
+  vi.spyOn(Range.prototype, "getClientRects").mockImplementation(() => [new DOMRect(0, 20, 100, 20)] as unknown as DOMRectList);
+
+  fireEvent.wheel(viewport, { deltaY: -600, cancelable: true });
+  viewport.scrollTop = 0;
+  await act(async () => fireEvent.scroll(viewport));
+  browser.settle();
+
+  const startRow = viewport.querySelector<HTMLElement>('[data-message-key="message:20"] .msg-content')!;
+  const endRow = viewport.querySelector<HTMLElement>('[data-message-key="message:21"] .msg-content')!;
+  const startText = document.createTreeWalker(startRow, NodeFilter.SHOW_TEXT).nextNode()!;
+  const endText = document.createTreeWalker(endRow, NodeFilter.SHOW_TEXT).nextNode()!;
+  const sel = document.getSelection()!;
+  sel.setBaseAndExtent(startText, 0, endText, 5);
+
+  // Replace end row body to mimic ChatErrorBoundary fallback card.
+  endRow.className = "";
+  endRow.textContent = "This message could not be displayed.";
+  await act(async () => {
+    finishPage(Response.json({
+      messages: [{ role: "assistant", type: "text", seq: 19, content: "Older row" }],
+      oldest_loaded_seq: 19,
+      has_more_messages: true,
+    }));
+  });
+  vi.advanceTimersByTime(200);
+  sel.removeAllRanges();
+  document.dispatchEvent(new Event("selectionchange"));
+  browser.settle();
+  expect(document.getSelection()?.rangeCount ?? 0).toBe(0);
+});
+
+it.each(["scroll", "switch", "unmount"] as const)(
+  "disposes pending fonts.ready callback after %s without moving viewport",
+  async (event) => {
+    vi.useFakeTimers({ toFake: ["performance"] });
+    let resolveFonts!: () => void;
+    const ready = new Promise<FontFaceSet>((resolve) => {
+      resolveFonts = () => resolve(document.fonts);
+    });
+    let status: FontFaceSetLoadStatus = "loading";
+    Object.defineProperty(document, "fonts", {
+      configurable: true,
+      value: {
+        get status() { return status; },
+        ready,
+        add: vi.fn(),
+      },
+    });
+    useSessionStore.setState({ token: "position-test", connected: true, hasMoreMessages: { [session.id]: true } });
+    let finishPage!: (response: Response) => void;
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+      if (!input.includes("before_seq=")) return Response.json({});
+      return new Promise<Response>((resolve) => { finishPage = resolve; });
+    }));
+    const browser = layout();
+    browser.settle();
+    const { viewport } = browser;
+    const previousRect = vi.mocked(HTMLElement.prototype.getBoundingClientRect).getMockImplementation()!;
+    let rowTop = 10;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.dataset.messageKey === "message:1") {
+        return new DOMRect(0, viewport.getBoundingClientRect().top + rowTop, 800, 80);
+      }
+      return previousRect.call(this);
+    });
+    vi.spyOn(Range.prototype, "getClientRects").mockImplementation(() => [new DOMRect(0, rowTop, 100, 20)] as unknown as DOMRectList);
+
+    fireEvent.wheel(viewport, { deltaY: -600, cancelable: true });
+    viewport.scrollTop = 0;
+    await act(async () => fireEvent.scroll(viewport));
+    browser.settle();
+
+    const startRow = viewport.querySelector<HTMLElement>('[data-message-key="message:1"] .msg-content')!;
+    const startText = document.createTreeWalker(startRow, NodeFilter.SHOW_TEXT).nextNode()!;
+    document.getSelection()!.setBaseAndExtent(startText, 0, startText, 5);
+
+    await act(async () => {
+      finishPage(Response.json({
+        messages: [{ role: "assistant", type: "text", seq: 0, content: "Older row" }],
+        oldest_loaded_seq: 0,
+        has_more_messages: false,
+      }));
+    });
+    vi.advanceTimersByTime(200);
+    browser.settle();
+
+    if (event === "scroll") {
+      viewport.scrollTop = 250;
+      fireEvent.scroll(viewport);
+    } else if (event === "switch") {
+      act(() => useSessionStore.setState({ activeSessionId: "other-session" }));
+    } else {
+      browser.view.unmount();
+    }
+    const writesBefore = browser.writes.length;
+    const topBefore = viewport.scrollTop;
+    rowTop = 120;
+    status = "loaded";
+    await act(async () => {
+      resolveFonts();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(browser.writes.length).toBe(writesBefore);
+    expect(viewport.scrollTop).toBe(topBefore);
+  },
+);

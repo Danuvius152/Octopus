@@ -2997,6 +2997,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/connectors/custom/{kind}/impact": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Custom Connector Impact */
+        get: operations["get_custom_connector_impact_api_connectors_custom__kind__impact_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/connectors/custom/{kind}": {
         parameters: {
             query?: never;
@@ -3119,6 +3136,23 @@ export interface paths {
         head?: never;
         /** Update Installation */
         patch: operations["update_installation_api_connectors__installation_id__patch"];
+        trace?: never;
+    };
+    "/api/connectors/{installation_id}/agents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Installation Agents */
+        get: operations["list_installation_agents_api_connectors__installation_id__agents_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/connectors/{installation_id}/token": {
@@ -5289,6 +5323,15 @@ export interface components {
             /** Checks */
             checks: components["schemas"]["SourceCheck"][];
         };
+        /** ConnectorAffectedAgent */
+        ConnectorAffectedAgent: {
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /** Archived */
+            archived: boolean;
+        };
         /** ConnectorCatalogEntry */
         ConnectorCatalogEntry: {
             /** Kind */
@@ -5320,6 +5363,8 @@ export interface components {
              * @default []
              */
             setup_steps: string[];
+            /** Definition Version */
+            definition_version?: string | null;
         };
         /** ConnectorHealth */
         ConnectorHealth: {
@@ -5785,6 +5830,15 @@ export interface components {
             client_id: string;
             /** Client Secret */
             client_secret: string;
+        };
+        /** CustomConnectorImpactResponse */
+        CustomConnectorImpactResponse: {
+            /** Kind */
+            kind: string;
+            /** Definition Version */
+            definition_version: string;
+            /** Installation Count */
+            installation_count: number;
         };
         /** DelegationResponse */
         DelegationResponse: {
@@ -15904,9 +15958,44 @@ export interface operations {
             };
         };
     };
+    get_custom_connector_impact_api_connectors_custom__kind__impact_get: {
+        parameters: {
+            query: {
+                version: string;
+            };
+            header?: never;
+            path: {
+                kind: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CustomConnectorImpactResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     delete_custom_connector_api_connectors_custom__kind__delete: {
         parameters: {
-            query?: never;
+            query?: {
+                version?: string | null;
+            };
             header?: never;
             path: {
                 kind: string;
@@ -16155,6 +16244,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ConnectorInstallationInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_installation_agents_api_connectors__installation_id__agents_get: {
+        parameters: {
+            query?: {
+                token?: string | null;
+            };
+            header?: never;
+            path: {
+                installation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorAffectedAgent"][];
                 };
             };
             /** @description Validation Error */

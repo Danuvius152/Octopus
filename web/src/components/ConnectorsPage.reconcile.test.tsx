@@ -38,12 +38,27 @@ afterEach(() => {
   vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks();
 });
 
+async function confirmDisconnect(name: string) {
+  fireEvent.click(screen.getByRole("button", { name: `Disconnect ${name}` }));
+  const dialog = await screen.findByRole("dialog");
+  const confirm = within(dialog).getByRole("button", { name: "Disconnect" });
+  fireEvent.click(confirm);
+}
+
+async function confirmRemoveCustom() {
+  fireEvent.click(await screen.findByTitle("Remove connector"));
+  const confirm = await screen.findByRole("button", { name: "Confirm remove" });
+  await waitFor(() => expect(confirm).toBeEnabled());
+  fireEvent.click(confirm);
+}
+
 it.each(["page", "sidebar"])("a late %s GET cannot restore a confirmed disconnected card or sidebar count", async (origin) => {
   const old = deferred();
   let reads = 0;
   let deleted = false;
   vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
     const path = new URL(url).pathname;
+    if (path.endsWith("/agents")) return Promise.resolve(Response.json([]));
     if (init?.method === "DELETE") { deleted = true; return Promise.resolve(new Response(null, { status: 204 })); }
     if (path === "/api/connectors") return ++reads === 1 ? old.promise : Promise.resolve(Response.json(deleted ? [] : [installed()]));
     return Promise.resolve(otherRequest(path));
@@ -51,7 +66,7 @@ it.each(["page", "sidebar"])("a late %s GET cannot restore a confirmed disconnec
   if (origin === "sidebar") render(<SidebarAgents />);
   const view = page();
   await waitFor(() => expect(reads).toBeGreaterThan(0));
-  fireEvent.click(screen.getByRole("button", { name: "Disconnect old account" }));
+  await confirmDisconnect("old account");
   await waitFor(() => expect(screen.queryByText("old account")).toBeNull());
   await act(async () => old.resolve(Response.json([installed()])));
   expect(screen.queryByText("old account")).toBeNull();
@@ -61,12 +76,13 @@ it.each(["page", "sidebar"])("a late %s GET cannot restore a confirmed disconnec
 it("keeps the connected card and displays a refused disconnect", async () => {
   const fetcher = vi.fn((url: string, init?: RequestInit) => {
     const path = new URL(url).pathname;
+    if (path.endsWith("/agents")) return Promise.resolve(Response.json([]));
     if (init?.method === "DELETE") return Promise.resolve(new Response(null, { status: 403 }));
     return Promise.resolve(path === "/api/connectors" ? Response.json([installed()]) : otherRequest(path));
   });
   vi.stubGlobal("fetch", fetcher);
   page();
-  fireEvent.click(screen.getByRole("button", { name: "Disconnect old account" }));
+  await confirmDisconnect("old account");
   expect(await screen.findByRole("alert")).toHaveTextContent("Could not disconnect: HTTP 403");
   expect(screen.getByText("old account")).toBeVisible();
   expect(fetcher.mock.calls.filter(([, init]) => init?.method === "DELETE")).toHaveLength(1);
@@ -79,18 +95,21 @@ it("deleting a custom definition removes all its installations and retires old l
   useSessionStore.setState({ connectorInstallations: rows });
   vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
     const path = new URL(url).pathname;
+    if (path === "/api/connectors/custom/fake/impact") {
+      return Promise.resolve(Response.json({ kind: "fake", definition_version: "v-fake", installation_count: 2 }));
+    }
     if (path === "/api/connectors/custom/fake" && init?.method === "DELETE") {
       deleted = true; return Promise.resolve(new Response(null, { status: 204 }));
     }
     if (path === "/api/connectors/catalog") return Promise.resolve(Response.json(deleted ? [] : [
-      { kind: "fake", display_name: "Fake", available: true, custom: true, authorize_url: "https://fake.test/auth" },
+      { kind: "fake", display_name: "Fake", available: true, custom: true, definition_version: "v-fake", authorize_url: "https://fake.test/auth" },
     ]));
     if (path === "/api/connectors") return deleted ? Promise.resolve(Response.json([rows[2]])) : old.promise;
     return Promise.resolve(otherRequest(path));
   }));
   const view = page();
   fireEvent.click(view.container.querySelector(".btn-connector-add")!);
-  fireEvent.click(await screen.findByTitle("Remove connector"));
+  await confirmRemoveCustom();
   await waitFor(() => expect(screen.queryByTitle("Remove connector")).toBeNull());
   expect(screen.queryByText("old account")).toBeNull();
   expect(screen.queryByText("second account")).toBeNull();
@@ -111,6 +130,7 @@ it.each(["poll", "cancel"])("a %s success confirmation superseded by disconnect 
     if (path === "/api/connectors/oauth/cancel" || path.includes("/oauth/status/")) {
       return Promise.resolve(Response.json({ status: "success", installation_id: "new" }));
     }
+    if (path.endsWith("/agents")) return Promise.resolve(Response.json([]));
     if (init?.method === "DELETE") return Promise.resolve(new Response(null, { status: 204 }));
     if (path === "/api/connectors") {
       reads++;
@@ -126,6 +146,12 @@ it.each(["poll", "cancel"])("a %s success confirmation superseded by disconnect 
   await waitFor(() => expect(reads).toBe(2), { timeout: 2500 });
   // A disconnect can finish from another view while the dialog waits for GET.
   fireEvent.click(view.container.querySelector(".btn-connector-delete")!);
+  const disconnectDialog = await waitFor(() => {
+    const el = document.querySelector(".connector-disconnect-dialog");
+    expect(el).not.toBeNull();
+    return el as HTMLElement;
+  });
+  fireEvent.click(within(disconnectDialog).getByRole("button", { name: "Disconnect" }));
   await waitFor(() => expect(screen.queryByText("old account")).toBeNull());
   await screen.findByText("new account");
   await act(async () => confirmation.resolve(Response.json([installed(), added])));
@@ -140,12 +166,16 @@ it.each(["old", "second"])("concurrent disconnects both apply when %s finishes f
   useSessionStore.setState({ connectorInstallations: rows });
   vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
     const path = new URL(url).pathname;
+    if (path.endsWith("/agents")) return Promise.resolve(Response.json([]));
     if (init?.method === "DELETE") return pending[path.endsWith("/old") ? "old" : "second"].promise;
     return Promise.resolve(path === "/api/connectors" ? Response.json(rows) : otherRequest(path));
   }));
   const view = page();
-  fireEvent.click(screen.getByRole("button", { name: "Disconnect old account" }));
-  fireEvent.click(screen.getByRole("button", { name: "Disconnect second account" }));
+  await confirmDisconnect("old account");
+  await waitFor(() => expect(within(screen.getByRole("dialog")).getByRole("button", { name: "Disconnecting…" })).toBeDisabled());
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await confirmDisconnect("second account");
   for (const id of [first, first === "old" ? "second" : "old"] as const) {
     rows = rows.filter((row) => row.id !== id);
     await act(async () => pending[id as keyof typeof pending].resolve(new Response(null, { status: 204 })));
@@ -161,6 +191,7 @@ it("retires a GET started during DELETE and keeps its successor when the old GET
   let reads = 0;
   vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
     const path = new URL(url).pathname;
+    if (path.endsWith("/agents")) return Promise.resolve(Response.json([]));
     if (init?.method === "DELETE") return deletion.promise;
     if (path === "/api/connectors") {
       reads++;
@@ -170,7 +201,7 @@ it("retires a GET started during DELETE and keeps its successor when the old GET
   }));
   page();
   await act(async () => {});
-  fireEvent.click(screen.getByRole("button", { name: "Disconnect old account" }));
+  await confirmDisconnect("old account");
   render(<SidebarAgents />);
   await waitFor(() => expect(reads).toBe(2));
   await act(async () => deletion.resolve(new Response(null, { status: 204 })));
@@ -236,15 +267,16 @@ it("a completed connection remains successful when list synchronization fails, a
 it("a refused custom definition deletion keeps cards and reports the error in the open dialog", async () => {
   vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
     const path = new URL(url).pathname;
+    if (path.endsWith("/impact")) return Promise.resolve(Response.json({ kind: "fake", definition_version: "v-fake", installation_count: 1 }));
     if (init?.method === "DELETE") return Promise.resolve(new Response(null, { status: 403 }));
     if (path === "/api/connectors/catalog") return Promise.resolve(Response.json([
-      { kind: "fake", display_name: "Fake", available: true, custom: true },
+      { kind: "fake", display_name: "Fake", available: true, custom: true, definition_version: "v-fake" },
     ]));
     return Promise.resolve(path === "/api/connectors" ? Response.json([installed()]) : otherRequest(path));
   }));
   const view = page();
   fireEvent.click(view.container.querySelector(".btn-connector-add")!);
-  fireEvent.click(await screen.findByTitle("Remove connector"));
+  await confirmRemoveCustom();
   expect(await within(screen.getByRole("dialog")).findByRole("alert")).toHaveTextContent("Could not remove connector definition: HTTP 403");
   expect(screen.getByText("old account")).toBeInTheDocument();
 });
@@ -254,12 +286,13 @@ it("a disconnect receipt still updates the agent form and summary after the init
   let removed = false;
   vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
     const path = new URL(url).pathname;
+    if (path.endsWith("/agents")) return Promise.resolve(Response.json([]));
     if (init?.method === "DELETE") return deletion.promise;
     return Promise.resolve(path === "/api/connectors" ? Response.json(removed ? [] : [installed()]) : otherRequest(path));
   }));
   const original = page();
   await act(async () => {});
-  fireEvent.click(screen.getByRole("button", { name: "Disconnect old account" }));
+  await confirmDisconnect("old account");
   original.unmount();
   useSessionStore.setState({ pageTab: "form" });
   const consumer = render(<><AgentFormPage onToggleSidebar={() => {}} /><SidebarManage /></>);

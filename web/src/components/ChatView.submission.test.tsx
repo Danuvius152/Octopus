@@ -434,6 +434,10 @@ it.each<Operation>(["message", "compact", "continuation"])("keeps accepted + unk
   if (operation === "continuation") {
     await waitFor(() => expect(screen.getByRole("button", { name: "Continue as new message" })).toBeDisabled());
     expect(Object.values(useSessionStore.getState().questionDrafts)[0].transmission?.state).toBe("unknown");
+  } else if (operation === "message") {
+    expect(await screen.findByRole("button", { name: "Retry admission confirmation" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Discard local tracking" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Restore draft" })).toBeNull();
   } else {
     expect(await screen.findByRole("button", { name: "Retry admission confirmation" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Restore draft" })).toBeDisabled();
@@ -447,7 +451,8 @@ it("keeps the original draft when a covered ACP group omits its delivery notice"
       delivery_state: "unknown", recoverable_input: false } }, "GET");
   expect(await screen.findByRole("button", { name: "Retry admission confirmation" })).toBeEnabled();
   expect(screen.getByText("Original message")).toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Restore draft" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Discard local tracking" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Restore draft" })).toBeNull();
   expect(sendMessage).toHaveBeenCalledTimes(1);
 });
 
@@ -568,6 +573,10 @@ it.each((["message", "compact", "continuation"] as const).flatMap((operation) =>
     const restore = screen.getByRole("button", { name: "Continue as new message" });
     expect(restore).toBeInTheDocument();
     expect(restore).toHaveProperty("disabled", !allowed);
+  } else if (operation === "message" && !recoverable) {
+    expect(screen.getByText(/read-only/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Discard saved draft" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Restore draft" })).toBeNull();
   } else {
     if (operation === "compact") fireEvent.change(screen.getByRole("textbox"), { target: { value: "" } });
     const restore = screen.getByRole("button", { name: "Restore draft" });

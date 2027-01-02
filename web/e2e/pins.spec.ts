@@ -206,4 +206,96 @@ test.describe("Sidebar pins", () => {
     await expect(row(page, PIN_C)).toHaveCount(0);
 
   });
+
+  test("navigation breakpoint, hidden-action touch guard, and drawer/modal coordination", async ({
+    browser,
+    request,
+  }) => {
+    const all = await agents(request);
+    const alpha = all.find((a) => a.name === PIN_A)!;
+    const sRes = await request.post(`${API}/agents/${alpha.id}/sessions`, {
+      headers: { ...headers, "Content-Type": "application/json" },
+      data: { name: "Touch Target Session" },
+    });
+    expect(sRes.ok()).toBeTruthy();
+
+    // 1. Touch mode: tapping right side of unselected session row does NOT archive it
+    const touchContext = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+    });
+    const touchPage = await touchContext.newPage();
+    let archiveRequests = 0;
+    touchPage.on("request", (req) => {
+      if (req.method() === "POST" && req.url().includes("/archive")) archiveRequests += 1;
+    });
+    try {
+      await openAsCurrentAccount(touchPage);
+      await touchPage.locator(".btn-menu").click();
+      await expect(touchPage.locator(".sidebar")).toHaveClass(/open/);
+      await row(touchPage, PIN_A).tap();
+      const sessionRow = touchPage.locator(".agent-group", { hasText: PIN_A }).locator(".session-item", { hasText: "Touch Target Session" });
+      await expect(sessionRow).toBeVisible();
+      const box = (await sessionRow.boundingBox())!;
+      // Tap right edge where hidden archive button sits
+      await touchPage.touchscreen.tap(box.x + box.width - 14, box.y + box.height / 2);
+      await expect(sessionRow).toHaveClass(/active/);
+      expect(archiveRequests).toBe(0);
+
+      // Drawer account dropdown stays above drawer, and opening Settings closes drawer
+      await touchPage.getByRole("button", { name: "Account menu" }).click();
+      const settingsItem = touchPage.locator(".menu-settings");
+      await expect(settingsItem).toBeVisible();
+      const itemBox = (await settingsItem.boundingBox())!;
+      const topTag = await touchPage.evaluate(
+        ({ x, y }) => document.elementFromPoint(x, y)?.closest(".menu-settings") !== null,
+        { x: itemBox.x + itemBox.width / 2, y: itemBox.y + itemBox.height / 2 }
+      );
+      expect(topTag).toBe(true);
+      await settingsItem.click();
+      await expect(touchPage.getByRole("dialog")).toBeVisible();
+      await expect(touchPage.locator(".sidebar")).not.toHaveClass(/open/);
+
+      // Escape closes modal only and returns focus to visible menu button
+      await touchPage.keyboard.press("Escape");
+      await expect(touchPage.getByRole("dialog")).toHaveCount(0);
+      await expect(touchPage.locator(".sidebar")).not.toHaveClass(/open/);
+      await expect(touchPage.locator(".btn-menu")).toBeFocused();
+    } finally {
+      await touchContext.close();
+    }
+
+    // 2. Breakpoint matrix: exactly one navigation entry at 767 / 768 / 769 (plus 320, 360, 390, 412, 1180)
+    const desktopContext = await browser.newContext({ viewport: { width: 1180, height: 800 } });
+    const page = await desktopContext.newPage();
+    try {
+      await openAsCurrentAccount(page);
+      for (const width of [320, 360, 390, 412, 767, 768, 769, 1180]) {
+        await page.setViewportSize({ width, height: 800 });
+        const menuVisible = await page.locator(".btn-menu").isVisible();
+        const sidebarInViewport = await page.evaluate(() => {
+          const el = document.querySelector(".sidebar");
+          if (!el) return false;
+          const rect = el.getBoundingClientRect();
+          return rect.right > 10 && rect.width > 0;
+        });
+        if (width < 768) {
+          expect(menuVisible, `width=${width} menuVisible`).toBe(true);
+          expect(sidebarInViewport, `width=${width} sidebarInViewport`).toBe(false);
+        } else {
+          expect(menuVisible, `width=${width} menuVisible`).toBe(false);
+          expect(sidebarInViewport, `width=${width} sidebarInViewport`).toBe(true);
+        }
+      }
+      // Crossing desktop <-> mobile after opening drawer does not reopen it
+      await page.setViewportSize({ width: 767, height: 800 });
+      await page.locator(".btn-menu").click();
+      await expect(page.locator(".sidebar")).toHaveClass(/open/);
+      await page.setViewportSize({ width: 768, height: 800 });
+      await page.setViewportSize({ width: 767, height: 800 });
+      await expect(page.locator(".sidebar")).not.toHaveClass(/open/);
+    } finally {
+      await desktopContext.close();
+    }
+  });
 });

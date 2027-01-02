@@ -542,12 +542,13 @@ it("retains a service-not-ready draft for explicit retry without treating it as 
 it("retains an unconfirmed draft after a missing receipt and confirms the original identity without resending", async () => {
   useSessionStore.setState({ token: "confirmation-account" });
   let reads = 0;
-  const statusUrl = `${window.location.origin}/api/sessions/${session.id}/submission?client_id=uncertain-client`;
+  let capturedId = "";
   const request = vi.fn(async (url: string) => {
-    if (url === statusUrl) {
+    if (url.includes("/submission?client_id=")) {
+      expect(url).toBe(`${window.location.origin}/api/sessions/${session.id}/submission?client_id=${capturedId}`);
       reads += 1;
       if (reads === 1) return Response.json({ detail: "Submission not found" }, { status: 404 });
-      return Response.json({ session_id: session.id, client_request_id: "uncertain-client", request_id: "original-request",
+      return Response.json({ session_id: session.id, client_request_id: capturedId, request_id: "original-request",
         accepted: true, operation: "message", execution: { state: "running", state_version: 1, execution_owner_request_id: "original-request",
           delivery_state: "none", recoverable_input: false } });
     }
@@ -556,24 +557,26 @@ it("retains an unconfirmed draft after a missing receipt and confirms the origin
   });
   vi.stubGlobal("fetch", request);
   try {
-    const { input, send, sendMessage } = setup(async () => ({
-      accepted: false, state: "unknown", clientRequestId: "uncertain-client", message: "Admission unconfirmed",
-    }));
+    const { input, send, sendMessage } = setup(async (_s, _c, _a, _w, id) => {
+      capturedId = id ?? "";
+      return { accepted: false, state: "unknown", clientRequestId: capturedId, message: "Admission unconfirmed" };
+    });
     fireEvent.change(input, { target: { value: "Keep the original input" } });
     await act(async () => fireEvent.click(send));
+    const statusUrl = `${window.location.origin}/api/sessions/${session.id}/submission?client_id=${capturedId}`;
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry admission confirmation" })));
     expect(request).toHaveBeenCalledWith(statusUrl, {
       method: "GET", headers: { Authorization: "Bearer confirmation-account" },
       signal: expect.any(AbortSignal),
     });
-    expect(screen.getByRole("button", { name: "Restore draft" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Restore draft" })).toBeNull();
     expect(screen.getByText("Keep the original input")).toBeInTheDocument();
-    expect(screen.getByText(/Admission is still unconfirmed.*\(404\)/)).toBeInTheDocument();
+    expect(screen.getByText(/No receipt found/i)).toBeInTheDocument();
     expect(sendMessage).toHaveBeenCalledTimes(1);
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry admission confirmation" })));
     expect(reads).toBe(2);
     expect(sendMessage).toHaveBeenCalledTimes(1);
-    expect(screen.queryByRole("button", { name: "Restore draft" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry admission confirmation" })).not.toBeInTheDocument();
     expect(screen.queryByText("Keep the original input")).not.toBeInTheDocument();
   } finally {
     vi.unstubAllGlobals();
@@ -584,13 +587,14 @@ it("keeps an unknown execution through a failed status read and restores only a 
   useSessionStore.setState({ token: "confirmation-account" });
   useSessionStore.setState({ sessions: [session] });
   let reads = 0;
-  const statusUrl = `${window.location.origin}/api/sessions/${session.id}/submission?client_id=uncertain-client`;
+  let capturedId = "";
   const request = vi.fn(async (url: string) => {
-    if (url === statusUrl) {
+    if (url.includes("/submission?client_id=")) {
+      expect(url).toBe(`${window.location.origin}/api/sessions/${session.id}/submission?client_id=${capturedId}`);
       reads += 1;
       if (reads === 2) throw new TypeError("Network unavailable");
       const unknown = reads === 1;
-      return Response.json({ session_id: session.id, client_request_id: "uncertain-client", request_id: "original-request",
+      return Response.json({ session_id: session.id, client_request_id: capturedId, request_id: "original-request",
         accepted: true, operation: "message", message: unknown ? "Execution outcome remains unknown" : "Withdrawn before execution; input can be restored",
         execution: { state: unknown ? "unknown" : "withdrawn", state_version: reads,
           execution_owner_request_id: "original-request", delivery_state: "none", recoverable_input: !unknown } });
@@ -601,17 +605,21 @@ it("keeps an unknown execution through a failed status read and restores only a 
   vi.stubGlobal("fetch", request);
   try {
     let submissions = 0;
-    const { input, send, sendMessage } = setup(async () => ++submissions === 1
-      ? { accepted: false, state: "unknown", clientRequestId: "uncertain-client", message: "Admission unconfirmed" }
-      : { accepted: true });
+    const { input, send, sendMessage } = setup(async (_s, _c, _a, _w, id) => {
+      if (++submissions === 1) {
+        capturedId = id ?? "";
+        return { accepted: false, state: "unknown", clientRequestId: capturedId, message: "Admission unconfirmed" };
+      }
+      return { accepted: true };
+    });
     fireEvent.change(input, { target: { value: "Review before retrying" } });
     await act(async () => fireEvent.click(send));
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry admission confirmation" })));
     expect(screen.getByText("Execution outcome remains unknown")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Restore draft" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Restore draft" })).toBeNull();
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry admission confirmation" })));
-    expect(screen.getByText(/Admission is still unconfirmed.*Network unavailable/)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Restore draft" })).toBeDisabled();
+    expect(screen.getByText(/Network unavailable/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Restore draft" })).toBeNull();
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry admission confirmation" })));
     expect(reads).toBe(3);
     expect(sendMessage).toHaveBeenCalledTimes(1);
@@ -622,7 +630,7 @@ it("keeps an unknown execution through a failed status read and restores only a 
     expect(sendMessage).toHaveBeenCalledTimes(1);
     fireEvent.change(input, { target: { value: "Reviewed recovery input" } });
     await act(async () => fireEvent.click(send));
-    expect(sendMessage).toHaveBeenLastCalledWith(session.id, "Reviewed recovery input", undefined, undefined, expect.any(String), "uncertain-client", session.backend);
+    expect(sendMessage).toHaveBeenLastCalledWith(session.id, "Reviewed recovery input", undefined, undefined, expect.any(String), capturedId, session.backend);
   } finally {
     vi.unstubAllGlobals();
   }
@@ -630,22 +638,27 @@ it("keeps an unknown execution through a failed status read and restores only a 
 
 it("can read admission status while the WebSocket is disconnected", async () => {
   useSessionStore.setState({ token: "confirmation-account" });
-  const statusUrl = `${window.location.origin}/api/sessions/${session.id}/submission?client_id=uncertain-client`;
+  let capturedId = "";
   const request = vi.fn(async (url: string) => {
-    if (url === statusUrl) return Response.json({ session_id: session.id, client_request_id: "uncertain-client", request_id: "original-request",
-      accepted: true, operation: "message", execution: { state: "done", state_version: 2, execution_owner_request_id: "original-request",
-        delivery_state: "confirmed", recoverable_input: false } });
+    if (url.includes("/submission?client_id=")) {
+      return Response.json({ session_id: session.id, client_request_id: capturedId, request_id: "original-request",
+        accepted: true, operation: "message", execution: { state: "done", state_version: 2, execution_owner_request_id: "original-request",
+          delivery_state: "confirmed", recoverable_input: false } });
+    }
     if (url.includes("/wiki-jobs")) return Response.json([]);
     return Response.json({ items: [], next_cursor: null });
   });
   vi.stubGlobal("fetch", request);
   try {
-    const sendMessage = vi.fn(async () => ({ accepted: false, state: "unknown" as const,
-      clientRequestId: "uncertain-client", message: "Admission unconfirmed" }));
+    const sendMessage = vi.fn(async (_s: string, _c: string, _a?: string[], _w?: unknown, id?: string) => {
+      capturedId = id ?? "";
+      return { accepted: false, state: "unknown" as const, clientRequestId: capturedId, message: "Admission unconfirmed" };
+    });
     const props = { sendMessage, interrupt: vi.fn(), answerQuestion: vi.fn(), onToggleSidebar: vi.fn(), onOpenSchedules: vi.fn() };
     const view = render(<ChatView {...props} connected />);
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "Retain this input" } });
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Send message" })));
+    const statusUrl = `${window.location.origin}/api/sessions/${session.id}/submission?client_id=${capturedId}`;
     view.rerender(<ChatView {...props} connected={false} />);
     expect(screen.getByRole("button", { name: "Retry admission confirmation" })).not.toBeDisabled();
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry admission confirmation" })));
@@ -662,27 +675,31 @@ it("can read admission status while the WebSocket is disconnected", async () => 
 
 it("keeps a withdrawn receipt read-only when the server does not allow input recovery", async () => {
   useSessionStore.setState({ token: "confirmation-account" });
-  const statusUrl = `${window.location.origin}/api/sessions/${session.id}/submission?client_id=uncertain-client`;
+  let capturedId = "";
   const request = vi.fn(async (url: string) => {
-    if (url === statusUrl) return Response.json({ session_id: session.id, client_request_id: "uncertain-client", request_id: "original-request",
-      accepted: true, operation: "message", message: "This historical receipt is read-only",
-      execution: { state: "withdrawn", state_version: 2, execution_owner_request_id: "original-request",
-        delivery_state: "none", recoverable_input: false } });
+    if (url.includes("/submission?client_id=")) {
+      return Response.json({ session_id: session.id, client_request_id: capturedId, request_id: "original-request",
+        accepted: true, operation: "message", message: "This historical receipt is read-only",
+        execution: { state: "withdrawn", state_version: 2, execution_owner_request_id: "original-request",
+          delivery_state: "none", recoverable_input: false } });
+    }
     if (url.includes("/wiki-jobs")) return Response.json([]);
     return Response.json({ items: [], next_cursor: null });
   });
   vi.stubGlobal("fetch", request);
   try {
-    const { input, send, sendMessage } = setup(async () => ({
-      accepted: false, state: "unknown", clientRequestId: "uncertain-client", message: "Admission unconfirmed",
-    }));
+    const { input, send, sendMessage } = setup(async (_s, _c, _a, _w, id) => {
+      capturedId = id ?? "";
+      return { accepted: false, state: "unknown", clientRequestId: capturedId, message: "Admission unconfirmed" };
+    });
     fireEvent.change(input, { target: { value: "Retain the read-only input" } });
     await act(async () => fireEvent.click(send));
+    const statusUrl = `${window.location.origin}/api/sessions/${session.id}/submission?client_id=${capturedId}`;
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry admission confirmation" })));
     expect(screen.getByText("This historical receipt is read-only")).toBeInTheDocument();
     expect(screen.getByText("Retain the read-only input")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Restore draft" })).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: "Restore draft" }));
+    expect(screen.queryByRole("button", { name: "Restore draft" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Discard saved draft" })).toBeInTheDocument();
     expect(input).toHaveValue("");
     expect(screen.queryByRole("button", { name: "Retry admission confirmation" })).not.toBeInTheDocument();
     expect(request.mock.calls.filter(([url]) => url === statusUrl)).toHaveLength(1);

@@ -366,6 +366,7 @@ export function FileViewerDialog() {
             if (useSessionStore.getState().viewer || !target || target.content !== event.target) return;
             focusReturn.current = null;
             if (!target.requested) return;
+            if (target.trigger?.closest(".sidebar")) return;
             if (restoreFocus(target.trigger)) return;
             const dialog = target.dialog;
             if (dialog?.dataset.state === "open" &&

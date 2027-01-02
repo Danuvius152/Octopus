@@ -67,6 +67,10 @@ class ConnectorBindingOperationsFull(ConnectorError):
     """The receipt retention window has no room for a new operation."""
 
 
+class ConnectorConflictError(ConnectorError):
+    """A custom connector definition changed before the requested action ran."""
+
+
 type BindingDisposition = Literal["applied", "retired"]
 type BindingSettlement = BindingDisposition | Literal["unavailable"]
 type BindingReservationStatus = BindingDisposition | Literal["reserved", "busy"]
@@ -190,7 +194,7 @@ class ConnectorManager:
         # even a whole exchange that started and ended while it was waiting.
         self._rotations: dict[str, _GitHubRotation] = {}
         self._definition_lock = asyncio.Lock()
-        self._definitions: dict[str, object] = {}
+        self._definitions: dict[str, str] = {}
         self._binding_lock = asyncio.Lock()
         self._binding_operations: dict[uuid.UUID, _BindingOperation] = {}
         self.logins = ConnectorLoginManager()
@@ -225,7 +229,7 @@ class ConnectorManager:
         async with self._definition_lock:
             connector = await resolve_connector(self.db, kind)
             if isinstance(connector, CustomConnector):
-                connector.definition_identity = self._definitions.setdefault(kind, object())
+                connector.definition_identity = self._definitions.setdefault(kind, uuid.uuid4().hex)
             return connector
 
     # --- custom (user-defined) connector definitions ---------------------
@@ -268,13 +272,49 @@ class ConnectorManager:
             )
             if row is None:
                 raise ConnectorError(duplicate)
-            return self._catalog_entry(CustomConnector(row), available=bool(client_id or _env_client_creds(kind)))
+            version = uuid.uuid4().hex
+            self._definitions[kind] = version
+            return self._catalog_entry(
+                CustomConnector(row),
+                available=bool(client_id or _env_client_creds(kind)),
+                definition_version=version,
+            )
 
         async with self._definition_lock:
             return await complete_cleanup(create())
 
-    async def delete_custom_connector(self, kind: str) -> None:
+    def _require_custom_version(self, kind: str, version: str) -> None:
+        if not version or not version.strip():
+            raise ConnectorConflictError("Custom connector definition version is required")
+        current = self._definitions.get(kind)
+        if current is None or current != version:
+            raise ConnectorConflictError(
+                "Custom connector definition has changed; refresh the catalog and select it again"
+            )
+
+    async def custom_connector_impact(self, kind: str, version: str) -> dict[str, Any]:
+        """Return cross-account installation count for the exact live definition version."""
+        if not version or not version.strip():
+            raise ConnectorConflictError("Custom connector definition version is required")
+        async with self._definition_lock:
+            if await self.db.get_custom_connector(kind) is None:
+                raise ConnectorError("custom connector not found")
+            self._require_custom_version(kind, version)
+            count = await self.db.count_connector_installations_by_kind(kind)
+            return {
+                "kind": kind,
+                "definition_version": self._definitions[kind],
+                "installation_count": count,
+            }
+
+    async def delete_custom_connector(self, kind: str, *, version: str | None = None) -> None:
         async def delete() -> None:
+            if version is not None:
+                if not version.strip():
+                    raise ConnectorConflictError("Custom connector definition version is required")
+                if await self.db.get_custom_connector(kind) is None:
+                    raise ConnectorError("custom connector not found")
+                self._require_custom_version(kind, version)
             if not await self.db.delete_custom_connector(kind):
                 raise ConnectorError("custom connector not found")
             self._definitions.pop(kind, None)
@@ -289,16 +329,18 @@ class ConnectorManager:
         """Effective (client_id, client_secret) for a kind: the in-app DB row
         wins, else the env fallback, else None (→ catalog shows unavailable).
 
-        Keyed with the **master key**, not a user's DEK and no longer the
-        install token: an OAuth client is this box's registration with the
-        provider, which is why it has an env fallback at all
-        (multi-tenancy.md §4).
+        A corrupted DB secret fails explicitly instead of falling back to env.
         """
         row = await self.db.get_connector_oauth_client(kind)
         if row and row["client_id"] and row["client_secret_encrypted"]:
-            return row["client_id"], await decrypt_async(
-                row["client_secret_encrypted"], master_key()
-            )
+            try:
+                secret = await decrypt_async(row["client_secret_encrypted"], master_key())
+            except Exception as exc:
+                raise ConnectorError(
+                    f"Stored OAuth client credentials for {kind!r} are corrupted and cannot be decrypted. "
+                    "Re-save or clear the OAuth client configuration in Set up."
+                ) from exc
+            return row["client_id"], secret
         return _env_client_creds(kind)
 
     async def set_client_creds(
@@ -361,7 +403,9 @@ class ConnectorManager:
     # --- catalog + installations -----------------------------------------
 
     @staticmethod
-    def _catalog_entry(connector: ConnectorBase, *, available: bool) -> dict[str, Any]:
+    def _catalog_entry(
+        connector: ConnectorBase, *, available: bool, definition_version: str | None = None,
+    ) -> dict[str, Any]:
         return {
             "kind": connector.kind,
             "display_name": connector.display_name,
@@ -373,16 +417,50 @@ class ConnectorManager:
             "authorize_url": getattr(connector.oauth, "authorize_url", None) or None,
             "setup_url": getattr(connector, "setup_url", "") or None,
             "setup_steps": list(getattr(connector, "setup_steps", [])),
+            "definition_version": definition_version,
         }
 
+    @staticmethod
+    def _has_configured_client(kind: str, oauth_clients: dict[str, dict[str, Any]]) -> bool:
+        row = oauth_clients.get(kind)
+        if row and row["client_id"] and row["client_secret_encrypted"]:
+            return True
+        return _env_client_creds(kind) is not None
+
     async def catalog(self) -> list[dict[str, Any]]:
-        connectors = list(all_connectors()) + [
-            CustomConnector(row) for row in await self.db.list_custom_connectors()
-        ]
-        return [
-            self._catalog_entry(connector, available=(await self.resolve_client_creds(connector.kind)) is not None)
-            for connector in connectors
-        ]
+        async with self._definition_lock:
+            custom_rows = await self.db.list_custom_connectors()
+            oauth_clients = await self.db.list_connector_oauth_clients()
+            live_kinds = {row["kind"] for row in custom_rows}
+            for kind in list(self._definitions):
+                if kind not in live_kinds:
+                    self._definitions.pop(kind, None)
+            entries = [
+                self._catalog_entry(
+                    connector,
+                    available=self._has_configured_client(connector.kind, oauth_clients),
+                )
+                for connector in all_connectors()
+            ]
+            for row in custom_rows:
+                connector = CustomConnector(row)
+                version = self._definitions.setdefault(connector.kind, uuid.uuid4().hex)
+                entries.append(
+                    self._catalog_entry(
+                        connector,
+                        available=self._has_configured_client(connector.kind, oauth_clients),
+                        definition_version=version,
+                    )
+                )
+            return entries
+
+    async def list_installation_agents(
+        self, installation_id: str, user_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        rows = await self.db.list_agents_for_connector_installation(installation_id, user_id)
+        if rows is None:
+            raise ConnectorError("connector installation not found")
+        return rows
 
     async def list_installations(
         self, user_id: str | None = None
@@ -769,7 +847,10 @@ class ConnectorManager:
                     ts.expires_at_epoch
                     and ts.expires_at_epoch - time.time() < _REFRESH_SKEW_SECONDS
                 )
-                creds = await self.resolve_client_creds(inst["kind"]) if near_expiry and ts.refresh_token else None
+                try:
+                    creds = await self.resolve_client_creds(inst["kind"]) if near_expiry and ts.refresh_token else None
+                except ConnectorError as error:
+                    raise ConnectorTokenError(str(error), kind="configuration", code="client_corrupted") from error
             if github and not ts.refresh_token and ts.expires_at_epoch and ts.expires_at_epoch <= time.time():
                 disposition = await self._reject_grant(
                     installation_id, user_id, stamp, "expired_without_refresh", operation.require_waiter,

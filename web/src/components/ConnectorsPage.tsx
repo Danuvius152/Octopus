@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { IconArrowLeft, IconBolt, IconPlus, IconX } from "@tabler/icons-react";
-import { getOAuthClient } from "../api/connectors";
+import type { ConnectorAffectedAgent, ConnectorInstallationInfo } from "../api";
+import { ConnectorHttpError, fetchCustomConnectorImpact, fetchInstallationAgents, getOAuthClient } from "../api/connectors";
 import { useSessionStore } from "../stores/sessionStore";
 import { connectorInstallations, installationWarning, rotationUnconfirmed } from "../lib/connectorInstallations";
 import { connectorCatalog } from "../lib/connectorCatalog";
@@ -12,11 +13,36 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "./ui/dialog";
 import { Input } from "./ui/input";
 import { Label } from "./ui/label";
+
+type DisconnectConfirmState = {
+  installation: ConnectorInstallationInfo;
+  accountGeneration: number;
+  token: string;
+  impact:
+    | { status: "loading" }
+    | { status: "ready"; agents: ConnectorAffectedAgent[] }
+    | { status: "failed" };
+  submitting: boolean;
+};
+
+type CustomRemoveConfirmState = {
+  kind: string;
+  displayName: string;
+  version: string;
+  accountGeneration: number;
+  token: string;
+  impact:
+    | { status: "loading" }
+    | { status: "ready"; count: number }
+    | { status: "error"; message: string };
+  submitting: boolean;
+};
 
 type View = "catalog" | "setup" | "custom";
 type FormInstance = {
@@ -54,6 +80,15 @@ export function ConnectorsPage({
   const [view, setView] = useState<View>("catalog");
   const [flow, setFlow] = useState<ConnectorOAuthFlow>({ kind: "idle" });
   const operation = useRef<ConnectorOAuthOperation | null>(null);
+  const [disconnectConfirm, setDisconnectConfirm] = useState<DisconnectConfirmState | null>(null);
+  const disconnectAbortRef = useRef<AbortController | null>(null);
+  const disconnectStateRef = useRef<DisconnectConfirmState | null>(null);
+  disconnectStateRef.current = disconnectConfirm;
+  const [customRemoveConfirm, setCustomRemoveConfirm] = useState<CustomRemoveConfirmState | null>(null);
+  const customImpactAbortRef = useRef<AbortController | null>(null);
+  const customRemoveStateRef = useRef<CustomRemoveConfirmState | null>(null);
+  customRemoveStateRef.current = customRemoveConfirm;
+  const pendingDeletesRef = useRef(new Set<string>());
 
   // Setup-a-built-in form.
   const [setupKind, setSetupKind] = useState("");
@@ -85,10 +120,32 @@ export function ConnectorsPage({
     ? validateConnectorSetupUrl(setupEntry.kind, setupEntry.setup_url)
     : null;
 
+  const closeDisconnectConfirm = useCallback(() => {
+    disconnectAbortRef.current?.abort();
+    disconnectAbortRef.current = null;
+    disconnectStateRef.current = null;
+    setDisconnectConfirm(null);
+  }, []);
+
+  const closeCustomRemoveConfirm = useCallback(() => {
+    customImpactAbortRef.current?.abort();
+    customImpactAbortRef.current = null;
+    customRemoveStateRef.current = null;
+    setCustomRemoveConfirm(null);
+  }, []);
+
   useEffect(() => {
     if (formInstance.current && !currentForm(formInstance.current)) {
       resetDialog();
       setOpen(false);
+    }
+    if (disconnectStateRef.current &&
+      (disconnectStateRef.current.accountGeneration !== accountGeneration || disconnectStateRef.current.token !== token)) {
+      closeDisconnectConfirm();
+    }
+    if (customRemoveStateRef.current &&
+      (customRemoveStateRef.current.accountGeneration !== accountGeneration || customRemoveStateRef.current.token !== token)) {
+      closeCustomRemoveConfirm();
     }
     if (!token) return;
     void connectorCatalog.refresh();
@@ -98,9 +155,28 @@ export function ConnectorsPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, accountGeneration]);
 
+  useEffect(() => {
+    const active = disconnectStateRef.current;
+    if (!active) return;
+    if (!installations.some((row) => row.id === active.installation.id)) {
+      closeDisconnectConfirm();
+    }
+  }, [installations, closeDisconnectConfirm]);
+
+  useEffect(() => {
+    const active = customRemoveStateRef.current;
+    if (!active) return;
+    const match = catalog.find((entry) => entry.kind === active.kind && entry.custom);
+    if (!match || !match.definition_version || match.definition_version !== active.version) {
+      closeCustomRemoveConfirm();
+    }
+  }, [catalog, closeCustomRemoveConfirm]);
+
   useEffect(() => () => {
     formInstance.current = null;
     operation.current?.retire();
+    disconnectAbortRef.current?.abort();
+    customImpactAbortRef.current?.abort();
   }, []);
 
   const currentForm = (instance: FormInstance) => formInstance.current === instance
@@ -132,6 +208,7 @@ export function ConnectorsPage({
   const resetDialog = () => {
     backToCatalog();
     retireLogin();
+    closeCustomRemoveConfirm();
     setInstallationError(null);
     setClientId("");
     setClientSecret("");
@@ -209,18 +286,107 @@ export function ConnectorsPage({
       }),
     );
 
-  const removeCustom = async (kind: string) => {
+  const loadCustomConnectorImpact = (target: { kind: string; displayName: string; version: string; accountGeneration: number; token: string }) => {
+    customImpactAbortRef.current?.abort();
+    const controller = new AbortController();
+    customImpactAbortRef.current = controller;
+    const nextState: CustomRemoveConfirmState = {
+      ...target,
+      impact: { status: "loading" },
+      submitting: false,
+    };
+    customRemoveStateRef.current = nextState;
+    setCustomRemoveConfirm(nextState);
+    void fetchCustomConnectorImpact(target.token, target.kind, target.version, controller.signal).then(
+      (impact) => {
+        if (controller.signal.aborted) return;
+        const current = customRemoveStateRef.current;
+        const store = useSessionStore.getState();
+        if (!current || current.kind !== target.kind || current.version !== target.version ||
+            store.accountGeneration !== target.accountGeneration || store.token !== target.token) return;
+        if (impact.definition_version !== target.version) {
+          closeCustomRemoveConfirm();
+          setInstallationError("Connector definition changed. Refresh the catalog and select it again.");
+          void connectorCatalog.refresh();
+          return;
+        }
+        setCustomRemoveConfirm({ ...current, impact: { status: "ready", count: impact.installation_count } });
+      },
+      (error: unknown) => {
+        if (controller.signal.aborted) return;
+        const current = customRemoveStateRef.current;
+        const store = useSessionStore.getState();
+        if (!current || current.kind !== target.kind || current.version !== target.version ||
+            store.accountGeneration !== target.accountGeneration || store.token !== target.token) return;
+        if (error instanceof ConnectorHttpError && (error.status === 404 || error.status === 409)) {
+          closeCustomRemoveConfirm();
+          setInstallationError("Connector definition changed or was removed. Refresh the catalog and select it again.");
+          void connectorCatalog.refresh();
+          return;
+        }
+        setCustomRemoveConfirm({
+          ...current,
+          impact: {
+            status: "error",
+            message: error instanceof Error ? error.message : "Could not check installation impact.",
+          },
+        });
+      },
+    );
+  };
+
+  const requestRemoveCustom = (entry: { kind: string; display_name: string; definition_version?: string | null }) => {
     if (oauthPending) return;
+    setInstallationError(null);
+    if (!entry.definition_version) {
+      closeCustomRemoveConfirm();
+      setInstallationError("Connector definition version is unavailable. Refresh the catalog and select it again.");
+      void connectorCatalog.refresh();
+      return;
+    }
+    const store = useSessionStore.getState();
+    loadCustomConnectorImpact({
+      kind: entry.kind,
+      displayName: entry.display_name,
+      version: entry.definition_version,
+      accountGeneration: store.accountGeneration,
+      token: store.token,
+    });
+  };
+
+  const confirmRemoveCustom = async () => {
+    const active = customRemoveStateRef.current;
+    if (!active || active.impact.status !== "ready" || active.submitting) return;
+    const lockKey = `custom:${active.kind}`;
+    if (pendingDeletesRef.current.has(lockKey)) return;
+    pendingDeletesRef.current.add(lockKey);
     const original = useSessionStore.getState();
+    if (original.accountGeneration !== active.accountGeneration || original.token !== active.token) {
+      pendingDeletesRef.current.delete(lockKey);
+      closeCustomRemoveConfirm();
+      return;
+    }
+    setCustomRemoveConfirm((prev) => prev && prev.kind === active.kind && prev.version === active.version ? { ...prev, submitting: true } : prev);
     setInstallationError(null);
     try {
-      await connectorCatalog.remove(kind);
-      if (useSessionStore.getState().accountGeneration !== original.accountGeneration || useSessionStore.getState().token !== original.token) return;
+      await connectorCatalog.remove(active.kind, active.version);
+      const now = useSessionStore.getState();
+      if (now.accountGeneration !== active.accountGeneration || now.token !== active.token) return;
+      closeCustomRemoveConfirm();
       setCatalogNotice("Connector removed.");
     } catch (error) {
-      if (useSessionStore.getState().accountGeneration === original.accountGeneration && useSessionStore.getState().token === original.token) {
-        setInstallationError(`Could not remove connector definition: ${(error as Error).message}`);
+      const now = useSessionStore.getState();
+      if (now.accountGeneration === active.accountGeneration && now.token === active.token) {
+        if (error instanceof ConnectorHttpError && error.status === 409) {
+          closeCustomRemoveConfirm();
+          setInstallationError("Connector definition changed before removal. Refresh the catalog and select it again.");
+        } else {
+          closeCustomRemoveConfirm();
+          setInstallationError(`Could not remove connector definition: ${(error as Error).message}`);
+        }
       }
+    } finally {
+      pendingDeletesRef.current.delete(lockKey);
     }
   };
 
@@ -234,15 +400,74 @@ export function ConnectorsPage({
     setOpen(v);
   };
 
-  const disconnect = async (id: string) => {
+  const requestDisconnect = (inst: ConnectorInstallationInfo) => {
+    disconnectAbortRef.current?.abort();
+    const controller = new AbortController();
+    disconnectAbortRef.current = controller;
+    const store = useSessionStore.getState();
+    const nextState: DisconnectConfirmState = {
+      installation: inst,
+      accountGeneration: store.accountGeneration,
+      token: store.token,
+      impact: { status: "loading" },
+      submitting: false,
+    };
+    disconnectStateRef.current = nextState;
+    setDisconnectConfirm(nextState);
+    setInstallationError(null);
+    void fetchInstallationAgents(store.token, inst.id, controller.signal).then(
+      (agents) => {
+        if (controller.signal.aborted) return;
+        const current = disconnectStateRef.current;
+        const now = useSessionStore.getState();
+        if (!current || current.installation.id !== inst.id ||
+            now.accountGeneration !== nextState.accountGeneration || now.token !== nextState.token) return;
+        setDisconnectConfirm({ ...current, impact: { status: "ready", agents } });
+      },
+      (error: unknown) => {
+        if (controller.signal.aborted) return;
+        const current = disconnectStateRef.current;
+        const now = useSessionStore.getState();
+        if (!current || current.installation.id !== inst.id ||
+            now.accountGeneration !== nextState.accountGeneration || now.token !== nextState.token) return;
+        if (error instanceof ConnectorHttpError && (error.status === 401 || error.status === 403 || error.status === 404)) {
+          closeDisconnectConfirm();
+          setInstallationError(`Could not inspect connector bindings: ${error.message}`);
+          void connectorInstallations.refresh();
+          return;
+        }
+        setDisconnectConfirm({ ...current, impact: { status: "failed" } });
+      },
+    );
+  };
+
+  const confirmDisconnect = async () => {
+    const active = disconnectStateRef.current;
+    if (!active || active.submitting) return;
+    const id = active.installation.id;
+    const lockKey = `inst:${id}`;
+    if (pendingDeletesRef.current.has(lockKey)) return;
+    pendingDeletesRef.current.add(lockKey);
     const original = useSessionStore.getState();
+    if (original.accountGeneration !== active.accountGeneration || original.token !== active.token) {
+      pendingDeletesRef.current.delete(lockKey);
+      closeDisconnectConfirm();
+      return;
+    }
+    setDisconnectConfirm((prev) => prev && prev.installation.id === id ? { ...prev, submitting: true } : prev);
     setInstallationError(null);
     try {
       await connectorInstallations.disconnect(id);
+      if (useSessionStore.getState().accountGeneration === active.accountGeneration) {
+        closeDisconnectConfirm();
+      }
     } catch (error) {
-      if (useSessionStore.getState().accountGeneration === original.accountGeneration) {
+      if (useSessionStore.getState().accountGeneration === active.accountGeneration) {
+        closeDisconnectConfirm();
         setInstallationError(`Could not disconnect: ${(error as Error).message}`);
       }
+    } finally {
+      pendingDeletesRef.current.delete(lockKey);
     }
   };
 
@@ -360,8 +585,9 @@ export function ConnectorsPage({
                     </button>
                   )}
                   <button
-                    className="btn-connector-delete ml-auto inline-flex size-7 items-center justify-center rounded-md text-gray-600 opacity-0 transition-opacity hover:bg-danger-bg hover:text-destructive group-hover:opacity-100"
-                    onClick={() => disconnect(inst.id)}
+                    type="button"
+                    className="btn-connector-delete ml-auto inline-flex min-h-8 min-w-8 items-center justify-center rounded-md text-gray-600 transition-colors hover:bg-danger-bg hover:text-destructive focus-visible:outline-2 focus-visible:outline-primary"
+                    onClick={() => requestDisconnect(inst)}
                     title="Disconnect"
                     aria-label={`Disconnect ${inst.label}`}
                   >
@@ -472,10 +698,12 @@ export function ConnectorsPage({
                     </div>
                     {c.custom && (
                       <button
-                        className="btn-connector-remove text-muted-foreground hover:text-destructive disabled:pointer-events-none disabled:opacity-50"
+                        type="button"
+                        className="btn-connector-remove inline-flex min-h-8 min-w-8 items-center justify-center rounded-md text-muted-foreground hover:bg-danger-bg hover:text-destructive disabled:pointer-events-none disabled:opacity-50"
                         title="Remove connector"
+                        aria-label={`Remove ${c.display_name}`}
                         disabled={oauthPending}
-                        onClick={() => removeCustom(c.kind)}
+                        onClick={() => requestRemoveCustom(c)}
                       >
                         <IconX size={15} />
                       </button>
@@ -503,6 +731,73 @@ export function ConnectorsPage({
                   </div>
                 ))}
               </div>
+
+              {customRemoveConfirm && (
+                <section
+                  role="alertdialog"
+                  aria-labelledby="custom-remove-title"
+                  className="custom-connector-remove-confirm space-y-3 rounded-lg border border-danger-border bg-danger-bg/40 p-3 text-sm"
+                >
+                  <p id="custom-remove-title" className="font-semibold text-foreground">
+                    Remove {customRemoveConfirm.displayName}?
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    Removing this custom connector definition cascades to all installations and its OAuth configuration across all accounts.
+                  </p>
+                  {customRemoveConfirm.impact.status === "loading" && (
+                    <p role="status" className="text-xs text-muted-foreground">
+                      Checking affected installations across all accounts…
+                    </p>
+                  )}
+                  {customRemoveConfirm.impact.status === "ready" && (
+                    <p className="text-xs text-foreground">
+                      {customRemoveConfirm.impact.count === 1
+                        ? "1 installation across all accounts at the time of check will be removed."
+                        : `${customRemoveConfirm.impact.count} installations across all accounts at the time of check will be removed.`}
+                    </p>
+                  )}
+                  {customRemoveConfirm.impact.status === "error" && (
+                    <div className="space-y-1 text-xs text-destructive">
+                      <p role="alert">Could not check installation count: {customRemoveConfirm.impact.message}</p>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => loadCustomConnectorImpact({
+                          kind: customRemoveConfirm.kind,
+                          displayName: customRemoveConfirm.displayName,
+                          version: customRemoveConfirm.version,
+                          accountGeneration: customRemoveConfirm.accountGeneration,
+                          token: customRemoveConfirm.token,
+                        })}
+                      >
+                        Retry impact check
+                      </Button>
+                    </div>
+                  )}
+                  <div className="flex justify-end gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      disabled={customRemoveConfirm.submitting}
+                      onClick={closeCustomRemoveConfirm}
+                    >
+                      Cancel
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="destructive"
+                      className="btn-confirm-remove-custom"
+                      disabled={customRemoveConfirm.impact.status !== "ready" || customRemoveConfirm.submitting}
+                      onClick={() => void confirmRemoveCustom()}
+                    >
+                      {customRemoveConfirm.submitting ? "Removing…" : "Confirm remove"}
+                    </Button>
+                  </div>
+                </section>
+              )}
 
               <Button
                 variant="ghost"
@@ -712,6 +1007,74 @@ export function ConnectorsPage({
               </div>
             </>
           )}
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={disconnectConfirm !== null}
+        onOpenChange={(next) => {
+          if (!next) closeDisconnectConfirm();
+        }}
+      >
+        <DialogContent className="connector-disconnect-dialog max-w-md">
+          <DialogHeader>
+            <DialogTitle>Disconnect {disconnectConfirm?.installation.label}?</DialogTitle>
+            <DialogDescription>
+              Disconnecting removes this saved authorization for your account. Bound agents will lose access to its tools.
+            </DialogDescription>
+          </DialogHeader>
+          {disconnectConfirm?.impact.status === "loading" && (
+            <p role="status" className="text-sm text-muted-foreground">
+              Checking bound agents…
+            </p>
+          )}
+          {disconnectConfirm?.impact.status === "ready" && (
+            disconnectConfirm.impact.agents.length === 0 ? (
+              <p className="text-sm text-muted-foreground">
+                No agents are currently bound to this connector.
+              </p>
+            ) : (
+              <div className="space-y-1.5 text-sm">
+                <p className="font-medium text-foreground">Affected agents:</p>
+                <ul className="max-h-48 space-y-1 overflow-y-auto rounded-lg border border-border px-3 py-2">
+                  {disconnectConfirm.impact.agents.map((agent) => (
+                    <li key={agent.id} className="flex items-center justify-between gap-2">
+                      <span className="truncate text-foreground">{agent.name}</span>
+                      {agent.archived && (
+                        <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                          archived
+                        </span>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )
+          )}
+          {disconnectConfirm?.impact.status === "failed" && (
+            <p role="status" className="rounded-lg border border-warn-border bg-warn-bg/40 px-3 py-2 text-xs text-warn-foreground">
+              Could not load bound agents right now. Disconnecting may cause agents using this connection to lose access to its tools.
+            </p>
+          )}
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="ghost"
+              disabled={disconnectConfirm?.submitting}
+              onClick={closeDisconnectConfirm}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              className="btn-confirm-disconnect"
+              disabled={disconnectConfirm?.submitting}
+              onClick={() => void confirmDisconnect()}
+            >
+              {disconnectConfirm?.submitting ? "Disconnecting…" : "Disconnect"}
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
     </div>

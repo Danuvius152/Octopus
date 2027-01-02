@@ -11,6 +11,7 @@ import { knownAgentScope, refreshAgents, withAgentRequest } from "../lib/refresh
 import { agentReadStatusIsCurrent, agentRequestIsCurrent } from "../lib/agentUpdates";
 import { RequestDeadline } from "../lib/requestDeadline";
 import { backendLabel, hostNativeSignIn, useBackendCatalog, usesHostNativeSignIn } from "../hooks/useBackendCatalog";
+import { useIsMobileDrawer } from "../lib/layoutBreakpoint";
 import { codexDefaultReasoningEffort, confirmedControls, effortSupport, modelOption, useModelSettings } from "../hooks/useModelSettings";
 import {
   useSessionStore,
@@ -158,6 +159,7 @@ function AgentFormInstance({
   const tab = useSessionStore((s) => s.pageTab);
   const setTab = useSessionStore((s) => s.setPageTab);
   const sessions = useSessionStore((s) => s.sessions);
+  const isMobileDrawer = useIsMobileDrawer();
 
   const editing = agents.find((a) => a.id === editingAgentId)
     ?? archived.find((a) => a.id === editingAgentId) ?? null;
@@ -627,35 +629,27 @@ function AgentFormInstance({
         onToggleSidebar={onToggleSidebar}
         actions={
           <>
-            <TabSwitch
-              tab={tab}
-              setTab={setTab}
-              allCount={agents.length + archived.length}
-              allComplete={archivedRead.loaded && !archivedRead.invalidated}
-              formLabel={editingAgentId ? "Edit" : "Create"}
-            />
+            {!isMobileDrawer && (
+              <TabSwitch
+                tab={tab}
+                setTab={setTab}
+                allCount={agents.length + archived.length}
+                allComplete={archivedRead.loaded && !archivedRead.invalidated}
+                formLabel={editingAgentId ? "Edit" : "Create"}
+              />
+            )}
             {tab === "form" && (
               <>
-                {editing && !editing.archived && !editing.is_system && (
-                  <button
-                    type="button"
-                    className="btn-agent-archive inline-flex items-center gap-1.5 text-[13.5px] text-gray-800 transition-colors hover:text-warn-foreground"
-                    onClick={archive}
-                    disabled={busy || pendingAgentOps.has(editing.id)}
-                  >
-                    <IconArchive size={15} />
-                    Archive agent
-                  </button>
-                )}
                 <button
                   type="button"
-                  className="btn-agent-cancel text-[13.5px] text-gray-800 transition-colors hover:text-gray-950"
+                  className="btn-agent-cancel inline-flex min-h-9 items-center whitespace-nowrap px-2 text-[13.5px] text-gray-800 transition-colors hover:text-gray-950"
                   onClick={showChat}
                 >
                   Cancel
                 </button>
                 <Button
-                  className="btn-agent-save"
+                  type="button"
+                  className="btn-agent-save min-h-9 whitespace-nowrap px-2.5"
                   size="sm"
                   onClick={save}
                   disabled={busy || !name.trim() || !backend || pendingControls}
@@ -667,6 +661,18 @@ function AgentFormInstance({
           </>
         }
       />
+
+      {isMobileDrawer && (
+        <div className="agent-form-subbar flex shrink-0 items-center border-b border-gray-200 bg-background px-3 py-1.5">
+          <TabSwitch
+            tab={tab}
+            setTab={setTab}
+            allCount={agents.length + archived.length}
+            allComplete={archivedRead.loaded && !archivedRead.invalidated}
+            formLabel={editingAgentId ? "Edit" : "Create"}
+          />
+        </div>
+      )}
 
       <div className="page-body">
         <div className="mx-auto w-full max-w-4xl">
@@ -990,6 +996,29 @@ function AgentFormInstance({
                 <p className="text-xs text-gray-700">
                   Claude Code sub-agents do not apply to this engine. Switch back to Claude Code to view or edit them.
                 </p>
+              )}
+
+              {editing && !editing.archived && !editing.is_system && (
+                <section
+                  className="agent-lifecycle-section space-y-2 rounded-xl border border-warn-border/70 bg-warn-bg/30 p-4"
+                  aria-labelledby="agent-lifecycle-heading"
+                >
+                  <h2 id="agent-lifecycle-heading" className="text-sm font-semibold text-gray-900">
+                    Lifecycle
+                  </h2>
+                  <p className="text-xs leading-relaxed text-gray-700">
+                    Archiving hides this agent and archives its sessions without permanently deleting conversation history. You can restore it later from the All tab.
+                  </p>
+                  <button
+                    type="button"
+                    className="btn-agent-archive inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-warn-border bg-card px-3 py-1.5 text-[13px] font-medium text-warn-foreground transition-colors hover:bg-warn-bg disabled:opacity-50"
+                    onClick={archive}
+                    disabled={busy || pendingAgentOps.has(editing.id)}
+                  >
+                    <IconArchive size={15} />
+                    Archive agent
+                  </button>
+                </section>
               )}
             </fieldset>
           )}

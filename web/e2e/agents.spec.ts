@@ -277,4 +277,34 @@ test.describe("Agents", () => {
     await createSession("Detected override", "claude-code", "claude-code");
   });
 
+  test("narrow header keeps Save visible without overflow and moves Archive to bottom lifecycle section", async ({ page }) => {
+    await page.locator(".btn-agent-add").click();
+    await page.locator("#agent-name").fill("E2E Narrow Form");
+    await page.locator(".btn-agent-save").click();
+    const row = page.locator(".agent-item", { hasText: "E2E Narrow Form" });
+    await expect(row).toBeVisible();
+    await row.click();
+    await openAgentSettings(page);
+
+    for (const width of [320, 360, 390, 412, 767, 768, 769, 1180]) {
+      await page.setViewportSize({ width, height: 800 });
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+      expect(overflow, `width=${width} overflow`).toBe(false);
+      await expect(page.locator(".page-header .btn-agent-save")).toBeVisible();
+      await expect(page.locator(".page-header .btn-agent-cancel")).toBeVisible();
+      const saveBox = (await page.locator(".page-header .btn-agent-save").boundingBox())!;
+      expect(saveBox.x + saveBox.width, `width=${width} save right edge`).toBeLessThanOrEqual(width);
+      expect(saveBox.height, `width=${width} save height`).toBeGreaterThanOrEqual(36);
+      await expect(page.locator(".page-header .btn-agent-archive")).toHaveCount(0);
+      await expect(page.locator(".agent-lifecycle-section .btn-agent-archive")).toBeVisible();
+      if (width < 768) {
+        await expect(page.locator(".agent-form-subbar .form-tabs")).toBeVisible();
+        await expect(page.locator(".page-header .form-tabs")).toHaveCount(0);
+      } else {
+        await expect(page.locator(".page-header .form-tabs")).toBeVisible();
+        await expect(page.locator(".agent-form-subbar")).toHaveCount(0);
+      }
+    }
+  });
+
 });

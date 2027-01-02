@@ -26,6 +26,11 @@ export function rememberChatSubmission(record: TextDraft, receipt: DraftReceipt)
   record.rememberSubmission(receipt);
 }
 
+export function recordOrdinaryChatSubmission(record: TextDraft, receipt: DraftReceipt) {
+  if (prefill?.record === record && prefill.id === receipt.sessionId) prefill.handled = true;
+  record.recordOrdinarySubmission(receipt);
+}
+
 // Deletion remains effective while ChatView is absent. Keep the shared record
 // alive so a mounted composer can continue editing the next version.
 sessions.onDeleted((id, wasActive) => chatDraft().forgetSession(id, wasActive));

@@ -1,4 +1,4 @@
-import { createCustomConnector, deleteCustomConnector, fetchCatalog, setOAuthClient } from "../api/connectors";
+import { ConnectorHttpError, createCustomConnector, deleteCustomConnector, fetchCatalog, setOAuthClient } from "../api/connectors";
 import type { ConnectorCatalogEntry, CustomConnectorCreateRequest } from "../api";
 import { useSessionStore } from "../stores/sessionStore";
 import { connectorInstallations } from "./connectorInstallations";
@@ -68,16 +68,24 @@ class ConnectorCatalog {
     const info = await setOAuthClient(account.token, kind, clientId, clientSecret);
     this.changed(account, observation === this.observation, (rows) => rows.map((row) => row.kind === kind ? { ...row, available: info.configured } : row));
   }
-  async remove(kind: string): Promise<void> {
+  async remove(kind: string, version?: string): Promise<void> {
     const account = this.reads.account();
     const removal = { kind, replaced: false };
     this.removals.add(removal);
     try {
-      await deleteCustomConnector(account.token, kind);
+      await deleteCustomConnector(account.token, kind, version);
       // Independent targets still apply. Creation headers retire same-slug
       // removals pending at that confirmation, never DELETEs begun after it.
       this.changed(account, !removal.replaced, (rows) => rows.filter((row) => row.kind !== kind));
       connectorInstallations.definitionRemoved(kind, account, removal.replaced);
+    } catch (error) {
+      if (this.reads.isCurrent(account) && !(error instanceof ConnectorHttpError && error.status === 403)) {
+        void this.reads.refresh();
+        if (!(error instanceof ConnectorHttpError && (error.status === 401 || error.status === 409))) {
+          void connectorInstallations.confirm();
+        }
+      }
+      throw error;
     } finally {
       this.removals.delete(removal);
     }

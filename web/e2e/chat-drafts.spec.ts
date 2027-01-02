@@ -214,3 +214,67 @@ test("refresh after unknown compact never restores its command or replays its PO
     expect(posts).toBe(1);
   } finally { await request.delete(`${API}/sessions/${row.id}`, { headers }).catch(() => {}); }
 });
+
+test("ordinary message refresh checks admission once without replaying WS or POST", async ({ page, request }) => {
+  const sent: Record<string, unknown>[] = [];
+  const submissionPosts: string[] = [];
+  let gets = 0;
+  let admitted = false;
+  await page.routeWebSocket(/\/ws(?:\?|$)/, socket => {
+    const server = socket.connectToServer();
+    socket.onMessage(message => {
+      const data = JSON.parse(String(message));
+      if (data.type !== "send_message") { server.send(message); return; }
+      sent.push(data);
+      // Drop the WS reply frame to simulate disconnect before/after admission.
+    });
+  });
+  await page.route("**/api/sessions/*/submission**", route => {
+    const req = route.request();
+    const url = new URL(req.url());
+    if (req.method() === "POST") {
+      submissionPosts.push(req.url());
+      return route.abort();
+    }
+    if (url.searchParams.has("client_id")) {
+      gets++;
+      if (!admitted) return route.fulfill({ status: 404, body: "Missing" });
+      return route.fulfill({ json: {
+        accepted: true, operation: "message", session_id: sent[0]?.session_id,
+        client_request_id: url.searchParams.get("client_id"), request_id: "srv-req-1",
+        execution: { state: "accepted", delivery_state: "delivered", recoverable_input: false },
+      } });
+    }
+    return route.continue();
+  });
+  const response = await request.post(`${API}/sessions`, { headers, data: {
+    agent_id: await systemAgentId(request, `${API}/sessions`, headers), name: "Ordinary refresh check",
+  } });
+  expect(response.ok()).toBeTruthy();
+  const row = await response.json() as { id: string; name: string };
+  try {
+    await page.goto("/"); await enterAccountCredentials(page); await select(page, row.name);
+    const input = page.locator(".chat-input-bar textarea");
+    await input.fill("Ordinary tracked message");
+    await page.getByRole("button", { name: "Send message" }).click();
+    await expect.poll(() => sent.length).toBe(1);
+    await expect(input).toHaveValue("");
+    const originalId = String(sent[0].client_request_id);
+
+    // Reload while server has not yet recorded admission -> auto GET once, card remains.
+    await page.reload(); await select(page, row.name);
+    await expect.poll(() => gets).toBe(1);
+    await expect(page.getByText(originalId)).toBeVisible();
+    await expect(page.getByRole("button", { name: "Discard local tracking" })).toBeVisible();
+    expect(sent).toHaveLength(1);
+    expect(submissionPosts).toHaveLength(0);
+
+    // Manual recheck after server admits -> settles silently.
+    admitted = true;
+    await page.getByRole("button", { name: "Retry admission confirmation" }).click();
+    await expect(page.getByText(originalId)).toHaveCount(0);
+    expect(sent).toHaveLength(1);
+    expect(submissionPosts).toHaveLength(0);
+    expect(gets).toBe(2);
+  } finally { await request.delete(`${API}/sessions/${row.id}`, { headers }).catch(() => {}); }
+});

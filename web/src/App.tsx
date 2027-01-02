@@ -1,5 +1,5 @@
 import { accountFetch as fetch } from "./lib/accountFetch";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { IconMenu2 } from "@tabler/icons-react";
 import { AccountPage } from "./components/AccountPage";
 import { AgentFormPage } from "./components/AgentFormPage";
@@ -22,6 +22,7 @@ import { SidebarManage } from "./components/SidebarManage";
 import { SignIn } from "./components/SignIn";
 import { UsagePage } from "./components/UsagePage";
 import { useViewportHeight } from "./hooks/useViewportHeight";
+import { isMobileDrawerViewport, subscribeDesktopSidebar } from "./lib/layoutBreakpoint";
 import { loadIdentity } from "./lib/loadIdentity";
 import { RequestDeadline } from "./lib/requestDeadline";
 import { useWebSocket } from "./hooks/useWebSocket";
@@ -68,6 +69,97 @@ function AuthenticatedApp() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [signOutError, setSignOutError] = useState(false);
+  const mountedRef = useRef(true);
+  const mainAreaRef = useRef<HTMLDivElement>(null);
+  const drawerModalOrigin = useRef<{
+    accountGeneration: number;
+    mainView: ReturnType<typeof useSessionStore.getState>["mainView"];
+    activeSessionId: string | null;
+    activeApplicationId: string | null;
+  } | null>(null);
+  const focusReturnFrame = useRef<number | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (focusReturnFrame.current !== null) cancelAnimationFrame(focusReturnFrame.current);
+    };
+  }, []);
+
+  useEffect(() => subscribeDesktopSidebar((isDesktop) => {
+    if (isDesktop) useSessionStore.getState().setSidebarOpen(false);
+  }), []);
+
+  const captureDrawerModalOrigin = useCallback(() => {
+    const state = useSessionStore.getState();
+    if (!state.sidebarOpen || !isMobileDrawerViewport()) return;
+    drawerModalOrigin.current = {
+      accountGeneration: state.accountGeneration,
+      mainView: state.mainView,
+      activeSessionId: state.activeSessionId,
+      activeApplicationId: state.activeApplicationId,
+    };
+  }, []);
+
+  const scheduleDrawerFocusReturn = useCallback((origin: NonNullable<typeof drawerModalOrigin.current>) => {
+    if (focusReturnFrame.current !== null) cancelAnimationFrame(focusReturnFrame.current);
+    focusReturnFrame.current = requestAnimationFrame(() => {
+      focusReturnFrame.current = null;
+      if (!mountedRef.current || !isMobileDrawerViewport()) return;
+      const state = useSessionStore.getState();
+      if (state.accountGeneration !== origin.accountGeneration ||
+          state.mainView !== origin.mainView ||
+          state.activeSessionId !== origin.activeSessionId ||
+          state.activeApplicationId !== origin.activeApplicationId ||
+          state.viewer !== null) return;
+      if (document.querySelector('[role="dialog"][data-state="open"]')) return;
+      const active = document.activeElement;
+      const insideMain = active instanceof HTMLElement && mainAreaRef.current?.contains(active);
+      if (insideMain && active !== mainAreaRef.current) return;
+      const menu = mainAreaRef.current?.querySelector<HTMLElement>(".btn-menu");
+      if (menu && menu.getClientRects().length > 0 && !menu.closest(".hidden, [hidden], [inert]")) {
+        menu.focus({ preventScroll: true });
+      } else {
+        mainAreaRef.current?.focus({ preventScroll: true });
+      }
+    });
+  }, []);
+
+  const openSettingsFromSidebar = useCallback(() => {
+    captureDrawerModalOrigin();
+    useSessionStore.getState().setSidebarOpen(false);
+    setSettingsOpen(true);
+  }, [captureDrawerModalOrigin]);
+
+  const openArchivedFromSidebar = useCallback(() => {
+    captureDrawerModalOrigin();
+    useSessionStore.getState().setSidebarOpen(false);
+    setArchivedOpen(true);
+  }, [captureDrawerModalOrigin]);
+
+  const handleDrawerModalCloseFocus = useCallback((event: Event) => {
+    const origin = drawerModalOrigin.current;
+    drawerModalOrigin.current = null;
+    if (!origin || !isMobileDrawerViewport()) return;
+    event.preventDefault();
+    scheduleDrawerFocusReturn(origin);
+  }, [scheduleDrawerFocusReturn]);
+
+  useEffect(() => useSessionStore.subscribe((state, previous) => {
+    if (state.viewer !== null && previous.viewer === null && previous.sidebarOpen && isMobileDrawerViewport()) {
+      drawerModalOrigin.current = {
+        accountGeneration: state.accountGeneration,
+        mainView: state.mainView,
+        activeSessionId: state.activeSessionId,
+        activeApplicationId: state.activeApplicationId,
+      };
+    } else if (state.viewer === null && previous.viewer !== null) {
+      const origin = drawerModalOrigin.current;
+      drawerModalOrigin.current = null;
+      if (origin && isMobileDrawerViewport()) scheduleDrawerFocusReturn(origin);
+    }
+  }), [scheduleDrawerFocusReturn]);
 
   const signOut = async () => {
     const { token: bearer, accountGeneration } = useSessionStore.getState();
@@ -135,8 +227,8 @@ function AuthenticatedApp() {
           {signOutError && <p role="alert" className="mb-2 text-xs text-destructive">Browser storage could not clear this sign-in. Try signing out again.</p>}
           <SidebarAccount
             onSignOut={signOut}
-            onOpenSettings={() => setSettingsOpen(true)}
-            onOpenArchivedSessions={() => setArchivedOpen(true)}
+            onOpenSettings={openSettingsFromSidebar}
+            onOpenArchivedSessions={openArchivedFromSidebar}
           />
         </div>
       </aside>
@@ -146,7 +238,7 @@ function AuthenticatedApp() {
       {/* ChatView stays mounted behind every other view — it owns the composer
        * draft, the scroll position and pending attachments, and unmounting it
        * on a trip to Schedules would throw all of that away. */}
-      <div className="main-area">
+      <div ref={mainAreaRef} tabIndex={-1} className="main-area outline-none">
         <div
           className={`main-pane flex min-h-0 flex-1 flex-col ${
             mainView === "chat" ? "" : "hidden"
@@ -198,8 +290,17 @@ function AuthenticatedApp() {
         <div className="sidebar-overlay" onClick={() => setSidebarOpen(false)} />
       )}
 
-      <SettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen} onSignOut={signOut} />
-      <ArchivedSessionsDialog open={archivedOpen} onOpenChange={setArchivedOpen} />
+      <SettingsDialog
+        open={settingsOpen}
+        onOpenChange={setSettingsOpen}
+        onSignOut={signOut}
+        onCloseAutoFocus={handleDrawerModalCloseFocus}
+      />
+      <ArchivedSessionsDialog
+        open={archivedOpen}
+        onOpenChange={setArchivedOpen}
+        onCloseAutoFocus={handleDrawerModalCloseFocus}
+      />
       <FileViewerDialog />
     </div>
   );

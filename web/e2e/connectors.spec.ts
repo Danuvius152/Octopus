@@ -108,8 +108,11 @@ test.describe("Connectors", () => {
     await expect(linear).toContainText("custom");
     await expect(linear.locator(".btn-connector-connect")).toBeVisible();
 
-    // Remove it.
+    // Remove it (now requires confirmation with cross-account impact count).
     await linear.locator(".btn-connector-remove").click();
+    await expect(page.locator(".custom-connector-remove-confirm")).toBeVisible();
+    await expect(page.locator(".custom-connector-remove-confirm")).toContainText("0 installations across all accounts");
+    await page.locator(".btn-confirm-remove-custom").click();
     await expect(
       page.locator(".connector-catalog-item", { hasText: "Linear" })
     ).toHaveCount(0);

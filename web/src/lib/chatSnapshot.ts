@@ -6,6 +6,7 @@ export type DraftReceipt = {
   // Legacy receipts are handoff openings. Ordinary messages can only
   // query their original ID and never acquire the close-handoff action.
   kind?: "message";
+  ordinary?: true;
   readOnly?: true;
   originalDraft: boolean; editedHere?: true;
   // A damaged snapshot proves neither ownership of the composer nor its
@@ -37,6 +38,8 @@ function validRecovery(value: unknown): value is Recovery {
 function validReceipt(value: unknown): value is DraftReceipt {
   return object(value) && id(value.sessionId) && id(value.clientId) && typeof value.text === "string" &&
     (value.kind === undefined || value.kind === "message" && !value.editedHere) &&
+    (value.ordinary === undefined || value.ordinary === true && value.kind === "message" &&
+      !value.originalDraft && !value.editedHere && !value.lookupOnly) &&
     (value.readOnly === undefined || value.readOnly === true && value.kind === "message") &&
     Array.isArray(value.fileIds) && value.fileIds.length <= MAX_ATTACHMENTS_PER_MESSAGE && value.fileIds.every(id) &&
     typeof value.originalDraft === "boolean" && (value.editedHere === undefined || value.editedHere === true && !value.originalDraft) &&

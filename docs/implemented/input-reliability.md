@@ -287,9 +287,32 @@ accepted inputs, unknown submission observation and explicit input recovery;
 it cannot establish whether a build was accepted or completed. App submission
 and view ownership follow the [App draft contract](frontend-interaction-state.md#应用修改草稿与视图寿命).
 
-Ordinary message sending clears the composer and its saved text synchronously.
-Its rejected/unknown receipt and attachment recovery remain separate business
-paths. `/compact` immediately consumes the submitted version for refresh recovery,
+Ordinary message sending records an isolated local receipt (`kind: "message"`,
+`ordinary: true`, `originalDraft: false`) in `chat-lookups` before emitting the
+WebSocket frame and clears the composer and saved text synchronously; storage
+write failures show a non-blocking warning. While the live send waits on a
+healthy connection its confirmation banner stays hidden. Live admission settles
+silently without touching newer edits; live refusal clears the duplicate block
+and shows one retrievable card; unknown or dropped responses keep one
+confirmation card; withdrawn inputs produce one recoverable or read-only card
+(noting original attachment counts when file bytes are absent after refresh).
+Submitting an identical `(session, text, ordered readyAttachmentIds)` while an
+unconfirmed ordinary receipt exists raises an explicit error requiring review
+first, while distinct messages send independently.
+
+After a page refresh, once identity, connection and the target session are
+ready, each unconfirmed ordinary receipt triggers at most one read-only `GET`
+admission check per load (`[accountGeneration, sessionId, clientId]`, never
+replaying WebSocket frames or POSTs). Overlapping automatic and manual checks
+share the same in-flight `GET` (`[accountGeneration, token, sessionId,
+clientId]`). Settled replies clear silently; `404`, withdrawn, unknown or
+failed checks stop automatic retries and keep the card with manual recheck,
+copyable message text, attachment-count notice and an explicit "Discard local
+tracking" action (which removes only that local tab record without proving
+server non-receipt or cancelling submitted work, and warns on storage write
+failure). Handoff, AGY, Wiki and salvaged `lookupOnly` receipts retain their
+existing rules and never offer local tracking discard. `/compact` immediately
+consumes the submitted version for refresh recovery,
 while retaining its in-memory command during observation or unknown admission.
 Acceptance clears only the matching original version; later edits, even identical
 characters, remain unsent text. When its composer retires, a still-consumed command

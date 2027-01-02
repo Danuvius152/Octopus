@@ -30,7 +30,7 @@ import anyio
 import httpx
 
 from .aio import await_owned_task, complete_cleanup, drain_cancelled
-from .app_backend_sockets import Ownership, socket_ownership
+from .app_backend_sockets import Ownership, probe_ipv4_ownership, socket_ownership
 from .app_writers import EXIT_MESSAGE, WriterHandle
 from .applications import (
     app_scope_token,
@@ -954,16 +954,15 @@ class BackendSupervisor:
                 self._log(st, st.error)
                 await self._stop_state(st)
                 return
-            if await asyncio.to_thread(_port_accepts, port) and proc.returncode is None:
-                if await asyncio.to_thread(socket_ownership, proc.pid, port) is not Ownership.OWNED:
-                    st.state = FAILED
-                    st.error = f"Could not verify the application listener on port {port}"
-                    st.failed_at = time.monotonic()
-                    self._log(st, st.error)
-                    await self._stop_state(st)
-                    return
-                if proc.returncode is not None:
-                    continue
+            ownership = await asyncio.to_thread(probe_ipv4_ownership, proc.pid, port)
+            if ownership is Ownership.CONFLICT and proc.returncode is None:
+                st.state = FAILED
+                st.error = f"Could not verify the application listener on port {port}"
+                st.failed_at = time.monotonic()
+                self._log(st, st.error)
+                await self._stop_state(st)
+                return
+            if ownership is Ownership.OWNED and proc.returncode is None:
                 if (st._retiring or st._pause_failed or self._shutting_down
                         or st.app_id in self._blocked_apps
                         or st.app_id in self._build_paused):

@@ -9,12 +9,14 @@ import type {
   AgentConnectorBindingsResponse,
   AgentConnectorReservation,
   AgentConnectorSettlement,
+  ConnectorAffectedAgent,
   ConnectorCatalogEntry,
   ConnectorInstallationInfo,
   ConnectorOAuthClientInfo,
   ConnectorOAuthStartResponse,
   ConnectorOAuthStatusResponse,
   CustomConnectorCreateRequest,
+  CustomConnectorImpactResponse,
   ReserveAgentConnectorRequest,
   UpdateConnectorRequest,
 } from ".";
@@ -23,6 +25,14 @@ const API = window.location.origin;
 const oauthStartPath = "/api/connectors/oauth/start";
 
 export class ConnectorLoginCapacityError extends Error {}
+
+export class ConnectorHttpError extends Error {
+  readonly status: number;
+  constructor(status: number, message?: string) {
+    super(message ?? `HTTP ${status}`);
+    this.status = status;
+  }
+}
 
 function authHeaders(token: string): HeadersInit {
   return { "Content-Type": "application/json", Authorization: `Bearer ${token}` };
@@ -125,12 +135,48 @@ export async function updateInstallation(
   );
 }
 
+export async function fetchInstallationAgents(
+  token: string,
+  installationId: string,
+  signal?: AbortSignal,
+): Promise<ConnectorAffectedAgent[]> {
+  const res = await fetch(`${API}/api/connectors/${encodeURIComponent(installationId)}/agents`, {
+    headers: authHeaders(token),
+    cache: "no-store",
+    signal,
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new ConnectorHttpError(res.status, typeof body?.detail === "string" ? body.detail : `HTTP ${res.status}`);
+  }
+  return res.json() as Promise<ConnectorAffectedAgent[]>;
+}
+
+export async function fetchCustomConnectorImpact(
+  token: string,
+  kind: string,
+  version: string,
+  signal?: AbortSignal,
+): Promise<CustomConnectorImpactResponse> {
+  const query = new URLSearchParams({ version });
+  const res = await fetch(`${API}/api/connectors/custom/${encodeURIComponent(kind)}/impact?${query}`, {
+    headers: authHeaders(token),
+    cache: "no-store",
+    signal,
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new ConnectorHttpError(res.status, typeof body?.detail === "string" ? body.detail : `HTTP ${res.status}`);
+  }
+  return res.json() as Promise<CustomConnectorImpactResponse>;
+}
+
 export async function deleteInstallation(token: string, id: string): Promise<void> {
   const res = await fetch(`${API}/api/connectors/${encodeURIComponent(id)}`, {
     method: "DELETE",
     headers: authHeaders(token),
   });
-  if (!res.ok && res.status !== 404) throw new Error(`HTTP ${res.status}`);
+  if (!res.ok && res.status !== 404) throw new ConnectorHttpError(res.status, `HTTP ${res.status}`);
 }
 
 export async function getOAuthClient(
@@ -177,13 +223,19 @@ export async function createCustomConnector(
 
 export async function deleteCustomConnector(
   token: string,
-  kind: string
+  kind: string,
+  version?: string,
 ): Promise<void> {
-  const res = await fetch(`${API}/api/connectors/custom/${encodeURIComponent(kind)}`, {
+  const query = version !== undefined ? `?${new URLSearchParams({ version })}` : "";
+  const res = await fetch(`${API}/api/connectors/custom/${encodeURIComponent(kind)}${query}`, {
     method: "DELETE",
     headers: authHeaders(token),
   });
-  if (!res.ok && res.status !== 404) throw new Error(`HTTP ${res.status}`);
+  if (!res.ok && res.status !== 404) {
+    const body = await res.json().catch(() => null);
+    const detail = typeof body?.detail === "string" ? body.detail : undefined;
+    throw new ConnectorHttpError(res.status, res.status === 409 ? detail ?? `HTTP 409` : `HTTP ${res.status}`);
+  }
 }
 
 export async function fetchAgentConnectors(

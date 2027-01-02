@@ -98,7 +98,10 @@ async def test_custom_creation_response_survives_deletion_after_commit(custom_ru
 
     monkeypatch.setattr(manager, "create_custom_connector", create_then_delete)
     created = await _create_custom(client, " LINEAR ", display_name=" Linear ")
-    assert created.json() == {
+    body = created.json()
+    version = body.pop("definition_version")
+    assert isinstance(version, str) and version
+    assert body == {
         "kind": "linear", "display_name": "Linear", "category": "custom",
         "allows_multiple": True, "available": True, "scopes": ["read"],
         "custom": True, "authorize_url": "https://provider.test/authorize",

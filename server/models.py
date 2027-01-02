@@ -1520,6 +1520,19 @@ class ConnectorCatalogEntry(BaseModel):
     authorize_url: str | None = None  # configured OAuth authorize endpoint
     setup_url: str | None = None  # provider's app-registration page
     setup_steps: list[str] = []  # in-app "how to register" guidance
+    definition_version: str | None = None  # opaque generation token for custom kinds
+
+
+class ConnectorAffectedAgent(BaseModel):
+    id: str
+    name: str
+    archived: bool
+
+
+class CustomConnectorImpactResponse(BaseModel):
+    kind: str
+    definition_version: str
+    installation_count: int
 
 
 class CustomConnectorCreateRequest(BaseModel):

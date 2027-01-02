@@ -1934,6 +1934,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   viewer: null,
   openViewer: (sessionId, path, options) => set((state) => ({
+    sidebarOpen: false,
     viewer: {
       id: ++nextFileViewerId, sessionId, path, ...options,
       accountGeneration: state.accountGeneration,

@@ -7,7 +7,7 @@
 
 | trigger | what it governs |
 |---|---|
-| `max-width: 768px` | **layout** — the sidebar becomes a drawer, headers shed context |
+| `width < 48rem` | **layout** — the sidebar becomes a drawer, headers shed context (shared via `DESKTOP_SIDEBAR_MEDIA` in `layoutBreakpoint.ts`, matching Tailwind `md:`) |
 | `hover: none` | **input** — hit areas, and hover-only affordances, which follow the *selection* instead |
 | `env(safe-area-inset-*)` | **hardware** — the notch and the home indicator |
 
@@ -20,7 +20,18 @@
 
 The drawer width is `min(270px, 84vw)` and its hidden displacement derives from
 that width. The remaining overlay provides dismissal. Desktop collapse and
-mobile drawer visibility remain independent.
+mobile drawer visibility remain independent. The drawer closes on desktop
+transition and when opening the file viewer, Settings or Archived dialogs from
+sidebar actions; z-index layers place `.sidebar-edge` (`30`), `.sidebar-overlay`
+(`39`) and `.sidebar` (`40`) below dialogs/popovers (`50`), file viewer (`100`)
+and dropdown menus (`110`). Closing a modal opened from the drawer restores
+focus to the visible menu toggle (falling back to `.main-area`).
+
+On narrow viewports (`width < 48rem`), `AgentFormPage` renders its tab switch in
+a dedicated `.agent-form-subbar` below `PageHeader` using a single mounted
+instance so draft state and focus survive resizes, while keeping Cancel and
+Save/Create visible in the header. The archive action lives in the bottom
+lifecycle section for non-system, unarchived existing agents at all widths.
 
 <a id="3-typing"></a>
 ## Typing
@@ -61,8 +72,10 @@ hidden menu.
 
 Under `hover: none`, sidebar row actions appear on the selected session
 or application and the expanded Agent (`.session-item.active`,
-`.application-item.active`, `.agent-item.expanded`). Other rows keep them hidden.
-An Agent's running count sits to the left of its actions. On a folded Agent
+`.application-item.active`, `.agent-item.expanded`). Unselected rows keep
+them hidden with `pointer-events: none` (while preserving `:focus-visible` and
+`[aria-busy="true"]`) so taps along the trailing edge cannot trigger hidden
+actions. An Agent's running count sits to the left of its actions. On a folded Agent
 row, taps in the space reserved for its hidden actions unfold the row.
 
 The current session action archives; Agent/App sidebar actions unpin. These

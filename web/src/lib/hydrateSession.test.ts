@@ -1085,3 +1085,54 @@ it("decodes dispatch_state once during observeSession complete hydration", async
   useSessionStore.setState({ retiredDispatchGenerations: ["retired-gen"] });
   expect(applySessionSnapshot("s", { id: "s", dispatch_state: dispatch("retired-gen") }, useSessionStore.getState())).toBeNull();
 });
+
+it.each(["missing", "invalid"] as const)("reports transcriptReadError on non-archived %s dispatch_state, ignores retired/stale/metadata/archived", async (kind) => {
+  useSessionStore.setState({ dispatchGeneration: "service", retiredDispatchGenerations: ["old-gen"] });
+  const badDetail = (extra: Record<string, unknown> = {}) => ({
+    id: "s",
+    messages: [{ role: "assistant", type: "text", seq: 0, content: "Unverified" }],
+    oldest_loaded_seq: 0,
+    next_message_seq: 1,
+    has_more_messages: false,
+    ...(kind === "invalid" ? { dispatch_state: { generation: "service" } } : {}),
+    ...extra,
+  });
+
+  // 1. Current-generation non-archived full read sets unavailable + transcriptReadError without publishing unverified messages.
+  vi.stubGlobal("fetch", vi.fn(async () => json(badDetail())));
+  expect(await observeSession("s", "detail").done).toBeNull();
+  expect(useSessionStore.getState().dispatchUnavailable.s).toBe(true);
+  expect(useSessionStore.getState().transcriptReadErrors.s).toBe("Session queue state could not be confirmed.");
+  expect(useSessionStore.getState().messages.s).toBeUndefined();
+
+  // 2. Retired generation is silently dropped with no error.
+  useSessionStore.setState({ dispatchUnavailable: {}, transcriptReadErrors: {} });
+  vi.stubGlobal("fetch", vi.fn(async () => json({ ...badDetail(), dispatch_state: { generation: "old-gen" } })));
+  expect(await observeSession("s", "detail").done).toBeNull();
+  expect(useSessionStore.getState().dispatchUnavailable.s).toBeUndefined();
+  expect(useSessionStore.getState().transcriptReadErrors.s).toBeUndefined();
+
+  // 3. Stale bad detail arriving after a newer valid WS dispatch_state does not overwrite or disable it.
+  const late = deferred<Response>();
+  vi.stubGlobal("fetch", vi.fn(() => late.promise));
+  const pendingRead = observeSession("s", "detail");
+  handleWsMessage({ type: "dispatch_state", session_id: "s", dispatch_state: { ...dispatch("service"), revision: 2 } });
+  late.resolve(json(badDetail()));
+  expect(await pendingRead.done).toBeNull();
+  expect(useSessionStore.getState().dispatchUnavailable.s).toBeFalsy();
+  expect(useSessionStore.getState().transcriptReadErrors.s).toBeUndefined();
+
+  // 4. Metadata-only read never sets dispatchUnavailable or transcriptReadError.
+  vi.stubGlobal("fetch", vi.fn(async () => json({ id: "s", name: "Meta", archived: false })));
+  expect(await observeSession("s", "metadata").done).not.toBeNull();
+  expect(useSessionStore.getState().dispatchUnavailable.s).toBeFalsy();
+  expect(useSessionStore.getState().transcriptReadErrors.s).toBeUndefined();
+
+  // 5. Archived session missing dispatch_state succeeds cleanly without error.
+  if (kind === "missing") {
+    vi.stubGlobal("fetch", vi.fn(async () => json({ ...badDetail({ archived: true }) })));
+    expect(await observeSession("s", "detail").done).not.toBeNull();
+    expect(useSessionStore.getState().dispatchUnavailable.s).toBeFalsy();
+    expect(useSessionStore.getState().transcriptReadErrors.s).toBeUndefined();
+  }
+});
