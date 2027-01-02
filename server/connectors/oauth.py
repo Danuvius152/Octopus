@@ -245,7 +245,7 @@ class ConnectorLoginManager:
         pl = self._pending.get(login_id)
         if pl is None:
             raise ConnectorLoginError("Unknown or expired login. Start a new connection.")
-        if not raw_state or not secrets.compare_digest(raw_state, pl.state):
+        if not raw_state or not raw_state.isascii() or not secrets.compare_digest(raw_state, pl.state):
             raise ConnectorLoginError("state mismatch (possible CSRF)")
         if pl.status != ConnectorLoginState.pending:
             raise ConnectorLoginError(f"Connection is {pl.status.value}; this callback has already been consumed", status=pl.status)

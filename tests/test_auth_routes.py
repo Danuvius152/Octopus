@@ -1884,3 +1884,36 @@ async def test_blank_or_invalid_bearer_rejects_framework_and_direct_routes_witho
         assert await apps_mod._application_for_request(cookie_req, app_id) == row
     finally:
         apps_mod._manager = orig_mgr
+
+
+async def test_setup_proof_ascii_boundaries_and_config_validation(client, monkeypatch):
+    from server.config import settings
+
+    c, _users, _db = client
+    body = {"username": "operator", "password": "password123"}
+
+    # Unconfigured token -> 503
+    monkeypatch.setattr(settings, "auth_token", "")
+    assert (await c.post("/api/auth/setup", json=body, headers=_bearer("anything"))).status_code == 503
+
+    # Non-ASCII configured token -> 503 (never 500 TypeError)
+    monkeypatch.setattr(settings, "auth_token", "t\u00e9st-setup-token")
+    assert (await c.post("/api/auth/setup", json=body, headers=_bearer("anything"))).status_code == 503
+
+    # Raw ASGI latin-1 non-ASCII Bearer header -> 401 (never 500 TypeError)
+    monkeypatch.setattr(settings, "auth_token", "valid-ascii-setup-token")
+
+    async def raw_header_app(scope, receive, send):
+        scope["headers"] = [
+            (k, b"Bearer \xe9" if k.lower() == b"authorization" else v)
+            for k, v in scope["headers"]
+        ]
+        await app(scope, receive, send)
+
+    async with AsyncClient(transport=ASGITransport(app=raw_header_app), base_url="http://test") as raw_client:
+        res = await raw_client.post("/api/auth/setup", json=body, headers={"Authorization": "placeholder"})
+        assert res.status_code == 401, res.text
+
+    # Valid ASCII setup proof -> 200
+    ok = await c.post("/api/auth/setup", json=body, headers=_bearer("valid-ascii-setup-token"))
+    assert ok.status_code == 200, ok.text

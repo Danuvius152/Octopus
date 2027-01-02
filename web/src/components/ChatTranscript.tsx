@@ -101,7 +101,10 @@ function historyMargin(viewport: HTMLElement, first: Message | undefined, top = 
   if (!first) return;
   const row = viewport.querySelector<HTMLElement>("[data-message-key]");
   if (row?.dataset.messageKey !== chatMessageKey(first)) return;
-  const remaining = viewport.getBoundingClientRect().top + viewport.clientTop - row.getBoundingClientRect().top;
+  const remaining = scrollDeltaForClientOffset(
+    viewport,
+    viewport.getBoundingClientRect().top - row.getBoundingClientRect().top,
+  ) + viewport.clientTop;
   return Math.max(0, remaining + (top - viewport.scrollTop));
 }
 
@@ -686,6 +689,17 @@ interface NavigationContact {
   invalid: boolean;
   pointers: Map<number, string>;
   touch: { id: number; y: number; multiple: boolean; held: Set<number> } | null;
+}
+
+const CONTACT_AXIS_SLOP = 4;
+
+function lockContactAxis(contact: NavigationContact, x: number, y: number): boolean | undefined {
+  if (contact.horizontal !== undefined) return contact.horizontal;
+  const dx = Number.isFinite(x) && Number.isFinite(contact.origin.x) ? Math.abs(x - contact.origin.x) : 0;
+  const dy = Number.isFinite(y) && Number.isFinite(contact.origin.y) ? Math.abs(y - contact.origin.y) : 0;
+  if (Math.max(dx, dy) < CONTACT_AXIS_SLOP || dx === dy) return undefined;
+  contact.horizontal = dx > dy;
+  return contact.horizontal;
 }
 
 interface ScrollNavigation extends ViewportScope {
@@ -1500,9 +1514,9 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
       attributes: true, attributeFilter: ["style", "class", "hidden", "open"] });
   }, []);
   const considerContactNavigation = (contact: NavigationContact, target: EventTarget, up: boolean, x: number, y: number) => {
-    // Lock the axis for this contact. A sideways swipe may end in vertical jitter.
-    contact.horizontal ??= Math.abs(x - contact.origin.x) >= Math.abs(y - contact.origin.y);
-    if (contact.horizontal) return;
+    // Lock the axis for this contact after clearing a small dead-zone.
+    // A sideways swipe may end in vertical jitter; diagonal ties stay open.
+    if (lockContactAxis(contact, x, y) !== false) return;
     const viewport = scroller.current;
     const view = currentView.current;
     if (contact.invalid || !viewport?.clientHeight || !view || !currentViewportView(view) || document.hidden) return;
@@ -2598,20 +2612,28 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
       return;
     }
     if (held) return;
+    const expectedTopMatches = () => {
+      if (operation.expectedTop === undefined || operation.expectedTop === viewport.scrollTop) return true;
+      retirePosition(operation);
+      return false;
+    };
+    if (!expectedTopMatches()) return;
     // Ask for the range containing the anchor before the browser paints
     // the old range with the new data. Its committed DOM supplies the offset.
     virtuoso.current?.scrollIntoView({ index, calculateViewLocation: ({ itemTop }) => {
-      if (currentPosition(operation)) {
-        writePosition(viewport, operation.view, () => {
+      if (currentPosition(operation) && !viewportInputHeld() && expectedTopMatches()) {
+        if (writePosition(viewport, operation.view, () => {
           if (Math.abs(viewport.scrollTop - itemTop) > 1) viewport.scrollTop = itemTop;
           // Synchronize the virtual range with the clamped physical position
           // now, without waiting for the native scroll event.
           virtuoso.current?.scrollTo({ top: viewport.scrollTop, behavior: "auto" });
-        });
+        }) && operation.expectedTop !== undefined) {
+          operation.expectedTop = viewport.scrollTop;
+        }
       }
       return null;
     } });
-  }, [chatMessages, grouped, currentPosition, viewportInputHeld, writePosition]);
+  }, [chatMessages, grouped, currentPosition, retirePosition, viewportInputHeld, writePosition]);
 
   useLayoutEffect(() => {
     const previous = committed.current;
@@ -3003,10 +3025,8 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
             if (event.clientY !== pointer.y) pauseForScrollbar(pointer);
             return;
           }
-          if (event.clientY === pointer.y) {
-            if (event.clientX !== pointer.origin.x) pointer.horizontal ??= true;
-            return;
-          }
+          lockContactAxis(pointer, event.clientX, event.clientY);
+          if (event.clientY === pointer.y) return;
           const up = event.clientY > pointer.y;
           pointer.y = event.clientY;
           considerContactNavigation(pointer, event.target, up, event.clientX, event.clientY);
@@ -3047,10 +3067,8 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
           const touch = event.touches[0];
           const gesture = contact.touch;
           if (gesture.multiple || touch.identifier !== gesture.id) return;
-          if (touch.clientY === gesture.y) {
-            if (touch.clientX !== contact.origin.x) contact.horizontal ??= true;
-            return;
-          }
+          lockContactAxis(contact, touch.clientX, touch.clientY);
+          if (touch.clientY === gesture.y) return;
           const up = touch.clientY > gesture.y;
           gesture.y = touch.clientY;
           if (contact.source === "touch") considerContactNavigation(contact, event.target, up, touch.clientX, touch.clientY);

@@ -4839,6 +4839,74 @@ async def test_proxy_rejects_invalid_segments_before_backend_acquisition(client,
     assert not backend_supervisor.drain_blockers()
 
 
+async def test_proxy_enforces_eight_pass_decode_limit_before_backend_acquisition(client, monkeypatch):
+    from server.app_backends import backend_supervisor
+    from tests.app_proxy import write_backend
+
+    def encode_layers(value: str, layers: int) -> str:
+        out = value
+        for _ in range(layers):
+            out = quote(out, safe="/")
+        return out
+
+    row = await _api_create(client, name="Decode Limit")
+    write_backend(Path(row["app_dir"]), """
+import http.server, json, os
+class Handler(http.server.BaseHTTPRequestHandler):
+ def do_GET(self):
+  data = json.dumps({'target': self.path}).encode()
+  self.send_response(200)
+  self.send_header('Content-Length', str(len(data)))
+  self.end_headers()
+  self.wfile.write(data)
+ def log_message(self, *args): pass
+http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler).serve_forever()
+""")
+    prefix = f"/apps/{row['id']}/api/"
+    acquire_calls: list[str] = []
+    real_acquire = backend_supervisor.acquire
+
+    async def tracked_acquire(app_id, app_dir):
+        acquire_calls.append(app_id)
+        return await real_acquire(app_id, app_dir)
+
+    monkeypatch.setattr(backend_supervisor, "acquire", tracked_acquire)
+
+    async def send_raw(suffix: str):
+        async def entry(scope, receive, send):
+            scope["path"] = prefix + unquote(suffix)
+            scope["raw_path"] = (prefix + suffix).encode("ascii")
+            await app(scope, receive, send)
+
+        async with AsyncClient(transport=ASGITransport(app=entry), base_url="http://test", headers=client.headers) as proxy:
+            return await proxy.get("/target")
+
+    try:
+        eight_layers_bad = encode_layers("%2e%2e", 7)
+        assert (await send_raw(eight_layers_bad)).status_code == 400
+        nine_layers = encode_layers("a b", 9)
+        assert (await send_raw(nine_layers)).status_code == 400
+        deep_percent = encode_layers("a b", 150)
+        assert (await send_raw(deep_percent)).status_code == 400
+        assert acquire_calls == []
+
+        eight_layers = encode_layers("a b", 8)
+        ok = await send_raw(eight_layers)
+        assert ok.status_code == 200, ok.text
+        assert ok.json() == {"target": f"/api/{eight_layers}"}
+
+        for legal in (
+            "/".join(f"d{i}" for i in range(12)),
+            "%E4%B8%AD%E6%96%87",
+            "100%25",
+        ):
+            res = await send_raw(legal)
+            assert res.status_code == 200, (legal, res.text)
+            assert res.json() == {"target": f"/api/{legal}"}
+    finally:
+        await backend_supervisor.stop_all()
+
+
 async def test_proxy_url_construction_failure_releases_backend_use_and_drain(client):
     from httpx import InvalidURL
 

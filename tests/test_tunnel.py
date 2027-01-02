@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
+from server import tunnel as tunnel_mod
+from server.process_groups import group_has_live_members_after_kill
 from server.tunnel import _TUNNEL_URL_RE, CloudflareTunnel
 
 # --- Regex tests ---
@@ -71,43 +74,6 @@ class TestCloudflaredNotInstalled:
 # --- Successful start tests ---
 
 
-def _mock_process_with_lines(lines: list[bytes], *, on_stderr: bool = True):
-    """Create a mock process whose stderr (or stdout) yields the given lines."""
-    mock = MagicMock()
-    mock.returncode = None
-    line_iter = iter(lines)
-
-    async def readline():
-        try:
-            return next(line_iter)
-        except StopIteration:
-            return b""
-
-    async def empty_readline():
-        await asyncio.sleep(100)
-        return b""
-
-    if on_stderr:
-        mock.stderr = MagicMock()
-        mock.stderr.readline = readline
-        mock.stdout = MagicMock()
-        mock.stdout.readline = empty_readline
-    else:
-        mock.stdout = MagicMock()
-        mock.stdout.readline = readline
-        mock.stderr = MagicMock()
-        mock.stderr.readline = empty_readline
-
-    mock.terminate = MagicMock()
-    mock.kill = MagicMock()
-
-    async def wait():
-        mock.returncode = 0
-
-    mock.wait = wait
-    return mock
-
-
 _TUNNEL_URL = "https://isolated.trycloudflare.com"
 
 
@@ -131,6 +97,16 @@ async def cloudflared(tmp_path, monkeypatch):
         "    if action == 'drain':\n"
         "        for _ in range(512): os.write(int(fd), b'x' * 1024 + b'\\n')\n"
         f"        open({str(tmp_path / 'drained')!r}, 'w').close()\n"
+        "    if action == 'ignore_term':\n"
+        "        import signal\n"
+        "        signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"        open({str(tmp_path / 'ignored')!r}, 'w').close()\n"
+        "    if action == 'spawn_holder':\n"
+        "        import subprocess\n"
+        "        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdin=subprocess.DEVNULL, stdout=1, stderr=2)\n"
+        f"        open({str(tmp_path / 'holder_pid')!r}, 'w').write(str(child.pid))\n"
+        "    if action == 'exit':\n"
+        "        sys.exit(0)\n"
     )
     executable.chmod(0o700)
     monkeypatch.setenv("PATH", str(tmp_path))
@@ -243,121 +219,89 @@ async def test_tunnel_retires_startup(cloudflared, ending):
     assert not (asyncio.all_tasks() - before)
 
 
-class TestCloudflaredStartSuccess:
-    @pytest.mark.asyncio
-    async def test_parses_url_from_stderr(self):
-        tunnel = CloudflareTunnel(port=8000)
-        mock_process = _mock_process_with_lines([
-            b"2024-01-01T00:00:00Z INF Starting tunnel\n",
-            b"2024-01-01T00:00:00Z INF +-------------------------------------------+\n",
-            b"2024-01-01T00:00:00Z INF |  https://test-tunnel-abc.trycloudflare.com  |\n",
-            b"2024-01-01T00:00:00Z INF +-------------------------------------------+\n",
-        ])
-
-        with patch("server.tunnel.shutil.which", return_value="/usr/bin/cloudflared"):
-            with patch(
-                "server.tunnel.asyncio.create_subprocess_exec",
-                return_value=mock_process,
-            ):
-                result = await tunnel.start(timeout=5.0)
-
-        assert result == "https://test-tunnel-abc.trycloudflare.com"
-        assert tunnel.url == "https://test-tunnel-abc.trycloudflare.com"
-        await tunnel.stop()
-
-    @pytest.mark.asyncio
-    async def test_timeout_when_no_url_found(self):
-        tunnel = CloudflareTunnel(port=8000)
-
-        mock_process = MagicMock()
-        mock_process.returncode = None
-        mock_process.stderr = MagicMock()
-        mock_process.stdout = MagicMock()
-        mock_process.terminate = MagicMock()
-        mock_process.kill = MagicMock()
-
-        async def wait():
-            mock_process.returncode = 0
-
-        mock_process.wait = wait
-
-        # Simulate both streams blocking forever (no URL)
-        async def readline():
-            await asyncio.sleep(100)
-            return b""
-
-        mock_process.stderr.readline = readline
-        mock_process.stdout.readline = readline
-
-        with patch("server.tunnel.shutil.which", return_value="/usr/bin/cloudflared"):
-            with patch(
-                "server.tunnel.asyncio.create_subprocess_exec",
-                return_value=mock_process,
-            ):
-                result = await tunnel.start(timeout=0.2)
-
-        assert result is None
-        assert tunnel.url is None
+# --- Real subprocess process-group retirement tests ---
 
 
-# --- Stop tests ---
+def _assert_pid_exited(pid: int) -> None:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return
+    with open(f"/proc/{pid}/stat", encoding="utf-8") as stat:
+        state = stat.read().rsplit(")", 1)[1].split()[0]
+    assert state in {"Z", "X"}, f"pid {pid} still alive in state {state}"
 
 
-class TestCloudflaredStop:
-    @pytest.mark.asyncio
-    async def test_terminates_process(self):
-        tunnel = CloudflareTunnel(port=8000)
+async def test_tunnel_runs_in_own_process_group_and_escalates_sigterm(cloudflared, tmp_path, monkeypatch):
+    monkeypatch.setattr(tunnel_mod, "_STOP_GRACE_TIMEOUT", 0.15)
+    tunnel, start, process = await cloudflared()
+    assert os.getpgid(process.pid) == process.pid
+    process.stdin.write(b"url 2\nignore_term 0\n")
+    assert await start == _TUNNEL_URL
+    await _until((tmp_path / "ignored").exists)
+    await asyncio.wait_for(tunnel.stop(), timeout=3)
+    assert process.returncode is not None
+    assert not group_has_live_members_after_kill(process.pid)
+    assert tunnel.url is None
 
-        mock_process = MagicMock()
-        mock_process.returncode = None
-        mock_process.terminate = MagicMock()
-        mock_process.kill = MagicMock()
 
-        async def wait():
-            mock_process.returncode = 0
+async def test_tunnel_stop_kills_descendant_holding_pipes_after_leader_exit(cloudflared, tmp_path):
+    tunnel, start, process = await cloudflared()
+    process.stdin.write(b"url 2\nspawn_holder 0\n")
+    assert await start == _TUNNEL_URL
+    holder_file = tmp_path / "holder_pid"
+    await _until(holder_file.exists)
+    holder_pid = int(holder_file.read_text())
+    process.stdin.write(b"exit 0\n")
+    await _until(lambda: process.returncode is not None)
+    # Leader exited, descendant still holds stdout/stderr open.
+    await asyncio.wait_for(tunnel.stop(), timeout=10)
+    assert not group_has_live_members_after_kill(process.pid)
+    _assert_pid_exited(holder_pid)
+    assert tunnel.url is None
 
-        mock_process.wait = wait
-        tunnel._process = mock_process
 
-        await tunnel.stop()
+async def test_tunnel_cancel_startup_kills_descendant_holding_pipes(cloudflared, tmp_path):
+    before = asyncio.all_tasks()
+    tunnel, start, process = await cloudflared(timeout=10.0)
+    process.stdin.write(b"spawn_holder 0\n")
+    holder_file = tmp_path / "holder_pid"
+    await _until(holder_file.exists)
+    holder_pid = int(holder_file.read_text())
+    start.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(start, timeout=10)
+    assert not group_has_live_members_after_kill(process.pid)
+    _assert_pid_exited(holder_pid)
+    assert tunnel.url is None
+    assert not (asyncio.all_tasks() - before)
 
-        mock_process.terminate.assert_called_once()
-        assert tunnel._process is None
-        assert tunnel.url is None
 
-    @pytest.mark.asyncio
-    async def test_kills_if_terminate_hangs(self):
-        tunnel = CloudflareTunnel(port=8000)
+async def test_tunnel_unconfirmed_retirement_blocks_restart_until_stop_succeeds(cloudflared, monkeypatch):
+    tunnel, start, process = await cloudflared(timeout=0.3)
+    real_wait = tunnel_mod.wait_group_exit
+    fail = True
 
-        mock_process = MagicMock()
-        mock_process.returncode = None
-        mock_process.terminate = MagicMock()
-        mock_process.kill = MagicMock()
+    async def failing_wait(pgid, *, timeout, after_kill=False):
+        if fail:
+            raise TimeoutError("group exit unconfirmed")
+        await real_wait(pgid, timeout=timeout, after_kill=after_kill)
 
-        call_count = 0
+    monkeypatch.setattr(tunnel_mod, "wait_group_exit", failing_wait)
+    with pytest.raises(TimeoutError, match="group exit unconfirmed"):
+        await asyncio.wait_for(start, timeout=4)
+    assert tunnel._process is process
+    with pytest.raises(RuntimeError, match="unconfirmed"):
+        await tunnel.start(timeout=1.0)
+    fail = False
+    await asyncio.wait_for(tunnel.stop(), timeout=4)
+    assert tunnel._process is None
+    assert not group_has_live_members_after_kill(process.pid)
 
-        async def wait():
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                # Inject the timeout outcome; the stdlib deadline is not the
-                # contract under test. stop() must still kill and join once.
-                raise TimeoutError
-            else:
-                mock_process.returncode = -9
 
-        mock_process.wait = wait
-        tunnel._process = mock_process
-
-        await tunnel.stop()
-
-        mock_process.terminate.assert_called_once()
-        mock_process.kill.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_noop_when_not_started(self):
-        tunnel = CloudflareTunnel(port=8000)
-        await tunnel.stop()  # Should not raise
+async def test_tunnel_stop_noop_when_not_started():
+    tunnel = CloudflareTunnel(port=8000)
+    await tunnel.stop()
 
 
 # --- CLI / Config tests ---

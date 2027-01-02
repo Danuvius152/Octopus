@@ -7,12 +7,24 @@ import logging
 import os
 import re
 import shutil
+import signal
 from collections.abc import AsyncIterator
 
 from .aio import complete_cleanup, drain_cancelled
-from .process_groups import child_environment
+from .process_groups import (
+    PIPE_DRAIN_TIMEOUT,
+    child_environment,
+    confirm_group_and_drain,
+    drain_process_pipes,
+    observe_signal_failure,
+    signal_process_group,
+    wait_group_exit,
+)
 
 logger = logging.getLogger(__name__)
+
+_STOP_GRACE_TIMEOUT = 5.0
+_STOP_KILL_TIMEOUT = 3.0
 
 # Regex to capture the trycloudflare.com URL from cloudflared output.
 # cloudflared outputs lines like:
@@ -51,6 +63,8 @@ class CloudflareTunnel:
         self._process: asyncio.subprocess.Process | None = None
         self._url: str | None = None
         self._monitor_task: asyncio.Task | None = None
+        self._group_retired = False
+        self._retirement_error: BaseException | None = None
 
     @property
     def url(self) -> str | None:
@@ -67,6 +81,13 @@ class CloudflareTunnel:
 
         External cancellation propagates after subprocess cleanup.
         """
+        if self._retirement_error is not None:
+            raise RuntimeError(
+                "Previous cloudflared tunnel cleanup remains unconfirmed"
+            ) from self._retirement_error
+        if self._process is not None:
+            raise RuntimeError("Cloudflare tunnel is already running or awaiting cleanup")
+
         if not shutil.which("cloudflared"):
             logger.error(
                 "cloudflared is not installed. "
@@ -85,10 +106,12 @@ class CloudflareTunnel:
                 env=dict(child_environment(os.environ)),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
             )
         except OSError as e:
             logger.error("Failed to start cloudflared: %s", e)
             return None
+        self._group_retired = False
 
         url = None
         try:
@@ -101,10 +124,11 @@ class CloudflareTunnel:
                 return url
             logger.error("Both cloudflared streams ended without a tunnel URL")
         finally:
-            # Startup readers have retired. Keep both pipes flowing even during
-            # termination: a paused pipe can prevent Process.wait() completing.
-            self._monitor_task = asyncio.create_task(self._monitor_output(self._process))
-            if url is None:
+            if url:
+                # Startup readers have retired. Keep both pipes flowing even
+                # during shutdown: a paused pipe can delay Process.wait().
+                self._monitor_task = asyncio.create_task(self._monitor_output(self._process))
+            else:
                 await complete_cleanup(self.stop())
         return None
 
@@ -150,26 +174,48 @@ class CloudflareTunnel:
             logger.warning("cloudflared exited with code %d", process.returncode)
 
     async def stop(self) -> None:
-        """Terminate the cloudflared subprocess gracefully."""
+        """Terminate the cloudflared process group within bounded deadlines."""
         process = self._process
-        if process and process.returncode is None:
-            logger.info("Stopping cloudflared tunnel...")
-            try:
-                process.terminate()
-            except ProcessLookupError:
-                pass
-            try:
-                await asyncio.wait_for(process.wait(), timeout=5.0)
-            except TimeoutError:
-                if process.returncode is None:
-                    logger.warning("cloudflared did not exit in time, killing...")
-                    try:
-                        process.kill()
-                    except ProcessLookupError:
-                        pass
-                await process.wait()
+        if process is None:
+            await drain_cancelled(self._monitor_task, "cloudflared output")
+            self._monitor_task = None
+            self._url = None
+            return
 
-        await drain_cancelled(self._monitor_task, "cloudflared output")
-        self._monitor_task = None
+        async def stop_group() -> None:
+            if self._group_retired:
+                return
+            logger.info("Stopping cloudflared tunnel...")
+            async with observe_signal_failure(process.pid):
+                signaled = signal_process_group(process, signal.SIGTERM)
+            if signaled:
+                try:
+                    await wait_group_exit(process.pid, timeout=_STOP_GRACE_TIMEOUT)
+                except TimeoutError:
+                    logger.warning("cloudflared did not exit in time, killing process group...")
+                else:
+                    self._group_retired = True
+                    return
+            async with observe_signal_failure(process.pid):
+                killed = signal_process_group(process, signal.SIGKILL)
+            await wait_group_exit(process.pid, timeout=_STOP_KILL_TIMEOUT, after_kill=killed)
+            self._group_retired = True
+
+        async def drain() -> None:
+            await drain_cancelled(self._monitor_task, "cloudflared output")
+            self._monitor_task = None
+            try:
+                async with asyncio.timeout(PIPE_DRAIN_TIMEOUT):
+                    await drain_process_pipes(process)
+            except TimeoutError as error:
+                raise RuntimeError("cloudflared output pipes or exit did not finish in time") from error
+
+        try:
+            await confirm_group_and_drain(stop_group(), drain())
+        except BaseException as error:
+            self._retirement_error = error
+            raise
+        self._retirement_error = None
         self._process = None
         self._url = None
+        self._group_retired = False

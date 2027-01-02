@@ -56,7 +56,13 @@ The internal history decoder supplies the original prompt and private Git
 baseline for preflight. If the target is ineligible, missing or belongs to a
 different role, the same read snapshot validates the full history before
 returning `400`. A malformed stored record takes precedence as
-`409 invalid_runtime_record`. For a valid target, effect classification
+`409 invalid_runtime_record`. When pending input history or replay still needs
+reconciliation while the parent turn or retirement cleanup is active,
+`SessionOwner` reports `409 fork_blocked_parent_turn_active` without mutating
+native history; the preview entry then runs a read-only full history check so
+`409 invalid_runtime_record` still takes precedence over retryable busyness,
+and the dialog preserves the selected message with Retry only for the busy case.
+For a valid target, effect classification
 validates the full history in a later read so tool ownership can account for
 records on both sides of the cut. [Fork preview regressions](../../tests/test_fork_preview.py)
 

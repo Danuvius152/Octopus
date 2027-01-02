@@ -390,6 +390,10 @@ class WikiJobs:
         permitted = {"status", "items", "error", "session_id"}
         if set(fields) - permitted:
             raise ValueError("Invalid job update")
+        if (dispatch is not None and expected_status == "running"
+                and fields.get("status") in {"failed", "completed_with_attention"}
+                and "items" in fields):
+            raise ValueError("Terminal dispatch update cannot accept full items override")
         fields["updated_at"] = datetime.now(UTC).isoformat()
         if "items" in fields:
             fields["items"] = job_items.encode(fields["items"])
@@ -503,10 +507,13 @@ class WikiJobs:
             document = self.store.read(path, length=1)
             require_markdown_maintenance(document["path"])
             if created_changes:
-                WikiHistory(self.store)
                 with self.store.connect() as db:
                     change = db.execute(
-                        "SELECT * FROM changes WHERE id=?", (created_changes[path],)
+                        "SELECT c.path, c.before_hash, c.status, c.after_hash, "
+                        "r.document_id AS retention_document_id "
+                        "FROM changes c LEFT JOIN change_retention r ON r.change_id = c.id "
+                        "WHERE c.id=?",
+                        (created_changes[path],),
                     ).fetchone()
                 if (
                     not change
@@ -519,9 +526,7 @@ class WikiJobs:
                         "A new-file manifest requires the current creation change for each file",
                         403,
                     )
-                with self.store.connect() as db:
-                    identity = db.execute("SELECT document_id FROM change_retention WHERE change_id=?", (change["id"],)).fetchone()
-                if not identity or identity[0] != document["id"]:
+                if not change["retention_document_id"] or change["retention_document_id"] != document["id"]:
                     raise WikiError("The creation receipt belongs to a different document identity", 403)
             item = {
                     "status": "pending",
@@ -1810,14 +1815,15 @@ class WikiJobs:
                     item.clear()
                     item.update(persisted)
                     return
-                item["retry_count"] = persisted.get("retry_count", 0)
-                retrying = item["retry_count"] < 2
+                retry_count = persisted.get("retry_count", 0)
+                retrying = retry_count < 2
                 if retrying:
                     # Commit the charge before reading. A restart cannot reset it.
-                    item["retry_count"] += 1
-                    persisted["retry_count"] = item["retry_count"]
+                    retry_count += 1
+                    persisted["retry_count"] = retry_count
                     db.execute("UPDATE jobs SET items=?,updated_at=? WHERE id=?",
                                (job_items.encode(fresh["items"]), datetime.now(UTC).isoformat(), job_id))
+            item["retry_count"] = retry_count
         return partial(self._finish_reread, job_id, item, error, attempt, persisted, retrying)
 
     def _finish_reread(self, job_id, item, error, attempt, persisted, retrying):
@@ -2104,7 +2110,7 @@ class WikiWorker:
             with self._cancellation_lock:
                 cancellations = set(self.cancellations.values())
                 settling = {task for key, task in self.cancellations.items() if key in self._settling}
-            verifying = cancellations.intersection(self._verifying)
+                verifying = cancellations.intersection(self._verifying)
             tasks.update(cancellations)
             waiting = settling | {task for task in tasks if not task.done()}
             if waiting:
@@ -2505,7 +2511,7 @@ class WikiWorker:
                 close_work(f"wiki-{request_id}")
                 await self.manager.archive_session(session.id, replace=False, only_request_id=request_id)
                 if isinstance(error, WikiError) and error.status == 409:
-                    current_jobs = await _io(job_execution.control_jobs, jobs)
+                    current_jobs = await self._retry_io(job_execution.control_jobs, jobs)
                     current = await self._retry_io(current_jobs.get, job_id)
                     if current["status"] == "cancelled" and current["attempt"] == job["attempt"]:
                         return

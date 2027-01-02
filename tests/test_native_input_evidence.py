@@ -388,3 +388,30 @@ async def test_closed_submission_rejects_new_sending_or_unrelated_proof(native_i
     row = await db.get_client_submission(session_id, "browser-input")
     assert row["native_inputs"] == [original.model_dump()]
     assert row["execution_state"] == "unknown"
+
+
+@pytest.mark.parametrize("mismatch", [None, "backend", "owner", "generation"])
+async def test_stopped_session_input_history_reads_backend_without_join_and_rejects_mismatches(native_input, mismatch):
+    from server.sessions.base import PendingInputHistory
+
+    db, session_id = native_input
+    statements: list[str] = []
+    await db.conn.set_trace_callback(statements.append)
+    stopped = PendingInputHistory(
+        request_id="request-1",
+        generation="other-gen" if mismatch == "generation" else "generation-1",
+        backend="claude-code" if mismatch == "backend" else "codex",
+        replay_attempt=None,
+    )
+    if mismatch == "owner":
+        stopped = PendingInputHistory("other-request", "generation-1", "codex", None)
+    try:
+        if mismatch is None:
+            result = await db.session_input_history(session_id, "request-1", stopped=stopped)
+            assert result == (None, False, None, None)
+        else:
+            with pytest.raises(ValueError, match="binding changed"):
+                await db.session_input_history(session_id, "request-1", stopped=stopped)
+    finally:
+        await db.conn.set_trace_callback(None)
+    assert not any("JOIN sessions" in sql for sql in statements)

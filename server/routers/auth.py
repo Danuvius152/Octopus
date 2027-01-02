@@ -169,7 +169,10 @@ def verify_setup_proof(credentials: HTTPAuthorizationCredentials | None = Depend
     """A proof for setup only; it never resolves to a business principal."""
     if not settings.auth_token:
         raise HTTPException(503, "Setup proof is not configured")
-    if credentials is None or not hmac.compare_digest(credentials.credentials, settings.auth_token):
+    if not settings.auth_token.isascii():
+        raise HTTPException(503, "Setup proof configuration is invalid")
+    if (credentials is None or not credentials.credentials.isascii()
+            or not hmac.compare_digest(credentials.credentials, settings.auth_token)):
         raise HTTPException(401, "Invalid setup proof")
 
 

@@ -690,6 +690,22 @@ async def test_oauth_callback_redacts_external_errors_and_pending_secrets(client
     assert payload not in rejected.text
 
 
+async def test_oauth_callback_non_ascii_state_returns_mismatch_page_and_preserves_login(client):
+    await _configure(client)
+    started = await _start(client)
+    login_id = started.json()["login_id"]
+    login = connectors_mod._require_manager().logins.get(login_id)
+    bad = await client.get("/api/connectors/oauth/callback", params={"code": "abc", "state": f"{login_id}:\u00e9"})
+    assert bad.status_code == 200
+    assert "state mismatch" in bad.text
+    assert login.status.value == "pending"
+    good = await client.get("/api/connectors/oauth/callback", params={"code": "abc", "state": f"{login_id}:{login.state}"})
+    assert good.status_code == 200
+    assert "Connected" in good.text
+    replay = await client.get("/api/connectors/oauth/callback", params={"code": "abc", "state": f"{login_id}:{login.state}"})
+    assert "already been consumed" in replay.text
+
+
 async def test_custom_http_mcp_uses_each_owned_installations_definition_concurrently(client, monkeypatch):
     import json
 

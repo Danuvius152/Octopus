@@ -270,8 +270,10 @@ async def test_stop_commits_installed_replay_without_a_native_result(native_runt
                 return await manager.fork_session(child.id, 0)
             return await manager.duplicate_session(child.id)
 
-        with pytest.raises(ForkError, match="temporarily unavailable"):
+        with pytest.raises(ForkError, match="temporarily unavailable") as exc_info:
             await create()
+        assert exc_info.value.reason == "storage_busy"
+        assert exc_info.value.status_code == 503
         monkeypatch.setattr(db, "session_input_history", read)
         mode[0] = "normal"
         successor = await create()
@@ -286,7 +288,14 @@ async def test_stop_commits_installed_replay_without_a_native_result(native_runt
         assert child.rewind_binding is None and not child.fork_needs_replay
     if operation == "message":
         blocked = await manager.start_message(child.id, "Do not send")
-        assert "temporarily unavailable" in (await asyncio.wait_for(blocked.wait(), 4)).outcome.message
+        outcome = (await asyncio.wait_for(blocked.wait(), 4)).outcome
+        assert outcome.code == "storage_busy"
+        assert "temporarily unavailable" in outcome.message
+        blocked_row = await db.get_submission_for_request(child.id, blocked.request_id)
+        assert blocked_row is not None
+        assert [item["state"] for item in blocked_row["native_inputs"]] == ["not_sent"]
+        assert blocked_row["native_inputs"][0]["input_id"] == blocked.request_id
+        assert child._pending_input_history is not None
         monkeypatch.setattr(db, "session_input_history", read)
         mode[0] = "normal"
         follow = await manager.start_message(child.id, "Next input")
@@ -1004,3 +1013,53 @@ async def test_claude_installed_input_retains_stream_json_and_spill(claude_runti
     second = (await inputs(tmp_path, 2))[1]["input"]["message"]["content"]
     assert "<fork-history" not in second
     assert "Next input" in second
+
+
+@pytest.mark.parametrize("with_preview", [False, True])
+@pytest.mark.parametrize("installed", [True, False])
+async def test_preview_interleaving_preserves_installed_replay_and_blocks_missing_evidence(
+    native_runtime, tmp_path, monkeypatch, with_preview, installed,
+):
+    manager, db, parent, mode, _, _ = native_runtime
+    child = await branch(manager, parent)
+    mode[0] = "replay_installed_hold" if installed else "control_output"
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    record = db.record_input_history
+
+    async def drop_receipt(*args, **kwargs):
+        await record(*args, **kwargs)
+        # Drop the returned receipt to simulate an install commit whose
+        # in-memory projection update was lost before Stop/preview.
+        return None
+
+    if installed:
+        monkeypatch.setattr(db, "record_input_history", drop_receipt)
+    await submit_client_message(manager, child.id, "First input", [], "first", wiki_mode=None)
+    await until(lambda: child._run.backend is not None and child._run.backend.active_turn is not None)
+    if with_preview:
+        with pytest.raises(ForkError) as exc_info:
+            await manager.fork_preview(child.id, 0)
+        assert exc_info.value.status_code == 409
+        assert exc_info.value.reason == "fork_blocked_parent_turn_active"
+    if not installed:
+        inject(tmp_path, item("exact-native-thread", "turn-1", "answer", "Response without persistence"), terminal())
+        await wait_dispatch_idle(manager, child.id)
+        assert child.fork_needs_replay is True
+        before = len([f for f in wire_frames(tmp_path) if f.get("method") == "turn/start"])
+        await submit_client_message(manager, child.id, "Next input", [], "next", wiki_mode=None)
+        await wait_dispatch_idle(manager, child.id)
+        assert len([f for f in wire_frames(tmp_path) if f.get("method") == "turn/start"]) == before
+        return
+    await until(lambda: (tmp_path / "native-history.jsonl").exists()
+                and "internal_chat_message_metadata_passthrough" in (tmp_path / "native-history.jsonl").read_text())
+    await manager.interrupt(child.id)
+    await wait_dispatch_idle(manager, child.id)
+    assert await db.get_session_resume_id(child.id) == "exact-native-thread"
+    assert child.fork_needs_replay is False
+    await manager.resume_dispatch(child.id)
+    mode[0] = "normal"
+    follow = await manager.start_message(child.id, "Next input")
+    assert (await asyncio.wait_for(follow.wait(), 4)).outcome.status == "success"
+    frames = [f for f in wire_frames(tmp_path) if f.get("method") == "turn/start"]
+    assert len(frames) == 2 and "Parent context" not in str(frames[-1])
+    assert frames[-1]["params"]["threadId"] == "exact-native-thread"

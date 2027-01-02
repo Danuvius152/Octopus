@@ -118,6 +118,19 @@ def test_resolve_callback_rejects_bad_state():
         mgr.resolve_callback(f"{pl.login_id}:tampered")
 
 
+def test_resolve_callback_rejects_non_ascii_state_without_consuming_pending_login():
+    mgr = ConnectorLoginManager()
+    pl = mgr.start(connector=FakeConnector(), client_id="cid", redirect_uri="https://app/cb")
+    with pytest.raises(ConnectorLoginError, match="state mismatch"):
+        mgr.resolve_callback(f"{pl.login_id}:\u00e9")
+    assert pl.status == ConnectorLoginState.pending
+    resolved = mgr.resolve_callback(f"{pl.login_id}:{pl.state}")
+    assert resolved is pl
+    assert pl.status == ConnectorLoginState.processing
+    with pytest.raises(ConnectorLoginError, match="already been consumed"):
+        mgr.resolve_callback(f"{pl.login_id}:{pl.state}")
+
+
 def test_resolve_callback_rejects_unknown_login():
     mgr = ConnectorLoginManager()
     with pytest.raises(ConnectorLoginError):

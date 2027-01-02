@@ -171,3 +171,51 @@ it("exposes dialog semantics and closes on Escape while ignoring IME Escape", as
   fireEvent.keyDown(dialog, { key: "Escape" });
   expect(onClose).toHaveBeenCalledOnce();
 });
+
+it("keeps the selected message and offers Retry when preview reports an active parent turn", async () => {
+  useSessionStore.getState().setToken("fork-busy");
+  useSessionStore.setState({ dispatchGeneration: "service", activeSessionId: "parent", mainView: "chat" });
+  let attempts = 0;
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url.includes("fork-preview")) {
+      attempts += 1;
+      if (attempts === 1) {
+        return new Response(
+          JSON.stringify({ detail: { reason: "fork_blocked_parent_turn_active", message: "Parent busy" } }),
+          { status: 409, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return Response.json(makePreview());
+    }
+    return Response.json({ messages: [] });
+  }));
+  render(<ForkDialog sessionId="parent" parentName="Parent" initialSeq={2} onClose={vi.fn()} onForked={vi.fn()} />);
+
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toMatch(/wait.*turn.*retry/i);
+  expect(screen.getByRole("button", { name: "Rewind" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(screen.getByTestId("fork-confirm")).toBeVisible());
+  expect(screen.getByRole("button", { name: "Rewind" })).toBeEnabled();
+  expect(attempts).toBe(2);
+});
+
+it("distinguishes invalid runtime records without misleadingly offering Retry", async () => {
+  useSessionStore.getState().setToken("fork-corrupt");
+  useSessionStore.setState({ dispatchGeneration: "service", activeSessionId: "parent", mainView: "chat" });
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url.includes("fork-preview")) {
+      return new Response(
+        JSON.stringify({ detail: { code: "invalid_runtime_record" } }),
+        { status: 409, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return Response.json({ messages: [] });
+  }));
+  render(<ForkDialog sessionId="parent" parentName="Parent" initialSeq={2} onClose={vi.fn()} onForked={vi.fn()} />);
+
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toMatch(/invalid runtime record/i);
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Rewind" })).toBeDisabled();
+});

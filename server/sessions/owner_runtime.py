@@ -760,6 +760,15 @@ def capture_configuration(session: Session) -> Session:
     )
 
 
+_INPUT_HISTORY_BUSY_MESSAGE = "Native history is temporarily unavailable. Try again after storage is available."
+
+
+@dataclass(frozen=True)
+class _InputHistoryFailure:
+    message: str
+    busy: bool = False
+
+
 class OwnerRuntime:
     def __init__(self, owner: SessionOwner) -> None:
         self.owner = owner
@@ -1216,6 +1225,11 @@ class OwnerRuntime:
                 self._history_probe = None
             return True
         if isinstance(command, CheckRewindHistory):
+            if session._pending_input_history is None and not session.fork_needs_replay:
+                return True
+            if self.busy:
+                raise ForkError("Parent session has an active turn; wait for it to finish and retry",
+                                reason="fork_blocked_parent_turn_active", status_code=409)
             await self._require_fork_history()
             return True
         if isinstance(command, ReserveFork):
@@ -1226,8 +1240,11 @@ class OwnerRuntime:
                     raise BackendForkNotSupported(session.backend)
                 if session._dispatch_paused:
                     raise ForkError("Parent session dispatch is paused; resume it before forking", reason="fork_blocked_parent_turn_active", status_code=409)
-                if self.busy or session._dispatch_paused or session._pending_queue or session._forking:
+                if self.busy or session._pending_queue or session._forking:
                     raise ForkError("Parent session has active work", reason="fork_blocked_parent_turn_active", status_code=409)
+                if (session._admission_closed or session._archive_reservation is not None
+                        or manager.sessions.get(session.id) is not session or manager.session_deleting(session.id)):
+                    raise ForkError("Parent session admission is closed", reason="fork_blocked_parent_turn_active", status_code=409)
                 await self._require_fork_history()
                 # Deletion and delegation can gain admission during the read.
                 # Reserve without yielding after checking their current state.
@@ -1716,8 +1733,8 @@ class OwnerRuntime:
                 raise CompactUnavailable("This native environment does not advertise compaction.")
             if self.current is not None and self.current.request.source == "handoff" and not confirmed_handoff_history:
                 raise CompactUnavailable("Wait for the ticket handoff's new native history before compacting.")
-            if reason := await self._reconcile_input_history():
-                raise CompactUnavailable(reason)
+            if failure := await self._reconcile_input_history():
+                raise CompactUnavailable(failure.message)
             if not session.claude_session_id or session.fork_needs_replay:
                 raise CompactUnavailable("No resumable native history is available to compact.")
             request.native_session_id = session.claude_session_id
@@ -3166,10 +3183,12 @@ class OwnerRuntime:
         return self.owner.manager._admission_closed or execution.settlement.interruption_cause == "shutdown"
 
     async def _require_fork_history(self) -> None:
-        if reason := await self._reconcile_input_history(fork=True):
-            raise ForkError(reason, reason="input_history_unconfirmed", status_code=409)
+        if failure := await self._reconcile_input_history(fork=True):
+            raise ForkError(failure.message,
+                            reason="storage_busy" if failure.busy else "input_history_unconfirmed",
+                            status_code=503 if failure.busy else 409)
 
-    async def _reconcile_input_history(self, *, stopping: bool = False, fork: bool = False) -> str | None:
+    async def _reconcile_input_history(self, *, stopping: bool = False, fork: bool = False) -> _InputHistoryFailure | None:
         session = self.owner.session
         original = session._pending_input_history
         if original is None and not (fork and session.fork_needs_replay):
@@ -3184,14 +3203,14 @@ class OwnerRuntime:
                     session.id, original.request_id if original else None, check_replay=original is None, stopped=original)
                 break
             except ValueError as error:
-                return str(error)
+                return _InputHistoryFailure(str(error), busy=False)
             except (DatabaseBusy, DatabaseAdmissionExpired):
                 database.health.require_healthy()
                 if not stopping or manager._admission_closed:
-                    return "Native history is temporarily unavailable. Try again after storage is available."
+                    return _InputHistoryFailure(_INPUT_HISTORY_BUSY_MESSAGE, busy=True)
                 stopping = False
         if manager.sessions.get(session.id) is not session or session._pending_input_history is not original:
-            return "The original session changed while checking input history."
+            return _InputHistoryFailure("The original session changed while checking input history.", busy=False)
         session.claude_session_id, session.fork_needs_replay, session.fork_metadata, session.rewind_binding = result
         session._pending_input_history = None
         return None
@@ -3471,8 +3490,9 @@ class OwnerRuntime:
             if self.owner.stop_waiting or await self._overall_expired(execution):
                 return
             if session._pending_input_history is not None:
-                if reason := await self._reconcile_input_history():
-                    await self._failed(execution, HarnessPreparationError(reason), "replay_installation_unknown")
+                if failure := await self._reconcile_input_history():
+                    failure_code = "storage_busy" if failure.busy else "replay_installation_unknown"
+                    await self._failed(execution, HarnessPreparationError(failure.message, error_code=failure_code), failure_code)
                     return
                 configured = capture_configuration(session)
             execution.operation = self.task(self._prepare_input(configured, request, execution),
@@ -3871,6 +3891,9 @@ class OwnerRuntime:
             try:
                 configured.claude_session_id, configured.fork_needs_replay, configured.fork_metadata, configured.rewind_binding = (
                     await database.session_input_history(configured.id, request_id))
+            except (DatabaseBusy, DatabaseAdmissionExpired) as error:
+                database.health.require_healthy()
+                raise HarnessPreparationError(_INPUT_HISTORY_BUSY_MESSAGE, error_code="storage_busy") from error
             except ValueError as error:
                 raise HarnessPreparationError(str(error), error_code="replay_installation_unknown") from error
             if not profile.binds_working_directory:

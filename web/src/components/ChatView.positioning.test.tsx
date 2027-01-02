@@ -860,3 +860,132 @@ it("uses the explicit Home destination when mounting the loaded start changes th
   await act(async () => fireEvent.scroll(browser.viewport));
   expect(reads).toHaveLength(1);
 });
+
+it.each([
+  { label: "CSS zoom 2x triggers below half-screen in scroll units", zoom: 2, margin: 290, clientTop: 10, expectRead: true },
+  { label: "CSS zoom 0.5x does not prematurely trigger above half-screen", zoom: 0.5, margin: 310, clientTop: 10, expectRead: false },
+  { label: "browser zoom 1x adds border in scroll units", zoom: 1, margin: 295, clientTop: 10, expectRead: true },
+])("converts top history margin to scroll units: $label", async ({ zoom, margin, clientTop, expectRead }) => {
+  vi.useFakeTimers({ toFake: ["performance"] });
+  useSessionStore.setState({ token: "position-test", connected: true, hasMoreMessages: { [session.id]: true } });
+  const reads: number[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+    const cursor = Number(new URL(input, "http://localhost").searchParams.get("before_seq"));
+    if (!cursor) return Response.json({});
+    reads.push(cursor);
+    return Response.json({ messages: [{ role: "assistant", type: "thinking", seq: cursor - 1, body_state: "inline" }],
+      oldest_loaded_seq: cursor - 1, has_more_messages: true });
+  }));
+  const browser = layout();
+  browser.settle();
+  const { viewport } = browser;
+  const previousRect = vi.mocked(HTMLElement.prototype.getBoundingClientRect).getMockImplementation()!;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    if (this.dataset.messageKey === "message:1") {
+      return new DOMRect(0, viewport.getBoundingClientRect().top + clientTop * zoom - margin * zoom, 800, 80);
+    }
+    return previousRect.call(this);
+  });
+  Object.defineProperty(viewport, "currentCSSZoom", { get: () => zoom, configurable: true });
+  Object.defineProperty(viewport, "clientTop", { get: () => clientTop, configurable: true });
+  viewport.scrollTop = 600;
+  fireEvent.wheel(viewport, { deltaY: -350, cancelable: true });
+  viewport.scrollTop = 250;
+  await act(async () => fireEvent.scroll(viewport));
+  expect(reads).toEqual(expectRead ? [1] : []);
+});
+
+it.each(["untouched tap", "user moves after release"] as const)(
+  "syncs expectedTop during alignPage pre-positioning (%s)", async (scenario) => {
+    vi.useFakeTimers({ toFake: ["performance"] });
+    applyTranscript(session.id, {
+      messages: Array.from({ length: 15 }, (_, i) => ({
+        role: "assistant", type: "text", seq: 20 + i, content: `Saved row ${i}`,
+      })),
+      oldest_loaded_seq: 20,
+      next_message_seq: 35,
+    });
+    useSessionStore.setState({ token: "position-test", connected: true, hasMoreMessages: { [session.id]: true } });
+    let finishPage!: (response: Response) => void;
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+      if (!input.includes("before_seq=")) return Response.json({});
+      return new Promise<Response>((resolve) => { finishPage = resolve; });
+    }));
+    const browser = layout();
+    browser.height(480);
+    browser.settle();
+    browser.reportExtent(480);
+    const { viewport } = browser;
+    let anchorTop = 0;
+    const previousRect = vi.mocked(HTMLElement.prototype.getBoundingClientRect).getMockImplementation()!;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.dataset.messageKey === "message:20") {
+        return new DOMRect(0, viewport.getBoundingClientRect().top + anchorTop, 800, 80);
+      }
+      return previousRect.call(this);
+    });
+    const expanded = document.createElement("div");
+    expanded.className = "tool-header";
+    expanded.setAttribute("aria-expanded", "true");
+    viewport.append(expanded);
+    fireEvent.wheel(viewport, { deltaY: -600, cancelable: true });
+    viewport.scrollTop = 0;
+    await act(async () => fireEvent.scroll(viewport));
+    expect(finishPage).toBeTypeOf("function");
+
+    const finger = { identifier: 9, clientX: 50, clientY: 200 };
+    const originalQuery = viewport.querySelectorAll.bind(viewport);
+    let hideAnchor = false;
+    vi.spyOn(viewport, "querySelectorAll").mockImplementation((selector: string) => {
+      const nodes = originalQuery(selector);
+      if (hideAnchor && selector === "[data-message-key]") {
+        return Array.from(nodes).filter((el) => (el as HTMLElement).dataset.messageKey !== "message:20") as unknown as NodeListOf<Element>;
+      }
+      return nodes;
+    });
+    const unsubscribe = useSessionStore.subscribe((state, prev) => {
+      if (state.oldestSeq[session.id] === 10 && prev.oldestSeq[session.id] !== 10) {
+        hideAnchor = true;
+        const down = new MouseEvent("pointerdown", { bubbles: true, button: 0, clientX: 50, clientY: 200 });
+        Object.defineProperties(down, { pointerId: { value: 9 }, pointerType: { value: "touch" }, isPrimary: { value: true } });
+        fireEvent(viewport, down);
+        fireEvent.touchStart(viewport, { touches: [finger] });
+      }
+    });
+    try {
+      const older = Array.from({ length: 10 }, (_, i) => ({
+        role: "assistant", type: "text", seq: 10 + i, content: `Older row ${i}`,
+      }));
+      await act(async () => {
+        finishPage(Response.json({ messages: older, oldest_loaded_seq: 10, has_more_messages: true }));
+      });
+      vi.advanceTimersByTime(200);
+      browser.settle();
+      await act(async () => {});
+      expect(useSessionStore.getState().oldestSeq[session.id]).toBe(10);
+
+      browser.deferScrollEvents(true);
+      fireEvent.touchEnd(viewport, { touches: [], changedTouches: [finger] });
+      const up = new MouseEvent("pointerup", { bubbles: true, button: 0, clientX: 50, clientY: 200 });
+      Object.defineProperties(up, { pointerId: { value: 9 }, pointerType: { value: "touch" }, isPrimary: { value: true } });
+      fireEvent(viewport, up);
+      act(() => useSessionStore.setState({ subagents: { [session.id]: {} } }));
+      const prePositionedTop = viewport.scrollTop;
+      expect(prePositionedTop).toBeGreaterThan(0);
+
+      hideAnchor = false;
+      anchorTop = 20;
+      if (scenario === "user moves after release") {
+        viewport.scrollTop = prePositionedTop + 120;
+        fireEvent.scroll(viewport);
+        browser.tick();
+        expect(viewport.scrollTop).toBe(prePositionedTop + 120);
+      } else {
+        browser.tick();
+        expect(viewport.scrollTop).toBe(prePositionedTop + 20);
+      }
+    } finally {
+      unsubscribe();
+    }
+  },
+);

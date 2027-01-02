@@ -1116,3 +1116,65 @@ it("removes its visibility listener and rejects an already taken frame after unm
   expect(motion.writes).toHaveLength(0);
   expect(motion.pending()).toBe(0);
 });
+
+it.each(["touch", "pen"] as const)("ignores 1px horizontal jitter before a vertical %s swipe", (kind) => {
+  const motion = motionViewport();
+  const { viewport } = motion;
+  if (kind === "touch") {
+    const point = (clientX: number, clientY: number) => ({ identifier: 7, clientX, clientY });
+    fireEvent.touchStart(viewport, { touches: [point(200, 400)] });
+    fireEvent.touchMove(viewport, { touches: [point(201, 400)] });
+    fireEvent.touchMove(viewport, { touches: [point(201, 425)] });
+    viewport.scrollTop = 550;
+    fireEvent.scroll(viewport);
+    fireEvent.touchEnd(viewport, { touches: [], changedTouches: [point(201, 425)] });
+  } else {
+    const pointer = (type: string, clientX: number, clientY: number) => {
+      const event = new MouseEvent(type, { bubbles: true, button: 0, clientX, clientY });
+      Object.defineProperties(event, { pointerId: { value: 7 }, pointerType: { value: "pen" }, isPrimary: { value: true } });
+      fireEvent(viewport, event);
+    };
+    pointer("pointerdown", 200, 400);
+    pointer("pointermove", 201, 400);
+    pointer("pointermove", 201, 425);
+    viewport.scrollTop = 550;
+    fireEvent.scroll(viewport);
+    pointer("pointerup", 201, 425);
+  }
+  motion.grow(200);
+  for (let frame = 0; frame < 30; frame++) motion.tick(16);
+  expect(viewport.scrollTop).toBeLessThan(750);
+  expect(screen.getByRole("button", { name: "Jump to latest" })).toBeVisible();
+});
+
+it("keeps an exact diagonal touch move unlocked until one axis wins, and locks real horizontal swipes", () => {
+  const motion = motionViewport();
+  const { viewport } = motion;
+  const point = (clientX: number, clientY: number) => ({ identifier: 8, clientX, clientY });
+  // Diagonal tie (5, 5) does not lock horizontal; later vertical move wins.
+  fireEvent.touchStart(viewport, { touches: [point(200, 400)] });
+  fireEvent.touchMove(viewport, { touches: [point(205, 405)] });
+  fireEvent.touchMove(viewport, { touches: [point(205, 420)] });
+  viewport.scrollTop = 550;
+  fireEvent.scroll(viewport);
+  fireEvent.touchEnd(viewport, { touches: [], changedTouches: [point(205, 420)] });
+  motion.grow(200);
+  for (let frame = 0; frame < 30; frame++) motion.tick(16);
+  expect(screen.getByRole("button", { name: "Jump to latest" })).toBeVisible();
+});
+
+it("locks a genuine horizontal swipe (>=4px, dx > dy) even if vertical jitter follows", () => {
+  const motion = motionViewport();
+  const { viewport } = motion;
+  const point = (clientX: number, clientY: number) => ({ identifier: 9, clientX, clientY });
+  fireEvent.touchStart(viewport, { touches: [point(200, 400)] });
+  fireEvent.touchMove(viewport, { touches: [point(210, 401)] });
+  fireEvent.touchMove(viewport, { touches: [point(210, 430)] });
+  viewport.scrollTop = 550;
+  fireEvent.scroll(viewport);
+  fireEvent.touchEnd(viewport, { touches: [], changedTouches: [point(210, 430)] });
+  motion.grow(200);
+  for (let frame = 0; frame < 30; frame++) motion.tick(16);
+  expect(viewport.scrollTop).toBe(800);
+  expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
+});

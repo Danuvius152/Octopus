@@ -206,7 +206,8 @@ retain their order and duplicates, excluding the Octopus token. URL construction
 is inside the original use's cleanup boundary, so even an invalid or excessively
 long target cannot leave a use blocking drain, idle reaping or capacity eviction.
 Before URL construction reject dot segments, backslashes and control characters
-in the raw suffix or any successive decoding with HTTP 400. Check the final
+in the raw suffix or up to eight byte-changing percent-decodings (rejecting a
+ninth byte-changing pass as HTTP 400 before acquiring a backend). Check the final
 request still targets `/api/`. The Wiki bridge uses that same upstream target,
 including the backend's handling of final segment parameters. For a managed
 vault, reject ambiguous separators and trailing slashes on save, upload,

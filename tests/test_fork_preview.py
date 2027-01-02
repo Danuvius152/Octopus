@@ -280,3 +280,141 @@ async def test_preview_uses_private_git_baseline_and_tool_identity_across_the_cu
     for private in (head, "private-baseline.txt", "git_head", "git_status_clean", "git_ignored_baseline"):
         assert private not in response.text
     assert changed.read_text() == "Agent created this file"
+
+
+@pytest.mark.parametrize("corrupt_other", [False, True])
+async def test_active_replay_preview_distinguishes_busy_from_history_damage(preview_runtime, monkeypatch, corrupt_other):
+    db, parent, client, _ = preview_runtime
+    manager = app.dependency_overrides[get_session_manager]()
+    await db.append_message(parent.id, 0, "user", "text", "First prompt")
+    await db.append_message(parent.id, 1, "assistant", "text", "Other reply")
+    await db.append_message(parent.id, 2, "user", "text", "Branch here")
+    parent._next_message_seq = 3
+    child = await manager.fork_session(parent.id, 2)
+    assert child.fork_needs_replay is True
+    url = f"/api/sessions/{child.id}/fork-preview"
+    runs = capture_model_runs(manager, monkeypatch, hold=True)
+    receipt = await manager.start_message(child.id, "First turn")
+    async with asyncio.timeout(3):
+        while not runs:
+            await asyncio.sleep(0.01)
+    if corrupt_other:
+        async with db.transaction() as tx:
+            await tx.execute("UPDATE messages SET runtime_metadata='{' WHERE session_id=? AND seq=1", (child.id,))
+    try:
+        response = await client.get(url, params={"rewind_to_msg_seq": 0})
+        if corrupt_other:
+            assert response.status_code == 409, response.text
+            assert response.json()["detail"] == {"code": "invalid_runtime_record"}
+        else:
+            assert response.status_code == 409, response.text
+            assert response.json()["detail"]["reason"] == "fork_blocked_parent_turn_active"
+        assert child.fork_needs_replay is True
+        assert not runs[0].release.is_set()
+    finally:
+        runs[0].release.set()
+        await asyncio.wait_for(receipt.wait(), 3)
+    if not corrupt_other:
+        child.fork_needs_replay = False
+        retried = await client.get(url, params={"rewind_to_msg_seq": 0})
+        assert retried.status_code == 200, retried.text
+        assert retried.json()["prefilled_prompt"] == "First prompt"
+
+
+async def test_retirement_only_busy_blocks_replay_preview_without_mutating_history(preview_runtime):
+    from server.sessions.base import BackendRetirement
+    from server.sessions.owner_runtime import PendingInputHistory
+
+    db, parent, client, url = preview_runtime
+    await db.append_message(parent.id, 0, "user", "text", "First prompt")
+    parent._next_message_seq = 1
+    parent._pending_input_history = PendingInputHistory("req-1", 1, "claude-code", "attempt-1")
+    parent.fork_needs_replay = True
+    blocker = asyncio.Event()
+
+    async def wait_retirement():
+        await blocker.wait()
+
+    task = asyncio.create_task(wait_retirement())
+    parent._run.retirements[1] = BackendRetirement(object(), task)  # type: ignore[arg-type]
+    try:
+        response = await client.get(url, params={"rewind_to_msg_seq": 0})
+        assert response.status_code == 409, response.text
+        assert response.json()["detail"]["reason"] == "fork_blocked_parent_turn_active"
+        assert parent._pending_input_history is not None
+        assert parent.fork_needs_replay is True
+    finally:
+        blocker.set()
+        await task
+        parent._run.retirements.pop(1, None)
+
+
+async def test_paused_idle_replay_preview_still_verifies_pending_history(preview_runtime):
+    from server.sessions.owner_runtime import PendingInputHistory
+
+    db, parent, client, url = preview_runtime
+    manager = app.dependency_overrides[get_session_manager]()
+    await db.append_message(parent.id, 0, "user", "text", "First prompt")
+    parent._next_message_seq = 1
+    await manager.interrupt(parent.id)
+    parent._pending_input_history = PendingInputHistory("missing-req", 1, "claude-code", "attempt-1")
+    parent.fork_needs_replay = True
+
+    response = await client.get(url, params={"rewind_to_msg_seq": 0})
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["reason"] == "input_history_unconfirmed"
+
+
+async def test_ordinary_active_preview_succeeds_without_extra_history_load(preview_runtime, monkeypatch):
+    db, parent, client, url = preview_runtime
+    manager = app.dependency_overrides[get_session_manager]()
+    await db.append_message(parent.id, 0, "user", "text", "First prompt")
+    parent._next_message_seq = 1
+    load_messages = db.load_messages
+    calls = 0
+
+    async def count_loads(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return await load_messages(*args, **kwargs)
+
+    monkeypatch.setattr(db, "load_messages", count_loads)
+    runs = capture_model_runs(manager, monkeypatch, hold=True)
+    receipt = await manager.start_message(parent.id, "Normal turn")
+    async with asyncio.timeout(3):
+        while not runs:
+            await asyncio.sleep(0.01)
+    try:
+        calls = 0
+        response = await client.get(url, params={"rewind_to_msg_seq": 0})
+        assert response.status_code == 200, response.text
+        assert response.json()["prefilled_prompt"] == "First prompt"
+        assert calls == 1
+    finally:
+        runs[0].release.set()
+        await asyncio.wait_for(receipt.wait(), 3)
+
+
+async def test_reserve_fork_rejects_closed_session_before_history_check(preview_runtime, monkeypatch):
+    from server.sessions.base import ForkError
+    from server.sessions.owner_runtime import PendingInputHistory, ReserveFork
+
+    db, parent, _, _ = preview_runtime
+    manager = app.dependency_overrides[get_session_manager]()
+    parent._pending_input_history = PendingInputHistory("req-1", 1, "claude-code", "attempt-1")
+    parent._admission_closed = True
+    read_calls = 0
+    original = db.session_input_history
+
+    async def count_reads(*args, **kwargs):
+        nonlocal read_calls
+        read_calls += 1
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(db, "session_input_history", count_reads)
+    owner = manager._session_owner(parent)
+    with pytest.raises(ForkError) as exc_info:
+        await owner.call_runtime(ReserveFork(True))
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.reason == "fork_blocked_parent_turn_active"
+    assert read_calls == 0

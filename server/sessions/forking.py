@@ -1084,7 +1084,13 @@ class ForkingMixin(SessionManagerBase):
         M = rewind_to_msg_seq
         target = await self._rewind_target(parent, M, preview=True)
         if parent._pending_input_history is not None or parent.fork_needs_replay:
-            await self._session_owner(parent).call_runtime(CheckRewindHistory())
+            try:
+                await self._session_owner(parent).call_runtime(CheckRewindHistory())
+            except ForkError as error:
+                if error.reason == "fork_blocked_parent_turn_active":
+                    assert self.db is not None
+                    await self.db.load_messages(parent_id)
+                raise
         summary = await fork_helpers.classify_side_effects(self.db, parent_id, M, backend=parent.backend)
         try:
             worktree = worktree_for(parent.working_dir)

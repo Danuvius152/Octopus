@@ -1980,27 +1980,31 @@ class SessionsMixin(DatabaseBase):
         """Read continuation and replay together before constructing another input."""
         async with self.transaction(write=False, lock_timeout=.25 if stopped or request_id is None else None) as tx:
             row = await tx.fetch_one("SELECT claude_session_id,fork_needs_replay,fork_metadata,rewind_device,"
-                                     f"rewind_inode,app_device,app_inode FROM sessions WHERE id=? AND {published_session()}",
+                                     f"rewind_inode,app_device,app_inode,backend FROM sessions WHERE id=? AND {published_session()}",
                                      (session_id,))
             if row is None:
                 raise ValueError("The input session no longer exists")
+            (claude_session_id, fork_needs_replay, fork_metadata,
+             rewind_device, rewind_inode, app_device, app_inode, session_backend) = row
             if stopped is not None:
-                evidence = await tx.fetch_one(
-                    "SELECT i.delivery_state,i.native_inputs FROM client_submissions i JOIN sessions s ON s.id=i.session_id "
-                    "WHERE i.session_id=? AND i.request_id=? AND i.execution_owner=? AND i.execution_generation=? AND s.backend=?",
-                    (session_id, request_id, stopped.request_id, stopped.generation, stopped.backend))
-                if evidence is None or request_id != stopped.request_id:
+                if request_id != stopped.request_id or session_backend != stopped.backend:
                     raise ValueError("The original input history binding changed")
-                if stopped.replay_attempt is not None and not row[1]:
-                    if (not row[0] or evidence[0] != "confirmed"
+                evidence = await tx.fetch_one(
+                    "SELECT delivery_state,native_inputs FROM client_submissions "
+                    "WHERE session_id=? AND request_id=? AND execution_owner=? AND execution_generation=?",
+                    (session_id, request_id, stopped.request_id, stopped.generation))
+                if evidence is None:
+                    raise ValueError("The original input history binding changed")
+                if stopped.replay_attempt is not None and not fork_needs_replay:
+                    if (not claude_session_id or evidence[0] != "confirmed"
                             or stopped.backend in NATIVE_INPUT_BACKENDS.values() and not any(
-                                item.kind == "start" and item.state == "accepted" and item.thread_id == row[0]
+                                item.kind == "start" and item.state == "accepted" and item.thread_id == claude_session_id
                                 and item.attempt_id == stopped.replay_attempt and item.input_id == request_id
                                 and NATIVE_INPUT_BACKENDS[item.transport] == stopped.backend
                                 for item in map(decode_native_input, json.loads(evidence[1])))):
                         raise ValueError(f"History replay installation is unknown for original input {request_id}. "
                                          "Inspect it before continuing.")
-            if row[1] and (check_replay or stopped is not None):
+            if fork_needs_replay and (check_replay or stopped is not None):
                 # Only preparation excludes its own unsent request. Stop and
                 # restored forks must check every opening, including the last.
                 excluded = request_id if stopped is None else None
@@ -2013,7 +2017,8 @@ class SessionsMixin(DatabaseBase):
                 if uncertain:
                     raise ValueError(f"History replay installation is unknown for original input {uncertain[0]}; "
                                      "inspect that input and existing effects before continuing. Replay will not be sent again automatically.")
-            return row[0], bool(row[1]), live_fork_metadata(row[2]), RewindBinding.read(*row[3:])
+            return (claude_session_id, bool(fork_needs_replay), live_fork_metadata(fork_metadata),
+                    RewindBinding.read(rewind_device, rewind_inode, app_device, app_inode))
 
     async def create_fork_session(
         self,

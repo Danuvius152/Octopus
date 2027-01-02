@@ -60,7 +60,7 @@ interface PickerState {
 type PreviewRead =
   | { state: "loading" }
   | { state: "ready"; preview: ForkPreview }
-  | { state: "failed"; error: string };
+  | { state: "failed"; error: string; retryable: boolean };
 
 const blockedPicker: PickerState = { messages: [], page: { state: "blocked" } };
 
@@ -95,10 +95,14 @@ function observeRewindRead(sessionId: string, onRetired: () => void) {
 async function readRewindFailure(response: Response) {
   const detail = (await response.json().catch(() => null))?.detail;
   const message = typeof detail === "string" ? detail : detail?.message ?? detail?.reason;
+  const reason = typeof detail?.reason === "string" ? detail.reason : null;
+  const code = typeof detail?.code === "string" ? detail.code : null;
   return {
     message: typeof message === "string" ? message : null,
+    reason,
+    code,
     duplicateSequences: response.status === 409 &&
-      (detail?.code === "duplicate_message_sequences" || detail?.reason === "duplicate_message_sequences"),
+      (code === "duplicate_message_sequences" || reason === "duplicate_message_sequences"),
   };
 }
 
@@ -395,8 +399,8 @@ export function ForkDialog({
   useEffect(() => {
     const lifetime = foreground.current;
     if (selectedSeq === null || previewRead.state !== "loading" || !lifetime?.active) return;
-    const fail = (error: string) => {
-      if (lifetime.active) setPreviewRead({ state: "failed", error });
+    const fail = (error: string, retryable = true) => {
+      if (lifetime.active) setPreviewRead({ state: "failed", error, retryable });
     };
     const read = observeRewindRead(sessionId, () => fail("History connection or service changed. Retry the preview."));
     dialogRead.current = read;
@@ -411,11 +415,19 @@ export function ForkDialog({
         if (!current()) return;
         if (!res.ok) {
           if (res.status === 409) {
-            const { duplicateSequences } = await readRewindFailure(res);
+            const { duplicateSequences, reason, code } = await readRewindFailure(res);
             if (!current()) return;
             signal.throwIfAborted();
             if (duplicateSequences) {
               setPicker(blockedPicker);
+              return;
+            }
+            if (reason === "fork_blocked_parent_turn_active") {
+              fail("Wait for the current turn to finish, then retry the preview.");
+              return;
+            }
+            if (code === "invalid_runtime_record") {
+              fail("Saved conversation history contains an invalid runtime record and cannot be previewed.", false);
               return;
             }
           }
@@ -557,7 +569,9 @@ export function ForkDialog({
         {showConfirm && previewRead.state === "failed" && (
           <div className="space-y-1">
             <p role="alert" className="text-xs text-destructive">{previewRead.error}</p>
-            <Button variant="outline" size="sm" onClick={() => setPreviewRead({ state: "loading" })}>Retry</Button>
+            {previewRead.retryable && (
+              <Button variant="outline" size="sm" onClick={() => setPreviewRead({ state: "loading" })}>Retry</Button>
+            )}
           </div>
         )}
 

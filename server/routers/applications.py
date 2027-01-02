@@ -434,12 +434,15 @@ def _prepare_proxy_response(request: Request, upstream: httpx.Response, response
     request.scope.setdefault("state", {})[APP_BACKEND_RESPONSE_STATE] = True
 
 
+_MAX_PROXY_PATH_DECODE_PASSES = 8
+
+
 def _backend_raw_path(request: Request, path: str) -> bytes:
     suffix = _raw_proxy_suffix(request, path)
     # Check each interpretation before HTTPX can remove dot segments. Preserve
     # the original encoding for the backend, including literal percent signs.
     current = suffix
-    while True:
+    for _ in range(_MAX_PROXY_PATH_DECODE_PASSES + 1):
         if (re.search(r"[\\\x00-\x1f\x7f-\x9f]", current.decode("utf-8", "replace"))
                 or any(segment in (b".", b"..") for segment in current.split(b"/"))):
             raise HTTPException(400, "Invalid application API path")
@@ -447,6 +450,7 @@ def _backend_raw_path(request: Request, path: str) -> bytes:
         if decoded == current:
             return b"/api/" + suffix
         current = decoded
+    raise HTTPException(400, "Invalid application API path")
 
 
 def _raw_proxy_suffix(request: Request, path: str) -> bytes:

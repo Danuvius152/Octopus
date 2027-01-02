@@ -156,14 +156,6 @@ def presented_token(
     return unquote(request.cookies.get(APP_TOKEN_COOKIE) or "")
 
 
-def _presented(
-    request: Request,
-    creds: HTTPAuthorizationCredentials | None,
-    query_token: str | None,
-) -> str:
-    return presented_token(request, creds, query_token)
-
-
 async def _resolve_account_token(
     request: Request | None,
     manager: UserManager,
@@ -212,7 +204,7 @@ async def authenticated_account(
     expired, belonging to a disabled account — because a reply that
     distinguished them would tell an attacker which.
     """
-    return await _authenticate_account(request, manager, _presented(request, creds, token))
+    return await _authenticate_account(request, manager, presented_token(request, creds, token))
 
 
 async def _authenticate_account(
@@ -271,7 +263,7 @@ async def scope_user_id(
     token: _QueryToken = None,
 ) -> str | None:
     """Resolve a current account for both human and authorized runtime requests."""
-    presented = _presented(request, creds, token)
+    presented = presented_token(request, creds, token)
     user = await _resolve_account_token(request, manager, presented)
     if user is not None:
         return user["id"]
@@ -349,7 +341,7 @@ async def viewer_token(
     token: _QueryToken = None,
 ) -> str:
     """Read the credential without authorizing a queued file operation yet."""
-    return _presented(request, creds, token)
+    return presented_token(request, creds, token)
 
 
 ViewerToken = Annotated[str, Depends(viewer_token)]

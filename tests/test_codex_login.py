@@ -1535,7 +1535,7 @@ async def test_stdout_drained_to_eof_before_wait_even_after_scrape(owned_manager
     assert stdout_eof_at_wait and stdout_eof_at_wait[0] is True
 
 
-async def test_cancel_refused_signal_retains_login_target_and_removes_staging(monkeypatch):
+async def test_cancel_refused_signal_retains_login_target_and_staging(monkeypatch):
     monkeypatch.setenv("CODEX_FAKE_LOGIN_MODE", "hang")
     manager = codex_login.CodexLoginManager()
     session = await manager.start("Denied")
@@ -1550,16 +1550,61 @@ async def test_cancel_refused_signal_retains_login_target_and_removes_staging(mo
             raise PermissionError("login group denied")
         return original(pid, sig)
 
+    async def fail_remove(_path):
+        raise AssertionError("staging dir must not be removed before process retirement is confirmed")
+
     try:
         with monkeypatch.context() as fault:
             fault.setattr(os, "killpg", refuse)
+            fault.setattr(codex_login, "_remove_owned_home", fail_remove)
             with pytest.raises(PermissionError, match="login group denied"):
                 await asyncio.wait_for(manager.cancel(session.id), 3)
         assert 0 in attempts[1:]
         assert session._proc.returncode is None and manager.drain_blockers()
-        assert not Path(session._login_home).exists()
+        assert Path(session._login_home).exists()
         with pytest.raises(codex_login.CodexLoginConflict):
             await manager.start("Retry", reauth_credential_id=session.credential_id)
     finally:
         await manager.shutdown()
     assert session._proc.returncode is not None and not manager.drain_blockers()
+    assert not Path(session._login_home).exists()
+
+
+async def test_drain_timeout_after_group_exit_retains_staging_and_skips_resignal_on_retry(monkeypatch):
+    monkeypatch.setenv("CODEX_FAKE_LOGIN_MODE", "hang")
+    manager = codex_login.CodexLoginManager()
+    session = await manager.start("Drain timeout")
+    await asyncio.wait_for(session._scraped.wait(), 2)
+    pid = session._proc.pid
+    real_wait = session._proc.wait
+    failed_once = False
+
+    async def slow_wait():
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            raise TimeoutError("simulated drain wait timeout")
+        return await real_wait()
+
+    original_killpg = os.killpg
+    signals_after_retire: list[int] = []
+
+    def track_killpg(pgid, sig):
+        if pgid == pid and session._group_retired:
+            signals_after_retire.append(sig)
+        return original_killpg(pgid, sig)
+
+    monkeypatch.setattr(session._proc, "wait", slow_wait)
+    monkeypatch.setattr(os, "killpg", track_killpg)
+    try:
+        with pytest.raises(TimeoutError, match="simulated drain wait timeout"):
+            await asyncio.wait_for(manager.cancel(session.id), 3)
+        assert session._group_retired is True
+        assert Path(session._login_home).exists()
+        assert manager.target_for(session.credential_id, session.user_id) is session
+        await asyncio.wait_for(manager.cancel(session.id), 3)
+        assert signals_after_retire == []
+        assert not Path(session._login_home).exists()
+        assert not manager.drain_blockers()
+    finally:
+        await manager.shutdown()

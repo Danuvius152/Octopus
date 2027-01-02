@@ -6,9 +6,11 @@ import sys
 import threading
 import uuid
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
+from server.wiki import job_execution
 from server.wiki.curation import WikiCuration
 from server.wiki.history import WikiHistory
 from server.wiki.jobs import WikiJobs, WikiWorker
@@ -1819,3 +1821,128 @@ async def test_busy_reread_charges_one_candidate(jobs, monkeypatch, stage):
     assert item["retry_count"] == 1
     assert len(item["candidate_changes"]) == 1
     assert result["status"] == "completed" and curator.turns == 1
+
+
+def test_begin_reread_does_not_mutate_caller_item_before_commit(jobs, monkeypatch):
+    path = "Library/note.md"
+    WikiHistory(jobs.store).write(path, b"# Note\nOriginal.\n", None, "human", "create")
+    job = jobs.maintain("reread-rollback", "", "Review", [path], None, [], "human")
+    claimed = jobs.claim_next()
+    assert claimed is not None
+    item = dict(jobs.get(job["id"])["items"][0])
+    assert item.get("retry_count", 0) == 0
+    connect = jobs.store.connect
+
+    class FailingCommitConn:
+        def __init__(self, real):
+            self._real = real
+
+        def __enter__(self):
+            self._conn = self._real.__enter__()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            if exc_type is None:
+                self._real.__exit__(RuntimeError, RuntimeError("commit failed"), None)
+                raise RuntimeError("commit failed")
+            return self._real.__exit__(exc_type, exc, tb)
+
+        def execute(self, *args, **kwargs):
+            return self._conn.execute(*args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    monkeypatch.setattr(jobs.store, "connect", lambda *a, **kw: FailingCommitConn(connect(*a, **kw)))
+    with pytest.raises(RuntimeError, match="commit failed"):
+        jobs.begin_reread(job["id"], item, "conflict", attempt=claimed.dispatch[0])
+    assert item.get("retry_count", 0) == 0
+    monkeypatch.setattr(jobs.store, "connect", connect)
+    assert jobs.get(job["id"])["items"][0].get("retry_count", 0) == 0
+
+
+@pytest.mark.parametrize("status", ["failed", "completed_with_attention"])
+def test_terminal_dispatch_update_rejects_items_override(jobs, status):
+    path = "Library/note.md"
+    WikiHistory(jobs.store).write(path, b"# Note\nOriginal.\n", None, "human", "create")
+    job = jobs.maintain(f"terminal-{status}", "", "Review", [path], None, [], "human")
+    claim = jobs.claim_next()
+    assert claim is not None
+    with pytest.raises(ValueError, match="full items override"):
+        jobs.update(job["id"], expected_status="running", dispatch=claim.dispatch, status=status, items=[])
+    assert jobs.get(job["id"])["status"] == "running"
+    updated = jobs.update(job["id"], expected_status="running", dispatch=claim.dispatch, status=status)
+    assert updated["status"] == status
+
+
+async def test_prepare_409_control_read_retries_storage_busy(jobs, monkeypatch):
+    from server.wiki.store import WikiDatabaseBusy
+
+    path = "Library/note.md"
+    WikiHistory(jobs.store).write(path, b"# Note\nOriginal.\n", None, "human", "create")
+    job = jobs.maintain("prep-409-busy", "", "Review", [path], None, [], "human")
+    claim = jobs.claim_next()
+    assert claim is not None
+    created_sessions: list[str] = []
+    archived_sessions: list[str] = []
+
+    class FakeManager:
+        async def create_session(self, *_args, **_kwargs):
+            sid = f"wiki-sess-{len(created_sessions)}"
+            created_sessions.append(sid)
+            return SimpleNamespace(id=sid)
+
+        async def archive_session(self, sid, **_kwargs):
+            archived_sessions.append(sid)
+
+    real_prepare = job_execution.prepare
+    real_control = job_execution.control_jobs
+    control_calls = 0
+
+    def fail_prepare(*_args, **_kwargs):
+        jobs.update(job["id"], status="cancelled")
+        raise WikiError("dispatch cancelled", 409)
+
+    def busy_control(captured):
+        nonlocal control_calls
+        control_calls += 1
+        if control_calls == 1:
+            raise WikiDatabaseBusy("control store busy", 503)
+        return real_control(captured)
+
+    monkeypatch.setattr(job_execution, "prepare", fail_prepare)
+    monkeypatch.setattr(job_execution, "control_jobs", busy_control)
+    monkeypatch.setattr(WikiWorker, "RETRY_INITIAL_SECONDS", 0.001)
+    worker = WikiWorker()
+    worker.manager = FakeManager()
+    worker.manager.db = SimpleNamespace(get_agent=lambda *_a: asyncio.sleep(0, result={"id": "curator", "backend": "codex"}))
+    await worker._process(jobs, claim)
+    assert control_calls == 2
+    assert len(created_sessions) == 1
+    assert len(archived_sessions) == 1
+    monkeypatch.setattr(job_execution, "prepare", real_prepare)
+
+
+def test_maintain_created_changes_preserves_403_diagnostics(jobs):
+    path = "Library/created.md"
+    created = WikiHistory(jobs.store).write(path, b"# Created\nBody.\n", None, "human", "create")
+    change_id = created.get("change_id") or created["id"]
+
+    # Wrong change ID / non-creation receipt -> invalid creation change diagnostic
+    with pytest.raises(WikiError, match="current creation change") as exc_bad:
+        jobs.maintain("bad-change", "", "New", [path], None, [], "human", created_changes={path: "missing-change"})
+    assert exc_bad.value.status == 403
+
+    # Valid creation change, mismatched retention document identity -> identity diagnostic
+    with jobs.store.connect() as db:
+        db.execute("UPDATE change_retention SET document_id=? WHERE change_id=?", ("wrong-doc-id", change_id))
+    with pytest.raises(WikiError, match="different document identity") as exc_id:
+        jobs.maintain("bad-doc-id", "", "New", [path], None, [], "human", created_changes={path: change_id})
+    assert exc_id.value.status == 403
+
+    # Restore real document_id -> succeeds cleanly
+    doc = jobs.store.read(path, length=1)
+    with jobs.store.connect() as db:
+        db.execute("UPDATE change_retention SET document_id=? WHERE change_id=?", (doc["id"], change_id))
+    ok = jobs.maintain("good-change", "", "New", [path], None, [], "human", created_changes={path: change_id})
+    assert ok["status"] == "queued"

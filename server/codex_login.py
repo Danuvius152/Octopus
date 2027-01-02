@@ -427,12 +427,10 @@ class CodexLoginManager:
         await asyncio.shield(session._committer)
 
     async def _cleanup(self, session: CodexLoginSession) -> None:
-        """Only confirmed group exit and staging removal release the target."""
-        try:
-            await _retire_login_process(session)
-        finally:
-            if session._login_home is not None:
-                await _remove_owned_home(session._login_home)
+        """Only confirmed process retirement and staging removal release the target."""
+        await _retire_login_process(session)
+        if session._login_home is not None:
+            await _remove_owned_home(session._login_home)
         session.phase = CodexLoginPhase.retired
         self._release_target(session)
 
